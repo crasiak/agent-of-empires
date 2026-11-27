@@ -283,7 +283,7 @@ impl HistoryPicker {
             Constraint::Length(3),
             Constraint::Length(1),
             Constraint::Min(0),
-            Constraint::Length(if error.is_some() { 2 } else { 0 }),
+            Constraint::Length(if message.is_some() { 2 } else { 0 }),
             Constraint::Length(1),
         ])
         .split(inner);
