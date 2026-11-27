@@ -1883,6 +1883,82 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn quick_completion_waits_for_the_canonical_row_without_restarting() {
+        for preset in [QuickPreset::Work, QuickPreset::Personal] {
+            let root = tempfile::tempdir().unwrap();
+            let _home = crate::session::test_support::isolate_app_dir_at(root.path());
+            std::fs::create_dir(root.path().join("knowledge")).unwrap();
+            let owner = preset.aoe_profile();
+            let storage = crate::session::Storage::new_unwatched(owner).unwrap();
+            let mut view = HomeView::new_for_test(
+                Some(owner.into()),
+                crate::tmux::AvailableTools::with_tools(&["pi"]),
+                crate::file_watch::FileWatchService::noop(),
+            )
+            .unwrap();
+            let snapshot = super::super::tests::fixture_snapshot(Vec::new(), owner, "quick", 1);
+            view.session_feed.publish_for_test(
+                crate::tui::session_feed::SessionFeedResult::Snapshot(std::sync::Arc::new(
+                    snapshot,
+                )),
+            );
+            view.apply_session_feed();
+            view.open_tailored();
+            let (finish, pending) = mpsc::channel();
+            let pending = std::sync::Mutex::new(Some(pending));
+            view.tailored_window.as_mut().unwrap().quick_starter = Some(Box::new(move |_| {
+                document::StartWorker::from_receiver_for_test(
+                    pending.lock().unwrap().take().expect("Quick started twice"),
+                )
+            }));
+            let id = view
+                .create_tailored_pi(TailoredStart::Quick(preset.plan(root.path()).unwrap()))
+                .unwrap();
+            view.start_quick_terminal(&id, true).unwrap();
+            finish.send((id.clone(), Ok(()))).unwrap();
+            view.tick_tailored();
+            let window = view.tailored_window.as_mut().unwrap();
+            assert!(
+                !window
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("disappeared")),
+                "canonical snapshot lag was reported as deletion: {:?}",
+                window.error
+            );
+            assert!(
+                window.starting_quick.is_some(),
+                "completion was discarded before confirmation"
+            );
+            assert_eq!(storage.load().unwrap().len(), 1);
+            window.hidden = true;
+            let instance = storage.load().unwrap().pop().unwrap();
+            let snapshot = super::super::tests::fixture_snapshot(
+                vec![
+                    crate::server::api::sessions::session_response_from_instance(&instance, false),
+                ],
+                owner,
+                "quick",
+                2,
+            );
+            view.session_feed.publish_for_test(
+                crate::tui::session_feed::SessionFeedResult::Snapshot(std::sync::Arc::new(
+                    snapshot,
+                )),
+            );
+            view.tick_tailored();
+            let window = view.tailored_window.as_ref().unwrap();
+            assert!(window.starting_quick.is_none());
+            assert!(window.error.is_none(), "{:?}", window.error);
+            assert_eq!(window.suspended_terminal.as_deref(), Some(id.as_str()));
+            assert_eq!(view.active_profile.as_deref(), Some(owner));
+            assert_eq!(storage.load().unwrap().len(), 1);
+            assert!(view.info_dialog.is_none());
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn quick_selection_parks_the_restored_destination_form_without_discarding_its_draft() {
         for preset in [QuickPreset::Work, QuickPreset::Personal] {
             let root = tempfile::tempdir().unwrap();
@@ -1939,7 +2015,10 @@ mod tests {
                 "https://example.org/retained.md"
             );
             assert!(!destination.composing);
-            assert!(destination.error.as_ref().unwrap().contains("Checking"));
+            assert!(
+                destination.error.is_none(),
+                "normal Quick progress was reported as an error"
+            );
         }
     }
 
