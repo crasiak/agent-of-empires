@@ -271,13 +271,19 @@ impl HistoryPicker {
             .unwrap_or(HistoryAction::None)
     }
 
-    pub fn render(&mut self, frame: &mut Frame, inner: Rect, theme: &Theme, error: Option<&str>) {
+    pub fn render(
+        &mut self,
+        frame: &mut Frame,
+        inner: Rect,
+        theme: &Theme,
+        message: Option<Line<'_>>,
+    ) {
         self.hits.clear();
         let rows = Layout::vertical([
             Constraint::Length(3),
             Constraint::Length(1),
             Constraint::Min(0),
-            Constraint::Length(if error.is_some() { 2 } else { 0 }),
+            Constraint::Length(if message.is_some() { 2 } else { 0 }),
             Constraint::Length(1),
         ])
         .split(inner);
@@ -466,13 +472,8 @@ impl HistoryPicker {
         } else {
             self.reset_details();
         }
-        if let Some(error) = error {
-            frame.render_widget(
-                Paragraph::new(error)
-                    .wrap(Wrap { trim: true })
-                    .style(Style::default().fg(theme.error)),
-                rows[3],
-            );
+        if let Some(message) = message {
+            frame.render_widget(Paragraph::new(message).wrap(Wrap { trim: true }), rows[3]);
         }
         frame.render_widget(
             Paragraph::new(if self.detail_max_scroll > 0 {

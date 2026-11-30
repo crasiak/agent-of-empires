@@ -80,6 +80,7 @@ struct QuickStart {
     id: String,
     worker: document::StartWorker,
     foreground: bool,
+    completion: Option<(String, Result<(), String>)>,
 }
 
 enum TailoredStart {
@@ -239,6 +240,20 @@ impl TailoredWindow {
             || self.starting_quick.is_some()
             || self.checking.is_some()
             || self.starting_document.is_some()
+    }
+
+    fn quick_progress(&self) -> Option<&'static str> {
+        if self.checking_quick.is_some() {
+            Some("Checking Quick AoE profile…")
+        } else {
+            self.starting_quick.as_ref().map(|start| {
+                if start.completion.is_some() {
+                    "Waiting for the daemon to confirm this Quick Session…"
+                } else {
+                    "Starting Quick conversation with the profile's configured Pi launcher…"
+                }
+            })
+        }
     }
 
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> WindowAction {
@@ -733,8 +748,15 @@ impl TailoredWindow {
             return;
         }
         if !self.composing {
-            self.picker
-                .render(frame, inner, theme, self.error.as_deref());
+            let message = self
+                .error
+                .as_deref()
+                .map(|error| Line::styled(error, Style::default().fg(theme.error)))
+                .or_else(|| {
+                    self.quick_progress()
+                        .map(|progress| Line::styled(progress, Style::default().fg(theme.dimmed)))
+                });
+            self.picker.render(frame, inner, theme, message);
             return;
         }
         let rows = Layout::vertical([
@@ -1071,7 +1093,7 @@ impl HomeView {
         window.show_picker();
         let (tx, rx) = mpsc::channel();
         window.checking_quick = Some(rx);
-        window.error = Some(format!("Checking {} AoE profile…", preset.title()));
+        window.error = None;
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<QuickPlan> {
                 let home = dirs::home_dir()
@@ -1210,33 +1232,48 @@ impl HomeView {
         let mut refreshed = (refresh && self.refresh_tailored_history()) || workshop_changed;
         let quick_started = self
             .tailored_window
-            .as_ref()
-            .and_then(|window| window.starting_quick.as_ref())
+            .as_mut()
+            .and_then(|window| window.starting_quick.as_mut())
             .and_then(|start| {
+                let waiting = start.completion.is_some();
                 start
-                    .worker
-                    .take_result()
-                    .map(|(id, outcome)| (start.id.clone(), id, start.foreground, outcome))
+                    .completion
+                    .take()
+                    .or_else(|| start.worker.take_result())
+                    .map(|(id, outcome)| (start.id.clone(), id, start.foreground, outcome, waiting))
             });
-        if let Some((id, returned_id, requested_foreground, outcome)) = quick_started {
+        if let Some((id, returned_id, requested_foreground, outcome, was_waiting)) = quick_started {
             let window = self.tailored_window.as_ref().expect("Quick owner");
             let foreground = requested_foreground && !window.hidden;
             let profile = window.profile.clone();
+            let mut awaiting_row = false;
             let result = (|| -> anyhow::Result<Option<CaptureTerminal>> {
                 anyhow::ensure!(returned_id == id, "Quick start identity was not confirmed");
                 if !self.storages.contains_key(&profile) {
                     let storage = crate::session::Storage::new(&profile, self.file_watch.clone())?;
                     self.storages.insert(profile, storage);
                 }
-                self.reload()?;
+                self.reload();
                 outcome.map_err(anyhow::Error::msg)?;
-                if foreground {
+                if foreground && self.get_instance(&id).is_none() {
+                    awaiting_row = true;
+                    Ok(None)
+                } else if foreground {
                     self.ready_capture_terminal(&id).map(Some)
                 } else {
                     Ok(None)
                 }
             })();
             if let Some(window) = &mut self.tailored_window {
+                if awaiting_row {
+                    window
+                        .starting_quick
+                        .as_mut()
+                        .expect("Quick owner")
+                        .completion = Some((returned_id, Ok(())));
+                    window.error = None;
+                    return refreshed || !was_waiting;
+                }
                 window.starting_quick = None;
                 window.history_refreshed = None;
                 match result {
@@ -1278,7 +1315,7 @@ impl HomeView {
                 })
             };
             let result = storage
-                .and_then(|()| self.reload())
+                .map(|()| self.reload())
                 .and_then(|()| outcome.map_err(anyhow::Error::msg))
                 .and_then(|()| {
                     if foreground {
@@ -1513,9 +1550,7 @@ impl HomeView {
         if foreground {
             window.terminal = None;
             window.composing = false;
-            window.error = Some(
-                "Starting Quick conversation with the profile's configured Pi launcher…".into(),
-            );
+            window.error = None;
         }
         #[cfg(test)]
         let worker = if let Some(start) = &window.quick_starter {
@@ -1529,6 +1564,7 @@ impl HomeView {
             id: id.to_owned(),
             worker,
             foreground,
+            completion: None,
         });
         Ok(())
     }
@@ -1883,6 +1919,116 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn quick_completion_waits_for_the_canonical_row_without_restarting() {
+        let theme = Theme::default();
+        let render_progress = |window: &mut TailoredWindow, expected: &str| {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 28)).unwrap();
+            terminal
+                .draw(|frame| window.render(frame, frame.area(), &theme))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let row = (0..buffer.area.height)
+                .find(|&y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                        .contains(expected)
+                })
+                .expect("Quick progress was not rendered");
+            for x in 0..buffer.area.width {
+                let cell = &buffer[(x, row)];
+                if cell
+                    .symbol()
+                    .chars()
+                    .any(|character| character.is_alphabetic())
+                {
+                    assert_eq!(cell.fg, theme.dimmed, "Quick progress used error styling");
+                }
+            }
+        };
+        for preset in [QuickPreset::Work, QuickPreset::Personal] {
+            let root = tempfile::tempdir().unwrap();
+            let _home = crate::session::test_support::isolate_app_dir_at(root.path());
+            std::fs::create_dir(root.path().join("knowledge")).unwrap();
+            let owner = preset.aoe_profile();
+            let storage = crate::session::Storage::new_unwatched(owner).unwrap();
+            let mut view = HomeView::new_for_test(
+                Some(owner.into()),
+                crate::tmux::AvailableTools::with_tools(&["pi"]),
+                crate::file_watch::FileWatchService::noop(),
+            )
+            .unwrap();
+            let snapshot = super::super::tests::fixture_snapshot(Vec::new(), owner, "quick", 1);
+            view.session_feed.publish_for_test(
+                crate::tui::session_feed::SessionFeedResult::Snapshot(std::sync::Arc::new(
+                    snapshot,
+                )),
+            );
+            view.apply_session_feed();
+            view.open_tailored();
+            let (finish, pending) = mpsc::channel();
+            let pending = std::sync::Mutex::new(Some(pending));
+            view.tailored_window.as_mut().unwrap().quick_starter = Some(Box::new(move |_| {
+                document::StartWorker::from_receiver_for_test(
+                    pending.lock().unwrap().take().expect("Quick started twice"),
+                )
+            }));
+            let id = view
+                .create_tailored_pi(TailoredStart::Quick(preset.plan(root.path()).unwrap()))
+                .unwrap();
+            view.start_quick_terminal(&id, true).unwrap();
+            render_progress(
+                view.tailored_window.as_mut().unwrap(),
+                "Starting Quick conversation",
+            );
+            finish.send((id.clone(), Ok(()))).unwrap();
+            drop(finish);
+            view.tick_tailored();
+            view.tick_tailored();
+            let window = view.tailored_window.as_mut().unwrap();
+            assert!(
+                !window
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("disappeared")),
+                "canonical snapshot lag was reported as deletion: {:?}",
+                window.error
+            );
+            assert!(
+                window.starting_quick.is_some(),
+                "completion was discarded before confirmation"
+            );
+            render_progress(window, "Waiting for the daemon");
+            assert_eq!(storage.load().unwrap().len(), 1);
+            window.hidden = true;
+            let instance = storage.load().unwrap().pop().unwrap();
+            let snapshot = super::super::tests::fixture_snapshot(
+                vec![
+                    crate::server::api::sessions::session_response_from_instance(&instance, false),
+                ],
+                owner,
+                "quick",
+                2,
+            );
+            view.session_feed.publish_for_test(
+                crate::tui::session_feed::SessionFeedResult::Snapshot(std::sync::Arc::new(
+                    snapshot,
+                )),
+            );
+            view.tick_tailored();
+            let window = view.tailored_window.as_ref().unwrap();
+            assert!(window.starting_quick.is_none());
+            assert!(window.error.is_none(), "{:?}", window.error);
+            assert_eq!(window.suspended_terminal.as_deref(), Some(id.as_str()));
+            assert_eq!(view.active_profile.as_deref(), Some(owner));
+            assert_eq!(storage.load().unwrap().len(), 1);
+            assert!(view.info_dialog.is_none());
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn quick_selection_parks_the_restored_destination_form_without_discarding_its_draft() {
         for preset in [QuickPreset::Work, QuickPreset::Personal] {
             let root = tempfile::tempdir().unwrap();
@@ -1939,7 +2085,10 @@ mod tests {
                 "https://example.org/retained.md"
             );
             assert!(!destination.composing);
-            assert!(destination.error.as_ref().unwrap().contains("Checking"));
+            assert!(
+                destination.error.is_none(),
+                "normal Quick progress was reported as an error"
+            );
         }
     }
 
@@ -3048,7 +3197,7 @@ esac
         assert!(capture_target_available(Some(&instance), "Capture"));
         assert!(!capture_target_available(None, "Capture"));
         assert!(!capture_target_available(Some(&instance), "Previous title"));
-        instance.trashed_at = Some(chrono::Utc::now());
+        instance.trashed_at = Some(crate::time::Timestamp::now());
         assert!(!capture_target_available(Some(&instance), "Capture"));
     }
 
