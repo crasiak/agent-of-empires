@@ -353,6 +353,7 @@ pub(crate) enum Lookup {
 }
 
 /// The newest valid `derive/arc.json` for the session under any profile in `root`.
+#[cfg(test)]
 pub(crate) fn read(root: &Path, tool: &str, session_id: &str) -> Option<StenoArc> {
     match lookup(root, tool, session_id) {
         Lookup::Found(arc) => Some(arc),

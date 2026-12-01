@@ -1382,6 +1382,7 @@ fn the_menu_never_grants_work_arc_consent_for_a_session_with_a_steno_arc() {
     claude.tool = "claude".into();
     claude.agent_session_id = Some("native-id".into());
     let claude_id = claude.id.clone();
+    let baseline = claude.work_arc.consent_version;
     // A Pi session: turning it on still needs the consent dialog.
     let mut pi = observed_fork_parent("pi");
     pi.source_profile = "test".into();
@@ -1397,11 +1398,11 @@ fn the_menu_never_grants_work_arc_consent_for_a_session_with_a_steno_arc() {
     assert!(env.view.confirm_dialog.is_none());
     let row = env.view.get_instance(&claude_id).unwrap();
     assert!(!row.work_arc_enabled);
-    assert_eq!(row.work_arc.consent_version, 0);
+    assert_eq!(row.work_arc.consent_version, baseline);
     let stored = Storage::new_unwatched("test").unwrap().load().unwrap();
     for row in &stored {
         assert!(!row.work_arc_enabled, "{}", row.id);
-        assert_eq!(row.work_arc.consent_version, 0, "{}", row.id);
+        assert_eq!(row.work_arc.consent_version, baseline, "{}", row.id);
     }
 
     env.view.selected_session = Some(pi_id.clone());
@@ -1413,7 +1414,7 @@ fn the_menu_never_grants_work_arc_consent_for_a_session_with_a_steno_arc() {
     );
     assert!(!env.view.get_instance(&pi_id).unwrap().work_arc_enabled);
     for row in Storage::new_unwatched("test").unwrap().load().unwrap() {
-        assert!(!row.work_arc_enabled && row.work_arc.consent_version == 0);
+        assert!(!row.work_arc_enabled && row.work_arc.consent_version == baseline);
     }
 }
 
