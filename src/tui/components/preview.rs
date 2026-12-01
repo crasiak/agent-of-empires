@@ -50,10 +50,17 @@ const ARC_LABEL_WIDTH: u16 = 10;
 /// identity, worktree, sandbox and tool all reserve their rows (drawn as dim
 /// placeholders when absent). Otherwise moving between sessions, or a runtime
 /// field appearing, would shift the output banner and resize the previewed
-/// tmux window. The only variation is the user's work-arc toggle.
+/// tmux window. The only variation is whether the arc fields are shown: the
+/// user's work-arc toggle, or a Steno arc loaded for the session.
 pub(crate) fn agent_info_rows(instance: &Instance) -> (u16, u16) {
-    let lines = 4 * ARC_LINE_ROWS * u16::from(instance.work_arc_enabled);
+    let lines = 4 * ARC_LINE_ROWS * u16::from(arc_fields_shown(instance));
     (AGENT_METADATA_ROWS, 1 + lines)
+}
+
+/// Whether the arc band shows its four fields. A loaded Steno arc is read from a file and
+/// sends nothing to the session, so it shows without the legacy generator's consent switch.
+pub(crate) fn arc_fields_shown(instance: &Instance) -> bool {
+    instance.work_arc_enabled || instance.steno_arc.is_some()
 }
 
 /// Metadata and arc rows before resources. `PreviewLayout` adds the shared info chrome.
@@ -301,7 +308,7 @@ pub(crate) fn arc_cite_at(band: Rect, instance: &Instance, col: u16, row: u16) -
 }
 
 pub(crate) fn arc_line_at(band: Rect, instance: &Instance, col: u16, row: u16) -> Option<usize> {
-    if !instance.work_arc_enabled || !band.contains(Position::from((col, row))) || row == band.y {
+    if !arc_fields_shown(instance) || !band.contains(Position::from((col, row))) || row == band.y {
         return None;
     }
     let index = usize::from((row - band.y - 1) / ARC_LINE_ROWS);
@@ -602,14 +609,15 @@ impl Preview {
         }
         let dim = Style::default().fg(theme.dimmed);
         let (status, lines) = arc_view(instance);
-        let hint = match (instance.work_arc_enabled, lines.is_some()) {
+        let shown = arc_fields_shown(instance);
+        let hint = match (shown, lines.is_some()) {
             (true, true) => " · hover a line, click to expand, click a [wN] for its window",
             (false, true) => " · menu: expand",
             _ => "",
         };
         // A rule only heads the lines; alone above the output banner it would read as a
         // doubled border.
-        let mut rows = if instance.work_arc_enabled {
+        let mut rows = if shown {
             let title = clip_info_text(
                 &format!(" Arc: {status}{hint} "),
                 area.width.saturating_sub(2),
@@ -629,7 +637,7 @@ impl Preview {
                 dim,
             )]
         };
-        if instance.work_arc_enabled {
+        if shown {
             let labels = ["Goal", "Recent", "Pending", "Notes"];
             let cite = dim.underlined();
             let mut previous = None;
@@ -1065,6 +1073,54 @@ mod tests {
     }
 
     #[test]
+    fn a_loaded_steno_arc_shows_its_fields_without_the_consent_switch() {
+        use crate::session::work_arc::{steno::ArcLines, StenoArc};
+        let mut session = Instance::new("synthetic", "/tmp/synthetic");
+        session.tool = "claude".into();
+        session.agent_session_id = Some("native-id".into());
+        assert!(!session.work_arc_enabled);
+
+        // Flag off, no arc: one status line, as before.
+        assert_eq!(agent_info_rows(&session), (5, 1));
+        let rows = info_rows(&session, 120);
+        assert!(rows[7].contains("Arc: off"), "{rows:#?}");
+        assert!(!rows[7].contains("expand"), "{rows:#?}");
+        let band = Rect::new(0, 7, 120, 1);
+        assert_eq!(arc_line_at(band, &session, 5, 8), None);
+
+        // Flag off, arc present: the four fields, their height and their hit rows.
+        session.steno_arc = Some(Box::new(StenoArc {
+            lines: ArcLines {
+                goal: "Ship the arc panel [w5]".into(),
+                recent: "Ran the suite [w6]".into(),
+                pending: "Open the PR [w6]".into(),
+                notes: "Unknown".into(),
+            },
+            covered: "covered through w6".into(),
+            at: chrono::Utc::now(),
+            current: true,
+            path: "/tmp/arc.json".into(),
+        }));
+        assert_eq!(agent_info_rows(&session), (5, 9));
+        let rows = info_rows(&session, 120);
+        assert!(rows[7].contains("Arc: current"), "{rows:#?}");
+        assert!(rows[7].contains("click to expand"), "{rows:#?}");
+        assert!(!rows[7].contains("menu: expand"), "{rows:#?}");
+        assert!(
+            rows[8].starts_with("Goal      Ship the arc panel"),
+            "{rows:#?}"
+        );
+        let band = Rect::new(0, 7, 120, 9);
+        assert_eq!(arc_line_at(band, &session, 5, 8), Some(0));
+        assert_eq!(arc_line_at(band, &session, 5, 14), Some(3));
+        assert!(!session.work_arc_enabled, "display only: consent untouched");
+
+        // Flag on is unchanged.
+        session.work_arc_enabled = true;
+        assert_eq!(agent_info_rows(&session), (5, 9));
+    }
+
+    #[test]
     fn info_panel_shows_the_stenographer_arc_for_claude_and_pi() {
         use crate::session::work_arc::{steno::ArcLines, StenoArc};
         let steno = |current| StenoArc {
@@ -1260,7 +1316,10 @@ mod tests {
         assert_eq!(cell.symbol(), "[");
         assert!(cell.modifier.contains(Modifier::UNDERLINED));
         session.work_arc_enabled = false;
-        assert_eq!(arc_cite_at(band, &session, cite_col, 11), None);
+        assert!(
+            arc_cite_at(band, &session, cite_col, 11).is_some(),
+            "a loaded Steno arc is clickable without the consent switch"
+        );
 
         session.work_arc_enabled = true;
         session.tool = "pi".into();
