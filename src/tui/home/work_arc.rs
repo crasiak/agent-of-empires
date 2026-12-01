@@ -12,6 +12,9 @@ pub(super) struct ArcRefresh {
     pub(super) checked: Option<(String, Instant)>,
     pub consent: Option<Instance>,
     steno_checked: Option<(String, Instant)>,
+    /// When the background-row sweep last ran, and the row index it resumes from.
+    steno_swept: Option<Instant>,
+    steno_cursor: usize,
 }
 
 struct ArcUpdate {
@@ -32,6 +35,8 @@ impl Default for ArcRefresh {
             checked: None,
             consent: None,
             steno_checked: None,
+            steno_swept: None,
+            steno_cursor: 0,
         }
     }
 }
@@ -460,17 +465,9 @@ impl HomeView {
                     &format!("Could not pause: {error}"),
                 ));
             }
-        } else if before.steno_arc.is_some() || !arc::supported(&before) {
-            // Shown from the stenographer's record: nothing is generated, so nothing to consent to.
-            if let Err(error) = self.apply_user_action(&before.id, |row| {
-                row.work_arc_enabled = true;
-                row.work_arc_status = None;
-            }) {
-                self.info_dialog = Some(InfoDialog::new(
-                    "Work arc",
-                    &format!("Could not enable: {error}"),
-                ));
-            }
+        } else if !arc::supported(&before) {
+            // Only the legacy Pi generator has anything to consent to. A Steno arc is shown
+            // without the switch, so for any other session this never writes the flag.
         } else {
             self.work_arc_refresh.consent = Some(before);
             self.confirm_dialog = Some(ConfirmDialog::new(
@@ -677,7 +674,12 @@ impl HomeView {
     /// Reloads rebuild every row from disk, which drops the arc read for it.
     pub(super) fn keep_steno_arcs(&self, next: &mut indexmap::IndexMap<String, Instance>) {
         for row in next.values_mut() {
-            if let Some(previous) = self.instances.get(&row.id) {
+            // Another conversation id has another arc; the sweep reloads it.
+            if let Some(previous) = self
+                .instances
+                .get(&row.id)
+                .filter(|previous| previous.agent_session_id == row.agent_session_id)
+            {
                 row.steno_arc.clone_from(&previous.steno_arc);
             }
         }
@@ -700,22 +702,75 @@ impl HomeView {
         {
             return false;
         }
-        let found = row
+        let id = row.id.clone();
+        self.work_arc_refresh.steno_checked = Some((id.clone(), Instant::now()));
+        arc::steno::live_root().is_some_and(|root| self.refresh_steno_row(&id, &root))
+    }
+
+    /// Re-reads one row's arc under `root`. A file that exists but cannot be read right now
+    /// (mid-write, briefly invalid) keeps the last good arc; only a missing file, or a row
+    /// that can no longer have one, drops it. True when the row changed.
+    pub(super) fn refresh_steno_row(&mut self, id: &str, root: &std::path::Path) -> bool {
+        let Some(row) = self.instances.get_mut(id) else {
+            return false;
+        };
+        let lookup = match row
             .agent_session_id
             .as_deref()
             .filter(|_| arc::steno::readable(row))
-            .zip(arc::steno::live_root())
-            .and_then(|(sid, root)| arc::steno::read(&root, &row.tool, sid))
-            .map(Box::new);
-        let id = row.id.clone();
-        self.work_arc_refresh.steno_checked = Some((id.clone(), Instant::now()));
-        match self.instances.get_mut(&id) {
-            Some(row) if row.steno_arc != found => {
-                row.steno_arc = found;
-                true
-            }
-            _ => false,
+        {
+            Some(sid) => arc::steno::lookup(root, &row.tool, sid),
+            None => arc::steno::Lookup::Gone,
+        };
+        let found = match lookup {
+            arc::steno::Lookup::Found(found) => Some(Box::new(found)),
+            arc::steno::Lookup::Unreadable => return false,
+            arc::steno::Lookup::Gone => None,
+        };
+        if row.steno_arc == found {
+            return false;
         }
+        row.steno_arc = found;
+        true
+    }
+
+    /// The pane pre-sizer reads the band height of every row, not only the selected one, so a
+    /// row's arc is loaded before it is selected: otherwise selecting it would grow the band
+    /// and resize its pane. A few unselected rows per second, round-robin; reads only.
+    fn sweep_steno_rows(&mut self) -> bool {
+        if self
+            .work_arc_refresh
+            .steno_swept
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+        {
+            return false;
+        }
+        let Some(root) = arc::steno::live_root() else {
+            return false;
+        };
+        self.work_arc_refresh.steno_swept = Some(Instant::now());
+        self.sweep_steno_rows_in(&root, 4)
+    }
+
+    pub(super) fn sweep_steno_rows_in(&mut self, root: &std::path::Path, budget: usize) -> bool {
+        let ids: Vec<String> = self
+            .instances
+            .values()
+            .filter(|row| arc::steno::readable(row))
+            .filter(|row| self.selected_session.as_deref() != Some(row.id.as_str()))
+            .map(|row| row.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for _ in 0..budget.min(ids.len()) {
+            let id = &ids[self.work_arc_refresh.steno_cursor % ids.len()];
+            self.work_arc_refresh.steno_cursor =
+                (self.work_arc_refresh.steno_cursor + 1) % ids.len();
+            changed |= self.refresh_steno_row(id, root);
+        }
+        changed
     }
 
     pub(crate) fn tick_work_arc(&mut self) -> bool {
@@ -728,7 +783,7 @@ impl HomeView {
         if invalidated {
             self.invalidate_work_arc_selection();
         }
-        let mut changed = self.tick_steno_arc() | invalidated;
+        let mut changed = self.tick_steno_arc() | self.sweep_steno_rows() | invalidated;
         while let Ok(update) = self.work_arc_refresh.updates.try_recv() {
             if let Some(row) = self.instances.get_mut(&update.before.id).filter(|row| {
                 unchanged(row, &update.before)

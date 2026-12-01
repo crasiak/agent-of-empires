@@ -1113,7 +1113,18 @@ mod tests {
         let band = Rect::new(0, 7, 120, 9);
         assert_eq!(arc_line_at(band, &session, 5, 8), Some(0));
         assert_eq!(arc_line_at(band, &session, 5, 14), Some(3));
-        assert!(!session.work_arc_enabled, "display only: consent untouched");
+
+        // A stale arc with the flag off shows the same fields under a stale title.
+        if let Some(steno) = session.steno_arc.as_mut() {
+            steno.current = false;
+        }
+        assert_eq!(agent_info_rows(&session), (5, 9));
+        let rows = info_rows(&session, 120);
+        assert!(rows[7].contains("Arc: stale"), "{rows:#?}");
+        assert!(
+            rows[8].starts_with("Goal      Ship the arc panel"),
+            "{rows:#?}"
+        );
 
         // Flag on is unchanged.
         session.work_arc_enabled = true;

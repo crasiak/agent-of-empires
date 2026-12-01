@@ -5924,7 +5924,13 @@ impl HomeView {
                             crate::session::work_arc::supported(row)
                                 || crate::session::work_arc::steno::readable(row)
                         })
-                        .map(|row| row.work_arc_enabled),
+                        .map(|row| {
+                            (
+                                row.work_arc_enabled,
+                                // Only the Pi generator can be turned on, and only by consent.
+                                row.work_arc_enabled || crate::session::work_arc::supported(row),
+                            )
+                        }),
                     _ => None,
                 };
                 let update_restart = match &self.flat_items[idx] {

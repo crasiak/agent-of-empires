@@ -342,14 +342,37 @@ pub(crate) fn live_root() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".local/share/steno-replay/live"))
 }
 
+/// What a lookup of the session's `derive/arc.json` found.
+pub(crate) enum Lookup {
+    /// The newest file under any profile parsed and validated.
+    Found(StenoArc),
+    /// The newest file exists but could not be read or validated, for example mid-write.
+    Unreadable,
+    /// No profile has an arc file for the session.
+    Gone,
+}
+
 /// The newest valid `derive/arc.json` for the session under any profile in `root`.
 pub(crate) fn read(root: &Path, tool: &str, session_id: &str) -> Option<StenoArc> {
-    let harness = harness(tool)?;
-    if !valid_session_id(session_id) {
-        return None;
+    match lookup(root, tool, session_id) {
+        Lookup::Found(arc) => Some(arc),
+        Lookup::Unreadable | Lookup::Gone => None,
     }
-    let (at, record) = std::fs::read_dir(root)
-        .ok()?
+}
+
+/// Like [`read`], but tells an unreadable file apart from an absent one, so a caller can keep
+/// its last good arc across a transient failure and drop it only when the file is gone.
+pub(crate) fn lookup(root: &Path, tool: &str, session_id: &str) -> Lookup {
+    let Some(harness) = harness(tool) else {
+        return Lookup::Gone;
+    };
+    if !valid_session_id(session_id) {
+        return Lookup::Gone;
+    }
+    let Ok(profiles) = std::fs::read_dir(root) else {
+        return Lookup::Gone;
+    };
+    let newest = profiles
         .flatten()
         .filter_map(|profile| {
             let record = profile.path().join(harness).join(session_id);
@@ -359,8 +382,13 @@ pub(crate) fn read(root: &Path, tool: &str, session_id: &str) -> Option<StenoArc
                 .ok()?;
             Some((DateTime::<Utc>::from(modified), record))
         })
-        .max()?;
-    load(&record, session_id, at)
+        .max();
+    match newest {
+        None => Lookup::Gone,
+        Some((at, record)) => {
+            load(&record, session_id, at).map_or(Lookup::Unreadable, Lookup::Found)
+        }
+    }
 }
 
 fn load(record: &Path, session_id: &str, at: DateTime<Utc>) -> Option<StenoArc> {
