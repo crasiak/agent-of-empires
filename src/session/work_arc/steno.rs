@@ -6,6 +6,8 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 const MAX_FILE_BYTES: u64 = 64 * 1024;
+/// `state.json` is a handful of counters (about 1.5 KiB in practice); the same cap as the arc.
+const MAX_STATE_BYTES: u64 = 64 * 1024;
 const ARC_VERSION: u32 = 2;
 const MAX_LINES_BYTES: usize = 2048;
 const MAX_LINES_WORDS: usize = 120;
@@ -331,11 +333,157 @@ fn valid_session_id(id: &str) -> bool {
 
 /// Whether the session can have a record: a recorded harness and a native conversation id.
 pub(crate) fn readable(session: &crate::session::Instance) -> bool {
-    harness(&session.tool).is_some()
-        && session
+    ArcKey::of(session).is_some()
+}
+
+/// The conversation an arc belongs to: the stenographer's harness directory and the native
+/// conversation id. An arc read for one key is never shown for another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ArcKey {
+    harness: &'static str,
+    session_id: String,
+}
+
+impl ArcKey {
+    /// The key of the session's current conversation, when it can have a record.
+    pub(crate) fn of(session: &crate::session::Instance) -> Option<Self> {
+        let harness = harness(&session.tool)?;
+        let session_id = session
             .agent_session_id
             .as_deref()
-            .is_some_and(valid_session_id)
+            .filter(|id| valid_session_id(id))?;
+        Some(Self {
+            harness,
+            session_id: session_id.to_owned(),
+        })
+    }
+}
+
+/// One row's in-memory arc, tagged with the conversation it was read for. In memory only,
+/// never persisted.
+///
+/// The invariant: whatever copies, reloads, merges or rewrites a row (a snapshot reload that
+/// clones the local row and then overwrites `agent_session_id`, a successor binding, a restart,
+/// an in-place mutation), an arc is only reachable through [`arc`], which returns it only
+/// while its key equals the row's current [`ArcKey`]. A slot left over from another
+/// conversation is therefore unshowable, not merely cleared somewhere: no caller has to
+/// remember to drop it. The inner state is private to this module for that reason.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct StenoSlot(Option<Cached>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Cached {
+    key: ArcKey,
+    /// The last good arc for `key`; `None` when the last lookup found no file.
+    arc: Option<Box<StenoArc>>,
+    /// The last lookup for `key` found a file it could not read or validate.
+    read_failed: bool,
+}
+
+impl StenoSlot {
+    fn for_key(&self, key: Option<&ArcKey>) -> Option<&Cached> {
+        self.0.as_ref().filter(|cached| Some(&cached.key) == key)
+    }
+}
+
+/// The arc to show for the session: only one read for its current conversation.
+pub(crate) fn arc(session: &crate::session::Instance) -> Option<&StenoArc> {
+    session
+        .steno
+        .for_key(ArcKey::of(session).as_ref())?
+        .arc
+        .as_deref()
+}
+
+/// The shown arc is the last good one, kept because the latest read of its file failed.
+pub(crate) fn read_failed(session: &crate::session::Instance) -> bool {
+    session
+        .steno
+        .for_key(ArcKey::of(session).as_ref())
+        .is_some_and(|cached| cached.read_failed)
+}
+
+/// The session's current conversation has been looked up at least once. False for a row the
+/// sweep has not reached, and for a row whose conversation id changed since its last lookup.
+pub(crate) fn checked(session: &crate::session::Instance) -> bool {
+    session
+        .steno
+        .for_key(ArcKey::of(session).as_ref())
+        .is_some()
+}
+
+/// Looks the session's current conversation up under `root` and stores the result in its
+/// slot. A file that exists but cannot be read keeps the last good arc for the same
+/// conversation, marked stale and `read_failed` at once, so it is never called current after
+/// a failed read; it stays until the file reads again or disappears (the band keeps its height
+/// meanwhile). An arc for another conversation is never kept. True when the slot changed.
+pub(crate) fn refresh(session: &mut crate::session::Instance, root: &Path) -> bool {
+    let next = ArcKey::of(session).map(|key| {
+        let kept = session
+            .steno
+            .for_key(Some(&key))
+            .and_then(|c| c.arc.clone());
+        match lookup(root, key.harness, &key.session_id) {
+            Lookup::Found(arc) => Cached {
+                key,
+                arc: Some(Box::new(arc)),
+                read_failed: false,
+            },
+            Lookup::Gone => Cached {
+                key,
+                arc: None,
+                read_failed: false,
+            },
+            Lookup::Unreadable => Cached {
+                key,
+                arc: kept.map(|mut arc| {
+                    arc.current = false;
+                    arc
+                }),
+                read_failed: true,
+            },
+        }
+    });
+    let changed = session.steno.0 != next;
+    session.steno.0 = next;
+    changed
+}
+
+/// Puts `arc` in the slot for the session's current conversation, as a successful read would.
+#[cfg(test)]
+pub(crate) fn set_for_test(session: &mut crate::session::Instance, arc: Option<StenoArc>) {
+    session.steno.0 = ArcKey::of(session).map(|key| Cached {
+        key,
+        arc: arc.map(Box::new),
+        read_failed: false,
+    });
+}
+
+/// Opens `path` only if it is a regular file (a symlink to one is fine) of at most `cap`
+/// bytes, and reads it whole. A FIFO, socket or device named like a record file would block
+/// or stream forever in `open`/`read` on the UI thread, so it is refused: the path is
+/// stat-ed first, opened non-blocking, and the opened descriptor checked again (a file swapped
+/// in between is caught there). The read itself is capped too, in case the file grows.
+fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let regular = |meta: std::fs::Metadata| meta.is_file() && meta.len() <= cap;
+    if !regular(std::fs::metadata(path).ok()?) {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    if !regular(file.metadata().ok()?) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(cap + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= cap).then_some(bytes)
 }
 
 pub(crate) fn live_root() -> Option<PathBuf> {
@@ -394,11 +542,7 @@ pub(crate) fn lookup(root: &Path, tool: &str, session_id: &str) -> Lookup {
 
 fn load(record: &Path, session_id: &str, at: DateTime<Utc>) -> Option<StenoArc> {
     let path = record.join("derive/arc.json");
-    let file = std::fs::File::open(&path).ok()?;
-    if file.metadata().ok()?.len() > MAX_FILE_BYTES {
-        return None;
-    }
-    let doc: ArcFile = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
+    let doc: ArcFile = serde_json::from_slice(&read_capped(&path, MAX_FILE_BYTES)?).ok()?;
     if doc.arc_version != ARC_VERSION
         || doc
             .covered
@@ -414,8 +558,8 @@ fn load(record: &Path, session_id: &str, at: DateTime<Utc>) -> Option<StenoArc> 
         .turns
         .as_deref()
         .and_then(|turns| turns.last().copied());
-    let recorded = std::fs::read(record.join("state.json"))
-        .ok()
+    // An unreadable or oversized state.json only means freshness cannot be shown: not current.
+    let recorded = read_capped(&record.join("state.json"), MAX_STATE_BYTES)
         .and_then(|raw| serde_json::from_slice::<RecordState>(&raw).ok())
         .and_then(|state| state.turns);
     Some(StenoArc {
@@ -659,6 +803,87 @@ mod tests {
         );
         assert!(text.contains("1 statement(s) left out"), "{text}");
         assert!(text.ends_with("w8: not readable in the record"), "{text}");
+    }
+
+    /// A FIFO named like a record file would block `open` on the UI thread forever; it is
+    /// refused at once. A symlink to a regular file still reads; an oversized state.json only
+    /// costs the freshness, never the arc.
+    #[cfg(unix)]
+    #[test]
+    fn only_regular_record_files_are_opened() {
+        use nix::sys::stat::Mode;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let record = record(root, "personal", "claude", "s1", 53);
+        let arc_path = record.join("derive/arc.json");
+        nix::unistd::mkfifo(&arc_path, Mode::S_IRWXU).unwrap();
+        assert!(matches!(lookup(root, "claude", "s1"), Lookup::Unreadable));
+
+        std::fs::remove_file(&arc_path).unwrap();
+        let real = dir.path().join("elsewhere.json");
+        std::fs::write(&real, doc("s1", ARC)).unwrap();
+        std::os::unix::fs::symlink(&real, &arc_path).unwrap();
+        assert!(read(root, "claude", "s1").unwrap().current);
+
+        std::fs::remove_file(record.join("state.json")).unwrap();
+        nix::unistd::mkfifo(&record.join("state.json"), Mode::S_IRWXU).unwrap();
+        let arc = read(root, "claude", "s1").unwrap();
+        assert!(!arc.current, "freshness unknown: not current");
+
+        std::fs::remove_file(record.join("state.json")).unwrap();
+        std::fs::write(
+            record.join("state.json"),
+            format!(r#"{{"turns":53,"pad":"{}"}}"#, "x".repeat(70 * 1024)),
+        )
+        .unwrap();
+        assert!(
+            !read(root, "claude", "s1").unwrap().current,
+            "oversized state.json"
+        );
+
+        std::fs::write(
+            &real,
+            format!("{}{}", doc("s1", ARC), " ".repeat(70 * 1024)),
+        )
+        .unwrap();
+        assert!(
+            matches!(lookup(root, "claude", "s1"), Lookup::Unreadable),
+            "oversized arc"
+        );
+    }
+
+    /// The slot is tagged with the conversation it was read for and shows nothing for any
+    /// other, however the row came to carry it.
+    #[test]
+    fn a_slot_shows_its_arc_only_for_the_conversation_it_was_read_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let first = record(root, "personal", "claude", "s1", 53);
+        write_arc(&first, &doc("s1", ARC), SystemTime::now());
+        let mut session = crate::session::Instance::new("t", "/tmp/t");
+        session.tool = "claude".into();
+        session.agent_session_id = Some("s1".into());
+        assert!(refresh(&mut session, root));
+        assert!(arc(&session).is_some() && checked(&session));
+
+        // A copy of the row moved to another conversation, as a reload would make it.
+        let mut moved = session.clone();
+        moved.agent_session_id = Some("s2".into());
+        assert!(arc(&moved).is_none() && !checked(&moved) && !read_failed(&moved));
+        // Another harness with the same id is another conversation too.
+        let mut other_tool = session.clone();
+        other_tool.tool = "pi".into();
+        assert!(arc(&other_tool).is_none());
+        // s2's file is unreadable: s1's arc is not kept for it.
+        let second = record(root, "personal", "claude", "s2", 53);
+        write_arc(&second, "{", SystemTime::now());
+        assert!(refresh(&mut moved, root));
+        assert!(arc(&moved).is_none() && read_failed(&moved));
+        // No conversation id at all: nothing.
+        moved.agent_session_id = None;
+        assert!(arc(&moved).is_none());
+        assert!(refresh(&mut moved, root));
+        assert_eq!(moved.steno, StenoSlot::default());
     }
 
     #[test]

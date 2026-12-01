@@ -60,7 +60,7 @@ pub(crate) fn agent_info_rows(instance: &Instance) -> (u16, u16) {
 /// Whether the arc band shows its four fields. A loaded Steno arc is read from a file and
 /// sends nothing to the session, so it shows without the legacy generator's consent switch.
 pub(crate) fn arc_fields_shown(instance: &Instance) -> bool {
-    instance.work_arc_enabled || instance.steno_arc.is_some()
+    instance.work_arc_enabled || crate::session::work_arc::steno::arc(instance).is_some()
 }
 
 /// Metadata and arc rows before resources. `PreviewLayout` adds the shared info chrome.
@@ -225,9 +225,14 @@ pub(crate) fn notification(instance: &Instance, theme: &Theme) -> Span<'static> 
 /// The arc band's status text and, when the session has one, its four labelled lines.
 pub(crate) fn arc_view(instance: &Instance) -> (String, Option<[(&'static str, &str); 4]>) {
     use crate::session::work_arc::{self as arc, ArcStatus};
-    if let Some(steno) = instance.steno_arc.as_deref() {
+    if let Some(steno) = arc::steno::arc(instance) {
+        let failed = if arc::steno::read_failed(instance) {
+            " (last read failed)"
+        } else {
+            ""
+        };
         return (
-            format!("{}, {}", steno.status().label(), steno.covered),
+            format!("{}{failed}, {}", steno.status().label(), steno.covered),
             Some(steno.lines.labelled()),
         );
     }
@@ -292,7 +297,7 @@ fn arc_band_rows(instance: &Instance, band_width: u16) -> Vec<(usize, String)> {
 /// The windows named by the cite under the pointer, when it is on one in the band.
 pub(crate) fn arc_cite_at(band: Rect, instance: &Instance, col: u16, row: u16) -> Option<Vec<u32>> {
     use unicode_width::UnicodeWidthStr;
-    instance.steno_arc.as_ref()?;
+    crate::session::work_arc::steno::arc(instance)?;
     arc_line_at(band, instance, col, row)?;
     let (_, text) = arc_band_rows(instance, band.width)
         .into_iter()
@@ -653,7 +658,7 @@ impl Preview {
                     dim,
                 )];
                 let mut at = 0;
-                let cites = if instance.steno_arc.is_some() {
+                let cites = if crate::session::work_arc::steno::arc(instance).is_some() {
                     crate::session::work_arc::steno::cite_spans(&text)
                 } else {
                     Vec::new()
@@ -1089,18 +1094,21 @@ mod tests {
         assert_eq!(arc_line_at(band, &session, 5, 8), None);
 
         // Flag off, arc present: the four fields, their height and their hit rows.
-        session.steno_arc = Some(Box::new(StenoArc {
-            lines: ArcLines {
-                goal: "Ship the arc panel [w5]".into(),
-                recent: "Ran the suite [w6]".into(),
-                pending: "Open the PR [w6]".into(),
-                notes: "Unknown".into(),
-            },
-            covered: "covered through w6".into(),
-            at: chrono::Utc::now(),
-            current: true,
-            path: "/tmp/arc.json".into(),
-        }));
+        crate::session::work_arc::steno::set_for_test(
+            &mut session,
+            Some(StenoArc {
+                lines: ArcLines {
+                    goal: "Ship the arc panel [w5]".into(),
+                    recent: "Ran the suite [w6]".into(),
+                    pending: "Open the PR [w6]".into(),
+                    notes: "Unknown".into(),
+                },
+                covered: "covered through w6".into(),
+                at: chrono::Utc::now(),
+                current: true,
+                path: "/tmp/arc.json".into(),
+            }),
+        );
         assert_eq!(agent_info_rows(&session), (5, 9));
         let rows = info_rows(&session, 120);
         assert!(rows[7].contains("Arc: current"), "{rows:#?}");
@@ -1115,9 +1123,11 @@ mod tests {
         assert_eq!(arc_line_at(band, &session, 5, 14), Some(3));
 
         // A stale arc with the flag off shows the same fields under a stale title.
-        if let Some(steno) = session.steno_arc.as_mut() {
-            steno.current = false;
-        }
+        let mut stale = crate::session::work_arc::steno::arc(&session)
+            .unwrap()
+            .clone();
+        stale.current = false;
+        crate::session::work_arc::steno::set_for_test(&mut session, Some(stale));
         assert_eq!(agent_info_rows(&session), (5, 9));
         let rows = info_rows(&session, 120);
         assert!(rows[7].contains("Arc: stale"), "{rows:#?}");
@@ -1158,7 +1168,7 @@ mod tests {
             if tool == "claude" {
                 assert!(info_rows(&session, 120).join("\n").contains("Arc: missing"));
             }
-            session.steno_arc = Some(Box::new(steno(false)));
+            crate::session::work_arc::steno::set_for_test(&mut session, Some(steno(false)));
             let rows = info_rows(&session, 120);
             // metadata 0-4, resources 5-6, arc rule 7, then two rows per line
             assert!(
@@ -1174,7 +1184,7 @@ mod tests {
             ] {
                 assert!(rows[row].starts_with(line), "{tool} {row}: {rows:#?}");
             }
-            session.steno_arc = Some(Box::new(steno(true)));
+            crate::session::work_arc::steno::set_for_test(&mut session, Some(steno(true)));
             assert!(info_rows(&session, 120)[7].contains("Arc: current, covered"));
         }
     }
@@ -1187,18 +1197,21 @@ mod tests {
         session.agent_session_id = Some("native-id".into());
         session.work_arc_enabled = true;
         let long = "word ".repeat(60);
-        session.steno_arc = Some(Box::new(StenoArc {
-            lines: ArcLines {
-                goal: long.clone(),
-                recent: "Short [w2]".into(),
-                pending: "Unknown".into(),
-                notes: "Unknown".into(),
-            },
-            covered: "covered through w2; reduced w1-w2".into(),
-            at: chrono::Utc::now(),
-            current: true,
-            path: "/tmp/arc.json".into(),
-        }));
+        crate::session::work_arc::steno::set_for_test(
+            &mut session,
+            Some(StenoArc {
+                lines: ArcLines {
+                    goal: long.clone(),
+                    recent: "Short [w2]".into(),
+                    pending: "Unknown".into(),
+                    notes: "Unknown".into(),
+                },
+                covered: "covered through w2; reduced w1-w2".into(),
+                at: chrono::Utc::now(),
+                current: true,
+                path: "/tmp/arc.json".into(),
+            }),
+        );
         let rows = info_rows(&session, 80);
         // Full width: the arc rows use columns the badge column takes above them.
         assert!(rows[8].trim_end().chars().count() > 70, "{rows:#?}");
@@ -1275,18 +1288,21 @@ mod tests {
         session.tool = "claude".into();
         session.agent_session_id = Some("native-id".into());
         session.work_arc_enabled = true;
-        session.steno_arc = Some(Box::new(StenoArc {
-            lines: ArcLines {
-                goal: "Ship it [w1-w3, w6]".into(),
-                recent: "Ran tests [w9]".into(),
-                pending: "Unknown".into(),
-                notes: "Unknown".into(),
-            },
-            covered: String::new(),
-            at: chrono::Utc::now(),
-            current: true,
-            path: "/tmp/arc.json".into(),
-        }));
+        crate::session::work_arc::steno::set_for_test(
+            &mut session,
+            Some(StenoArc {
+                lines: ArcLines {
+                    goal: "Ship it [w1-w3, w6]".into(),
+                    recent: "Ran tests [w9]".into(),
+                    pending: "Unknown".into(),
+                    notes: "Unknown".into(),
+                },
+                covered: String::new(),
+                at: chrono::Utc::now(),
+                current: true,
+                path: "/tmp/arc.json".into(),
+            }),
+        );
         let band = Rect::new(2, 10, 80, 9);
         // Goal row: label (10 columns), then "Ship it " (8), then the cite.
         let cite_col = band.x + 10 + 8;
@@ -1335,7 +1351,7 @@ mod tests {
         session.work_arc_enabled = true;
         session.tool = "pi".into();
         session.agent_session_id = Some("synthetic-pi".into());
-        session.steno_arc = None;
+        crate::session::work_arc::steno::set_for_test(&mut session, None);
         session.work_arc.record = Some(StoredArc {
             identity: ArcIdentity {
                 session_id: session.id.clone(),
