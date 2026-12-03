@@ -878,6 +878,7 @@ mod tests {
             },
             covered: String::new(),
             at: Utc::now(),
+            generated_at: None,
             current: true,
             path: record.join("derive/arc.json"),
         };
