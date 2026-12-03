@@ -282,11 +282,11 @@ pub(crate) fn arc_view(instance: &Instance) -> (String, Option<[(&'static str, &
 /// The arc's title for `width` columns: `pre`, the status text, then `post`, clipped once from
 /// the right with `clip_info_text`, so the hint goes first, then the covered stamp, then the age.
 ///
-/// A Steno arc's age follows the status word. It is shown only where it costs the title nothing
-/// the pre-age title showed: if that title showed the whole stamp, the aged one must too;
-/// otherwise at least [`MIN_STAMP_COLUMNS`] columns of stamp must remain. When neither holds
-/// the title is the pre-age one. Other arcs have no age: status and hint, clipped. Widths are
-/// display columns.
+/// A Steno arc's age follows the status word. It is shown only where it costs the title no
+/// column of the covered stamp that the pre-age title showed (`status, stamp, hint`, clipped
+/// once): at those widths the hint gives up its columns first, and where the stamp would have
+/// to give up more, the pre-age title is shown unchanged, so no width shows less than before.
+/// Other arcs have no age: status and hint, clipped. Widths are display columns.
 fn arc_title(
     instance: &Instance,
     now: chrono::DateTime<chrono::Utc>,
@@ -325,20 +325,13 @@ fn arc_title(
         }
     };
     let (plain_cols, aged_cols) = (stamp_cols(&plain, &base), stamp_cols(&aged, &head));
-    let keeps_stamp = if plain_cols >= stamp {
-        aged_cols >= stamp
-    } else {
-        aged_cols >= MIN_STAMP_COLUMNS.min(plain_cols)
-    };
+    let keeps_stamp = aged_cols >= plain_cols;
     if keeps_stamp {
         aged
     } else {
         plain
     }
 }
-
-/// With an age in the title, the covered stamp keeps at least this many columns, or the age goes.
-const MIN_STAMP_COLUMNS: usize = 3;
 
 /// The arc line under `row` in a band laid out by `InfoAreas`, as an index into its four lines.
 /// The band's rows under its rule: each arc line's index and its wrapped text, two per line.
@@ -1287,7 +1280,17 @@ mod tests {
     /// The arc rule row of the panel drawn `width` wide, without its border dashes.
     fn title_row(session: &Instance, width: u16, now: chrono::DateTime<chrono::Utc>) -> String {
         let rows = info_rows_at(session, width, now);
-        rows[7].trim_matches('─').trim().to_string()
+        // A wide character fills two cells; the second reads as a space in the buffer.
+        let mut text = String::new();
+        let mut skip = false;
+        for ch in rows[7].chars() {
+            if std::mem::take(&mut skip) {
+                continue;
+            }
+            skip = unicode_width::UnicodeWidthChar::width(ch) == Some(2);
+            text.push(ch);
+        }
+        text.trim_matches('─').trim().to_string()
     }
 
     /// The columns of `stamp` a title shows after `marker` (what follows the status and age).
@@ -1321,7 +1324,7 @@ mod tests {
             .with_timezone(&chrono::Utc);
         let four_min = Some(now - chrono::Duration::minutes(4));
         for covered in [
-            "covered through w31 (turns 301-310); reduced w1-w31, 2 gaps",
+            "covered through w31 (turns 301-310); reduced w1-w31, ok.",
             "covered through 日本語 w6 (turns 51-53, partial); reduced w1-w6",
         ] {
             let stamp = covered.width();
@@ -1340,13 +1343,9 @@ mod tests {
                     let aged_cols = shown_stamp_columns(&new, "4 min ago, ", covered);
                     let plain_cols = shown_stamp_columns(&new, &format!("{status}, "), covered);
                     let cols = aged_cols.max(plain_cols);
+                    assert!(cols >= old_cols, "{width}: {new} vs {old}");
                     if old_cols >= stamp {
                         assert_eq!(cols, stamp, "{width}: stamp lost: {new}");
-                    } else {
-                        assert!(
-                            cols >= old_cols.min(3) && (aged_cols == 0 || aged_cols >= 3),
-                            "{width}: {new} vs {old}"
-                        );
                     }
                     // Room for everything: the age is there.
                     if width >= 100 && stamp < 70 {
@@ -1362,18 +1361,27 @@ mod tests {
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
             .unwrap()
             .with_timezone(&chrono::Utc);
-        let covered = "covered through w31 (turns 301-310); reduced w1-w31, 2 gaps";
+        let covered = "covered through w31 (turns 301-310); reduced w1-w31, ok.";
         let session = arc_session(covered, true, Some(now - chrono::Duration::minutes(4)));
+        // Main showed the whole stamp from 74 columns; the age may not cost it, so it waits.
         for width in [74, 79, 84] {
             let title = title_row(&session, width, now);
             assert!(title.contains(covered), "{width}: {title}");
+            assert!(!title.contains("min ago"), "{width}: {title}");
         }
-        // Where there is room for stamp and age both, the age shows and the hint is clipped.
-        let title = title_row(&session, 100, now);
-        assert!(
-            title.contains(&format!("current, 4 min ago, {covered}")),
-            "{title}"
+        // One column narrower, main had already clipped the stamp, and so does the new title.
+        assert_eq!(
+            title_row(&session, 73, now),
+            title_before_age("current", covered, 73)
         );
+        // Room for stamp and age both: the age shows, and the hint is clipped.
+        for width in [85, 100] {
+            let title = title_row(&session, width, now);
+            assert!(
+                title.contains(&format!("current, 4 min ago, {covered}")),
+                "{width}: {title}"
+            );
+        }
         // With no age the narrow titles keep a partial stamp, not just the status word.
         let plain = arc_session(covered, true, None);
         for width in [25, 40, 60, 73] {
@@ -1475,10 +1483,11 @@ mod tests {
             !mid.contains("click to expand") && mid.contains("…"),
             "{mid}"
         );
+        // The age would cost stamp columns the old title showed: it stays out of the way.
         let narrow = title(&session, 30, now);
-        assert!(narrow.contains("Arc: current, 4 min ago"), "{narrow}");
-        assert!(!narrow.contains("covered"), "{narrow}");
-        // Too narrow for the age: the status word is what stays.
+        assert!(narrow.contains("Arc: current, covered thro"), "{narrow}");
+        assert!(!narrow.contains("min ago"), "{narrow}");
+        // Too narrow for much of anything: the status word is what stays.
         let tiny = title(&session, 14, now);
         assert!(tiny.contains("Arc: curr"), "{tiny}");
     }
