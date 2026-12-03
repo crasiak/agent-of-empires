@@ -329,7 +329,13 @@ fn arc_title(
     if shown >= stamp.min(MIN_STAMP_COLUMNS) {
         aged
     } else {
-        clip(&head)
+        // The head alone; its trailing space is dropped rather than made to clip it.
+        let alone = format!("{pre}{head}{post}");
+        if alone.width() <= usize::from(width) {
+            alone
+        } else {
+            format!("{pre}{head}")
+        }
     }
 }
 
@@ -1510,7 +1516,8 @@ mod tests {
         );
         // Too narrow for a stamp fragment: the head (status and age) stands alone.
         let narrow = title(&session, 30, now);
-        assert_eq!(narrow, "Arc: current, 4 min ago");
+        assert!(narrow.contains("Arc: current, 4 min ago "), "{narrow}");
+        assert!(!narrow.contains("cov"), "{narrow}");
         // Too narrow for much of anything: the status word is what stays.
         let tiny = title(&session, 14, now);
         assert!(tiny.contains("Arc: curr"), "{tiny}");
