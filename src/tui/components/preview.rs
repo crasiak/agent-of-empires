@@ -1444,7 +1444,10 @@ mod tests {
             "Arc: current, 4 min ago, covered through w6 · menu: expand"
         );
         // The hint is clipped first, then the stamp; the head stands alone below 3 columns.
-        assert_eq!(row(50), "Arc: current, 4 min ago, covered through w6 ·…");
+        assert_eq!(
+            row(50),
+            "Arc: current, 4 min ago, covered through w6 · men…"
+        );
         assert_eq!(row(29), "Arc: current, 4 min ago, cov…");
         assert_eq!(row(28), "Arc: current, 4 min ago");
         assert_eq!(row(23), "Arc: current, 4 min ago");
