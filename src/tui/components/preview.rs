@@ -282,11 +282,12 @@ pub(crate) fn arc_view(instance: &Instance) -> (String, Option<[(&'static str, &
 /// The arc's title for `width` columns, between `pre` and `post`.
 ///
 /// A Steno arc's age follows the status word: the title is `status[, age], stamp, hint`,
-/// clipped once from the right with `clip_info_text`. The hint goes first, then the stamp, clipped from the right;
-/// the head (status and age) is kept whole while it fits. With fewer than [`MIN_STAMP_COLUMNS`]
-/// stamp columns left, the head stands alone with no stamp fragment; if even the head does not
-/// fit, the age is dropped and the title is the pre-age one. With no age (or another kind of
-/// arc) the title is what it was before the age existed. Widths are display columns.
+/// clipped once from the right with `clip_info_text`, so the hint goes first, then the
+/// stamp; the head (status and age) is kept whole while it fits. With fewer than
+/// [`MIN_STAMP_COLUMNS`] stamp columns left, the head stands alone with no stamp fragment;
+/// if even the head does not fit, the age is dropped and the title is the pre-age one.
+/// With no age (or another kind of arc) the title is what it was before the age existed.
+/// Widths are display columns.
 fn arc_title(
     instance: &Instance,
     now: chrono::DateTime<chrono::Utc>,
