@@ -57,7 +57,8 @@ pub(crate) struct StenoArc {
     pub covered: String,
     /// When the file was written.
     pub at: DateTime<Utc>,
-    /// The file's own `generated_at` stamp; `None` when absent or unparsable (older arc files).
+    /// The file's own `generated_at` stamp; `None` when absent or unparsable. It is tolerated
+    /// rather than required so a bad stamp never rejects an otherwise valid arc.
     /// Kept in this struct so it is only reachable through [`arc`], for the conversation it
     /// was read for.
     pub generated_at: Option<DateTime<Utc>>,

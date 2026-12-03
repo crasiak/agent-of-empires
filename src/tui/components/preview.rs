@@ -279,40 +279,66 @@ pub(crate) fn arc_view(instance: &Instance) -> (String, Option<[(&'static str, &
     ("n/a".to_string(), None)
 }
 
-/// The arc's title text (after "Arc: ") for `width` columns, with `wrap` adding what surrounds
-/// it. A Steno arc's age rides right after the status word: when the width is short the hint
-/// goes first, then the covered stamp, so "current, 4 min ago" outlives both; only then is the
-/// text clipped. Other arcs have no age and keep the plain status-and-hint clip.
+/// The arc's title for `width` columns: `pre`, the status text, then `post`, clipped once from
+/// the right with `clip_info_text`, so the hint goes first, then the covered stamp, then the age.
+///
+/// A Steno arc's age follows the status word. It is shown only where it costs the title nothing
+/// the pre-age title showed: if that title showed the whole stamp, the aged one must too;
+/// otherwise at least [`MIN_STAMP_COLUMNS`] columns of stamp must remain. When neither holds
+/// the title is the pre-age one. Other arcs have no age: status and hint, clipped. Widths are
+/// display columns.
 fn arc_title(
     instance: &Instance,
     now: chrono::DateTime<chrono::Utc>,
     hint: &str,
     width: u16,
-    wrap: impl Fn(&str) -> String,
+    (pre, post): (&str, &str),
 ) -> String {
     use unicode_width::UnicodeWidthStr;
-    let fits = |text: &str| wrap(text).width() <= usize::from(width);
+    let clip = |text: &str| clip_info_text(&format!("{pre}{text}{post}"), width);
     let Some(steno) = crate::session::work_arc::steno::arc(instance) else {
-        return clip_info_text(&wrap(&format!("{}{hint}", arc_view(instance).0)), width);
+        return clip(&format!("{}{hint}", arc_view(instance).0));
     };
     let failed = if crate::session::work_arc::steno::read_failed(instance) {
         " (last read failed)"
     } else {
         ""
     };
-    let age = steno
-        .age(now)
-        .map(|age| format!(", {age}"))
-        .unwrap_or_default();
-    let head = format!("{}{failed}{age}", steno.status().label());
-    let with_covered = format!("{head}, {}", steno.covered);
-    if fits(&with_covered) {
-        // The hint is the tail: whatever of it does not fit is clipped, as before.
-        clip_info_text(&wrap(&format!("{with_covered}{hint}")), width)
+    let base = format!("{}{failed}", steno.status().label());
+    let plain = clip(&format!("{base}, {}{hint}", steno.covered));
+    let Some(age) = steno.age(now) else {
+        return plain;
+    };
+    let head = format!("{base}, {age}");
+    let aged = clip(&format!("{head}, {}{hint}", steno.covered));
+    // Stamp columns a title shows: all of it unless the clip reached into it.
+    let stamp = steno.covered.width();
+    let stamp_cols = |title: &str, head: &str| {
+        let rest = title
+            .width()
+            .saturating_sub(format!("{pre}{head}, ").width());
+        if rest > stamp {
+            stamp
+        } else {
+            // a clipped title ends in the ellipsis, which is not stamp
+            rest.saturating_sub(usize::from(title.ends_with('…')))
+        }
+    };
+    let (plain_cols, aged_cols) = (stamp_cols(&plain, &base), stamp_cols(&aged, &head));
+    let keeps_stamp = if plain_cols >= stamp {
+        aged_cols >= stamp
     } else {
-        clip_info_text(&wrap(&head), width)
+        aged_cols >= MIN_STAMP_COLUMNS.min(plain_cols)
+    };
+    if keeps_stamp {
+        aged
+    } else {
+        plain
     }
 }
+
+/// With an age in the title, the covered stamp keeps at least this many columns, or the age goes.
+const MIN_STAMP_COLUMNS: usize = 3;
 
 /// The arc line under `row` in a band laid out by `InfoAreas`, as an index into its four lines.
 /// The band's rows under its rule: each arc line's index and its wrapped text, two per line.
@@ -698,9 +724,7 @@ impl Preview {
             ])]
         } else {
             vec![Line::styled(
-                arc_title(instance, now, hint, area.width, |text| {
-                    format!("Arc: {text}")
-                }),
+                arc_title(instance, now, hint, area.width, ("Arc: ", "")),
                 dim,
             )]
         };
@@ -1223,6 +1247,149 @@ mod tests {
         (0..buffer.area.height)
             .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
             .collect()
+    }
+
+    const TITLE_HINT: &str = " · hover a line, click to expand, click a [wN] for its window";
+
+    /// A session whose loaded arc has `covered` as its stamp.
+    fn arc_session(
+        covered: &str,
+        current: bool,
+        generated_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Instance {
+        use crate::session::work_arc::{steno::ArcLines, StenoArc};
+        let mut session = Instance::new("synthetic", "/tmp/synthetic");
+        session.tool = "claude".into();
+        session.agent_session_id = Some("native-id".into());
+        crate::session::work_arc::steno::set_for_test(
+            &mut session,
+            Some(StenoArc {
+                lines: ArcLines {
+                    goal: "Ship [w5]".into(),
+                    recent: "Ran [w6]".into(),
+                    pending: "PR [w6]".into(),
+                    notes: "Unknown".into(),
+                },
+                covered: covered.into(),
+                at: chrono::Utc::now(),
+                generated_at,
+                current,
+                path: "/tmp/arc.json".into(),
+            }),
+        );
+        session
+    }
+
+    /// The arc rule row of the panel drawn `width` wide, without its border dashes.
+    fn title_row(session: &Instance, width: u16, now: chrono::DateTime<chrono::Utc>) -> String {
+        let rows = info_rows_at(session, width, now);
+        rows[7].trim_matches('─').trim().to_string()
+    }
+
+    /// The columns of `stamp` a title shows after `marker` (what follows the status and age).
+    fn shown_stamp_columns(title: &str, marker: &str, stamp: &str) -> usize {
+        use unicode_width::UnicodeWidthStr;
+        let Some((_, after)) = title.split_once(marker) else {
+            return 0;
+        };
+        let common: String = after
+            .chars()
+            .zip(stamp.chars())
+            .take_while(|(a, b)| a == b)
+            .map(|(a, _)| a)
+            .collect();
+        common.width()
+    }
+
+    /// What the title was before the age existed: status, stamp and hint clipped once.
+    fn title_before_age(status: &str, covered: &str, width: u16) -> String {
+        let text = format!(" Arc: {status}, {covered}{TITLE_HINT} ");
+        clip_info_text(&text, width.saturating_sub(2))
+            .trim()
+            .to_string()
+    }
+
+    #[test]
+    fn the_arc_title_never_shows_less_than_before_the_age_at_any_width() {
+        use unicode_width::UnicodeWidthStr;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let four_min = Some(now - chrono::Duration::minutes(4));
+        for covered in [
+            "covered through w31 (turns 301-310); reduced w1-w31, 2 gaps",
+            "covered through 日本語 w6 (turns 51-53, partial); reduced w1-w6",
+        ] {
+            let stamp = covered.width();
+            for current in [true, false] {
+                let status = if current { "current" } else { "stale" };
+                let plain = arc_session(covered, current, None);
+                let aged = arc_session(covered, current, four_min);
+                for width in 25..=130u16 {
+                    let old = title_before_age(status, covered, width);
+                    // No age: identical to before, at every width.
+                    assert_eq!(title_row(&plain, width, now), old, "no age, {width}");
+
+                    let new = title_row(&aged, width, now);
+                    assert!(new.starts_with(&format!("Arc: {status}")), "{width}: {new}");
+                    let old_cols = shown_stamp_columns(&old, ", ", covered);
+                    let aged_cols = shown_stamp_columns(&new, "4 min ago, ", covered);
+                    let plain_cols = shown_stamp_columns(&new, &format!("{status}, "), covered);
+                    let cols = aged_cols.max(plain_cols);
+                    if old_cols >= stamp {
+                        assert_eq!(cols, stamp, "{width}: stamp lost: {new}");
+                    } else {
+                        assert!(
+                            cols >= old_cols.min(3) && (aged_cols == 0 || aged_cols >= 3),
+                            "{width}: {new} vs {old}"
+                        );
+                    }
+                    // Room for everything: the age is there.
+                    if width >= 100 && stamp < 70 {
+                        assert!(new.contains(", 4 min ago, "), "{width}: {new}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_realistic_stamp_keeps_all_its_columns_where_the_age_would_cost_it() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let covered = "covered through w31 (turns 301-310); reduced w1-w31, 2 gaps";
+        let session = arc_session(covered, true, Some(now - chrono::Duration::minutes(4)));
+        for width in [74, 79, 84] {
+            let title = title_row(&session, width, now);
+            assert!(title.contains(covered), "{width}: {title}");
+        }
+        // Where there is room for stamp and age both, the age shows and the hint is clipped.
+        let title = title_row(&session, 100, now);
+        assert!(
+            title.contains(&format!("current, 4 min ago, {covered}")),
+            "{title}"
+        );
+        // With no age the narrow titles keep a partial stamp, not just the status word.
+        let plain = arc_session(covered, true, None);
+        for width in [25, 40, 60, 73] {
+            let title = title_row(&plain, width, now);
+            assert!(title.starts_with("Arc: current, c"), "{width}: {title}");
+        }
+    }
+
+    #[test]
+    fn the_hidden_fields_row_is_the_plain_status_clipped() {
+        let now = chrono::Utc::now();
+        let mut session = Instance::new("synthetic", "/tmp/synthetic");
+        session.tool = "claude".into();
+        session.agent_session_id = Some("native-id".into());
+        assert!(!arc_fields_shown(&session));
+        for width in [8u16, 9, 20, 60] {
+            let rows = info_rows_at(&session, width, now);
+            let row = rows[7].trim_end().to_string();
+            assert_eq!(row, clip_info_text("Arc: off", width).trim_end(), "{width}");
+        }
     }
 
     #[test]
