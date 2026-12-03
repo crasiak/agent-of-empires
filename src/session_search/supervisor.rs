@@ -56,7 +56,7 @@ pub fn probe(socket: &Path) -> bool {
     if stream.set_read_timeout(Some(PROBE_TIMEOUT)).is_err()
         || stream.set_write_timeout(Some(PROBE_TIMEOUT)).is_err()
         || stream
-            .write_all(b"GET /v1/health HTTP/1.0\r\nHost: x\r\n\r\n")
+            .write_all(b"GET /v1/health HTTP/1.0\r\nHost: session-search\r\n\r\n")
             .is_err()
     {
         return false;
@@ -404,7 +404,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
     use super::*;
 
@@ -467,6 +467,59 @@ mod tests {
             .unwrap();
         server.abort();
         assert!(probed);
+    }
+
+    #[tokio::test]
+    async fn probe_respects_the_service_host_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = tokio::io::BufReader::new(stream);
+                let mut host = String::new();
+                loop {
+                    let mut line = String::new();
+                    let n = stream.read_line(&mut line).await.unwrap();
+                    if n == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("host") {
+                            host = value.trim().to_owned();
+                        }
+                    }
+                }
+                let status = if matches!(host.as_str(), "session-search" | "localhost") {
+                    "200 OK"
+                } else {
+                    "421 Misdirected Request"
+                };
+                stream
+                    .write_all(format!("HTTP/1.0 {status}\r\n\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let mut invalid = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        invalid
+            .write_all(b"GET /v1/health HTTP/1.0\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        invalid.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.0 421 "), "{response}");
+
+        let probed = tokio::task::spawn_blocking(move || probe(&socket))
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert!(
+            probed,
+            "health probe was rejected by the service Host guard"
+        );
     }
 
     #[tokio::test]
