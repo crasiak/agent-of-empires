@@ -77,7 +77,7 @@ impl Instance {
             work_arc_enabled: false,
             work_arc: Default::default(),
             work_arc_status: None,
-            steno_arc: None,
+            steno: Default::default(),
             resume_binding: None,
             active_execution: None,
             omp_capture_generation: None,

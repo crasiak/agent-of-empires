@@ -329,16 +329,19 @@ fn row_to_item_idx(area: Rect, items_len: usize, col: u16, row: u16) -> Option<u
 }
 
 impl ContextMenuDialog {
-    pub(crate) fn with_work_arc(mut self, enabled: Option<bool>) -> Self {
-        if let Some(enabled) = enabled {
-            self.items.push((
-                ContextMenuAction::ToggleWorkArc,
-                if enabled {
-                    "Pause work arc"
-                } else {
-                    "Enable work arc…"
-                },
-            ));
+    /// `(enabled, can_toggle)`: the toggle row is offered only when the switch can change.
+    pub(crate) fn with_work_arc(mut self, state: Option<(bool, bool)>) -> Self {
+        if let Some((enabled, can_toggle)) = state {
+            if can_toggle {
+                self.items.push((
+                    ContextMenuAction::ToggleWorkArc,
+                    if enabled {
+                        "Pause work arc"
+                    } else {
+                        "Enable work arc…"
+                    },
+                ));
+            }
             self.items
                 .push((ContextMenuAction::ExpandWorkArc, "Expand work arc"));
         }
@@ -928,6 +931,23 @@ mod tests {
     use super::*;
     use crate::tui::dialogs::test_keys::key;
     use ContextMenuAction as A;
+
+    #[test]
+    fn work_arc_toggle_row_is_offered_only_when_the_switch_can_change() {
+        let has = |state| {
+            ContextMenuDialog::for_session((1, 1), false, None, None, false, None)
+                .with_work_arc(state)
+                .items
+                .iter()
+                .map(|(action, _)| *action)
+                .collect::<Vec<_>>()
+        };
+        assert!(!has(Some((false, false))).contains(&A::ToggleWorkArc));
+        assert!(has(Some((false, false))).contains(&A::ExpandWorkArc));
+        assert!(has(Some((false, true))).contains(&A::ToggleWorkArc));
+        assert!(has(Some((true, true))).contains(&A::ToggleWorkArc));
+        assert!(!has(None).contains(&A::ExpandWorkArc));
+    }
 
     #[test]
     fn project_highlight_menu_scrolls_focus_and_never_hits_clipped_border() {

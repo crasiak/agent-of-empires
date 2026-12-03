@@ -6,6 +6,8 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 const MAX_FILE_BYTES: u64 = 64 * 1024;
+/// `state.json` is a handful of counters (about 1.5 KiB in practice); the same cap as the arc.
+const MAX_STATE_BYTES: u64 = 64 * 1024;
 const ARC_VERSION: u32 = 2;
 const MAX_LINES_BYTES: usize = 2048;
 const MAX_LINES_WORDS: usize = 120;
@@ -314,8 +316,10 @@ struct RecordState {
 }
 
 /// The stenographer's harness directory for an AoE tool, wrapped tools (`claude-hr`) included.
+const HARNESSES: [&str; 3] = ["claude", "pi", "codex"];
+
 fn harness(tool: &str) -> Option<&'static str> {
-    ["claude", "pi", "codex"].into_iter().find(|name| {
+    HARNESSES.into_iter().find(|name| {
         tool.strip_prefix(name)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
     })
@@ -331,45 +335,293 @@ fn valid_session_id(id: &str) -> bool {
 
 /// Whether the session can have a record: a recorded harness and a native conversation id.
 pub(crate) fn readable(session: &crate::session::Instance) -> bool {
-    harness(&session.tool).is_some()
-        && session
+    ArcKey::of(session).is_some()
+}
+
+/// The conversation an arc belongs to: the stenographer's harness directory and the native
+/// conversation id. An arc read for one key is never shown for another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ArcKey {
+    harness: &'static str,
+    session_id: String,
+}
+
+impl ArcKey {
+    /// The key of the session's current conversation, when it can have a record.
+    pub(crate) fn of(session: &crate::session::Instance) -> Option<Self> {
+        let harness = harness(&session.tool)?;
+        let session_id = session
             .agent_session_id
             .as_deref()
-            .is_some_and(valid_session_id)
+            .filter(|id| valid_session_id(id))?;
+        Some(Self {
+            harness,
+            session_id: session_id.to_owned(),
+        })
+    }
+}
+
+/// One row's in-memory arc, tagged with the conversation it was read for. In memory only,
+/// never persisted.
+///
+/// The invariant: whatever copies, reloads, merges or rewrites a row (a snapshot reload that
+/// clones the local row and then overwrites `agent_session_id`, a successor binding, a restart,
+/// an in-place mutation), an arc is only reachable through [`arc`], which returns it only
+/// while its key equals the row's current [`ArcKey`]. A slot left over from another
+/// conversation is therefore unshowable, not merely cleared somewhere: no caller has to
+/// remember to drop it. The inner state is private to this module for that reason.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct StenoSlot(Option<Cached>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Cached {
+    key: ArcKey,
+    /// The last good arc for `key`; `None` when the last lookup found no file.
+    arc: Option<Box<StenoArc>>,
+    /// The last lookup for `key` found a file it could not read or validate.
+    read_failed: bool,
+}
+
+impl StenoSlot {
+    fn for_key(&self, key: Option<&ArcKey>) -> Option<&Cached> {
+        self.0.as_ref().filter(|cached| Some(&cached.key) == key)
+    }
+}
+
+/// The arc to show for the session: only one read for its current conversation.
+pub(crate) fn arc(session: &crate::session::Instance) -> Option<&StenoArc> {
+    session
+        .steno
+        .for_key(ArcKey::of(session).as_ref())?
+        .arc
+        .as_deref()
+}
+
+/// The shown arc is the last good one, kept because the latest read of its file failed.
+pub(crate) fn read_failed(session: &crate::session::Instance) -> bool {
+    session
+        .steno
+        .for_key(ArcKey::of(session).as_ref())
+        .is_some_and(|cached| cached.read_failed)
+}
+
+/// The session's current conversation has been looked up at least once. False for a row the
+/// sweep has not reached, and for a row whose conversation id changed since its last lookup.
+pub(crate) fn checked(session: &crate::session::Instance) -> bool {
+    session
+        .steno
+        .for_key(ArcKey::of(session).as_ref())
+        .is_some()
+}
+
+/// Looks the session's current conversation up under `root` and stores the result in its
+/// slot. A file that exists but cannot be read keeps the last good arc for the same
+/// conversation, marked stale and `read_failed` at once, so it is never called current after
+/// a failed read; it stays until the file reads again or disappears (the band keeps its height
+/// meanwhile). An arc for another conversation is never kept. True when the slot changed.
+pub(crate) fn refresh(session: &mut crate::session::Instance, root: &Path) -> bool {
+    refresh_with(session, |key| lookup(root, key.harness, &key.session_id))
+}
+
+/// [`refresh`] against a listing of the live root taken once for a pass over many rows.
+pub(crate) fn refresh_listed(session: &mut crate::session::Instance, live: &LiveListing) -> bool {
+    refresh_with(session, |key| live.lookup(key))
+}
+
+fn refresh_with(
+    session: &mut crate::session::Instance,
+    lookup: impl FnOnce(&ArcKey) -> Lookup,
+) -> bool {
+    let next = ArcKey::of(session).map(|key| {
+        let kept = session
+            .steno
+            .for_key(Some(&key))
+            .and_then(|c| c.arc.clone());
+        match lookup(&key) {
+            Lookup::Found(arc) => Cached {
+                key,
+                arc: Some(Box::new(arc)),
+                read_failed: false,
+            },
+            Lookup::Gone => Cached {
+                key,
+                arc: None,
+                read_failed: false,
+            },
+            Lookup::Unreadable => Cached {
+                key,
+                arc: kept.map(|mut arc| {
+                    arc.current = false;
+                    arc
+                }),
+                read_failed: true,
+            },
+        }
+    });
+    let changed = session.steno.0 != next;
+    session.steno.0 = next;
+    changed
+}
+
+/// Puts `arc` in the slot for the session's current conversation, as a successful read would.
+#[cfg(test)]
+pub(crate) fn set_for_test(session: &mut crate::session::Instance, arc: Option<StenoArc>) {
+    session.steno.0 = ArcKey::of(session).map(|key| Cached {
+        key,
+        arc: arc.map(Box::new),
+        read_failed: false,
+    });
+}
+
+/// Opens `path` only if it is a regular file (a symlink to one is fine) of at most `cap`
+/// bytes, and reads it whole. A FIFO, socket or device named like a record file would block
+/// or stream forever in `open`/`read` on the UI thread, so it is refused: the path is
+/// stat-ed first, opened non-blocking, and the opened descriptor checked again (a file swapped
+/// in between is caught there). The read itself is capped too, in case the file grows.
+fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let regular = |meta: std::fs::Metadata| meta.is_file() && meta.len() <= cap;
+    if !regular(std::fs::metadata(path).ok()?) {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    if !regular(file.metadata().ok()?) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(cap + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= cap).then_some(bytes)
 }
 
 pub(crate) fn live_root() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".local/share/steno-replay/live"))
 }
 
+/// What a lookup of the session's `derive/arc.json` found.
+#[derive(Debug)]
+pub(crate) enum Lookup {
+    /// The newest file under any profile parsed and validated.
+    Found(StenoArc),
+    /// The newest file exists but could not be read or validated, for example mid-write.
+    Unreadable,
+    /// No profile has an arc file for the session.
+    Gone,
+}
+
 /// The newest valid `derive/arc.json` for the session under any profile in `root`.
+#[cfg(test)]
 pub(crate) fn read(root: &Path, tool: &str, session_id: &str) -> Option<StenoArc> {
-    let harness = harness(tool)?;
-    if !valid_session_id(session_id) {
-        return None;
+    match lookup(root, tool, session_id) {
+        Lookup::Found(arc) => Some(arc),
+        Lookup::Unreadable | Lookup::Gone => None,
     }
-    let (at, record) = std::fs::read_dir(root)
-        .ok()?
-        .flatten()
-        .filter_map(|profile| {
-            let record = profile.path().join(harness).join(session_id);
+}
+
+/// Like [`read`], but tells an unreadable file apart from an absent one, so a caller can keep
+/// its last good arc across a transient failure and drop it only when the file is gone.
+pub(crate) fn lookup(root: &Path, tool: &str, session_id: &str) -> Lookup {
+    let Some(harness) = harness(tool) else {
+        return Lookup::Gone;
+    };
+    if !valid_session_id(session_id) {
+        return Lookup::Gone;
+    }
+    let Ok(profiles) = std::fs::read_dir(root) else {
+        return Lookup::Gone;
+    };
+    newest(
+        profiles
+            .flatten()
+            .map(|profile| profile.path().join(harness).join(session_id)),
+        session_id,
+    )
+}
+
+/// The newest of the candidate record directories by `derive/arc.json` mtime, loaded. Shared
+/// by the per-row lookup and the listed one, so both pick the same record.
+fn newest(records: impl Iterator<Item = PathBuf>, session_id: &str) -> Lookup {
+    let newest = records
+        .filter_map(|record| {
             let modified = std::fs::metadata(record.join("derive/arc.json"))
                 .ok()?
                 .modified()
                 .ok()?;
             Some((DateTime::<Utc>::from(modified), record))
         })
-        .max()?;
-    load(&record, session_id, at)
+        .max();
+    match newest {
+        None => Lookup::Gone,
+        Some((at, record)) => {
+            load(&record, session_id, at).map_or(Lookup::Unreadable, Lookup::Found)
+        }
+    }
+}
+
+/// The live root listed once: each profile folder and the conversation ids under each of
+/// its harness folders. A pass over many rows resolves every row against it, so it costs one
+/// listing of the root and of each profile's harness folders, then one `stat` per profile
+/// that actually holds the row's id, instead of a root listing and a `stat` per profile for
+/// every row. Resolves exactly as [`lookup`] would at the moment of listing.
+pub(crate) struct LiveListing {
+    profiles: Vec<(
+        PathBuf,
+        std::collections::HashMap<&'static str, std::collections::HashSet<std::ffi::OsString>>,
+    )>,
+}
+
+impl LiveListing {
+    /// Lists `root`. An unreadable or missing root lists as empty: every row resolves to
+    /// `Gone`, as the per-row lookup does.
+    pub(crate) fn list(root: &Path) -> Self {
+        let profiles = std::fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|profile| {
+                let path = profile.path();
+                let harnesses = HARNESSES
+                    .into_iter()
+                    .filter_map(|harness| {
+                        let ids = std::fs::read_dir(path.join(harness))
+                            .ok()?
+                            .flatten()
+                            .map(|entry| entry.file_name())
+                            .collect();
+                        Some((harness, ids))
+                    })
+                    .collect();
+                (path, harnesses)
+            })
+            .collect();
+        Self { profiles }
+    }
+
+    fn lookup(&self, key: &ArcKey) -> Lookup {
+        let id = std::ffi::OsStr::new(&key.session_id);
+        newest(
+            self.profiles
+                .iter()
+                .filter(|(_, harnesses)| {
+                    harnesses
+                        .get(key.harness)
+                        .is_some_and(|ids| ids.contains(id))
+                })
+                .map(|(profile, _)| profile.join(key.harness).join(&key.session_id)),
+            &key.session_id,
+        )
+    }
 }
 
 fn load(record: &Path, session_id: &str, at: DateTime<Utc>) -> Option<StenoArc> {
     let path = record.join("derive/arc.json");
-    let file = std::fs::File::open(&path).ok()?;
-    if file.metadata().ok()?.len() > MAX_FILE_BYTES {
-        return None;
-    }
-    let doc: ArcFile = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
+    let doc: ArcFile = serde_json::from_slice(&read_capped(&path, MAX_FILE_BYTES)?).ok()?;
     if doc.arc_version != ARC_VERSION
         || doc
             .covered
@@ -385,8 +637,8 @@ fn load(record: &Path, session_id: &str, at: DateTime<Utc>) -> Option<StenoArc> 
         .turns
         .as_deref()
         .and_then(|turns| turns.last().copied());
-    let recorded = std::fs::read(record.join("state.json"))
-        .ok()
+    // An unreadable or oversized state.json only means freshness cannot be shown: not current.
+    let recorded = read_capped(&record.join("state.json"), MAX_STATE_BYTES)
         .and_then(|raw| serde_json::from_slice::<RecordState>(&raw).ok())
         .and_then(|state| state.turns);
     Some(StenoArc {
@@ -630,6 +882,250 @@ mod tests {
         );
         assert!(text.contains("1 statement(s) left out"), "{text}");
         assert!(text.ends_with("w8: not readable in the record"), "{text}");
+    }
+
+    /// A FIFO named like a record file would block `open` on the UI thread forever; it is
+    /// refused at once. A symlink to a regular file still reads; an oversized state.json only
+    /// costs the freshness, never the arc.
+    #[cfg(unix)]
+    #[test]
+    fn only_regular_record_files_are_opened() {
+        use nix::sys::stat::Mode;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let record = record(root, "personal", "claude", "s1", 53);
+        let arc_path = record.join("derive/arc.json");
+        nix::unistd::mkfifo(&arc_path, Mode::S_IRWXU).unwrap();
+        assert!(matches!(lookup(root, "claude", "s1"), Lookup::Unreadable));
+
+        std::fs::remove_file(&arc_path).unwrap();
+        let real = dir.path().join("elsewhere.json");
+        std::fs::write(&real, doc("s1", ARC)).unwrap();
+        std::os::unix::fs::symlink(&real, &arc_path).unwrap();
+        assert!(read(root, "claude", "s1").unwrap().current);
+
+        std::fs::remove_file(record.join("state.json")).unwrap();
+        nix::unistd::mkfifo(&record.join("state.json"), Mode::S_IRWXU).unwrap();
+        let arc = read(root, "claude", "s1").unwrap();
+        assert!(!arc.current, "freshness unknown: not current");
+
+        std::fs::remove_file(record.join("state.json")).unwrap();
+        std::fs::write(
+            record.join("state.json"),
+            format!(r#"{{"turns":53,"pad":"{}"}}"#, "x".repeat(70 * 1024)),
+        )
+        .unwrap();
+        assert!(
+            !read(root, "claude", "s1").unwrap().current,
+            "oversized state.json"
+        );
+
+        std::fs::write(
+            &real,
+            format!("{}{}", doc("s1", ARC), " ".repeat(70 * 1024)),
+        )
+        .unwrap();
+        assert!(
+            matches!(lookup(root, "claude", "s1"), Lookup::Unreadable),
+            "oversized arc"
+        );
+    }
+
+    /// The slot is tagged with the conversation it was read for and shows nothing for any
+    /// other, however the row came to carry it.
+    #[test]
+    fn a_slot_shows_its_arc_only_for_the_conversation_it_was_read_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let first = record(root, "personal", "claude", "s1", 53);
+        write_arc(&first, &doc("s1", ARC), SystemTime::now());
+        let mut session = crate::session::Instance::new("t", "/tmp/t");
+        session.tool = "claude".into();
+        session.agent_session_id = Some("s1".into());
+        assert!(refresh(&mut session, root));
+        assert!(arc(&session).is_some() && checked(&session));
+
+        // A copy of the row moved to another conversation, as a reload would make it.
+        let mut moved = session.clone();
+        moved.agent_session_id = Some("s2".into());
+        assert!(arc(&moved).is_none() && !checked(&moved) && !read_failed(&moved));
+        // Another harness with the same id is another conversation too.
+        let mut other_tool = session.clone();
+        other_tool.tool = "pi".into();
+        assert!(arc(&other_tool).is_none());
+        // s2's file is unreadable: s1's arc is not kept for it.
+        let second = record(root, "personal", "claude", "s2", 53);
+        write_arc(&second, "{", SystemTime::now());
+        assert!(refresh(&mut moved, root));
+        assert!(arc(&moved).is_none() && read_failed(&moved));
+        // No conversation id at all: nothing.
+        moved.agent_session_id = None;
+        assert!(arc(&moved).is_none());
+        assert!(refresh(&mut moved, root));
+        assert_eq!(moved.steno, StenoSlot::default());
+    }
+
+    /// A session row for `tool` in conversation `sid`.
+    fn session(tool: &str, sid: &str) -> crate::session::Instance {
+        let mut session = crate::session::Instance::new("t", "/tmp/t");
+        session.tool = tool.into();
+        session.agent_session_id = Some(sid.into());
+        session
+    }
+
+    /// The listing taken once per pass resolves every row exactly as the per-row lookup does:
+    /// the newest record across profiles, unreadable and missing files, files among the
+    /// profile folders, other harnesses and wrapped tools.
+    #[test]
+    fn a_listed_pass_resolves_like_the_per_row_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let now = SystemTime::now();
+        // The same id under two profiles: the newer arc wins, in both paths.
+        let older = record(root, "work", "claude", "both", 53);
+        let newer = record(root, "personal", "claude", "both", 53);
+        write_arc(
+            &older,
+            &doc("both", &ARC.replace("Ship", "Old")),
+            now - Duration::from_secs(90),
+        );
+        write_arc(
+            &newer,
+            &doc("both", &ARC.replace("Ship", "New")),
+            now - Duration::from_secs(5),
+        );
+        // The older copy is the newer one for another id.
+        let a = record(root, "work", "claude", "flip", 53);
+        let b = record(root, "personal", "claude", "flip", 53);
+        write_arc(
+            &a,
+            &doc("flip", &ARC.replace("Ship", "Work")),
+            now - Duration::from_secs(5),
+        );
+        write_arc(
+            &b,
+            &doc("flip", &ARC.replace("Ship", "Personal")),
+            now - Duration::from_secs(90),
+        );
+        // The newest copy is unreadable: Unreadable, not the older good one.
+        let good = record(root, "work", "pi", "broken", 53);
+        let bad = record(root, "personal", "pi", "broken", 53);
+        write_arc(&good, &doc("broken", ARC), now - Duration::from_secs(90));
+        write_arc(&bad, "{", now - Duration::from_secs(5));
+        // A record directory without an arc, and an id with no record at all.
+        record(root, "personal", "codex", "no-arc", 1);
+        let single = record(root, "research", "codex", "single", 53);
+        write_arc(&single, &doc("single", ARC), now);
+        // Files beside the profile folders, as the real live root has.
+        std::fs::write(root.join("sweep.json"), "{}").unwrap();
+        std::fs::write(root.join("personal/notes.txt"), "x").unwrap();
+
+        let live = LiveListing::list(root);
+        for (tool, sid) in [
+            ("claude", "both"),
+            ("claude-hr", "both"),
+            ("claude", "flip"),
+            ("pi", "broken"),
+            ("codex", "no-arc"),
+            ("codex", "single"),
+            ("claude", "single"),
+            ("claude", "absent"),
+        ] {
+            let mut per_row = session(tool, sid);
+            let mut listed = session(tool, sid);
+            refresh(&mut per_row, root);
+            refresh_listed(&mut listed, &live);
+            assert_eq!(per_row.steno, listed.steno, "{tool} {sid}");
+            let key = ArcKey::of(&listed).unwrap();
+            assert_eq!(
+                format!("{:?}", lookup(root, tool, sid)),
+                format!("{:?}", live.lookup(&key)),
+                "{tool} {sid}"
+            );
+        }
+        assert_eq!(
+            arc(&{
+                let mut row = session("claude", "both");
+                refresh_listed(&mut row, &live);
+                row
+            })
+            .unwrap()
+            .lines
+            .goal,
+            "New the reducer [w5]"
+        );
+        let mut flip = session("claude", "flip");
+        refresh_listed(&mut flip, &live);
+        assert_eq!(arc(&flip).unwrap().lines.goal, "Work the reducer [w5]");
+        let mut broken = session("pi", "broken");
+        refresh_listed(&mut broken, &live);
+        assert!(read_failed(&broken) && arc(&broken).is_none());
+
+        // A missing root lists as empty and resolves every row to Gone, as before.
+        let missing = LiveListing::list(&root.join("missing"));
+        let mut row = session("claude", "both");
+        refresh_listed(&mut row, &missing);
+        assert!(checked(&row) && arc(&row).is_none() && !read_failed(&row));
+    }
+
+    /// Times the pre-draw pass on a synthetic tree shaped like a real live root (24 profile
+    /// folders, 219 records, files beside them) for 70 rows and for the 256-row cap. Run on
+    /// Bender: `cargo test --lib prime_pass_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing, run by hand"]
+    fn prime_pass_timing() {
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["sweep.json", "sweep.log", "triggers.jsonl", "qa.json"] {
+            std::fs::write(root.join(name), "x").unwrap();
+        }
+        // Synthetic lines padded to about 2 KiB per arc.json, like the real files.
+        let pad = "x".repeat(1500);
+        let sids: Vec<String> = (0..219)
+            .map(|i| format!("{i:08x}-0000-4000-8000-{i:012x}"))
+            .collect();
+        for (i, sid) in sids.iter().enumerate() {
+            let harness = ["claude", "claude", "pi", "codex"][i % 4];
+            let record = record(root, &format!("profile-{:02}", i % 24), harness, sid, 53);
+            let body = doc(sid, ARC).replacen('{', &format!(r#"{{"pad":"{pad}","#), 1);
+            write_arc(&record, &body, SystemTime::now());
+        }
+        let rows = |n: usize| -> Vec<crate::session::Instance> {
+            (0..n)
+                .map(|i| match sids.get(i) {
+                    Some(sid) => session(["claude", "claude", "pi", "codex"][i % 4], sid),
+                    None => session("claude", &format!("absent-{i}")),
+                })
+                .collect()
+        };
+        let time = |rows: &mut [crate::session::Instance], listed: bool| {
+            let start = Instant::now();
+            if listed {
+                let live = LiveListing::list(root);
+                for row in rows.iter_mut() {
+                    refresh_listed(row, &live);
+                }
+            } else {
+                for row in rows.iter_mut() {
+                    refresh(row, root);
+                }
+            }
+            start.elapsed()
+        };
+        for n in [70, 256] {
+            let mut first = rows(n);
+            let first_pass = time(&mut first, true);
+            assert!(first.iter().take(n.min(219)).all(|row| arc(row).is_some()));
+            let mut warm: Vec<_> = (0..9).map(|_| time(&mut rows(n), true)).collect();
+            warm.sort();
+            let mut per_row: Vec<_> = (0..9).map(|_| time(&mut rows(n), false)).collect();
+            per_row.sort();
+            eprintln!(
+                "prime_pass_timing rows={n}: first pass {first_pass:?}; listed warm median {:?} (max {:?}); per-row warm median {:?}",
+                warm[4], warm[8], per_row[4]
+            );
+        }
     }
 
     #[test]

@@ -150,18 +150,22 @@ fn custom_narrow_breakpoint_keeps_visible_arc_interactive() {
     env.view.view_mode = ViewMode::Structured;
     env.view.mutate_instance(&id, |row| {
         row.work_arc_enabled = true;
-        row.steno_arc = Some(Box::new(StenoArc {
-            lines: ArcLines {
-                goal: "Retained goal".into(),
-                recent: "Recent work".into(),
-                pending: "Pending checks".into(),
-                notes: "Verified layout".into(),
-            },
-            covered: "covered through w1".into(),
-            at: chrono::Utc::now(),
-            current: true,
-            path: "/unused/derive/arc.json".into(),
-        }));
+        row.agent_session_id = Some("native-id".into());
+        crate::session::work_arc::steno::set_for_test(
+            row,
+            Some(StenoArc {
+                lines: ArcLines {
+                    goal: "Retained goal".into(),
+                    recent: "Recent work".into(),
+                    pending: "Pending checks".into(),
+                    notes: "Verified layout".into(),
+                },
+                covered: "covered through w1".into(),
+                at: chrono::Utc::now(),
+                current: true,
+                path: "/unused/derive/arc.json".into(),
+            }),
+        );
     });
     let buffer = render(&mut env.view, 70);
     let row = env.view.get_instance(&id).unwrap();

@@ -12,7 +12,22 @@ pub(super) struct ArcRefresh {
     pub(super) checked: Option<(String, Instant)>,
     pub consent: Option<Instance>,
     steno_checked: Option<(String, Instant)>,
+    /// When the background-row sweep last ran, and the row index it resumes from.
+    steno_swept: Option<Instant>,
+    steno_cursor: usize,
+    /// The stenographer's live directory; `None` when there is no home directory.
+    pub(super) steno_root: Option<std::path::PathBuf>,
 }
+
+/// Rows whose current conversation was never looked up (new rows, changed conversation ids)
+/// that a tick looks up before anything else.
+pub(super) const STENO_PENDING_PER_TICK: usize = 16;
+/// Rows looked up synchronously after a snapshot is applied, before the next draw. The pass
+/// lists the live root and its profiles' harness folders once, then per row stats the arc in
+/// each profile holding its id and makes two capped reads of regular files (`arc.json` and
+/// `state.json`, at most 64 KiB each, about 2 KiB in practice). Rows past the cap load on the
+/// following ticks. Measured cost: see `steno::tests::prime_pass_timing` and the PR.
+pub(super) const STENO_PRIME_CAP: usize = 256;
 
 struct ArcUpdate {
     before: Instance,
@@ -32,6 +47,9 @@ impl Default for ArcRefresh {
             checked: None,
             consent: None,
             steno_checked: None,
+            steno_swept: None,
+            steno_cursor: 0,
+            steno_root: arc::steno::live_root(),
         }
     }
 }
@@ -460,17 +478,9 @@ impl HomeView {
                     &format!("Could not pause: {error}"),
                 ));
             }
-        } else if before.steno_arc.is_some() || !arc::supported(&before) {
-            // Shown from the stenographer's record: nothing is generated, so nothing to consent to.
-            if let Err(error) = self.apply_user_action(&before.id, |row| {
-                row.work_arc_enabled = true;
-                row.work_arc_status = None;
-            }) {
-                self.info_dialog = Some(InfoDialog::new(
-                    "Work arc",
-                    &format!("Could not enable: {error}"),
-                ));
-            }
+        } else if !arc::supported(&before) {
+            // Only the legacy Pi generator has anything to consent to. A Steno arc is shown
+            // without the switch, so for any other session this never writes the flag.
         } else {
             self.work_arc_refresh.consent = Some(before);
             self.confirm_dialog = Some(ConfirmDialog::new(
@@ -521,11 +531,11 @@ impl HomeView {
 
     /// The cited windows of the selected session's record, as the stenographer wrote them.
     pub(super) fn open_steno_windows(&mut self, windows: &[u32]) {
-        let Some(steno) = self
+        let Some((row, key, steno)) = self
             .selected_session
             .as_ref()
             .and_then(|id| self.get_instance(id))
-            .and_then(|row| row.steno_arc.as_deref())
+            .and_then(|row| Some((row, arc::steno::ArcKey::of(row)?, arc::steno::arc(row)?)))
         else {
             return;
         };
@@ -534,7 +544,12 @@ impl HomeView {
             "{}\n\nPress t for the transcript of these turns.",
             steno.windows_text(windows)
         );
-        self.steno_windows = Some((steno.clone(), windows.to_vec()));
+        self.steno_windows = Some(StenoWindows {
+            row: row.id.clone(),
+            key,
+            arc: steno.clone(),
+            windows: windows.to_vec(),
+        });
         self.info_dialog = Some(
             InfoDialog::new(
                 &format!(
@@ -548,13 +563,33 @@ impl HomeView {
         );
     }
 
-    /// The record's events for the windows' turns, replacing their popup.
-    pub(super) fn open_steno_transcript(&mut self, steno: &arc::StenoArc, windows: &[u32]) {
+    /// The record's events for the windows' turns, replacing their popup. Only while the row
+    /// is still in the conversation the popup was opened for: after a `/clear`, a successor or
+    /// a restart onto another conversation id, the old record is not opened under it.
+    pub(super) fn open_steno_transcript(&mut self, popup: StenoWindows) {
+        let StenoWindows {
+            row,
+            key,
+            arc: steno,
+            windows,
+        } = popup;
+        if self
+            .get_instance(&row)
+            .and_then(arc::steno::ArcKey::of)
+            .as_ref()
+            != Some(&key)
+        {
+            self.info_dialog = Some(InfoDialog::new(
+                "Work arc",
+                "The session has moved to another conversation since this window was opened; its record is not shown.",
+            ));
+            return;
+        }
         let names: Vec<_> = windows.iter().map(|w| format!("w{w}")).collect();
         self.info_dialog = Some(
             InfoDialog::new(
                 &format!("Transcript {} (Up/Down to scroll)", names.join(", ")),
-                &steno.transcript_text(windows),
+                &steno.transcript_text(&windows),
             )
             .with_size(110, 40)
             .scrollable(),
@@ -569,9 +604,14 @@ impl HomeView {
         else {
             return;
         };
-        if let Some(steno) = row.steno_arc.as_deref() {
+        if let Some(steno) = arc::steno::arc(row) {
+            let failed = if arc::steno::read_failed(row) {
+                " (last read failed; showing the last good arc)"
+            } else {
+                ""
+            };
             let mut text = format!(
-                "Work arc: {}, {}\nFrom the stenographer's record, no model call; checked statements, not independent verification.\nWritten: {}\nFile: {}\n",
+                "Work arc: {}{failed}, {}\nFrom the stenographer's record, no model call; checked statements, not independent verification.\nWritten: {}\nFile: {}\n",
                 steno.status().label(),
                 steno.covered,
                 steno
@@ -674,13 +714,46 @@ impl HomeView {
         );
     }
 
-    /// Reloads rebuild every row from disk, which drops the arc read for it.
+    /// Reloads rebuild every row from disk, which drops the arc read for it. The slot is
+    /// copied whole: it is tagged with the conversation it was read for, so a row now in
+    /// another conversation cannot show it (`steno::arc`), and `prime_steno_arcs` looks the
+    /// new conversation up before the next draw.
     pub(super) fn keep_steno_arcs(&self, next: &mut indexmap::IndexMap<String, Instance>) {
         for row in next.values_mut() {
             if let Some(previous) = self.instances.get(&row.id) {
-                row.steno_arc.clone_from(&previous.steno_arc);
+                row.steno.clone_from(&previous.steno);
             }
         }
+    }
+
+    /// Looks up, under the live root, every row whose current conversation has not been
+    /// looked up yet, at most `cap` of them. Run right after a snapshot is applied, which
+    /// precedes the next draw: on start (the first snapshot) that is every row, so each pane's
+    /// band height is settled before it is first drawn and pre-sized; later it is only new rows
+    /// and rows whose conversation id changed. True when a row changed.
+    pub(super) fn prime_steno_arcs(&mut self, cap: usize) -> bool {
+        let Some(root) = self.work_arc_refresh.steno_root.clone() else {
+            return false;
+        };
+        let pending: Vec<String> = self
+            .instances
+            .values()
+            .filter(|row| steno_swept_row(row) && !arc::steno::checked(row))
+            .take(cap)
+            .map(|row| row.id.clone())
+            .collect();
+        if pending.is_empty() {
+            return false;
+        }
+        // One listing of the live root for the whole pass, not one per row.
+        let live = arc::steno::LiveListing::list(&root);
+        let mut changed = false;
+        for id in pending {
+            if let Some(row) = self.instances.get_mut(&id) {
+                changed |= arc::steno::refresh_listed(row, &live);
+            }
+        }
+        changed
     }
 
     /// Re-reads the selected session's stenographer arc, at most every two seconds.
@@ -692,30 +765,74 @@ impl HomeView {
         else {
             return false;
         };
-        if self
-            .work_arc_refresh
-            .steno_checked
-            .as_ref()
-            .is_some_and(|(id, at)| id == &row.id && at.elapsed() < Duration::from_secs(2))
+        // A conversation not looked up yet (the id just changed) is read at once.
+        if arc::steno::checked(row)
+            && self
+                .work_arc_refresh
+                .steno_checked
+                .as_ref()
+                .is_some_and(|(id, at)| id == &row.id && at.elapsed() < Duration::from_secs(2))
         {
             return false;
         }
-        let found = row
-            .agent_session_id
-            .as_deref()
-            .filter(|_| arc::steno::readable(row))
-            .zip(arc::steno::live_root())
-            .and_then(|(sid, root)| arc::steno::read(&root, &row.tool, sid))
-            .map(Box::new);
         let id = row.id.clone();
         self.work_arc_refresh.steno_checked = Some((id.clone(), Instant::now()));
-        match self.instances.get_mut(&id) {
-            Some(row) if row.steno_arc != found => {
-                row.steno_arc = found;
-                true
-            }
-            _ => false,
+        self.refresh_steno_row(&id)
+    }
+
+    /// Re-reads one row's arc for its current conversation (see `steno::refresh`): a file
+    /// that cannot be read keeps the last good arc of the same conversation, labelled stale
+    /// and "last read failed"; a missing file drops it. True when the row changed.
+    pub(super) fn refresh_steno_row(&mut self, id: &str) -> bool {
+        let Some(root) = self.work_arc_refresh.steno_root.clone() else {
+            return false;
+        };
+        self.instances
+            .get_mut(id)
+            .is_some_and(|row| arc::steno::refresh(row, &root))
+    }
+
+    /// The pane pre-sizer reads the band height of every row, not only the selected one, so a
+    /// row's arc is loaded before it is selected: otherwise selecting it would grow the band
+    /// and resize its pane. A few unselected rows per second, round-robin; reads only.
+    ///
+    /// Rows never looked up for their current conversation come first, every tick: after the
+    /// priming pass that runs on each snapshot these are only rows whose conversation id
+    /// changed in place. The round-robin then re-reads rows already shown, so an arc that
+    /// appears, changes or goes away later is picked up within seconds; that is the one
+    /// resize such a row gets, and it happens only when its arc really appears or disappears.
+    fn sweep_steno_rows(&mut self) -> bool {
+        let changed = self.prime_steno_arcs(STENO_PENDING_PER_TICK);
+        if self
+            .work_arc_refresh
+            .steno_swept
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+        {
+            return changed;
         }
+        self.work_arc_refresh.steno_swept = Some(Instant::now());
+        self.sweep_steno_rows_in(4) | changed
+    }
+
+    pub(super) fn sweep_steno_rows_in(&mut self, budget: usize) -> bool {
+        let ids: Vec<String> = self
+            .instances
+            .values()
+            .filter(|row| steno_swept_row(row))
+            .filter(|row| self.selected_session.as_deref() != Some(row.id.as_str()))
+            .map(|row| row.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for _ in 0..budget.min(ids.len()) {
+            let id = &ids[self.work_arc_refresh.steno_cursor % ids.len()];
+            self.work_arc_refresh.steno_cursor =
+                (self.work_arc_refresh.steno_cursor + 1) % ids.len();
+            changed |= self.refresh_steno_row(id);
+        }
+        changed
     }
 
     pub(crate) fn tick_work_arc(&mut self) -> bool {
@@ -728,7 +845,7 @@ impl HomeView {
         if invalidated {
             self.invalidate_work_arc_selection();
         }
-        let mut changed = self.tick_steno_arc() | invalidated;
+        let mut changed = self.tick_steno_arc() | self.sweep_steno_rows() | invalidated;
         while let Ok(update) = self.work_arc_refresh.updates.try_recv() {
             if let Some(row) = self.instances.get_mut(&update.before.id).filter(|row| {
                 unchanged(row, &update.before)
@@ -769,7 +886,7 @@ impl HomeView {
         else {
             return changed;
         };
-        if row.steno_arc.is_some()
+        if arc::steno::arc(row).is_some()
             || !row.work_arc_enabled
             || row.work_arc.consent_version != arc::CONSENT_VERSION
             || !arc::supported(row)
@@ -803,4 +920,18 @@ impl HomeView {
         )));
         changed
     }
+}
+
+/// Rows whose arc is kept loaded in the background: those that can have one and that the
+/// pane pre-sizer can size. Archived and trashed rows are not sized, so they are not read.
+fn steno_swept_row(row: &Instance) -> bool {
+    arc::steno::readable(row) && !row.is_archived() && !row.is_trashed()
+}
+
+/// An open cited-window popup: the row and conversation it was opened from, and that arc.
+pub(in crate::tui) struct StenoWindows {
+    row: String,
+    key: arc::steno::ArcKey,
+    arc: arc::StenoArc,
+    windows: Vec<u32>,
 }

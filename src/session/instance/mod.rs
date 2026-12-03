@@ -836,9 +836,10 @@ pub struct Instance {
     pub(crate) work_arc: Box<crate::session::work_arc::ArcState>,
     #[serde(skip)]
     pub(crate) work_arc_status: Option<crate::session::work_arc::ArcStatus>,
-    /// The stenographer's arc for this conversation, re-read while the session is selected.
+    /// The stenographer's arc, tagged with the conversation it was read for. Read it only
+    /// through `work_arc::steno::arc`, which hides an arc of any other conversation.
     #[serde(skip)]
-    pub(crate) steno_arc: Option<Box<crate::session::work_arc::StenoArc>>,
+    pub(crate) steno: crate::session::work_arc::steno::StenoSlot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) resume_binding: Option<ConversationBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

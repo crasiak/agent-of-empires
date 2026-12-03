@@ -2595,8 +2595,8 @@ impl HomeView {
                 .as_ref()
                 .is_some_and(|dialog| dialog.title().starts_with("Window w"));
             if key.code == KeyCode::Char('t') && window_popup {
-                if let Some((steno, windows)) = self.steno_windows.take() {
-                    self.open_steno_transcript(&steno, &windows);
+                if let Some(popup) = self.steno_windows.take() {
+                    self.open_steno_transcript(popup);
                     return None;
                 }
             }
@@ -5924,7 +5924,13 @@ impl HomeView {
                             crate::session::work_arc::supported(row)
                                 || crate::session::work_arc::steno::readable(row)
                         })
-                        .map(|row| row.work_arc_enabled),
+                        .map(|row| {
+                            (
+                                row.work_arc_enabled,
+                                // Only the Pi generator can be turned on, and only by consent.
+                                row.work_arc_enabled || crate::session::work_arc::supported(row),
+                            )
+                        }),
                     _ => None,
                 };
                 let update_restart = match &self.flat_items[idx] {

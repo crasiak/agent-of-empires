@@ -1269,10 +1269,13 @@ fn steno_arc_survives_a_reload_from_disk() {
         current: false,
         path: "/tmp/arc.json".into(),
     };
-    env.view.instances.get_mut(&id).unwrap().steno_arc = Some(Box::new(steno.clone()));
+    crate::session::work_arc::steno::set_for_test(
+        env.view.instances.get_mut(&id).unwrap(),
+        Some(steno.clone()),
+    );
     env.view.reload();
     assert_eq!(
-        env.view.get_instance(&id).unwrap().steno_arc.as_deref(),
+        arc::steno::arc(env.view.get_instance(&id).unwrap()),
         Some(&steno)
     );
 }
@@ -1317,12 +1320,19 @@ fn a_cited_window_opens_and_t_drills_into_its_turns() {
         let id = claude.id.clone();
         let mut other = Instance::new("other", "/tmp/repo");
         other.source_profile = "test".into();
+        other.tool = "claude".into();
+        other.agent_session_id = Some("other-conversation".into());
         let other_id = other.id.clone();
         let mut env = seeded_env(test_home(), &[claude, other], true);
         env.view.selected_session = Some(id.clone());
-        env.view.instances.get_mut(&id).unwrap().steno_arc = Some(Box::new(original.clone()));
-        env.view.instances.get_mut(&other_id).unwrap().steno_arc =
-            Some(Box::new(other_record.clone()));
+        crate::session::work_arc::steno::set_for_test(
+            env.view.instances.get_mut(&id).unwrap(),
+            Some(original.clone()),
+        );
+        crate::session::work_arc::steno::set_for_test(
+            env.view.instances.get_mut(&other_id).unwrap(),
+            Some(other_record.clone()),
+        );
         env.view.open_steno_windows(&[3]);
         match drift {
             "selection" => {
@@ -1330,8 +1340,10 @@ fn a_cited_window_opens_and_t_drills_into_its_turns() {
                 assert_eq!(env.view.selected_session.as_ref(), Some(&other_id));
             }
             "record" => {
-                env.view.instances.get_mut(&id).unwrap().steno_arc =
-                    Some(Box::new(other_record.clone()));
+                crate::session::work_arc::steno::set_for_test(
+                    env.view.instances.get_mut(&id).unwrap(),
+                    Some(other_record.clone()),
+                );
             }
             _ => {}
         }
@@ -1355,5 +1367,362 @@ fn a_cited_window_opens_and_t_drills_into_its_turns() {
             .unwrap()
             .title()
             .starts_with("Transcript w3"));
+    }
+}
+
+fn steno_fixture(current: bool) -> arc::StenoArc {
+    arc::StenoArc {
+        lines: arc::steno::ArcLines {
+            goal: "Ship the arc panel [w5]".into(),
+            recent: "Ran the suite [w6]".into(),
+            pending: "Open the PR [w6]".into(),
+            notes: "Unknown".into(),
+        },
+        covered: "covered through w6".into(),
+        at: chrono::Utc::now(),
+        current,
+        path: "/tmp/arc.json".into(),
+    }
+}
+
+#[test]
+#[serial]
+fn the_menu_never_grants_work_arc_consent_for_a_session_with_a_steno_arc() {
+    // A session the generator cannot serve: the toggle is a no-op and is not even offered.
+    let mut claude = Instance::new("claude", "/tmp/repo");
+    claude.source_profile = "test".into();
+    claude.tool = "claude".into();
+    claude.agent_session_id = Some("native-id".into());
+    let claude_id = claude.id.clone();
+    let baseline = claude.work_arc.consent_version;
+    // A Pi session: turning it on still needs the consent dialog.
+    let mut pi = observed_fork_parent("pi");
+    pi.source_profile = "test".into();
+    let pi_id = pi.id.clone();
+    let mut env = seeded_env(test_home(), &[claude, pi], true);
+    for id in [&claude_id, &pi_id] {
+        crate::session::work_arc::steno::set_for_test(
+            env.view.instances.get_mut(id).unwrap(),
+            Some(steno_fixture(true)),
+        );
+    }
+
+    env.view.selected_session = Some(claude_id.clone());
+    env.view
+        .dispatch_context_menu_action(ContextMenuAction::ToggleWorkArc);
+    assert!(env.view.confirm_dialog.is_none());
+    let row = env.view.get_instance(&claude_id).unwrap();
+    assert!(!row.work_arc_enabled);
+    assert_eq!(row.work_arc.consent_version, baseline);
+    let stored = Storage::new_unwatched("test").unwrap().load().unwrap();
+    for row in &stored {
+        assert!(!row.work_arc_enabled, "{}", row.id);
+        assert_eq!(row.work_arc.consent_version, baseline, "{}", row.id);
+    }
+
+    env.view.selected_session = Some(pi_id.clone());
+    env.view
+        .dispatch_context_menu_action(ContextMenuAction::ToggleWorkArc);
+    assert_eq!(
+        env.view.confirm_dialog.as_ref().unwrap().action(),
+        "enable_work_arc"
+    );
+    assert!(!env.view.get_instance(&pi_id).unwrap().work_arc_enabled);
+    for row in Storage::new_unwatched("test").unwrap().load().unwrap() {
+        assert!(!row.work_arc_enabled && row.work_arc.consent_version == baseline);
+    }
+}
+
+fn write_steno_arc(root: &std::path::Path, sid: &str, body: &str) {
+    let record = root.join("personal/claude").join(sid).join("derive");
+    std::fs::create_dir_all(&record).unwrap();
+    std::fs::write(record.join("arc.json"), body).unwrap();
+}
+
+fn steno_doc(sid: &str) -> String {
+    format!(
+        r#"{{"arc_version":2,"arc":{{"goal":"Ship it [w5]","recent":"Ran tests [w6]","pending":"Open the PR [w6]","notes":"Unknown"}},"covered":{{"session_id":"{sid}","text":"covered through w6","window":6,"turns":[51,53],"partial":true}},"words":11}}"#
+    )
+}
+
+/// A temporary live root for the view, with every row's slot emptied: as at TUI start.
+fn fresh_steno_root(env: &mut TestEnv) -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    env.view.work_arc_refresh.steno_root = Some(root.path().to_path_buf());
+    for row in env.view.instances.values_mut() {
+        row.steno = Default::default();
+    }
+    root
+}
+
+fn steno_doc_with_goal(sid: &str, goal: &str) -> String {
+    steno_doc(sid).replace("Ship it [w5]", goal)
+}
+
+fn claude_row(sid: &str) -> Instance {
+    let mut claude = Instance::new("claude", "/tmp/repo");
+    claude.source_profile = "test".into();
+    claude.tool = "claude".into();
+    claude.agent_session_id = Some(sid.into());
+    claude
+}
+
+/// The arc text the panel would draw for the row, title included.
+fn shown_arc_text(env: &TestEnv, id: &str) -> String {
+    let (title, lines) =
+        crate::tui::components::preview::arc_view(env.view.get_instance(id).unwrap());
+    let lines = lines.map(|lines| lines.map(|(_, value)| value.to_string()).join(" | "));
+    format!("{title} {}", lines.unwrap_or_default())
+}
+
+#[test]
+#[serial]
+fn the_arc_band_height_is_settled_before_selection_and_a_failed_read_is_not_current() {
+    use crate::tui::components::preview::agent_info_height;
+    let claude = claude_row("native-id");
+    let id = claude.id.clone();
+    let mut env = seeded_env(test_home(), &[claude], true);
+    env.view.selected_session = None;
+    let root = fresh_steno_root(&mut env);
+    let height = |env: &TestEnv| agent_info_height(env.view.get_instance(&id).unwrap());
+    let (without, with) = (5 + 1, 5 + 9);
+    assert_eq!(height(&env), without);
+
+    // Loaded in the background, before the row is ever selected.
+    write_steno_arc(root.path(), "native-id", &steno_doc("native-id"));
+    std::fs::write(
+        root.path().join("personal/claude/native-id/state.json"),
+        r#"{"turns":53}"#,
+    )
+    .unwrap();
+    assert!(env.view.sweep_steno_rows_in(4));
+    assert_eq!(height(&env), with);
+    assert!(shown_arc_text(&env, &id).starts_with("current, "));
+
+    // Selecting it re-reads the same arc: nothing changes, so its pane is not resized.
+    env.view.selected_session = Some(id.clone());
+    assert!(!env.view.refresh_steno_row(&id));
+    assert_eq!(height(&env), with);
+
+    // A failed read keeps the last good arc and the height, but never calls it current.
+    write_steno_arc(root.path(), "native-id", "{\"arc_version\":2,");
+    assert!(env.view.refresh_steno_row(&id));
+    let row = env.view.get_instance(&id).unwrap();
+    assert!(arc::steno::arc(row).is_some() && arc::steno::read_failed(row));
+    assert_eq!(height(&env), with);
+    let shown = shown_arc_text(&env, &id);
+    assert!(shown.starts_with("stale (last read failed), "), "{shown}");
+    assert!(shown.contains("Ship it [w5]"), "{shown}");
+    assert!(!env.view.refresh_steno_row(&id), "still failing: no change");
+
+    // A good read again is current again.
+    write_steno_arc(root.path(), "native-id", &steno_doc("native-id"));
+    assert!(env.view.refresh_steno_row(&id));
+    assert!(shown_arc_text(&env, &id).starts_with("current, "));
+
+    // Only a missing file drops it.
+    std::fs::remove_file(
+        root.path()
+            .join("personal/claude/native-id/derive/arc.json"),
+    )
+    .unwrap();
+    assert!(env.view.refresh_steno_row(&id));
+    assert_eq!(height(&env), without);
+}
+
+/// The status.rs reload clones the displayed row and then overwrites its conversation id.
+/// Whatever the new conversation's file holds, the old conversation's arc is never shown.
+#[test]
+#[serial]
+fn a_reload_onto_another_conversation_never_shows_the_old_arc() {
+    for case in ["no file", "invalid file", "oversized file", "valid file"] {
+        let claude = claude_row("native-id");
+        let id = claude.id.clone();
+        let mut env = seeded_env(test_home(), &[claude], true);
+        let root = fresh_steno_root(&mut env);
+        write_steno_arc(
+            root.path(),
+            "native-id",
+            &steno_doc_with_goal("native-id", "Old conversation goal [w5]"),
+        );
+        env.view
+            .prime_steno_arcs(crate::tui::home::work_arc::STENO_PRIME_CAP);
+        assert!(shown_arc_text(&env, &id).contains("Old conversation goal"));
+
+        match case {
+            "no file" => {}
+            "invalid file" => write_steno_arc(root.path(), "successor", "{\"arc_version\":2,"),
+            "oversized file" => write_steno_arc(
+                root.path(),
+                "successor",
+                &format!("{}{}", steno_doc("successor"), " ".repeat(70 * 1024)),
+            ),
+            _ => write_steno_arc(
+                root.path(),
+                "successor",
+                &steno_doc_with_goal("successor", "New conversation goal [w5]"),
+            ),
+        }
+        let sessions = env
+            .view
+            .instances()
+            .map(|row| {
+                let mut wire =
+                    crate::server::api::sessions::session_response_from_instance(row, false);
+                if row.id == id {
+                    wire.agent_session_id = Some("successor".into());
+                }
+                wire
+            })
+            .collect();
+        env.view
+            .apply_canonical_projection(&fixture_snapshot(sessions, "test", "test", 7), false)
+            .unwrap();
+        let row = env.view.get_instance(&id).unwrap();
+        assert_eq!(row.agent_session_id.as_deref(), Some("successor"), "{case}");
+        let shown = shown_arc_text(&env, &id);
+        assert!(!shown.contains("Old conversation goal"), "{case}: {shown}");
+        // The new conversation was looked up before the next draw: no tick needed.
+        assert!(arc::steno::checked(row), "{case}");
+        if case == "valid file" {
+            assert!(shown.contains("New conversation goal"), "{case}: {shown}");
+        } else {
+            assert!(arc::steno::arc(row).is_none(), "{case}");
+            assert_eq!(
+                crate::tui::components::preview::agent_info_height(row),
+                5 + 1,
+                "{case}"
+            );
+        }
+        // Later reads of the new conversation cannot bring the old arc back either.
+        env.view.selected_session = Some(id.clone());
+        env.view.refresh_steno_row(&id);
+        assert!(
+            !shown_arc_text(&env, &id).contains("Old conversation goal"),
+            "{case}"
+        );
+    }
+}
+
+/// Any other path that rewrites the id in place (a successor binding, a restart) is covered
+/// by the same accessor: the arc disappears at once, before any file is read.
+#[test]
+#[serial]
+fn an_in_place_conversation_change_hides_the_arc_until_the_new_one_is_read() {
+    let claude = claude_row("native-id");
+    let id = claude.id.clone();
+    let mut env = seeded_env(test_home(), &[claude], true);
+    let root = fresh_steno_root(&mut env);
+    write_steno_arc(
+        root.path(),
+        "native-id",
+        &steno_doc_with_goal("native-id", "Old conversation goal [w5]"),
+    );
+    env.view
+        .prime_steno_arcs(crate::tui::home::work_arc::STENO_PRIME_CAP);
+    env.view.selected_session = Some(id.clone());
+    env.view.open_steno_windows(&[5]);
+    assert!(env.view.info_dialog.is_some());
+
+    env.view
+        .mutate_instance(&id, |row| row.agent_session_id = Some("successor".into()));
+    let row = env.view.get_instance(&id).unwrap();
+    assert!(arc::steno::arc(row).is_none() && !arc::steno::checked(row));
+    assert!(!shown_arc_text(&env, &id).contains("Old conversation goal"));
+    // The cited-window popup opened for the old conversation does not drill into its record.
+    env.view.handle_key(key(KeyCode::Char('t')), None);
+    let dialog = env.view.info_dialog.as_ref().unwrap();
+    assert!(
+        dialog.message().contains("moved to another conversation"),
+        "{}",
+        dialog.message()
+    );
+    // Back in the old conversation, its own arc is the right one to show again.
+    env.view
+        .mutate_instance(&id, |row| row.agent_session_id = Some("native-id".into()));
+    assert!(shown_arc_text(&env, &id).contains("Old conversation goal"));
+}
+
+/// Start-up: the first snapshot settles every row's band height before the first draw, so
+/// the pane pre-sizer never sizes an arc-bearing pane for the short band and back.
+#[test]
+#[serial]
+fn the_first_snapshot_settles_every_band_before_the_first_draw() {
+    use crate::tui::components::preview::agent_info_height;
+    let rows: Vec<Instance> = (0..6).map(|i| claude_row(&format!("sid-{i}"))).collect();
+    let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+    let mut env = seeded_env(test_home(), &rows, true);
+    let root = fresh_steno_root(&mut env);
+    for i in [0, 2, 4] {
+        let sid = format!("sid-{i}");
+        write_steno_arc(root.path(), &sid, &steno_doc(&sid));
+    }
+    let sessions = env
+        .view
+        .instances()
+        .map(|row| crate::server::api::sessions::session_response_from_instance(row, false))
+        .collect();
+    env.view
+        .apply_canonical_projection(&fixture_snapshot(sessions, "test", "test", 3), false)
+        .unwrap();
+    for (i, id) in ids.iter().enumerate() {
+        let row = env.view.get_instance(id).unwrap();
+        assert!(arc::steno::checked(row), "{i}");
+        let expected = if i % 2 == 0 { 5 + 9 } else { 5 + 1 };
+        assert_eq!(agent_info_height(row), expected, "{i}");
+    }
+    // Nothing is left for the tick to change, so no pane is resized after the first draw.
+    assert!(!env
+        .view
+        .prime_steno_arcs(crate::tui::home::work_arc::STENO_PENDING_PER_TICK));
+}
+
+/// The session menu built in input.rs offers "Enable/Pause work arc" only where the switch can
+/// change: a Pi session (enabling goes through the consent dialog) or a session already enabled
+/// (to pause it). A flag-off Claude session with a Steno arc gets only "Expand work arc".
+#[test]
+#[serial]
+fn the_session_menu_offers_the_work_arc_switch_only_where_it_can_change() {
+    let steno_off = claude_row("steno-off");
+    let mut steno_on = claude_row("steno-on");
+    steno_on.work_arc_enabled = true;
+    let pi = observed_fork_parent("pi");
+    let cases = [
+        (steno_off.id.clone(), false),
+        (steno_on.id.clone(), true),
+        (pi.id.clone(), true),
+    ];
+    let mut env = seeded_env(test_home(), &[steno_off, steno_on, pi], true);
+    for (id, _) in &cases {
+        crate::session::work_arc::steno::set_for_test(
+            env.view.instances.get_mut(id).unwrap(),
+            Some(steno_fixture(true)),
+        );
+    }
+    env.view.list_inner_area = ratatui::layout::Rect::new(1, 1, 28, 20);
+    env.view.list_area = ratatui::layout::Rect::new(0, 0, 30, 22);
+    for (id, offered) in cases {
+        env.view.context_menu = None;
+        env.view.select_session_by_id(&id);
+        assert_eq!(env.view.selected_session.as_deref(), Some(id.as_str()));
+        assert!(env
+            .view
+            .handle_right_click(5, env.view.list_inner_area.y + env.view.cursor as u16));
+        assert_eq!(env.view.selected_session.as_deref(), Some(id.as_str()));
+        let actions: Vec<_> = env
+            .view
+            .context_menu
+            .as_ref()
+            .expect("session menu")
+            .items_for_test()
+            .iter()
+            .map(|(action, _)| *action)
+            .collect();
+        assert_eq!(
+            actions.contains(&ContextMenuAction::ToggleWorkArc),
+            offered,
+            "{id}: {actions:?}"
+        );
+        assert!(actions.contains(&ContextMenuAction::ExpandWorkArc), "{id}");
     }
 }

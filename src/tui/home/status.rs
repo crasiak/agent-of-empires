@@ -774,6 +774,8 @@ impl HomeView {
         }
         self.keep_steno_arcs(&mut next);
         self.instances = next;
+        // Before the next draw: settles each new or re-identified row's arc band height.
+        self.prime_steno_arcs(super::work_arc::STENO_PRIME_CAP);
         self.badge_identities
             .retain(|id, _| self.instances.contains_key(id));
         self.group_trees = trees;
