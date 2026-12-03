@@ -316,8 +316,10 @@ struct RecordState {
 }
 
 /// The stenographer's harness directory for an AoE tool, wrapped tools (`claude-hr`) included.
+const HARNESSES: [&str; 3] = ["claude", "pi", "codex"];
+
 fn harness(tool: &str) -> Option<&'static str> {
-    ["claude", "pi", "codex"].into_iter().find(|name| {
+    HARNESSES.into_iter().find(|name| {
         tool.strip_prefix(name)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
     })
@@ -418,12 +420,24 @@ pub(crate) fn checked(session: &crate::session::Instance) -> bool {
 /// a failed read; it stays until the file reads again or disappears (the band keeps its height
 /// meanwhile). An arc for another conversation is never kept. True when the slot changed.
 pub(crate) fn refresh(session: &mut crate::session::Instance, root: &Path) -> bool {
+    refresh_with(session, |key| lookup(root, key.harness, &key.session_id))
+}
+
+/// [`refresh`] against a listing of the live root taken once for a pass over many rows.
+pub(crate) fn refresh_listed(session: &mut crate::session::Instance, live: &LiveListing) -> bool {
+    refresh_with(session, |key| live.lookup(key))
+}
+
+fn refresh_with(
+    session: &mut crate::session::Instance,
+    lookup: impl FnOnce(&ArcKey) -> Lookup,
+) -> bool {
     let next = ArcKey::of(session).map(|key| {
         let kept = session
             .steno
             .for_key(Some(&key))
             .and_then(|c| c.arc.clone());
-        match lookup(root, key.harness, &key.session_id) {
+        match lookup(&key) {
             Lookup::Found(arc) => Cached {
                 key,
                 arc: Some(Box::new(arc)),
@@ -491,6 +505,7 @@ pub(crate) fn live_root() -> Option<PathBuf> {
 }
 
 /// What a lookup of the session's `derive/arc.json` found.
+#[derive(Debug)]
 pub(crate) enum Lookup {
     /// The newest file under any profile parsed and validated.
     Found(StenoArc),
@@ -521,10 +536,19 @@ pub(crate) fn lookup(root: &Path, tool: &str, session_id: &str) -> Lookup {
     let Ok(profiles) = std::fs::read_dir(root) else {
         return Lookup::Gone;
     };
-    let newest = profiles
-        .flatten()
-        .filter_map(|profile| {
-            let record = profile.path().join(harness).join(session_id);
+    newest(
+        profiles
+            .flatten()
+            .map(|profile| profile.path().join(harness).join(session_id)),
+        session_id,
+    )
+}
+
+/// The newest of the candidate record directories by `derive/arc.json` mtime, loaded. Shared
+/// by the per-row lookup and the listed one, so both pick the same record.
+fn newest(records: impl Iterator<Item = PathBuf>, session_id: &str) -> Lookup {
+    let newest = records
+        .filter_map(|record| {
             let modified = std::fs::metadata(record.join("derive/arc.json"))
                 .ok()?
                 .modified()
@@ -537,6 +561,61 @@ pub(crate) fn lookup(root: &Path, tool: &str, session_id: &str) -> Lookup {
         Some((at, record)) => {
             load(&record, session_id, at).map_or(Lookup::Unreadable, Lookup::Found)
         }
+    }
+}
+
+/// The live root listed once: each profile folder and the conversation ids under each of
+/// its harness folders. A pass over many rows resolves every row against it, so it costs one
+/// listing of the root and of each profile's harness folders, then one `stat` per profile
+/// that actually holds the row's id, instead of a root listing and a `stat` per profile for
+/// every row. Resolves exactly as [`lookup`] would at the moment of listing.
+pub(crate) struct LiveListing {
+    profiles: Vec<(
+        PathBuf,
+        std::collections::HashMap<&'static str, std::collections::HashSet<std::ffi::OsString>>,
+    )>,
+}
+
+impl LiveListing {
+    /// Lists `root`. An unreadable or missing root lists as empty: every row resolves to
+    /// `Gone`, as the per-row lookup does.
+    pub(crate) fn list(root: &Path) -> Self {
+        let profiles = std::fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|profile| {
+                let path = profile.path();
+                let harnesses = HARNESSES
+                    .into_iter()
+                    .filter_map(|harness| {
+                        let ids = std::fs::read_dir(path.join(harness))
+                            .ok()?
+                            .flatten()
+                            .map(|entry| entry.file_name())
+                            .collect();
+                        Some((harness, ids))
+                    })
+                    .collect();
+                (path, harnesses)
+            })
+            .collect();
+        Self { profiles }
+    }
+
+    fn lookup(&self, key: &ArcKey) -> Lookup {
+        let id = std::ffi::OsStr::new(&key.session_id);
+        newest(
+            self.profiles
+                .iter()
+                .filter(|(_, harnesses)| {
+                    harnesses
+                        .get(key.harness)
+                        .is_some_and(|ids| ids.contains(id))
+                })
+                .map(|(profile, _)| profile.join(key.harness).join(&key.session_id)),
+            &key.session_id,
+        )
     }
 }
 
@@ -884,6 +963,169 @@ mod tests {
         assert!(arc(&moved).is_none());
         assert!(refresh(&mut moved, root));
         assert_eq!(moved.steno, StenoSlot::default());
+    }
+
+    /// A session row for `tool` in conversation `sid`.
+    fn session(tool: &str, sid: &str) -> crate::session::Instance {
+        let mut session = crate::session::Instance::new("t", "/tmp/t");
+        session.tool = tool.into();
+        session.agent_session_id = Some(sid.into());
+        session
+    }
+
+    /// The listing taken once per pass resolves every row exactly as the per-row lookup does:
+    /// the newest record across profiles, unreadable and missing files, files among the
+    /// profile folders, other harnesses and wrapped tools.
+    #[test]
+    fn a_listed_pass_resolves_like_the_per_row_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let now = SystemTime::now();
+        // The same id under two profiles: the newer arc wins, in both paths.
+        let older = record(root, "work", "claude", "both", 53);
+        let newer = record(root, "personal", "claude", "both", 53);
+        write_arc(
+            &older,
+            &doc("both", &ARC.replace("Ship", "Old")),
+            now - Duration::from_secs(90),
+        );
+        write_arc(
+            &newer,
+            &doc("both", &ARC.replace("Ship", "New")),
+            now - Duration::from_secs(5),
+        );
+        // The older copy is the newer one for another id.
+        let a = record(root, "work", "claude", "flip", 53);
+        let b = record(root, "personal", "claude", "flip", 53);
+        write_arc(
+            &a,
+            &doc("flip", &ARC.replace("Ship", "Work")),
+            now - Duration::from_secs(5),
+        );
+        write_arc(
+            &b,
+            &doc("flip", &ARC.replace("Ship", "Personal")),
+            now - Duration::from_secs(90),
+        );
+        // The newest copy is unreadable: Unreadable, not the older good one.
+        let good = record(root, "work", "pi", "broken", 53);
+        let bad = record(root, "personal", "pi", "broken", 53);
+        write_arc(&good, &doc("broken", ARC), now - Duration::from_secs(90));
+        write_arc(&bad, "{", now - Duration::from_secs(5));
+        // A record directory without an arc, and an id with no record at all.
+        record(root, "personal", "codex", "no-arc", 1);
+        let single = record(root, "research", "codex", "single", 53);
+        write_arc(&single, &doc("single", ARC), now);
+        // Files beside the profile folders, as the real live root has.
+        std::fs::write(root.join("sweep.json"), "{}").unwrap();
+        std::fs::write(root.join("personal/notes.txt"), "x").unwrap();
+
+        let live = LiveListing::list(root);
+        for (tool, sid) in [
+            ("claude", "both"),
+            ("claude-hr", "both"),
+            ("claude", "flip"),
+            ("pi", "broken"),
+            ("codex", "no-arc"),
+            ("codex", "single"),
+            ("claude", "single"),
+            ("claude", "absent"),
+        ] {
+            let mut per_row = session(tool, sid);
+            let mut listed = session(tool, sid);
+            refresh(&mut per_row, root);
+            refresh_listed(&mut listed, &live);
+            assert_eq!(per_row.steno, listed.steno, "{tool} {sid}");
+            let key = ArcKey::of(&listed).unwrap();
+            assert_eq!(
+                format!("{:?}", lookup(root, tool, sid)),
+                format!("{:?}", live.lookup(&key)),
+                "{tool} {sid}"
+            );
+        }
+        assert_eq!(
+            arc(&{
+                let mut row = session("claude", "both");
+                refresh_listed(&mut row, &live);
+                row
+            })
+            .unwrap()
+            .lines
+            .goal,
+            "New the reducer [w5]"
+        );
+        let mut flip = session("claude", "flip");
+        refresh_listed(&mut flip, &live);
+        assert_eq!(arc(&flip).unwrap().lines.goal, "Work the reducer [w5]");
+        let mut broken = session("pi", "broken");
+        refresh_listed(&mut broken, &live);
+        assert!(read_failed(&broken) && arc(&broken).is_none());
+
+        // A missing root lists as empty and resolves every row to Gone, as before.
+        let missing = LiveListing::list(&root.join("missing"));
+        let mut row = session("claude", "both");
+        refresh_listed(&mut row, &missing);
+        assert!(checked(&row) && arc(&row).is_none() && !read_failed(&row));
+    }
+
+    /// Times the pre-draw pass on a synthetic tree shaped like a real live root (24 profile
+    /// folders, 219 records, files beside them) for 70 rows and for the 256-row cap. Run on
+    /// Bender: `cargo test --lib prime_pass_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing, run by hand"]
+    fn prime_pass_timing() {
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["sweep.json", "sweep.log", "triggers.jsonl", "qa.json"] {
+            std::fs::write(root.join(name), "x").unwrap();
+        }
+        // Synthetic lines padded to about 2 KiB per arc.json, like the real files.
+        let pad = "x".repeat(1500);
+        let sids: Vec<String> = (0..219)
+            .map(|i| format!("{i:08x}-0000-4000-8000-{i:012x}"))
+            .collect();
+        for (i, sid) in sids.iter().enumerate() {
+            let harness = ["claude", "claude", "pi", "codex"][i % 4];
+            let record = record(root, &format!("profile-{:02}", i % 24), harness, sid, 53);
+            let body = doc(sid, ARC).replacen('{', &format!(r#"{{"pad":"{pad}","#), 1);
+            write_arc(&record, &body, SystemTime::now());
+        }
+        let rows = |n: usize| -> Vec<crate::session::Instance> {
+            (0..n)
+                .map(|i| match sids.get(i) {
+                    Some(sid) => session(["claude", "claude", "pi", "codex"][i % 4], sid),
+                    None => session("claude", &format!("absent-{i}")),
+                })
+                .collect()
+        };
+        let time = |rows: &mut [crate::session::Instance], listed: bool| {
+            let start = Instant::now();
+            if listed {
+                let live = LiveListing::list(root);
+                for row in rows.iter_mut() {
+                    refresh_listed(row, &live);
+                }
+            } else {
+                for row in rows.iter_mut() {
+                    refresh(row, root);
+                }
+            }
+            start.elapsed()
+        };
+        for n in [70, 256] {
+            let mut first = rows(n);
+            let first_pass = time(&mut first, true);
+            assert!(first.iter().take(n.min(219)).all(|row| arc(row).is_some()));
+            let mut warm: Vec<_> = (0..9).map(|_| time(&mut rows(n), true)).collect();
+            warm.sort();
+            let mut per_row: Vec<_> = (0..9).map(|_| time(&mut rows(n), false)).collect();
+            per_row.sort();
+            eprintln!(
+                "prime_pass_timing rows={n}: first pass {first_pass:?}; listed warm median {:?} (max {:?}); per-row warm median {:?}",
+                warm[4], warm[8], per_row[4]
+            );
+        }
     }
 
     #[test]

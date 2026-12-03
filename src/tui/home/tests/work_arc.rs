@@ -1676,3 +1676,53 @@ fn the_first_snapshot_settles_every_band_before_the_first_draw() {
         .view
         .prime_steno_arcs(crate::tui::home::work_arc::STENO_PENDING_PER_TICK));
 }
+
+/// The session menu built in input.rs offers "Enable/Pause work arc" only where the switch can
+/// change: a Pi session (enabling goes through the consent dialog) or a session already enabled
+/// (to pause it). A flag-off Claude session with a Steno arc gets only "Expand work arc".
+#[test]
+#[serial]
+fn the_session_menu_offers_the_work_arc_switch_only_where_it_can_change() {
+    let steno_off = claude_row("steno-off");
+    let mut steno_on = claude_row("steno-on");
+    steno_on.work_arc_enabled = true;
+    let pi = observed_fork_parent("pi");
+    let cases = [
+        (steno_off.id.clone(), false),
+        (steno_on.id.clone(), true),
+        (pi.id.clone(), true),
+    ];
+    let mut env = seeded_env(test_home(), &[steno_off, steno_on, pi], true);
+    for (id, _) in &cases {
+        crate::session::work_arc::steno::set_for_test(
+            env.view.instances.get_mut(id).unwrap(),
+            Some(steno_fixture(true)),
+        );
+    }
+    env.view.list_inner_area = ratatui::layout::Rect::new(1, 1, 28, 20);
+    env.view.list_area = ratatui::layout::Rect::new(0, 0, 30, 22);
+    for (id, offered) in cases {
+        env.view.context_menu = None;
+        env.view.select_session_by_id(&id);
+        assert_eq!(env.view.selected_session.as_deref(), Some(id.as_str()));
+        assert!(env
+            .view
+            .handle_right_click(5, env.view.list_inner_area.y + env.view.cursor as u16));
+        assert_eq!(env.view.selected_session.as_deref(), Some(id.as_str()));
+        let actions: Vec<_> = env
+            .view
+            .context_menu
+            .as_ref()
+            .expect("session menu")
+            .items_for_test()
+            .iter()
+            .map(|(action, _)| *action)
+            .collect();
+        assert_eq!(
+            actions.contains(&ContextMenuAction::ToggleWorkArc),
+            offered,
+            "{id}: {actions:?}"
+        );
+        assert!(actions.contains(&ContextMenuAction::ExpandWorkArc), "{id}");
+    }
+}

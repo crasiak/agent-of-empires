@@ -22,10 +22,11 @@ pub(super) struct ArcRefresh {
 /// Rows whose current conversation was never looked up (new rows, changed conversation ids)
 /// that a tick looks up before anything else.
 pub(super) const STENO_PENDING_PER_TICK: usize = 16;
-/// Rows looked up synchronously after a snapshot is applied, before the next draw. Each
-/// lookup is a directory listing of the live root, one `stat` per profile directory, and two
-/// capped reads of regular files (`arc.json` and `state.json`, at most 64 KiB each, about
-/// 2 KiB in practice). Rows past the cap load on the following ticks.
+/// Rows looked up synchronously after a snapshot is applied, before the next draw. The pass
+/// lists the live root and its profiles' harness folders once, then per row stats the arc in
+/// each profile holding its id and makes two capped reads of regular files (`arc.json` and
+/// `state.json`, at most 64 KiB each, about 2 KiB in practice). Rows past the cap load on the
+/// following ticks. Measured cost: see `steno::tests::prime_pass_timing` and the PR.
 pub(super) const STENO_PRIME_CAP: usize = 256;
 
 struct ArcUpdate {
@@ -741,10 +742,15 @@ impl HomeView {
             .take(cap)
             .map(|row| row.id.clone())
             .collect();
+        if pending.is_empty() {
+            return false;
+        }
+        // One listing of the live root for the whole pass, not one per row.
+        let live = arc::steno::LiveListing::list(&root);
         let mut changed = false;
         for id in pending {
             if let Some(row) = self.instances.get_mut(&id) {
-                changed |= arc::steno::refresh(row, &root);
+                changed |= arc::steno::refresh_listed(row, &live);
             }
         }
         changed
