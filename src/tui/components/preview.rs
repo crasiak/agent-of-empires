@@ -279,11 +279,10 @@ pub(crate) fn arc_view(instance: &Instance) -> (String, Option<[(&'static str, &
     ("n/a".to_string(), None)
 }
 
-/// The arc's title for `width` columns: `pre`, the status text, then `post`, clipped once from
-/// the right with `clip_info_text`, so the hint goes first, then the covered stamp, then the age.
+/// The arc's title for `width` columns, between `pre` and `post`.
 ///
 /// A Steno arc's age follows the status word: the title is `status[, age], stamp, hint`,
-/// clipped once from the right. The hint goes first, then the stamp, clipped from the right;
+/// clipped once from the right with `clip_info_text`. The hint goes first, then the stamp, clipped from the right;
 /// the head (status and age) is kept whole while it fits. With fewer than [`MIN_STAMP_COLUMNS`]
 /// stamp columns left, the head stands alone with no stamp fragment; if even the head does not
 /// fit, the age is dropped and the title is the pre-age one. With no age (or another kind of
@@ -314,7 +313,12 @@ fn arc_title(
     if format!("{pre}{head}").width() > usize::from(width) {
         return plain;
     }
-    let aged = clip(&format!("{head}, {}{hint}", steno.covered));
+    let tail = if steno.covered.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", steno.covered)
+    };
+    let aged = clip(&format!("{head}{tail}{hint}"));
     // Stamp columns the aged title shows: all of it unless the clip reached into it.
     let stamp = steno.covered.width();
     let rest = aged
@@ -326,7 +330,8 @@ fn arc_title(
         // a clipped title ends in the ellipsis, which is not stamp
         rest.saturating_sub(usize::from(aged.ends_with('…')))
     };
-    if shown >= stamp.min(MIN_STAMP_COLUMNS) {
+    // The head must come through whole, whatever the stamp is (an empty one asks for no columns).
+    if shown >= stamp.min(MIN_STAMP_COLUMNS) && aged.starts_with(&format!("{pre}{head}")) {
         aged
     } else {
         // The head alone; its trailing space is dropped rather than made to clip it.
@@ -1419,6 +1424,58 @@ mod tests {
             let title = title_row(&plain, width, now);
             assert!(title.starts_with("Arc: current, c"), "{width}: {title}");
         }
+    }
+
+    #[test]
+    fn the_plain_arc_row_with_a_loaded_arc_carries_the_age_and_the_menu_hint() {
+        // `render_arc_band` draws this row only without a Steno arc, so the title function is
+        // called as it would be: no rule, the "menu: expand" hint, no trailing space.
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let session = arc_session(
+            "covered through w6",
+            true,
+            Some(now - chrono::Duration::minutes(4)),
+        );
+        let row = |width| arc_title(&session, now, " · menu: expand", width, ("Arc: ", ""));
+        assert_eq!(
+            row(120),
+            "Arc: current, 4 min ago, covered through w6 · menu: expand"
+        );
+        // The hint is clipped first, then the stamp; the head stands alone below 3 columns.
+        assert_eq!(row(50), "Arc: current, 4 min ago, covered through w6 ·…");
+        assert_eq!(row(29), "Arc: current, 4 min ago, cov…");
+        assert_eq!(row(28), "Arc: current, 4 min ago");
+        assert_eq!(row(23), "Arc: current, 4 min ago");
+        // The head does not fit: no age, and the status word is clipped as it always was.
+        assert_eq!(
+            row(22),
+            clip_info_text("Arc: current, covered through w6 · menu: expand", 22)
+        );
+    }
+
+    #[test]
+    fn an_empty_stamp_never_clips_the_head_at_its_exact_fit_width() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let session = arc_session("", true, Some(now - chrono::Duration::minutes(4)));
+        // " Arc: current, 4 min ago" is 24 columns and the title has width - 2 to itself.
+        for width in [26u16, 27, 28, 40] {
+            let title = title_row(&session, width, now);
+            assert!(
+                title.starts_with("Arc: current, 4 min ago"),
+                "{width}: {title}"
+            );
+            assert!(!title.contains("ag…"), "{width}: {title}");
+        }
+        // One column short, the age goes before the status word is clipped.
+        let short = title_row(&session, 25, now);
+        assert!(
+            !short.contains("min ago") && short.starts_with("Arc: current"),
+            "{short}"
+        );
     }
 
     #[test]
