@@ -710,9 +710,13 @@ impl Preview {
         // A rule only heads the lines; alone above the output banner it would read as a
         // doubled border.
         let mut rows = if shown {
-            let title = arc_title(instance, now, hint, area.width.saturating_sub(2), |text| {
-                format!(" Arc: {text} ")
-            });
+            let title = arc_title(
+                instance,
+                now,
+                hint,
+                area.width.saturating_sub(2),
+                (" Arc: ", " "),
+            );
             let used = 1 + unicode_width::UnicodeWidthStr::width(title.as_str()) as u16;
             vec![Line::from(vec![
                 Span::styled("─", Style::default().fg(theme.border)),
