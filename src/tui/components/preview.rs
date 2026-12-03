@@ -306,10 +306,12 @@ fn arc_title(
         .unwrap_or_default();
     let head = format!("{}{failed}{age}", steno.status().label());
     let with_covered = format!("{head}, {}", steno.covered);
-    [format!("{with_covered}{hint}"), with_covered]
-        .into_iter()
-        .find(|text| fits(text))
-        .map_or_else(|| clip_info_text(&wrap(&head), width), |text| wrap(&text))
+    if fits(&with_covered) {
+        // The hint is the tail: whatever of it does not fit is clipped, as before.
+        clip_info_text(&wrap(&format!("{with_covered}{hint}")), width)
+    } else {
+        clip_info_text(&wrap(&head), width)
+    }
 }
 
 /// The arc line under `row` in a band laid out by `InfoAreas`, as an index into its four lines.
@@ -1291,14 +1293,17 @@ mod tests {
         );
         assert!(title(&session, 120, now).contains("Arc: current, just now, covered"));
 
-        // Narrow: the hint goes first, then the covered stamp; the age outlives both.
+        // Narrow: the hint is clipped first, then the covered stamp; the age outlives both.
         set(&mut session, true, four_min_ago);
         let mid = title(&session, 60, now);
         assert!(
             mid.contains("Arc: current, 4 min ago, covered through w6"),
             "{mid}"
         );
-        assert!(!mid.contains("hover"), "{mid}");
+        assert!(
+            !mid.contains("click to expand") && mid.contains("…"),
+            "{mid}"
+        );
         let narrow = title(&session, 30, now);
         assert!(narrow.contains("Arc: current, 4 min ago"), "{narrow}");
         assert!(!narrow.contains("covered"), "{narrow}");
