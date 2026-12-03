@@ -1266,6 +1266,7 @@ fn steno_arc_survives_a_reload_from_disk() {
         },
         covered: "covered through w2 (turns 11-20); reduced w1-w2".into(),
         at: chrono::Utc::now(),
+        generated_at: None,
         current: false,
         path: "/tmp/arc.json".into(),
     };
@@ -1309,6 +1310,7 @@ fn a_cited_window_opens_and_t_drills_into_its_turns() {
             },
             covered: String::new(),
             at: chrono::Utc::now(),
+            generated_at: None,
             current: true,
             path: path.join("derive/arc.json"),
         }
@@ -1380,6 +1382,7 @@ fn steno_fixture(current: bool) -> arc::StenoArc {
         },
         covered: "covered through w6".into(),
         at: chrono::Utc::now(),
+        generated_at: None,
         current,
         path: "/tmp/arc.json".into(),
     }

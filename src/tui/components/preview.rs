@@ -279,6 +279,39 @@ pub(crate) fn arc_view(instance: &Instance) -> (String, Option<[(&'static str, &
     ("n/a".to_string(), None)
 }
 
+/// The arc's title text (after "Arc: ") for `width` columns, with `wrap` adding what surrounds
+/// it. A Steno arc's age rides right after the status word: when the width is short the hint
+/// goes first, then the covered stamp, so "current, 4 min ago" outlives both; only then is the
+/// text clipped. Other arcs have no age and keep the plain status-and-hint clip.
+fn arc_title(
+    instance: &Instance,
+    now: chrono::DateTime<chrono::Utc>,
+    hint: &str,
+    width: u16,
+    wrap: impl Fn(&str) -> String,
+) -> String {
+    use unicode_width::UnicodeWidthStr;
+    let fits = |text: &str| wrap(text).width() <= usize::from(width);
+    let Some(steno) = crate::session::work_arc::steno::arc(instance) else {
+        return clip_info_text(&wrap(&format!("{}{hint}", arc_view(instance).0)), width);
+    };
+    let failed = if crate::session::work_arc::steno::read_failed(instance) {
+        " (last read failed)"
+    } else {
+        ""
+    };
+    let age = steno
+        .age(now)
+        .map(|age| format!(", {age}"))
+        .unwrap_or_default();
+    let head = format!("{}{failed}{age}", steno.status().label());
+    let with_covered = format!("{head}, {}", steno.covered);
+    [format!("{with_covered}{hint}"), with_covered]
+        .into_iter()
+        .find(|text| fits(text))
+        .map_or_else(|| clip_info_text(&wrap(&head), width), |text| wrap(&text))
+}
+
 /// The arc line under `row` in a band laid out by `InfoAreas`, as an index into its four lines.
 /// The band's rows under its rule: each arc line's index and its wrapped text, two per line.
 fn arc_band_rows(instance: &Instance, band_width: u16) -> Vec<(usize, String)> {
@@ -504,6 +537,26 @@ impl Preview {
         theme: &Theme,
         idle_decay_window: Duration,
     ) {
+        Self::render_info_at(
+            frame,
+            area,
+            instance,
+            theme,
+            idle_decay_window,
+            chrono::Utc::now(),
+        );
+    }
+
+    /// [`render_info`](Self::render_info) at the caller's `now`, which the arc's age is read
+    /// against: the age advances with every draw without the arc file being read again.
+    pub(crate) fn render_info_at(
+        frame: &mut Frame,
+        area: Rect,
+        instance: &Instance,
+        theme: &Theme,
+        idle_decay_window: Duration,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
         let (metadata_rows, arc_rows) = agent_info_rows(instance);
         let areas = InfoAreas::compute(area, metadata_rows, arc_rows);
         let dim = Style::default().fg(theme.dimmed);
@@ -604,16 +657,22 @@ impl Preview {
             Line::from(branch),
         ];
         frame.render_widget(Paragraph::new(info_lines), areas.metadata);
-        Self::render_arc_band(frame, areas.arc, instance, theme);
+        Self::render_arc_band(frame, areas.arc, instance, theme, now);
     }
 
     /// A rule with the arc's status and coverage, then each line wrapped into its rows.
-    fn render_arc_band(frame: &mut Frame, area: Rect, instance: &Instance, theme: &Theme) {
+    fn render_arc_band(
+        frame: &mut Frame,
+        area: Rect,
+        instance: &Instance,
+        theme: &Theme,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
         if area.height == 0 {
             return;
         }
         let dim = Style::default().fg(theme.dimmed);
-        let (status, lines) = arc_view(instance);
+        let lines = arc_view(instance).1;
         let shown = arc_fields_shown(instance);
         let hint = match (shown, lines.is_some()) {
             (true, true) => " · hover a line, click to expand, click a [wN] for its window",
@@ -623,10 +682,9 @@ impl Preview {
         // A rule only heads the lines; alone above the output banner it would read as a
         // doubled border.
         let mut rows = if shown {
-            let title = clip_info_text(
-                &format!(" Arc: {status}{hint} "),
-                area.width.saturating_sub(2),
-            );
+            let title = arc_title(instance, now, hint, area.width.saturating_sub(2), |text| {
+                format!(" Arc: {text} ")
+            });
             let used = 1 + unicode_width::UnicodeWidthStr::width(title.as_str()) as u16;
             vec![Line::from(vec![
                 Span::styled("─", Style::default().fg(theme.border)),
@@ -638,7 +696,9 @@ impl Preview {
             ])]
         } else {
             vec![Line::styled(
-                clip_info_text(&format!("Arc: {status}{hint}"), area.width),
+                arc_title(instance, now, hint, area.width, |text| {
+                    format!("Arc: {text}")
+                }),
                 dim,
             )]
         };
@@ -1105,6 +1165,7 @@ mod tests {
                 },
                 covered: "covered through w6".into(),
                 at: chrono::Utc::now(),
+                generated_at: None,
                 current: true,
                 path: "/tmp/arc.json".into(),
             }),
@@ -1141,6 +1202,111 @@ mod tests {
         assert_eq!(agent_info_rows(&session), (5, 9));
     }
 
+    /// The info header drawn at the caller's `now`.
+    fn info_rows_at(
+        session: &Instance,
+        width: u16,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<String> {
+        use ratatui::{backend::TestBackend, Terminal};
+        let theme = crate::tui::styles::load_theme("empire");
+        let height = agent_info_height(session) + RESOURCE_ROWS;
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                Preview::render_info_at(frame, frame.area(), session, &theme, Duration::ZERO, now)
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn the_arc_title_carries_the_age_and_drops_the_hint_then_the_stamp_first() {
+        use crate::session::work_arc::{steno::ArcLines, StenoArc};
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mut session = Instance::new("synthetic", "/tmp/synthetic");
+        session.tool = "claude".into();
+        session.agent_session_id = Some("native-id".into());
+        let set = |session: &mut Instance, current, generated_at| {
+            crate::session::work_arc::steno::set_for_test(
+                session,
+                Some(StenoArc {
+                    lines: ArcLines {
+                        goal: "Ship [w5]".into(),
+                        recent: "Ran [w6]".into(),
+                        pending: "PR [w6]".into(),
+                        notes: "Unknown".into(),
+                    },
+                    covered: "covered through w6".into(),
+                    at: now,
+                    generated_at,
+                    current,
+                    path: "/tmp/arc.json".into(),
+                }),
+            );
+        };
+        let title = |session: &Instance, width, now| info_rows_at(session, width, now)[7].clone();
+        let four_min_ago = Some(now - chrono::Duration::minutes(4));
+
+        // Current, stale, and failed-read each carry the age.
+        set(&mut session, true, four_min_ago);
+        let wide = title(&session, 120, now);
+        assert!(
+            wide.contains("Arc: current, 4 min ago, covered through w6 · hover"),
+            "{wide}"
+        );
+        set(&mut session, false, four_min_ago);
+        assert!(title(&session, 120, now).contains("Arc: stale, 4 min ago, covered"));
+        // A failed read keeps the last good arc: stale, flagged, with its own age.
+        let mut failed = crate::session::work_arc::steno::arc(&session)
+            .unwrap()
+            .clone();
+        failed.current = false;
+        crate::session::work_arc::steno::set_failed_for_test(&mut session, failed);
+        assert!(
+            title(&session, 120, now).contains("Arc: stale (last read failed), 4 min ago, covered"),
+            "{}",
+            title(&session, 120, now)
+        );
+
+        // The age advances with the clock alone: nothing is re-read.
+        set(&mut session, true, four_min_ago);
+        let later = now + chrono::Duration::minutes(56);
+        assert!(title(&session, 120, later).contains("Arc: current, 1 h ago,"));
+
+        // Missing, unparsable (stored as none) and far-future stamps show no age.
+        set(&mut session, true, None);
+        assert!(title(&session, 120, now).contains("Arc: current, covered through w6"));
+        set(&mut session, true, Some(now + chrono::Duration::hours(2)));
+        assert!(title(&session, 120, now).contains("Arc: current, covered through w6"));
+        set(
+            &mut session,
+            true,
+            Some(now + chrono::Duration::seconds(30)),
+        );
+        assert!(title(&session, 120, now).contains("Arc: current, just now, covered"));
+
+        // Narrow: the hint goes first, then the covered stamp; the age outlives both.
+        set(&mut session, true, four_min_ago);
+        let mid = title(&session, 60, now);
+        assert!(
+            mid.contains("Arc: current, 4 min ago, covered through w6"),
+            "{mid}"
+        );
+        assert!(!mid.contains("hover"), "{mid}");
+        let narrow = title(&session, 30, now);
+        assert!(narrow.contains("Arc: current, 4 min ago"), "{narrow}");
+        assert!(!narrow.contains("covered"), "{narrow}");
+        // Too narrow for the age: the status word is what stays.
+        let tiny = title(&session, 14, now);
+        assert!(tiny.contains("Arc: curr"), "{tiny}");
+    }
+
     #[test]
     fn info_panel_shows_the_stenographer_arc_for_claude_and_pi() {
         use crate::session::work_arc::{steno::ArcLines, StenoArc};
@@ -1153,6 +1319,7 @@ mod tests {
             },
             covered: "covered through w6 (turns 51-53, partial); reduced w1-w6".into(),
             at: chrono::Utc::now(),
+            generated_at: None,
             current,
             path: "/tmp/arc.json".into(),
         };
@@ -1208,6 +1375,7 @@ mod tests {
                 },
                 covered: "covered through w2; reduced w1-w2".into(),
                 at: chrono::Utc::now(),
+                generated_at: None,
                 current: true,
                 path: "/tmp/arc.json".into(),
             }),
@@ -1299,6 +1467,7 @@ mod tests {
                 },
                 covered: String::new(),
                 at: chrono::Utc::now(),
+                generated_at: None,
                 current: true,
                 path: "/tmp/arc.json".into(),
             }),

@@ -162,6 +162,7 @@ fn custom_narrow_breakpoint_keeps_visible_arc_interactive() {
                 },
                 covered: "covered through w1".into(),
                 at: chrono::Utc::now(),
+                generated_at: None,
                 current: true,
                 path: "/unused/derive/arc.json".into(),
             }),
