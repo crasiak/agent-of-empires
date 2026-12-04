@@ -57,6 +57,11 @@ pub(crate) struct StenoArc {
     pub covered: String,
     /// When the file was written.
     pub at: DateTime<Utc>,
+    /// The file's own `generated_at` stamp; `None` when absent or unparsable. It is tolerated
+    /// rather than required so a bad stamp never rejects an otherwise valid arc.
+    /// Kept in this struct so it is only reachable through [`arc`], for the conversation it
+    /// was read for.
+    pub generated_at: Option<DateTime<Utc>>,
     /// Covers every turn the record knows: the arc's last covered turn is at least the
     /// record's turn count. The transcript file's mtime says nothing here: Claude Code
     /// appends housekeeping records (`session-owner`, `mode`, `queue-operation`) to the
@@ -65,7 +70,35 @@ pub(crate) struct StenoArc {
     pub path: PathBuf,
 }
 
+/// A stamp this far ahead of `now` is treated as clock skew and reads "just now"; further
+/// ahead it is not believable and no age is shown.
+const FUTURE_SKEW_SECS: i64 = 60;
+
+/// How long ago `generated_at` was at `now`, compactly: "just now" (under a minute, or up to
+/// [`FUTURE_SKEW_SECS`] ahead), "N min ago", "N h ago", "N d ago". `None` when there is no stamp
+/// or it lies further in the future than the skew allows.
+pub(crate) fn humanize_age(
+    generated_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let secs = now.signed_duration_since(generated_at?).num_seconds();
+    if secs < -FUTURE_SKEW_SECS {
+        return None;
+    }
+    Some(match secs {
+        ..60 => "just now".to_string(),
+        60..3600 => format!("{} min ago", secs / 60),
+        3600..86400 => format!("{} h ago", secs / 3600),
+        _ => format!("{} d ago", secs / 86400),
+    })
+}
+
 impl StenoArc {
+    /// The arc's age at `now` (the caller's clock, so it advances at render time).
+    pub(crate) fn age(&self, now: DateTime<Utc>) -> Option<String> {
+        humanize_age(self.generated_at, now)
+    }
+
     pub(crate) fn status(&self) -> super::ArcStatus {
         if self.current {
             super::ArcStatus::Current
@@ -298,6 +331,9 @@ struct ArcFile {
     arc_version: u32,
     arc: serde_json::Value,
     covered: Covered,
+    /// ISO 8601 with offset. Taken as any JSON value so a malformed stamp never rejects the file.
+    #[serde(default)]
+    generated_at: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -473,6 +509,16 @@ pub(crate) fn set_for_test(session: &mut crate::session::Instance, arc: Option<S
     });
 }
 
+/// Puts `arc` in the slot as a failed read of the current conversation leaves it.
+#[cfg(test)]
+pub(crate) fn set_failed_for_test(session: &mut crate::session::Instance, arc: StenoArc) {
+    session.steno.0 = ArcKey::of(session).map(|key| Cached {
+        key,
+        arc: Some(Box::new(arc)),
+        read_failed: true,
+    });
+}
+
 /// Opens `path` only if it is a regular file (a symlink to one is fine) of at most `cap`
 /// bytes, and reads it whole. A FIFO, socket or device named like a record file would block
 /// or stream forever in `open`/`read` on the UI thread, so it is refused: the path is
@@ -645,6 +691,12 @@ fn load(record: &Path, session_id: &str, at: DateTime<Utc>) -> Option<StenoArc> 
         lines,
         covered: doc.covered.text,
         at,
+        generated_at: doc
+            .generated_at
+            .as_ref()
+            .and_then(|v| v.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| t.with_timezone(&Utc)),
         current: matches!((covered_through, recorded), (Some(through), Some(turns)) if through >= turns),
         path,
     })
@@ -827,6 +879,7 @@ mod tests {
             },
             covered: String::new(),
             at: Utc::now(),
+            generated_at: None,
             current: true,
             path: record.join("derive/arc.json"),
         };
@@ -1162,5 +1215,71 @@ mod tests {
         ] {
             assert!(read(root, tool, sid).is_none(), "{tool} {sid}");
         }
+    }
+
+    fn doc_stamped(sid: &str, stamp: &str) -> String {
+        doc(sid, ARC).replacen('{', &format!(r#"{{"generated_at":{stamp},"#), 1)
+    }
+
+    fn utc(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn generated_at_is_parsed_with_its_offset_and_never_rejects_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = record(dir.path(), "personal", "claude", "s1", 53);
+        let now = SystemTime::now();
+        for (case, body, want) in [
+            (
+                "utc",
+                doc_stamped("s1", r#""2026-11-30T16:30:39+00:00""#),
+                Some(utc("2026-11-30T16:30:39Z")),
+            ),
+            (
+                "offset",
+                doc_stamped("s1", r#""2026-11-30T18:30:39.123456+02:00""#),
+                Some(utc("2026-11-30T16:30:39.123456Z")),
+            ),
+            ("missing", doc("s1", ARC), None),
+            ("unparsable", doc_stamped("s1", r#""yesterday""#), None),
+            (
+                "no offset",
+                doc_stamped("s1", r#""2026-11-30T16:30:39""#),
+                None,
+            ),
+            ("not a string", doc_stamped("s1", "12345"), None),
+            ("null", doc_stamped("s1", "null"), None),
+        ] {
+            write_arc(&record, &body, now);
+            let arc = read(dir.path(), "claude", "s1").unwrap_or_else(|| panic!("{case} loads"));
+            assert_eq!(arc.generated_at, want, "{case}");
+        }
+    }
+
+    #[test]
+    fn age_buckets_and_future_stamps() {
+        let now = utc("2026-12-01T12:00:00Z");
+        let age = |secs: i64| humanize_age(Some(now - chrono::Duration::seconds(secs)), now);
+        assert_eq!(humanize_age(None, now), None);
+        for (secs, want) in [
+            (0, "just now"),
+            (59, "just now"),
+            (60, "1 min ago"),
+            (4 * 60 + 59, "4 min ago"),
+            (3599, "59 min ago"),
+            (3600, "1 h ago"),
+            (86399, "23 h ago"),
+            (86400, "1 d ago"),
+            (3 * 86400 + 5, "3 d ago"),
+            // A stamp slightly ahead of this clock is skew, not an error.
+            (-1, "just now"),
+            (-60, "just now"),
+        ] {
+            assert_eq!(age(secs).as_deref(), Some(want), "{secs}s");
+        }
+        // Beyond the skew the stamp is not believable: no age.
+        assert_eq!(age(-61), None);
+        assert_eq!(age(-86400), None);
     }
 }
