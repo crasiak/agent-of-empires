@@ -3753,8 +3753,8 @@ sandbox = "unsupported"
         assert_eq!(cmd, "pi", "nothing may be appended to a refused launch");
     }
 
-    /// A wrapper declared as Pi is not `which pi`, so its own `--help` decides the fork; an
-    /// undeclared wrapper still has no execution identity and cannot fork.
+    /// A wrapper declared as Pi is not `which pi`, so its own `--help` decides the fork. A
+    /// wrapper without the full declaration has no native execution and never reaches the probe.
     #[test]
     #[serial_test::serial]
     fn pi_fork_runs_through_a_declared_pi_wrapper_that_advertises_it() {
@@ -3771,41 +3771,47 @@ sandbox = "unsupported"
         );
         let project = home.path().join("project");
         std::fs::create_dir(&project).unwrap();
-        std::fs::create_dir(home.path().join(".pi")).unwrap();
-        let parent = home.path().join("parent.jsonl");
+        // The parent's transcript, under the store `agent_config_dir` declares.
+        let sessions = home.path().join(".pi/sessions/--project--");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let sessions = sessions.canonicalize().unwrap();
+        let parent_sid = "11111111-1111-4111-8111-111111111111";
+        let transcript = sessions.join(format!("time_{parent_sid}.jsonl"));
+        std::fs::write(
+            &transcript,
+            format!("{{\"type\":\"session\",\"id\":\"{parent_sid}\"}}\n"),
+        )
+        .unwrap();
         let child = "22222222-2222-4222-8222-222222222222";
-        let fork = |command: &str, help: &str, declared: bool| -> anyhow::Result<String> {
-            crate::agents::forget_agent_help_for_test();
-            let wrapper = home.path().join("wrappers").join(command);
+        let write_wrapper = |name: &str, script: &str| {
+            let wrapper = home.path().join("wrappers").join(name);
             std::fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
-            std::fs::write(&wrapper, format!("#!/bin/sh\nprintf '%s\\n' '{help}'\n")).unwrap();
+            std::fs::write(&wrapper, script).unwrap();
             std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let aliases: &[(&str, &str)] = if declared { &[("pi", "pi")] } else { &[] };
-            crate::session::instance::test_helpers::declare_execution_aliases(
-                PROFILE,
-                aliases,
-                home.path(),
-            );
+            wrapper
+        };
+        let instance = |wrapper: &std::path::Path| {
             let mut inst = tool_instance("pi", project.to_str().unwrap());
             inst.source_profile = PROFILE.into();
             inst.command = wrapper.to_str().unwrap().into();
             inst.agent_session_id = Some(child.into());
             inst.resume_intent = ResumeIntent::Fork {
-                from: "11111111-1111-4111-8111-111111111111".into(),
+                from: parent_sid.into(),
             };
-            let mut native = inst.resolve_native_execution(None)?;
-            assert!(!native.pi_pinnable, "a wrapper is not `which pi`");
-            assert!(native.pi_declared_wrapper);
-            native.pi_transcript_path = Some(parent.to_str().unwrap().into());
+            inst
+        };
+        let apply = |inst: &mut Instance,
+                     native: Option<&super::execution::NativeExecution>|
+         -> anyhow::Result<String> {
             let mut cmd = inst.command.clone();
-            let host = native.host_command();
+            let host = native.map(|native| native.host_command());
             let applied = inst.apply_session_flags(
                 &mut cmd,
                 crate::agents::get_agent("pi"),
-                Some(&native),
+                native,
                 &super::execution::AgentLaunchContext::host(
                     crate::agents::get_agent("pi"),
-                    Some(&host),
+                    host.as_ref(),
                 ),
                 &mut inst.conversation_state(),
             );
@@ -3817,25 +3823,92 @@ sandbox = "unsupported"
             }
             applied.map(|_| cmd)
         };
+        crate::session::instance::test_helpers::declare_execution_aliases(
+            PROFILE,
+            &[("pi", "pi")],
+            home.path(),
+        );
+        let fork = |name: &str, script: &str| -> anyhow::Result<String> {
+            crate::agents::forget_agent_help_for_test();
+            let mut inst = instance(&write_wrapper(name, script));
+            let unbound = inst.resolve_native_execution(None)?;
+            assert!(!unbound.pi_pinnable, "a wrapper is not `which pi`");
+            assert!(unbound.pi_declared_wrapper);
+            inst.resume_binding = Some(crate::session::ConversationBinding {
+                session_id: parent_sid.into(),
+                execution: Some(unbound.binding.clone()),
+                provenance: crate::session::ConversationProvenance::Observed,
+                transcript_path: Some(transcript.clone()),
+            });
+            let native = inst.resolve_native_execution(inst.conversation_target())?;
+            assert_eq!(
+                native.pi_transcript_path.as_deref(),
+                transcript.to_str(),
+                "the bound parent transcript is the fork source"
+            );
+            apply(&mut inst, Some(&native))
+        };
 
-        let cmd = fork("pi-forks", "--session-id --session --fork", true).unwrap();
+        let cmd = fork(
+            "pi-forks",
+            "#!/bin/sh\nprintf '%s\\n' '--session-id --session --fork'\n",
+        )
+        .unwrap();
         let wrapper = home.path().join("wrappers/pi-forks");
-        assert!(cmd.starts_with(wrapper.to_str().unwrap()), "{cmd}");
-        assert!(
-            cmd.ends_with(&format!(
-                " --fork {} --session-id {child}",
-                shell_escape(parent.to_str().unwrap())
-            )),
-            "{cmd}"
+        assert_eq!(
+            cmd,
+            format!(
+                "{} {} --fork {} --session-id {child}",
+                wrapper.to_str().unwrap(),
+                shell_words::join(["--session-dir", sessions.to_str().unwrap()]),
+                shell_escape(transcript.to_str().unwrap())
+            )
         );
 
-        let error = fork("pi-old", "--session-id --session", true).unwrap_err();
-        assert!(error.to_string().contains("declared Pi wrapper"), "{error}");
+        let error = fork(
+            "pi-old",
+            "#!/bin/sh\nprintf '%s\\n' '--session-id --session'\n",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("and it does not"), "{error}");
 
-        let error = fork("not-pi", "--session-id --session --fork", false).unwrap_err();
+        // A failing `--help` is reported like a timeout: no answer, so retry later.
+        let error = fork("pi-broken", "#!/bin/sh\nexit 3\n").unwrap_err();
+        assert!(error.to_string().contains("did not answer"), "{error}");
+        assert!(!error.to_string().contains("and it does not"), "{error}");
+
+        // `agent_execution_as` without `agent_config_dir` is no wrapper contract: there is no
+        // native execution, and the launch refuses before any fork flag or probe.
+        let path =
+            crate::session::config::profile_config::get_profile_config_path(PROFILE).unwrap();
+        std::fs::write(&path, "[session.agent_execution_as]\npi = \"pi\"\n").unwrap();
+        let wrapper = write_wrapper(
+            "pi-undeclared-store",
+            "#!/bin/sh\nprintf '%s\\n' '--session-id --session --fork'\n",
+        );
+        let mut inst = instance(&wrapper);
+        let error = inst.resolve_native_execution(None).err().unwrap();
+        assert!(
+            format!("{error:#}").contains("agent_config_dir"),
+            "{error:#}"
+        );
+        let error = apply(&mut inst, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("explicit conversation operation is unsupported"),
+            "{error}"
+        );
+
+        // With no declaration at all the wrapper has no Pi identity.
+        std::fs::write(&path, "").unwrap();
+        let error = instance(&wrapper)
+            .resolve_native_execution(None)
+            .err()
+            .unwrap();
         assert!(
             format!("{error:#}").contains("agent_execution_as"),
-            "an undeclared wrapper has no Pi identity: {error:#}"
+            "{error:#}"
         );
         crate::agents::forget_agent_help_for_test();
     }

@@ -1196,14 +1196,23 @@ fn with_agent_help<R>(
     cache_success: bool,
     inspect: impl FnOnce(&str) -> R,
 ) -> R {
-    with_agent_help_after(command, cache_success, false, inspect)
+    with_agent_help_in(command, cache_success, HelpBudget::default(), inspect)
 }
 
-/// `with_agent_help`, starting at the retry timeout when `slow_start` is set.
-fn with_agent_help_after<R>(
+/// How a launcher's `--help` probe runs, beyond the shared timeouts.
+#[derive(Clone, Copy, Default)]
+struct HelpBudget {
+    /// No probe gets less time than this.
+    minimum_timeout: std::time::Duration,
+    /// Kill the probe's whole process group on timeout, for launchers that start helpers.
+    process_group: bool,
+}
+
+/// `with_agent_help` under `budget`.
+fn with_agent_help_in<R>(
     command: &std::process::Command,
     cache_success: bool,
-    slow_start: bool,
+    budget: HelpBudget,
     inspect: impl FnOnce(&str) -> R,
 ) -> R {
     let Ok(program) = std::fs::canonicalize(command.get_program()) else {
@@ -1222,7 +1231,7 @@ fn with_agent_help_after<R>(
     let mut cache = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.retry_timeout_escalated |= slow_start;
+    cache.minimum_timeout = cache.minimum_timeout.max(budget.minimum_timeout);
     let probe_cwd = command.get_current_dir().is_none().then(std::env::temp_dir);
     let launch_cwd = match command.get_current_dir() {
         Some(cwd) if cwd.is_absolute() => std::borrow::Cow::Borrowed(cwd),
@@ -1250,6 +1259,7 @@ fn with_agent_help_after<R>(
                 &launch_cwd,
                 probe_cwd.as_deref().unwrap_or(&launch_cwd),
                 timeout,
+                budget.process_group,
             )
         },
         inspect,
@@ -1361,6 +1371,7 @@ fn run_agent_help(
     launch_cwd: &std::path::Path,
     cwd: &std::path::Path,
     timeout: std::time::Duration,
+    process_group: bool,
 ) -> Option<String> {
     let mut cmd = std::process::Command::new(command.get_program());
     cmd.arg("--help")
@@ -1382,7 +1393,12 @@ fn run_agent_help(
         }
     }
     cmd.stdin(std::process::Stdio::null()).current_dir(cwd);
-    crate::process::run_with_timeout(&mut cmd, timeout)
+    let output = if process_group {
+        crate::process::run_with_timeout_process_group(&mut cmd, timeout)
+    } else {
+        crate::process::run_with_timeout(&mut cmd, timeout)
+    };
+    output
         .ok()
         .flatten()
         .filter(|output| output.status.success())
@@ -1427,6 +1443,7 @@ enum HelpAnswer {
 #[derive(Default)]
 struct ProgramHelpCache {
     retry_timeout_escalated: bool,
+    minimum_timeout: std::time::Duration,
     contexts: Vec<CachedHelp>,
 }
 
@@ -1468,7 +1485,8 @@ impl ProgramHelpCache {
             HELP_RETRY_TIMEOUT
         } else {
             HELP_PROBE_TIMEOUT
-        };
+        }
+        .max(self.minimum_timeout);
         let help = probe(timeout).filter(|help| !help.trim().is_empty());
         if !cache_success {
             if let Some(help) = &help {
@@ -1532,11 +1550,20 @@ pub(crate) fn forget_agent_help_for_test() {
 }
 
 /// Probes the `pi` that AoE's own `PATH` and working directory resolve, the executable
-/// `runs_host_path_binary` compares a launch against.
+/// `runs_host_path_binary` compares a launch against. That `pi` may itself be a launcher, so a
+/// timeout kills its process group.
 fn pi_help_advertises(flag: &str) -> bool {
+    let budget = HelpBudget {
+        process_group: true,
+        ..HelpBudget::default()
+    };
     get_agent("pi")
         .and_then(|agent| which::which(agent.binary).ok())
-        .is_some_and(|program| agent_help_advertises(&ambient_help_command(&program), flag))
+        .is_some_and(|program| {
+            with_agent_help_in(&ambient_help_command(&program), true, budget, |help| {
+                help_advertises_flag(help, flag)
+            })
+        })
 }
 
 /// Whether the opencode at `program` has `--standalone` (2.x), which runs one command on a
@@ -1566,19 +1593,30 @@ pub(crate) fn pi_supports_pinned_fork() -> bool {
     pi_help_advertises("--fork") && pi_supports_session_id_flag()
 }
 
-/// Whether the declared Pi wrapper at `program` forks with a pinned id. It is asked itself,
-/// because it may run a different Pi than `which pi`. A wrapper such as a Ledger launcher
-/// answers `--help` only after a full launch, which can outlast the first-probe timeout, so
-/// this probe starts at the retry timeout.
-pub(crate) fn pi_wrapper_supports_pinned_fork(program: &std::path::Path) -> bool {
-    with_agent_help_after(&ambient_help_command(program), true, true, |help| {
-        help_advertises_flag(help, "--fork") && help_advertises_flag(help, "--session-id")
+/// The least time a declared Pi wrapper's `--help` gets. A Ledger launcher answers only after
+/// a full launch; a cold one took 12.7 s. The probe runs off the UI thread.
+pub(crate) const PI_WRAPPER_HELP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether the declared Pi wrapper at `program` forks with a pinned id, or `None` when its
+/// `--help` did not answer in time or failed. It is asked itself, because it may run a
+/// different Pi than `which pi`. A launcher may start helpers, so a timeout kills the probe's
+/// process group.
+pub(crate) fn pi_wrapper_supports_pinned_fork(program: &std::path::Path) -> Option<bool> {
+    let budget = HelpBudget {
+        minimum_timeout: PI_WRAPPER_HELP_TIMEOUT,
+        process_group: true,
+    };
+    // A real answer is never empty; the cache reports no answer as empty help.
+    with_agent_help_in(&ambient_help_command(program), true, budget, |help| {
+        (!help.is_empty()).then(|| {
+            help_advertises_flag(help, "--fork") && help_advertises_flag(help, "--session-id")
+        })
     })
 }
 
 const HELP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const HELP_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-const HELP_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const HELP_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub fn get_agent(name: &str) -> Option<&'static AgentDef<'static>> {
     AGENTS
