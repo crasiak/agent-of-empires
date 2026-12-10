@@ -137,8 +137,12 @@ impl TailoredRequest {
 /// sharing kept them off the guard, and resuming worked. Only scratch Sessions
 /// with the exact Capture command qualify, as for document chat.
 pub(crate) fn launches_outside_run_guard(instance: &crate::session::Instance) -> bool {
-    document::account(instance).is_some()
-        || (instance.scratch && history::capture_account(instance).is_some())
+    document::account(instance).is_some() || is_capture(instance)
+}
+
+/// A Capture Session aoe created: scratch, with exactly a Capture profile's command.
+pub(crate) fn is_capture(instance: &crate::session::Instance) -> bool {
+    instance.scratch && history::capture_account(instance).is_some()
 }
 
 pub(crate) fn is_capture_launch_arguments(profile: &str, arguments: &[String]) -> bool {

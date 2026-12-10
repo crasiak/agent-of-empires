@@ -2048,7 +2048,10 @@ impl Instance {
             if let Some((ref flag, _)) = identity_extension {
                 cmd.push_str(flag);
             }
-            if !launch_args.is_empty() {
+            // Capture's arguments are its prompt: they start a conversation, so
+            // they are appended below only when this launch does not resume one.
+            let capture = crate::session::tailored::is_capture(self);
+            if !launch_args.is_empty() && !capture {
                 cmd = format!("{} {}", cmd, launch_args);
             }
             if host_command.is_none() {
@@ -2113,6 +2116,14 @@ impl Instance {
                     .guarded_command(&cmd, &native.inputs.host_environment_pairs())?;
             }
             apply_agent_launch_env(&mut cmd, agent);
+            // `is_existing` alone also covers a recorded id whose transcript is gone;
+            // Pi then starts that id fresh, which needs the prompt.
+            let resumes_transcript =
+                is_existing && execution.is_some_and(|e| e.pi_transcript_path.is_some());
+            if capture && !resumes_transcript && !launch_args.is_empty() {
+                cmd.push(' ');
+                cmd.push_str(&launch_args);
+            }
             if document_chat {
                 anyhow::ensure!(!is_existing || execution.is_some_and(|e| e.pi_transcript_path.is_some()), "Document native transcript is unavailable; refusing to start a fresh conversation");
                 let initial = crate::session::tailored::document::initial_args(self, is_existing)?;
@@ -2965,6 +2976,22 @@ sandbox = "unsupported"
         );
         instance.scratch = true;
         assert!(!instance.guarded_ledger_fresh_only());
+        // AFK requires a guarded launch, so a Capture launch never binds it.
+        let mut afk = instance.clone();
+        afk.id = tool_instance("pi", scratch.to_str().unwrap()).id;
+        let policy = native.inputs.pi_integration;
+        native.inputs.pi_integration = crate::session::config::PiIntegration::Afk;
+        let command = afk
+            .build_host_command(
+                afk.resolved_agent(),
+                Some(&native),
+                &mut afk.conversation_state(),
+            )
+            .unwrap()
+            .command
+            .unwrap();
+        assert!(!command.contains("--aoe-afk-binding"), "{command}");
+        native.inputs.pi_integration = policy;
         let first = instance
             .build_host_command(
                 instance.resolved_agent(),
@@ -2975,6 +3002,7 @@ sandbox = "unsupported"
         let command = first.command.unwrap();
         assert!(!first.is_existing);
         assert!(!command.contains("--expect-launch"), "{command}");
+        assert_eq!(command.matches("Resume this idea").count(), 1, "{command}");
         let sid = instance.agent_session_id.clone().unwrap();
         let store = home.path().join("native-history");
         std::fs::create_dir(&store).unwrap();
@@ -2994,7 +3022,35 @@ sandbox = "unsupported"
             "{command}"
         );
         assert!(!command.contains("--expect-launch"), "{command}");
+        assert!(
+            !command.contains("Resume this idea"),
+            "A resumed Capture must not resend its prompt as a new turn: {command}"
+        );
         assert_eq!(instance.agent_session_id.as_deref(), Some(sid.as_str()));
+        // Fork is allowed, as for document chat.
+        assert!(instance
+            .fork_parent_ref()
+            .is_ok_and(|parent| parent.is_some()));
+        // A recorded conversation whose transcript is gone starts fresh under its
+        // recorded id (`is_existing` still reports true), so the prompt is sent.
+        if let Some(binding) = instance.agent_session_binding.as_mut() {
+            binding.provenance = crate::session::ConversationProvenance::Observed;
+        }
+        native.pi_transcript_path = None;
+        let fresh = instance
+            .build_host_command(
+                instance.resolved_agent(),
+                Some(&native),
+                &mut instance.conversation_state(),
+            )
+            .unwrap();
+        let command = fresh.command.unwrap();
+        assert!(!command.contains("--session "), "{command}");
+        assert!(
+            command.contains(&format!("--session-id {sid}")),
+            "{command}"
+        );
+        assert_eq!(command.matches("Resume this idea").count(), 1, "{command}");
     }
 
     #[test]

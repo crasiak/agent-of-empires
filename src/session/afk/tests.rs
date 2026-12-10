@@ -332,3 +332,20 @@ fn bootstrap_is_explicit_argv_bound_and_independent_of_usage_environment() {
     assert_eq!(boot.binding.instance_id, instance.id);
     assert!(std::path::Path::new(&args[1]).is_file());
 }
+
+/// Capture, like document chat, launches outside the Ledger run guard, so it
+/// never qualifies for AFK, which requires a guarded launch.
+#[test]
+fn capture_sessions_are_not_afk_launches() {
+    let mut instance = Instance::new("Capture", "/tmp/capture");
+    instance.tool = "pi".into();
+    instance.scratch = true;
+    instance.command = "ledger run pi --profile aoe-capture-personal --".into();
+    let error = Binding::for_instance(&instance).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("AFK requires an integrated host Pi launch"),
+        "{error}"
+    );
+}
