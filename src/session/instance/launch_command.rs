@@ -2021,6 +2021,9 @@ impl Instance {
             let document_chat = crate::session::tailored::document::account(self).is_some();
             let ledger_pi =
                 crate::session::ledger_pi::profile(&self.tool, &self.get_tool_command()).is_some();
+            // Document chat and Capture resume, which the run guard refuses.
+            let run_guarded =
+                ledger_pi && !crate::session::tailored::launches_outside_run_guard(self);
             if document_chat {
                 anyhow::ensure!(
                     identity_extension.is_some() && !self.is_sandboxed(),
@@ -2077,8 +2080,7 @@ impl Instance {
                 }
             }
             apply_first_launch_agent_name(&mut cmd, agent, self, execution, is_existing);
-            if ledger_pi
-                && !document_chat
+            if run_guarded
                 && execution.is_some_and(|e| {
                     e.inputs.pi_integration == crate::session::config::PiIntegration::Afk
                 })
@@ -2102,7 +2104,7 @@ impl Instance {
             )?;
             apply_ssh_prompt_suppression(&mut cmd);
             apply_no_daemon_flag(&mut cmd, agent, self, execution, unpinned);
-            if ledger_pi && !document_chat {
+            if run_guarded {
                 let native = execution.context("Ledger Pi native execution is unavailable")?;
                 cmd = native
                     .ledger_runtime
@@ -2918,6 +2920,81 @@ sandbox = "unsupported"
                 .is_err(),
             "Missing native history must not silently start/replay a paid turn"
         );
+    }
+
+    /// Capture, like document chat, resumes through an ordinary `ledger run`:
+    /// Ledger's run guard refuses `--session`, so a guarded launch never could.
+    #[test]
+    #[serial_test::serial]
+    fn capture_native_command_resumes_outside_the_run_guard() {
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        crate::agents::forget_agent_help_for_test();
+        let _pi_env = EnvGuard::unset(&["PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"]);
+        let _pi = crate::session::test_support::install_login_shell_path_command(
+            home.path(),
+            "pi",
+            "#!/bin/sh\nprintf '%s\\n' '--session-id --session --extension'\n",
+        );
+        let _ledger = crate::session::test_support::install_login_shell_path_command(
+            home.path(),
+            "ledger",
+            "#!/bin/sh\nexit 99\n",
+        );
+        let scratch = home.path().join("scratch-fixture");
+        std::fs::create_dir(&scratch).unwrap();
+        let mut instance = tool_instance("pi", scratch.to_str().unwrap());
+        set_pi_integration(&instance, "identity");
+        let mut native = instance.resolve_native_execution(None).unwrap();
+        native.pi_pinnable = true;
+        native.program = home.path().join("bin/ledger");
+        let launch = crate::session::tailored::TailoredRequest {
+            preset: "capture-idea".into(),
+            account: crate::session::tailored::CaptureAccount::Personal,
+            idea: "Resume this idea".into(),
+            immediately: false,
+            document: None,
+        }
+        .launch()
+        .unwrap();
+        instance.command = launch.command;
+        instance.extra_args = launch.extra_args;
+        assert!(
+            instance.guarded_ledger_fresh_only(),
+            "Only a scratch Capture Session leaves the run guard"
+        );
+        instance.scratch = true;
+        assert!(!instance.guarded_ledger_fresh_only());
+        let first = instance
+            .build_host_command(
+                instance.resolved_agent(),
+                Some(&native),
+                &mut instance.conversation_state(),
+            )
+            .unwrap();
+        let command = first.command.unwrap();
+        assert!(!first.is_existing);
+        assert!(!command.contains("--expect-launch"), "{command}");
+        let sid = instance.agent_session_id.clone().unwrap();
+        let store = home.path().join("native-history");
+        std::fs::create_dir(&store).unwrap();
+        let transcript = publish_host_pi_transcript(&instance.id, &sid, &store);
+        native.pi_transcript_path = Some(transcript.to_str().unwrap().into());
+        let resumed = instance
+            .build_host_command(
+                instance.resolved_agent(),
+                Some(&native),
+                &mut instance.conversation_state(),
+            )
+            .unwrap();
+        let command = resumed.command.unwrap();
+        assert!(resumed.is_existing);
+        assert!(
+            command.contains("--session ") && command.contains(transcript.to_str().unwrap()),
+            "{command}"
+        );
+        assert!(!command.contains("--expect-launch"), "{command}");
+        assert_eq!(instance.agent_session_id.as_deref(), Some(sid.as_str()));
     }
 
     #[test]

@@ -124,6 +124,23 @@ impl TailoredRequest {
     }
 }
 
+/// Tailored Sessions that launch through an ordinary `ledger run`, outside
+/// Ledger's run guard, even when their profile's Lock passes the guard's checks.
+///
+/// Ledger's run guard (`ledger.run-guard/v1`) admits fresh conversations only:
+/// it refuses `--session`, so a guarded launch can never resume. Document chat
+/// and Capture are conversations the user comes back to, so they stay outside
+/// the guard: their restarts resume the recorded transcript, and they do not
+/// take the AFK runtime, which requires a guarded launch. Capture matters since
+/// its profiles declared `launch.share: [conversation]` (Ledger config of
+/// 2026-11-30), which made their Locks guardable; before that their default
+/// sharing kept them off the guard, and resuming worked. Only scratch Sessions
+/// with the exact Capture command qualify, as for document chat.
+pub(crate) fn launches_outside_run_guard(instance: &crate::session::Instance) -> bool {
+    document::account(instance).is_some()
+        || (instance.scratch && history::capture_account(instance).is_some())
+}
+
 pub(crate) fn is_capture_launch_arguments(profile: &str, arguments: &[String]) -> bool {
     let [prompt] = arguments else {
         return false;

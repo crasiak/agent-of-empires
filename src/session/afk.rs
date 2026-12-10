@@ -52,7 +52,7 @@ impl Binding {
                 && (instance.command.is_empty()
                     || (super::ledger_pi::profile(&instance.tool, &instance.get_tool_command())
                         .is_some()
-                        && super::tailored::document::account(instance).is_none()))
+                        && !super::tailored::launches_outside_run_guard(instance)))
                 && !instance.is_structured()
                 && !instance.is_sandboxed(),
             "unsupported: AFK requires an integrated host Pi launch"
