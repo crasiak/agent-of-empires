@@ -2048,11 +2048,16 @@ impl Instance {
             if let Some((ref flag, _)) = identity_extension {
                 cmd.push_str(flag);
             }
-            // Capture's arguments are its prompt: they start a conversation, so
-            // they are appended below only when this launch does not resume one.
-            let capture = crate::session::tailored::is_capture(self);
-            if !launch_args.is_empty() && !capture {
-                cmd = format!("{} {}", cmd, launch_args);
+            // Capture's prompt starts a conversation, so it is appended below only
+            // when this launch does not continue one; other arguments stay here.
+            let (capture_prompt, other_args) = crate::session::tailored::is_capture(self)
+                .then(|| crate::session::tailored::split_capture_prompt(self, &launch_args))
+                .flatten()
+                .map_or((None, launch_args.clone()), |(prompt, rest)| {
+                    (Some(prompt), rest)
+                });
+            if !other_args.is_empty() {
+                cmd = format!("{} {}", cmd, other_args);
             }
             if host_command.is_none() {
                 if let Some(yolo) = yolo {
@@ -2120,9 +2125,10 @@ impl Instance {
             // Pi then starts that id fresh, which needs the prompt.
             let resumes_transcript =
                 is_existing && execution.is_some_and(|e| e.pi_transcript_path.is_some());
-            if capture && !resumes_transcript && !launch_args.is_empty() {
+            let forks = matches!(self.resume_intent, ResumeIntent::Fork { .. });
+            if let Some(prompt) = capture_prompt.filter(|_| !resumes_transcript && !forks) {
                 cmd.push(' ');
-                cmd.push_str(&launch_args);
+                cmd.push_str(&prompt);
             }
             if document_chat {
                 anyhow::ensure!(!is_existing || execution.is_some_and(|e| e.pi_transcript_path.is_some()), "Document native transcript is unavailable; refusing to start a fresh conversation");
@@ -3027,6 +3033,21 @@ sandbox = "unsupported"
             "A resumed Capture must not resend its prompt as a new turn: {command}"
         );
         assert_eq!(instance.agent_session_id.as_deref(), Some(sid.as_str()));
+        // Only the prompt is withheld on resume; a user's own flags stay.
+        let prompt_only = instance.extra_args.clone();
+        instance.extra_args = format!("{prompt_only} --thinking high");
+        let command = instance
+            .build_host_command(
+                instance.resolved_agent(),
+                Some(&native),
+                &mut instance.conversation_state(),
+            )
+            .unwrap()
+            .command
+            .unwrap();
+        assert!(command.contains("--thinking high"), "{command}");
+        assert!(!command.contains("Resume this idea"), "{command}");
+        instance.extra_args = prompt_only;
         // Fork is allowed, as for document chat.
         assert!(instance
             .fork_parent_ref()
@@ -3044,6 +3065,7 @@ sandbox = "unsupported"
                 &mut instance.conversation_state(),
             )
             .unwrap();
+        assert!(fresh.is_existing);
         let command = fresh.command.unwrap();
         assert!(!command.contains("--session "), "{command}");
         assert!(

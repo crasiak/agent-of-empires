@@ -145,6 +145,25 @@ pub(crate) fn is_capture(instance: &crate::session::Instance) -> bool {
     instance.scratch && history::capture_account(instance).is_some()
 }
 
+/// Splits a Capture Session's launch arguments into the capture prompt, shell
+/// quoted, and the other arguments. `None` when no single word is a canonical
+/// capture prompt for this Session's profile, or the arguments do not parse.
+pub(crate) fn split_capture_prompt(
+    instance: &crate::session::Instance,
+    launch_args: &str,
+) -> Option<(String, String)> {
+    let profile = history::capture_account(instance)?.ledger_profile();
+    let mut words = shell_words::split(launch_args).ok()?;
+    let index = words
+        .iter()
+        .position(|word| is_capture_launch_arguments(profile, std::slice::from_ref(word)))?;
+    let prompt = words.remove(index);
+    Some((
+        shell_words::quote(&prompt).into_owned(),
+        shell_words::join(words),
+    ))
+}
+
 pub(crate) fn is_capture_launch_arguments(profile: &str, arguments: &[String]) -> bool {
     let [prompt] = arguments else {
         return false;
@@ -223,6 +242,39 @@ fn validate_lock(bytes: &[u8], expected_profile: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_prompt_splits_from_other_launch_arguments() {
+        let launch = TailoredRequest {
+            preset: "capture-idea".into(),
+            account: CaptureAccount::Work,
+            idea: "An idea; with 'quotes'".into(),
+            immediately: true,
+            document: None,
+        }
+        .launch()
+        .unwrap();
+        let mut instance = crate::session::Instance::new("Capture", "/tmp/capture");
+        instance.tool = "pi".into();
+        instance.scratch = true;
+        instance.command = launch.command.clone();
+        assert_eq!(
+            split_capture_prompt(&instance, &launch.extra_args),
+            Some((launch.extra_args.clone(), String::new()))
+        );
+        let (prompt, rest) =
+            split_capture_prompt(&instance, &format!("--thinking high {}", launch.extra_args))
+                .unwrap();
+        assert_eq!(prompt, launch.extra_args);
+        assert_eq!(rest, "--thinking high");
+        assert_eq!(split_capture_prompt(&instance, "--thinking high"), None);
+        instance.command = "ledger run pi --profile aoe-capture-personal --".into();
+        assert_eq!(
+            split_capture_prompt(&instance, &launch.extra_args),
+            None,
+            "A prompt for another account is not this Session's prompt"
+        );
+    }
 
     #[test]
     fn capture_launch_quotes_content_and_keeps_account_and_policy_explicit() {
