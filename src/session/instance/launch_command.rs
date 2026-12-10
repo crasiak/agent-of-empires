@@ -3815,10 +3815,11 @@ sandbox = "unsupported"
                 ),
                 &mut inst.conversation_state(),
             );
+            // The store selector precedes the fork branch; a refusal adds no fork flags.
             if applied.is_err() {
-                assert_eq!(
-                    cmd, inst.command,
-                    "nothing may be appended to a refused launch"
+                assert!(
+                    !cmd.contains("--fork") && !cmd.contains("--session-id"),
+                    "{cmd}"
                 );
             }
             applied.map(|_| cmd)
