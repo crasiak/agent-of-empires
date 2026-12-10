@@ -21,6 +21,15 @@ fn parse_repo_base(raw: &str) -> Result<(String, String), String> {
     Ok((repo.trim().to_string(), branch.trim().to_string()))
 }
 
+fn parse_creation_key(raw: &str) -> Result<String, String> {
+    if raw.trim().is_empty() || raw.len() > 200 || raw.chars().any(char::is_control) {
+        return Err(
+            "creation key must contain 1-200 UTF-8 bytes without control characters".into(),
+        );
+    }
+    Ok(raw.to_owned())
+}
+
 #[derive(Args)]
 pub struct AddArgs {
     /// Project directory (defaults to current directory). Omit when
@@ -65,6 +74,18 @@ pub struct AddArgs {
     /// Launch the session immediately after creating
     #[arg(short = 'l', long)]
     launch: bool,
+
+    /// Output one JSON object with the resolved session and launch outcome.
+    /// Never attaches to the session. Diagnostics remain on stderr.
+    #[arg(long, conflicts_with = "interactive")]
+    json: bool,
+
+    /// Resolve a prior creation instead of creating another session. Use a globally
+    /// unique key per task. A known key ignores new creation arguments and never
+    /// relaunches the session; a key owned by another profile is refused. Keys last
+    /// until their session is permanently deleted, not forever.
+    #[arg(long, value_parser = parse_creation_key)]
+    idempotency_key: Option<String>,
 
     /// Create session in a git worktree for the specified branch
     #[arg(short = 'w', long = "worktree")]
@@ -249,6 +270,21 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         .list_sessions(Some(crate::session::SessionScope::All))
         .await?
         .sessions;
+    let key = args
+        .idempotency_key
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if let Some(row) = existing_creation(&rows, &key, &profile)? {
+        if args.json {
+            print_creation_json(row, true, None, None)?;
+        } else {
+            println!("Resolved existing session: {} ({})", row.title, row.id);
+        }
+        if args.launch {
+            eprintln!("Existing creation was not relaunched; inspect the session before starting it explicitly");
+        }
+        return Ok(());
+    }
     let mut path = if args.scratch || args.fork_from.is_some() {
         String::new()
     } else {
@@ -305,7 +341,6 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     } else {
         false
     };
-    let key = uuid::Uuid::new_v4().to_string();
     let body = CreateSessionBody {
         tailored: None,
         title,
@@ -384,40 +419,48 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     let signal = tokio::signal::ctrl_c();
     tokio::pin!(signal);
     let row = create_and_observe(&client, &body, &epoch, &key, signal.as_mut()).await?;
+    anyhow::ensure!(
+        row.profile == profile,
+        "Creation key belongs to profile '{}', not '{}'; no session was launched",
+        row.profile,
+        profile
+    );
     for warning in &row.warnings {
         eprintln!("Warning: {warning}");
     }
-    println!("✓ Added session: {}", row.title);
-    println!("  Profile: {}", row.profile);
-    println!("  Path:    {}", row.project_path);
-    println!("  Group:   {}", row.group_path);
-    println!("  ID:      {}", row.id);
-    if let Some(command) = body
-        .cli
-        .as_ref()
-        .and_then(|options| options.command.as_deref())
-    {
-        println!("  Cmd:     {command}");
-    }
-    if let Some(parent) = &row.parent_session_id {
-        println!("  Parent:  {parent}");
-    }
-    if row.is_sandboxed {
-        println!("  Sandbox: enabled");
-    }
-    if row.scratch {
-        println!("  Scratch:  yes");
-    }
-    if row.yolo_mode {
-        println!("  YOLO:    enabled");
-    }
-    if !row.workspace_repos.is_empty() {
-        println!("  Workspace: {} repos", row.workspace_repos.len());
-        for repo in &row.workspace_repos {
-            println!("    - {} ({})", repo.name, repo.worktree_path);
+    if !args.json {
+        println!("✓ Added session: {}", row.title);
+        println!("  Profile: {}", row.profile);
+        println!("  Path:    {}", row.project_path);
+        println!("  Group:   {}", row.group_path);
+        println!("  ID:      {}", row.id);
+        if let Some(command) = body
+            .cli
+            .as_ref()
+            .and_then(|options| options.command.as_deref())
+        {
+            println!("  Cmd:     {command}");
+        }
+        if let Some(parent) = &row.parent_session_id {
+            println!("  Parent:  {parent}");
+        }
+        if row.is_sandboxed {
+            println!("  Sandbox: enabled");
+        }
+        if row.scratch {
+            println!("  Scratch:  yes");
+        }
+        if row.yolo_mode {
+            println!("  YOLO:    enabled");
+        }
+        if !row.workspace_repos.is_empty() {
+            println!("  Workspace: {} repos", row.workspace_repos.len());
+            for repo in &row.workspace_repos {
+                println!("    - {} ({})", repo.name, repo.worktree_path);
+            }
         }
     }
-    let launch = if args.launch && row.view == crate::session::View::Terminal {
+    let launch_result = if args.launch && row.view == crate::session::View::Terminal {
         let request = crate::daemon::StartSessionBody {
             size: crate::terminal::get_size().and_then(|(cols, rows)| {
                 Some(crate::daemon::TerminalSize {
@@ -426,15 +469,39 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
                 })
             }),
         };
-        Some(await_launch(
+        await_launch(
             async { Ok(client.ensure_agent(&row.id, &request, &epoch).await?) },
             signal.as_mut(),
-        ).await.with_context(|| format!(
-            "Session {} was created, but launch was not confirmed; inspect it before retrying", row.id
-        ))?)
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "Session {} was resolved, but launch was not confirmed; inspect it before retrying",
+                row.id
+            )
+        })
+        .map(Some)
     } else {
-        None
+        Ok(None)
     };
+    if args.json {
+        print_creation_json(
+            &row,
+            false,
+            launch_result
+                .as_ref()
+                .ok()
+                .and_then(|receipt| receipt.as_ref())
+                .map(|receipt| &receipt.outcome),
+            launch_result
+                .as_ref()
+                .err()
+                .map(|error| format!("{error:#}")),
+        )?;
+        launch_result?;
+        return Ok(());
+    }
+    let launch = launch_result?;
     if args.launch && row.view == crate::session::View::Terminal {
         if local && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
             let mut connection =
@@ -488,6 +555,48 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         println!("Or use the Daemon dashboard to start the session.");
     }
     Ok(())
+}
+
+fn existing_creation<'a>(
+    rows: &'a [SessionResponse],
+    key: &str,
+    profile: &str,
+) -> Result<Option<&'a SessionResponse>> {
+    let row = rows
+        .iter()
+        .find(|row| row.idempotency_key.as_deref() == Some(key));
+    if let Some(row) = row {
+        anyhow::ensure!(
+            row.profile == profile,
+            "Creation key belongs to profile '{}', not '{}'; no session was launched",
+            row.profile,
+            profile
+        );
+    }
+    Ok(row)
+}
+
+#[derive(serde::Serialize)]
+struct CreationJson<'a> {
+    /// Existing means observed before submission; resolved may include a concurrent replay.
+    creation: &'static str,
+    session: &'a SessionResponse,
+    launch: Option<&'a crate::daemon::TerminalTarget>,
+    launch_error: Option<String>,
+}
+
+fn print_creation_json(
+    session: &SessionResponse,
+    existing: bool,
+    launch: Option<&crate::daemon::TerminalTarget>,
+    launch_error: Option<String>,
+) -> Result<()> {
+    super::output::print_json(&CreationJson {
+        creation: if existing { "existing" } else { "resolved" },
+        session,
+        launch,
+        launch_error,
+    })
 }
 
 fn host_path(path: Option<&std::path::Path>, local: bool) -> Result<String> {
@@ -707,6 +816,57 @@ fn definitive(error: &DaemonClientError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automation_flags_validate_keys_and_refuse_interactive_json() {
+        use crate::cli::Cli;
+        use clap::Parser;
+        assert!(
+            Cli::try_parse_from(["aoe", "add", "--json", "--idempotency-key", "cos:task-1"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["aoe", "add", "--json", "--interactive"]).is_err());
+        for key in [
+            "".to_owned(),
+            " ".to_owned(),
+            "x".repeat(201),
+            "line\nbreak".to_owned(),
+            "é".repeat(101),
+        ] {
+            assert!(parse_creation_key(&key).is_err(), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn creation_replay_keeps_exact_profile_and_json_carries_partial_success() {
+        let row: SessionResponse = serde_json::from_value(serde_json::json!({
+            "id": "session", "profile": "owner", "idempotency_key": "cos:task-1",
+            "title": "original", "status": "stopped",
+        }))
+        .unwrap();
+        let rows = vec![row];
+        assert_eq!(
+            existing_creation(&rows, "cos:task-1", "owner")
+                .unwrap()
+                .unwrap()
+                .id,
+            "session"
+        );
+        assert!(existing_creation(&rows, "cos:task-1", "other").is_err());
+        assert!(existing_creation(&rows, "different", "owner")
+            .unwrap()
+            .is_none());
+        let output = serde_json::to_value(CreationJson {
+            creation: "resolved",
+            session: &rows[0],
+            launch: None,
+            launch_error: Some("not confirmed".into()),
+        })
+        .unwrap();
+        assert_eq!(output["session"]["id"], "session");
+        assert_eq!(output["launch_error"], "not confirmed");
+        assert!(output["launch"].is_null());
+    }
 
     #[cfg(unix)]
     #[tokio::test]
