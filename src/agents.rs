@@ -1196,6 +1196,16 @@ fn with_agent_help<R>(
     cache_success: bool,
     inspect: impl FnOnce(&str) -> R,
 ) -> R {
+    with_agent_help_after(command, cache_success, false, inspect)
+}
+
+/// `with_agent_help`, starting at the retry timeout when `slow_start` is set.
+fn with_agent_help_after<R>(
+    command: &std::process::Command,
+    cache_success: bool,
+    slow_start: bool,
+    inspect: impl FnOnce(&str) -> R,
+) -> R {
     let Ok(program) = std::fs::canonicalize(command.get_program()) else {
         return inspect("");
     };
@@ -1212,6 +1222,7 @@ fn with_agent_help<R>(
     let mut cache = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.retry_timeout_escalated |= slow_start;
     let probe_cwd = command.get_current_dir().is_none().then(std::env::temp_dir);
     let launch_cwd = match command.get_current_dir() {
         Some(cwd) if cwd.is_absolute() => std::borrow::Cow::Borrowed(cwd),
@@ -1553,6 +1564,16 @@ pub(crate) fn pi_supports_session_id_flag() -> bool {
 
 pub(crate) fn pi_supports_pinned_fork() -> bool {
     pi_help_advertises("--fork") && pi_supports_session_id_flag()
+}
+
+/// Whether the declared Pi wrapper at `program` forks with a pinned id. It is asked itself,
+/// because it may run a different Pi than `which pi`. A wrapper such as a Ledger launcher
+/// answers `--help` only after a full launch, which can outlast the first-probe timeout, so
+/// this probe starts at the retry timeout.
+pub(crate) fn pi_wrapper_supports_pinned_fork(program: &std::path::Path) -> bool {
+    with_agent_help_after(&ambient_help_command(program), true, true, |help| {
+        help_advertises_flag(help, "--fork") && help_advertises_flag(help, "--session-id")
+    })
 }
 
 const HELP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);

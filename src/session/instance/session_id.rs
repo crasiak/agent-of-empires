@@ -975,11 +975,21 @@ impl Instance {
                 "native agent cannot execute this fork"
             );
             let fork_part = if matches!(agent.fork_strategy, crate::agents::ForkStrategy::PiFork) {
-                anyhow::ensure!(
-                    execution.is_some_and(|execution| execution.pi_pinnable)
-                        && crate::agents::pi_supports_pinned_fork(),
-                    "Pi fork needs a host pi on PATH that supports --fork and --session-id"
-                );
+                // A declared wrapper may run a different Pi than `which pi`, so the wrapper
+                // itself must advertise both flags; nothing else about its launch changes.
+                if let Some(wrapper) = execution.filter(|execution| execution.pi_declared_wrapper) {
+                    anyhow::ensure!(
+                        crate::agents::pi_wrapper_supports_pinned_fork(&wrapper.program),
+                        "Pi fork needs the declared Pi wrapper {} to advertise --fork and --session-id in its --help; it did not, or did not answer in time",
+                        wrapper.program.display()
+                    );
+                } else {
+                    anyhow::ensure!(
+                        execution.is_some_and(|execution| execution.pi_pinnable)
+                            && crate::agents::pi_supports_pinned_fork(),
+                        "Pi fork needs a host pi on PATH that supports --fork and --session-id"
+                    );
+                }
                 let parent_path = execution
                     .and_then(|execution| execution.pi_transcript_path.as_deref())
                     .context("Pi fork requires its exact parent transcript path")?;
@@ -1797,6 +1807,7 @@ work-opencode = "opencode"
             capture: None,
             pi_transcript_path: None,
             pi_pinnable: false,
+            pi_declared_wrapper: false,
             ledger_runtime: None,
             target_session_id: None,
             resolved_target_session_id: None,
