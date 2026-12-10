@@ -479,6 +479,9 @@ pub(super) struct NativeExecution {
     pub(super) target_session_id: Option<String>,
     pub(super) resolved_target_session_id: Option<String>,
     pub(super) pi_pinnable: bool,
+    /// A host wrapper the profile declares as Pi (`agent_execution_as` plus `agent_config_dir`)
+    /// that is not `which pi`. Only a fork reads it, after probing the wrapper itself.
+    pub(super) pi_declared_wrapper: bool,
     pub(super) ledger_runtime: Option<crate::session::ledger_pi::Runtime>,
     pub(super) opencode_preassign: bool,
     pub(super) opencode_schema: Option<OpenCodeSessionSchema>,
@@ -749,10 +752,15 @@ impl NativeLaunchInputs {
     /// Whether the pane runs `program` as the binary AoE's own PATH resolves `binary` to, which
     /// is what a host `--help` probe of `binary` describes.
     pub(super) fn runs_host_path_binary(&self, binary: &str, program: &std::path::Path) -> bool {
+        self.runs_on_host_path() && which::which(binary).ok().as_deref() == Some(program)
+    }
+
+    /// Whether the pane runs on the host with AoE's own PATH, the context a host `--help`
+    /// probe runs in.
+    pub(super) fn runs_on_host_path(&self) -> bool {
         self.container.is_none()
             && !self.pane_env.iter().any(|entry| matches!(entry, crate::tmux::PaneEnvMutation::Set { key, .. } | crate::tmux::PaneEnvMutation::Unset { key } if key == "PATH"))
             && self.environment.get("PATH") == std::env::var("PATH").ok().as_ref()
-            && which::which(binary).ok().as_deref() == Some(program)
     }
 
     fn read_native_file(&self, path: &std::path::Path) -> Result<Option<Vec<u8>>> {
@@ -2783,6 +2791,17 @@ impl Instance {
             || (agent.name == "pi"
                 && inputs.runs_host_path_binary("pi", &program)
                 && crate::agents::pi_supports_session_id_flag());
+        let pi_declared_wrapper = agent.name == "pi"
+            && pi_runtime.is_none()
+            && config
+                .session
+                .agent_execution_as
+                .get(&self.tool)
+                .map(String::as_str)
+                == Some("pi")
+            && declared_store.is_some()
+            && inputs.runs_on_host_path()
+            && !inputs.runs_host_path_binary("pi", &program);
         let opencode_preassign = agent.name == "opencode"
             && inputs.container.is_none()
             && config.session.opencode_preassign_session_id
@@ -2822,6 +2841,7 @@ impl Instance {
             target_session_id,
             resolved_target_session_id,
             pi_pinnable,
+            pi_declared_wrapper,
             ledger_runtime: pi_runtime.filter(|runtime| runtime.plan.is_some()),
             opencode_preassign,
             opencode_schema: None,
@@ -4580,6 +4600,7 @@ mod tests {
             target_session_id: None,
             resolved_target_session_id: None,
             pi_pinnable: false,
+            pi_declared_wrapper: false,
             ledger_runtime: None,
             opencode_preassign: false,
             opencode_schema: Some(OpenCodeSessionSchema::Session),

@@ -975,14 +975,35 @@ impl Instance {
                 "native agent cannot execute this fork"
             );
             let fork_part = if matches!(agent.fork_strategy, crate::agents::ForkStrategy::PiFork) {
-                anyhow::ensure!(
-                    execution.is_some_and(|execution| execution.pi_pinnable)
-                        && crate::agents::pi_supports_pinned_fork(),
-                    "Pi fork needs a host pi on PATH that supports --fork and --session-id"
-                );
+                // A declared wrapper may run a different Pi than `which pi`, so the wrapper
+                // itself must advertise both flags; nothing else about its launch changes.
+                let wrapper = execution.filter(|execution| execution.pi_declared_wrapper);
+                if wrapper.is_none() {
+                    anyhow::ensure!(
+                        execution.is_some_and(|execution| execution.pi_pinnable)
+                            && crate::agents::pi_supports_pinned_fork(),
+                        "Pi fork needs a host pi on PATH that supports --fork and --session-id"
+                    );
+                }
                 let parent_path = execution
                     .and_then(|execution| execution.pi_transcript_path.as_deref())
                     .context("Pi fork requires its exact parent transcript path")?;
+                // After the transcript check, so a fork without its parent fails at once.
+                if let Some(wrapper) = wrapper {
+                    match crate::agents::pi_wrapper_supports_pinned_fork(&wrapper.program) {
+                        Some(true) => {}
+                        Some(false) => anyhow::bail!(
+                            "Pi fork needs the declared Pi wrapper {} to list --fork and --session-id in its --help, and it does not",
+                            wrapper.program.display()
+                        ),
+                        None => anyhow::bail!(
+                            "Pi fork could not check the declared Pi wrapper {}: its --help did not answer within {} s, failed, or could not be run. Retry after {} s; once the wrapper is warm it usually answers",
+                            wrapper.program.display(),
+                            crate::agents::PI_WRAPPER_HELP_TIMEOUT.as_secs(),
+                            crate::agents::HELP_RETRY_COOLDOWN.as_secs()
+                        ),
+                    }
+                }
                 // Use the qualified transcript, not a partial-UUID search.
                 format!(
                     "--fork {} --session-id {child_id}",
@@ -1797,6 +1818,7 @@ work-opencode = "opencode"
             capture: None,
             pi_transcript_path: None,
             pi_pinnable: false,
+            pi_declared_wrapper: false,
             ledger_runtime: None,
             target_session_id: None,
             resolved_target_session_id: None,
