@@ -1550,20 +1550,11 @@ pub(crate) fn forget_agent_help_for_test() {
 }
 
 /// Probes the `pi` that AoE's own `PATH` and working directory resolve, the executable
-/// `runs_host_path_binary` compares a launch against. That `pi` may itself be a launcher, so a
-/// timeout kills its process group.
+/// `runs_host_path_binary` compares a launch against.
 fn pi_help_advertises(flag: &str) -> bool {
-    let budget = HelpBudget {
-        process_group: true,
-        ..HelpBudget::default()
-    };
     get_agent("pi")
         .and_then(|agent| which::which(agent.binary).ok())
-        .is_some_and(|program| {
-            with_agent_help_in(&ambient_help_command(&program), true, budget, |help| {
-                help_advertises_flag(help, flag)
-            })
-        })
+        .is_some_and(|program| agent_help_advertises(&ambient_help_command(&program), flag))
 }
 
 /// Whether the opencode at `program` has `--standalone` (2.x), which runs one command on a
@@ -1600,7 +1591,7 @@ pub(crate) const PI_WRAPPER_HELP_TIMEOUT: std::time::Duration = std::time::Durat
 /// Whether the declared Pi wrapper at `program` forks with a pinned id, or `None` when its
 /// `--help` did not answer in time or failed. It is asked itself, because it may run a
 /// different Pi than `which pi`. A launcher may start helpers, so a timeout kills the probe's
-/// process group.
+/// process group; `run_agent_help` gives it null stdin, so it does not read the terminal.
 pub(crate) fn pi_wrapper_supports_pinned_fork(program: &std::path::Path) -> Option<bool> {
     let budget = HelpBudget {
         minimum_timeout: PI_WRAPPER_HELP_TIMEOUT,
@@ -2550,6 +2541,37 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
             "a symlink moved to a new version kept the old version's answer"
         );
         forget_agent_help_for_test();
+    }
+
+    #[test]
+    fn a_minimum_timeout_raises_the_first_probe_budget() {
+        let mut cache = ProgramHelpCache {
+            minimum_timeout: PI_WRAPPER_HELP_TIMEOUT,
+            ..ProgramHelpCache::default()
+        };
+        let cwd = std::env::temp_dir();
+        let mut command = std::process::Command::new("pi-wrapper");
+        command.env_clear().current_dir(&cwd);
+        let mut given = None;
+        let help = cache.with_help(
+            HelpContext {
+                command: &command,
+                launch_cwd: &cwd,
+                probe_cwd: None,
+            },
+            true,
+            std::time::Instant::now,
+            |timeout| {
+                given = Some(timeout);
+                Some("--fork".into())
+            },
+            str::to_owned,
+        );
+        assert_eq!(help, "--fork");
+        assert!(
+            given.unwrap() >= std::time::Duration::from_secs(30),
+            "{given:?}"
+        );
     }
 
     #[test]

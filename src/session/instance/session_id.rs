@@ -997,7 +997,7 @@ impl Instance {
                             wrapper.program.display()
                         ),
                         None => anyhow::bail!(
-                            "Pi fork could not check the declared Pi wrapper {}: its --help did not answer within {} s or failed. Retry after {} s; once the wrapper is warm it usually answers",
+                            "Pi fork could not check the declared Pi wrapper {}: its --help did not answer within {} s, failed, or could not be run. Retry after {} s; once the wrapper is warm it usually answers",
                             wrapper.program.display(),
                             crate::agents::PI_WRAPPER_HELP_TIMEOUT.as_secs(),
                             crate::agents::HELP_RETRY_COOLDOWN.as_secs()
