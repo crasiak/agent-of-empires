@@ -257,14 +257,6 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         info.protocol_version == RUNTIME_PROTOCOL_VERSION && info.health == RuntimeHealth::Healthy,
         "Daemon runtime unavailable or incompatible; run `aoe serve --restart`"
     );
-    anyhow::ensure!(
-        !info.read_only && !info.cityhall_mode,
-        "Daemon does not permit CLI creation"
-    );
-    anyhow::ensure!(
-        info.cli_creation,
-        "Daemon does not support CLI creation; run `aoe serve --restart`"
-    );
     let epoch = info.epoch.clone();
     let rows = client
         .list_sessions(Some(crate::session::SessionScope::All))
@@ -276,7 +268,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if let Some(row) = existing_creation(&rows, &key, &profile)? {
         if args.json {
-            print_creation_json(row, true, None, None)?;
+            print_creation_json(row, CreationDisposition::Existing, None, None)?;
         } else {
             println!("Resolved existing session: {} ({})", row.title, row.id);
         }
@@ -285,6 +277,14 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         }
         return Ok(());
     }
+    anyhow::ensure!(
+        !info.read_only && !info.cityhall_mode,
+        "Daemon does not permit CLI creation"
+    );
+    anyhow::ensure!(
+        info.cli_creation,
+        "Daemon does not support CLI creation; run `aoe serve --restart`"
+    );
     let mut path = if args.scratch || args.fork_from.is_some() {
         String::new()
     } else {
@@ -418,7 +418,8 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     };
     let signal = tokio::signal::ctrl_c();
     tokio::pin!(signal);
-    let row = create_and_observe(&client, &body, &epoch, &key, signal.as_mut()).await?;
+    let observed = create_and_observe(&client, &body, &epoch, &key, signal.as_mut()).await?;
+    let row = observed.session;
     anyhow::ensure!(
         row.profile == profile,
         "Creation key belongs to profile '{}', not '{}'; no session was launched",
@@ -460,7 +461,13 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
             }
         }
     }
-    let launch_result = if args.launch && row.view == crate::session::View::Terminal {
+    let launch_requested = args.launch
+        && row.view == crate::session::View::Terminal
+        && observed.disposition == CreationDisposition::Created;
+    if args.launch && !launch_requested && row.view == crate::session::View::Terminal {
+        eprintln!("Replayed or reconciled creation was not launched; inspect the session before starting it explicitly");
+    }
+    let launch_result = if launch_requested {
         let request = crate::daemon::StartSessionBody {
             size: crate::terminal::get_size().and_then(|(cols, rows)| {
                 Some(crate::daemon::TerminalSize {
@@ -487,7 +494,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     if args.json {
         print_creation_json(
             &row,
-            false,
+            observed.disposition,
             launch_result
                 .as_ref()
                 .ok()
@@ -502,7 +509,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         return Ok(());
     }
     let launch = launch_result?;
-    if args.launch && row.view == crate::session::View::Terminal {
+    if launch_requested {
         if local && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
             let mut connection =
                 crate::daemon::RuntimeConnection::connect(&require_daemon().await?, Some(&profile))
@@ -572,14 +579,32 @@ fn existing_creation<'a>(
             row.profile,
             profile
         );
+        anyhow::ensure!(
+            !row.status.eq_ignore_ascii_case("creating"),
+            "Creation outcome unknown for request {key}; session {} is still creating",
+            row.id
+        );
     }
     Ok(row)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CreationDisposition {
+    Created,
+    Existing,
+    Reconciled,
+}
+
+#[derive(Debug)]
+struct ObservedCreation {
+    session: SessionResponse,
+    disposition: CreationDisposition,
+}
+
 #[derive(serde::Serialize)]
 struct CreationJson<'a> {
-    /// Existing means observed before submission; resolved may include a concurrent replay.
-    creation: &'static str,
+    creation: CreationDisposition,
     session: &'a SessionResponse,
     launch: Option<&'a crate::daemon::TerminalTarget>,
     launch_error: Option<String>,
@@ -587,12 +612,12 @@ struct CreationJson<'a> {
 
 fn print_creation_json(
     session: &SessionResponse,
-    existing: bool,
+    creation: CreationDisposition,
     launch: Option<&crate::daemon::TerminalTarget>,
     launch_error: Option<String>,
 ) -> Result<()> {
     super::output::print_json(&CreationJson {
-        creation: if existing { "existing" } else { "resolved" },
+        creation,
         session,
         launch,
         launch_error,
@@ -698,8 +723,8 @@ async fn create_and_observe(
     epoch: &str,
     key: &str,
     mut signal: Pin<&mut impl Future<Output = std::io::Result<()>>>,
-) -> Result<SessionResponse> {
-    let create = client.create_session(body, epoch);
+) -> Result<ObservedCreation> {
+    let create = client.create_session_with_disposition(body, epoch);
     tokio::pin!(create);
     let (state, changes) = tokio::sync::watch::channel((false, false));
     let observation = observe_creation(client, body, epoch, key, changes);
@@ -713,7 +738,10 @@ async fn create_and_observe(
             result = &mut create, if pending => {
                 pending = false;
                 match result {
-                    Ok(receipt) if !cancel => return Ok(receipt.outcome),
+                    Ok((receipt, created)) if !cancel => return Ok(ObservedCreation {
+                        session: receipt.outcome,
+                        disposition: if created { CreationDisposition::Created } else { CreationDisposition::Existing },
+                    }),
                     Ok(_) => bail!("Creation finished before cancellation; inspect request {key} before taking further action"),
                     Err(error) if definitive(&error) => return Err(error.into()),
                     Err(error) => eprintln!("Creation reply unavailable ({error}); reconciling request {key}, never resubmitting"),
@@ -721,7 +749,10 @@ async fn create_and_observe(
                 state.send_replace((cancel, true));
                 deadline.as_mut().reset(tokio::time::Instant::now() + std::time::Duration::from_secs(30));
             }
-            result = &mut observation => return result,
+            result = &mut observation => return result.map(|session| ObservedCreation {
+                session,
+                disposition: CreationDisposition::Reconciled,
+            }),
             result = &mut signal, if !cancel => {
                 result.context("Failed to listen for cancellation")?;
                 cancel = true;
@@ -817,6 +848,71 @@ fn definitive(error: &DaemonClientError) -> bool {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn concurrent_replay_retains_authoritative_creation_disposition() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let creates = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let app = Router::new().route("/api/sessions", post({
+            let creates = creates.clone();
+            move || {
+                let creates = creates.clone();
+                let barrier = barrier.clone();
+                async move {
+                    let fresh = creates.fetch_add(1, Ordering::SeqCst) == 0;
+                    barrier.wait().await;
+                    (
+                        if fresh { StatusCode::CREATED } else { StatusCode::OK },
+                        [(crate::daemon::RUNTIME_EPOCH_HEADER, "epoch"), (crate::daemon::RUNTIME_REVISION_HEADER, "1")],
+                        Json(serde_json::json!({"id": "same-session", "profile": "owner", "status": "stopped"})),
+                    )
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            DaemonClient::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let body: CreateSessionBody = serde_json::from_value(serde_json::json!({
+            "path": "/repo", "tool": "pi", "profile": "owner", "idempotency_key": "same-key", "cli": {},
+        })).unwrap();
+        let first = std::future::pending::<std::io::Result<()>>();
+        let second = std::future::pending::<std::io::Result<()>>();
+        tokio::pin!(first, second);
+        let results = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                create_and_observe(&client, &body, "epoch", "same-key", first.as_mut()),
+                create_and_observe(&client, &body, "epoch", "same-key", second.as_mut()),
+            )
+        })
+        .await;
+        server.abort();
+        let _ = server.await;
+        let (first, second) = results.unwrap();
+        let outcomes = [first.unwrap(), second.unwrap()];
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|result| result.disposition == CreationDisposition::Created)
+                .count(),
+            1
+        );
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|result| result.disposition == CreationDisposition::Existing)
+                .count(),
+            1
+        );
+        assert!(outcomes
+            .iter()
+            .all(|result| result.session.id == "same-session"));
+    }
+
     #[test]
     fn automation_flags_validate_keys_and_refuse_interactive_json() {
         use crate::cli::Cli;
@@ -844,6 +940,9 @@ mod tests {
             "title": "original", "status": "stopped",
         }))
         .unwrap();
+        let mut unfinished = row.clone();
+        unfinished.status = "creating".into();
+        assert!(existing_creation(&[unfinished], "cos:task-1", "owner").is_err());
         let rows = vec![row];
         assert_eq!(
             existing_creation(&rows, "cos:task-1", "owner")
@@ -857,7 +956,7 @@ mod tests {
             .unwrap()
             .is_none());
         let output = serde_json::to_value(CreationJson {
-            creation: "resolved",
+            creation: CreationDisposition::Created,
             session: &rows[0],
             launch: None,
             launch_error: Some("not confirmed".into()),
@@ -987,7 +1086,8 @@ mod tests {
                 );
             } else {
                 let created = result.expect("durably finalized creation must reconcile");
-                assert_eq!(created.id, id);
+                assert_eq!(created.session.id, id);
+                assert_eq!(created.disposition, CreationDisposition::Reconciled);
             }
             let rows = storage.load().unwrap();
             let matching: Vec<_> = rows
