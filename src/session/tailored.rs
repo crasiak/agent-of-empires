@@ -148,6 +148,12 @@ pub(crate) fn is_capture(instance: &crate::session::Instance) -> bool {
 /// Splits a Capture Session's launch arguments into the capture prompt, shell
 /// quoted, and the other arguments. `None` when no single word is a canonical
 /// capture prompt for this Session's profile, or the arguments do not parse.
+///
+/// Qualification (`managed_user_argv`) currently admits a guarded Capture launch
+/// only when its arguments are exactly the prompt; Pi's managed-argument policy
+/// refuses a positional prompt beside other flags. So today the prompt is the
+/// only argument, and keeping other arguments, or passing them all through on
+/// `None`, is defensive.
 pub(crate) fn split_capture_prompt(
     instance: &crate::session::Instance,
     launch_args: &str,

@@ -2049,7 +2049,8 @@ impl Instance {
                 cmd.push_str(flag);
             }
             // Capture's prompt starts a conversation, so it is appended below only
-            // when this launch does not continue one; other arguments stay here.
+            // when this launch does not continue one. Qualification admits only the
+            // prompt today, so keeping other arguments here is defensive.
             let (capture_prompt, other_args) = crate::session::tailored::is_capture(self)
                 .then(|| crate::session::tailored::split_capture_prompt(self, &launch_args))
                 .flatten()
@@ -2951,7 +2952,7 @@ sandbox = "unsupported"
         let _pi = crate::session::test_support::install_login_shell_path_command(
             home.path(),
             "pi",
-            "#!/bin/sh\nprintf '%s\\n' '--session-id --session --extension'\n",
+            "#!/bin/sh\nprintf '%s\\n' '--session-id --session --extension --fork'\n",
         );
         let _ledger = crate::session::test_support::install_login_shell_path_command(
             home.path(),
@@ -3033,7 +3034,9 @@ sandbox = "unsupported"
             "A resumed Capture must not resend its prompt as a new turn: {command}"
         );
         assert_eq!(instance.agent_session_id.as_deref(), Some(sid.as_str()));
-        // Only the prompt is withheld on resume; a user's own flags stay.
+        // Only the prompt is withheld on resume; other arguments stay. This passes
+        // the native execution in directly and so bypasses qualification, which
+        // today refuses a Capture launch whose arguments are not just the prompt.
         let prompt_only = instance.extra_args.clone();
         instance.extra_args = format!("{prompt_only} --thinking high");
         let command = instance
@@ -3048,10 +3051,27 @@ sandbox = "unsupported"
         assert!(command.contains("--thinking high"), "{command}");
         assert!(!command.contains("Resume this idea"), "{command}");
         instance.extra_args = prompt_only;
-        // Fork is allowed, as for document chat.
+        // Fork is allowed, as for document chat, and the child, whose history
+        // already holds the prompt, does not receive it again.
         assert!(instance
             .fork_parent_ref()
             .is_ok_and(|parent| parent.is_some()));
+        let mut fork = instance.clone();
+        fork.id = tool_instance("pi", scratch.to_str().unwrap()).id;
+        fork.agent_session_id = Some(uuid::Uuid::new_v4().to_string());
+        fork.agent_session_binding = None;
+        fork.resume_intent = ResumeIntent::Fork { from: sid.clone() };
+        let command = fork
+            .build_host_command(
+                fork.resolved_agent(),
+                Some(&native),
+                &mut fork.conversation_state(),
+            )
+            .unwrap()
+            .command
+            .unwrap();
+        assert!(command.contains("--fork "), "{command}");
+        assert!(!command.contains("Resume this idea"), "{command}");
         // A recorded conversation whose transcript is gone starts fresh under its
         // recorded id (`is_existing` still reports true), so the prompt is sent.
         if let Some(binding) = instance.agent_session_binding.as_mut() {
