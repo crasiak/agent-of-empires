@@ -2021,6 +2021,9 @@ impl Instance {
             let document_chat = crate::session::tailored::document::account(self).is_some();
             let ledger_pi =
                 crate::session::ledger_pi::profile(&self.tool, &self.get_tool_command()).is_some();
+            // Document chat and Capture resume, which the run guard refuses.
+            let run_guarded =
+                ledger_pi && !crate::session::tailored::launches_outside_run_guard(self);
             if document_chat {
                 anyhow::ensure!(
                     identity_extension.is_some() && !self.is_sandboxed(),
@@ -2045,8 +2048,17 @@ impl Instance {
             if let Some((ref flag, _)) = identity_extension {
                 cmd.push_str(flag);
             }
-            if !launch_args.is_empty() {
-                cmd = format!("{} {}", cmd, launch_args);
+            // Capture's prompt starts a conversation, so it is appended below only
+            // when this launch does not continue one. Qualification admits only the
+            // prompt today, so keeping other arguments here is defensive.
+            let (capture_prompt, other_args) = crate::session::tailored::is_capture(self)
+                .then(|| crate::session::tailored::split_capture_prompt(self, &launch_args))
+                .flatten()
+                .map_or((None, launch_args.clone()), |(prompt, rest)| {
+                    (Some(prompt), rest)
+                });
+            if !other_args.is_empty() {
+                cmd = format!("{} {}", cmd, other_args);
             }
             if host_command.is_none() {
                 if let Some(yolo) = yolo {
@@ -2077,8 +2089,7 @@ impl Instance {
                 }
             }
             apply_first_launch_agent_name(&mut cmd, agent, self, execution, is_existing);
-            if ledger_pi
-                && !document_chat
+            if run_guarded
                 && execution.is_some_and(|e| {
                     e.inputs.pi_integration == crate::session::config::PiIntegration::Afk
                 })
@@ -2102,7 +2113,7 @@ impl Instance {
             )?;
             apply_ssh_prompt_suppression(&mut cmd);
             apply_no_daemon_flag(&mut cmd, agent, self, execution, unpinned);
-            if ledger_pi && !document_chat {
+            if run_guarded {
                 let native = execution.context("Ledger Pi native execution is unavailable")?;
                 cmd = native
                     .ledger_runtime
@@ -2111,6 +2122,15 @@ impl Instance {
                     .guarded_command(&cmd, &native.inputs.host_environment_pairs())?;
             }
             apply_agent_launch_env(&mut cmd, agent);
+            // `is_existing` alone also covers a recorded id whose transcript is gone;
+            // Pi then starts that id fresh, which needs the prompt.
+            let resumes_transcript =
+                is_existing && execution.is_some_and(|e| e.pi_transcript_path.is_some());
+            let forks = matches!(self.resume_intent, ResumeIntent::Fork { .. });
+            if let Some(prompt) = capture_prompt.filter(|_| !resumes_transcript && !forks) {
+                cmd.push(' ');
+                cmd.push_str(&prompt);
+            }
             if document_chat {
                 anyhow::ensure!(!is_existing || execution.is_some_and(|e| e.pi_transcript_path.is_some()), "Document native transcript is unavailable; refusing to start a fresh conversation");
                 let initial = crate::session::tailored::document::initial_args(self, is_existing)?;
@@ -2918,6 +2938,161 @@ sandbox = "unsupported"
                 .is_err(),
             "Missing native history must not silently start/replay a paid turn"
         );
+    }
+
+    /// Capture, like document chat, resumes through an ordinary `ledger run`:
+    /// Ledger's run guard refuses `--session`, so a guarded launch never could.
+    #[test]
+    #[serial_test::serial]
+    fn capture_native_command_resumes_outside_the_run_guard() {
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        crate::agents::forget_agent_help_for_test();
+        let _pi_env = EnvGuard::unset(&["PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"]);
+        let _pi = crate::session::test_support::install_login_shell_path_command(
+            home.path(),
+            "pi",
+            "#!/bin/sh\nprintf '%s\\n' '--session-id --session --extension --fork'\n",
+        );
+        let _ledger = crate::session::test_support::install_login_shell_path_command(
+            home.path(),
+            "ledger",
+            "#!/bin/sh\nexit 99\n",
+        );
+        let scratch = home.path().join("scratch-fixture");
+        std::fs::create_dir(&scratch).unwrap();
+        let mut instance = tool_instance("pi", scratch.to_str().unwrap());
+        set_pi_integration(&instance, "identity");
+        let mut native = instance.resolve_native_execution(None).unwrap();
+        native.pi_pinnable = true;
+        native.program = home.path().join("bin/ledger");
+        let launch = crate::session::tailored::TailoredRequest {
+            preset: "capture-idea".into(),
+            account: crate::session::tailored::CaptureAccount::Personal,
+            idea: "Resume this idea".into(),
+            immediately: false,
+            document: None,
+        }
+        .launch()
+        .unwrap();
+        instance.command = launch.command;
+        instance.extra_args = launch.extra_args;
+        assert!(
+            instance.guarded_ledger_fresh_only(),
+            "Only a scratch Capture Session leaves the run guard"
+        );
+        instance.scratch = true;
+        assert!(!instance.guarded_ledger_fresh_only());
+        // AFK requires a guarded launch, so a Capture launch never binds it.
+        let mut afk = instance.clone();
+        afk.id = tool_instance("pi", scratch.to_str().unwrap()).id;
+        let policy = native.inputs.pi_integration;
+        native.inputs.pi_integration = crate::session::config::PiIntegration::Afk;
+        let command = afk
+            .build_host_command(
+                afk.resolved_agent(),
+                Some(&native),
+                &mut afk.conversation_state(),
+            )
+            .unwrap()
+            .command
+            .unwrap();
+        assert!(!command.contains("--aoe-afk-binding"), "{command}");
+        native.inputs.pi_integration = policy;
+        let first = instance
+            .build_host_command(
+                instance.resolved_agent(),
+                Some(&native),
+                &mut instance.conversation_state(),
+            )
+            .unwrap();
+        let command = first.command.unwrap();
+        assert!(!first.is_existing);
+        assert!(!command.contains("--expect-launch"), "{command}");
+        assert_eq!(command.matches("Resume this idea").count(), 1, "{command}");
+        let sid = instance.agent_session_id.clone().unwrap();
+        let store = home.path().join("native-history");
+        std::fs::create_dir(&store).unwrap();
+        let transcript = publish_host_pi_transcript(&instance.id, &sid, &store);
+        native.pi_transcript_path = Some(transcript.to_str().unwrap().into());
+        let resumed = instance
+            .build_host_command(
+                instance.resolved_agent(),
+                Some(&native),
+                &mut instance.conversation_state(),
+            )
+            .unwrap();
+        let command = resumed.command.unwrap();
+        assert!(resumed.is_existing);
+        assert!(
+            command.contains("--session ") && command.contains(transcript.to_str().unwrap()),
+            "{command}"
+        );
+        assert!(!command.contains("--expect-launch"), "{command}");
+        assert!(
+            !command.contains("Resume this idea"),
+            "A resumed Capture must not resend its prompt as a new turn: {command}"
+        );
+        assert_eq!(instance.agent_session_id.as_deref(), Some(sid.as_str()));
+        // Only the prompt is withheld on resume; other arguments stay. This passes
+        // the native execution in directly and so bypasses qualification, which
+        // today refuses a Capture launch whose arguments are not just the prompt.
+        let prompt_only = instance.extra_args.clone();
+        instance.extra_args = format!("{prompt_only} --thinking high");
+        let command = instance
+            .build_host_command(
+                instance.resolved_agent(),
+                Some(&native),
+                &mut instance.conversation_state(),
+            )
+            .unwrap()
+            .command
+            .unwrap();
+        assert!(command.contains("--thinking high"), "{command}");
+        assert!(!command.contains("Resume this idea"), "{command}");
+        instance.extra_args = prompt_only;
+        // Fork is allowed, as for document chat, and the child, whose history
+        // already holds the prompt, does not receive it again.
+        assert!(instance
+            .fork_parent_ref()
+            .is_ok_and(|parent| parent.is_some()));
+        let mut fork = instance.clone();
+        fork.id = tool_instance("pi", scratch.to_str().unwrap()).id;
+        fork.agent_session_id = Some(uuid::Uuid::new_v4().to_string());
+        fork.agent_session_binding = None;
+        fork.resume_intent = ResumeIntent::Fork { from: sid.clone() };
+        let command = fork
+            .build_host_command(
+                fork.resolved_agent(),
+                Some(&native),
+                &mut fork.conversation_state(),
+            )
+            .unwrap()
+            .command
+            .unwrap();
+        assert!(command.contains("--fork "), "{command}");
+        assert!(!command.contains("Resume this idea"), "{command}");
+        // A recorded conversation whose transcript is gone starts fresh under its
+        // recorded id (`is_existing` still reports true), so the prompt is sent.
+        if let Some(binding) = instance.agent_session_binding.as_mut() {
+            binding.provenance = crate::session::ConversationProvenance::Observed;
+        }
+        native.pi_transcript_path = None;
+        let fresh = instance
+            .build_host_command(
+                instance.resolved_agent(),
+                Some(&native),
+                &mut instance.conversation_state(),
+            )
+            .unwrap();
+        assert!(fresh.is_existing);
+        let command = fresh.command.unwrap();
+        assert!(!command.contains("--session "), "{command}");
+        assert!(
+            command.contains(&format!("--session-id {sid}")),
+            "{command}"
+        );
+        assert_eq!(command.matches("Resume this idea").count(), 1, "{command}");
     }
 
     #[test]

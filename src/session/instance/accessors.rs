@@ -661,7 +661,7 @@ impl Instance {
 
     pub(crate) fn guarded_ledger_fresh_only(&self) -> bool {
         crate::session::ledger_pi::profile(&self.tool, &self.get_tool_command()).is_some()
-            && crate::session::tailored::document::account(self).is_none()
+            && !crate::session::tailored::launches_outside_run_guard(self)
     }
 
     pub fn supports_native_resume(&self) -> bool {
