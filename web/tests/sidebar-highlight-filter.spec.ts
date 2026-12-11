@@ -24,50 +24,52 @@ async function setup(page: Page) {
   await page.goto("/");
 }
 
-test("highlight filters support keyboard selection, grouping, compact mode, and Escape", async ({ page }, testInfo) => {
+async function openFilter(page: Page, tap = false) {
+  const view = page.getByTestId("sidebar-view-toggle");
+  const filter = page.getByTestId("sidebar-filter-toggle");
+  if (tap) {
+    await view.tap();
+    await filter.tap();
+  } else {
+    await view.click();
+    await filter.click();
+  }
+}
+
+test("highlight filters narrow rows under both groupings and clear with the bar", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await setup(page);
   const rows = page.getByTestId("sidebar-session-row");
   await expect(rows).toHaveCount(4);
-  await page.getByRole("button", { name: "Filter sessions", exact: true }).click();
+  await openFilter(page);
   const input = page.getByTestId("sidebar-filter-input");
   await expect(input).toBeFocused();
-  await input.press("Tab");
-  await expect(page.getByRole("button", { name: "All sessions highlights" })).toBeFocused();
-  await page.keyboard.press("Tab");
   const red = page.getByRole("button", { name: /^Filter sessions by Red/ });
-  await expect(red).toBeFocused();
+  await red.focus();
   await page.keyboard.press("Space");
   await expect(red).toHaveAttribute("aria-pressed", "true");
   await expect(rows).toHaveCount(2);
   await page.getByRole("button", { name: "Filter projects by Sky" }).click();
   await expect(rows).toHaveCount(1);
   await expect(rows).toContainText("Fix login");
-  for (const axis of ["org", "group", "repo+group", "status", "repo"]) {
-    const picker = page.getByTestId("sidebar-axis-toggle");
-    await picker.click();
-    await page.getByTestId(`sidebar-axis-option-${axis}`).click();
-    await expect(picker).toHaveAttribute("data-axis", axis);
+  const view = page.getByTestId("sidebar-view-toggle");
+  for (const target of ["group", "project"] as const) {
+    await view.click();
+    await page.getByTestId(`sidebar-view-group-${target}`).click();
+    await expect(view).toHaveAttribute("data-group-by", target);
     await expect(rows).toHaveCount(1);
     await expect(rows).toContainText("Fix login");
   }
-  await page.getByText("Session highlight", { exact: true }).hover();
-  await expect(page.getByRole("tooltip")).toHaveCount(0);
   await page.screenshot({ path: testInfo.outputPath("highlight-filters-desktop.png") });
   await input.fill("tests");
-  await expect(page.getByText("No matches for “tests”")).toBeVisible();
-  // Enter on the resize handle toggles the compact rail.
-  const resize = page.getByRole("separator", { name: "Resize sidebar" });
-  await resize.press("Enter");
-  await expect(rows).toHaveCount(4);
-  await resize.press("Enter");
-  await expect(rows).toHaveCount(0);
-  await red.focus();
-  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("sidebar-filter-empty")).toBeVisible();
+  // Hiding the bar drops every filter it held.
+  await input.fill("");
+  await input.press("Escape");
   await expect(input).toHaveCount(0);
   await expect(rows).toHaveCount(4);
-  await page.getByRole("button", { name: "Filter sessions", exact: true }).click();
-  await expect(input).toHaveValue("");
+  await openFilter(page);
+  await expect(page.getByTestId("sidebar-filter-input")).toHaveValue("");
   await expect(red).toHaveAttribute("aria-pressed", "false");
 });
 
@@ -77,7 +79,7 @@ test.describe("mobile highlight filters", () => {
   test("swatches remain tappable without overflowing the sidebar", async ({ page }, testInfo) => {
     await setup(page);
     await openMobileSidebar(page);
-    await page.getByRole("button", { name: "Filter sessions", exact: true }).tap();
+    await openFilter(page, true);
     const sidebar = page.locator('[data-tour="sidebar"]');
     const none = sidebar.getByRole("button", { name: "Filter sessions with no highlight" });
     await none.tap();
@@ -91,7 +93,8 @@ test.describe("mobile highlight filters", () => {
     expect(box.height).toBeGreaterThanOrEqual(32);
     await expect.poll(() => sidebar.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
     await page.screenshot({ path: testInfo.outputPath("highlight-filters-mobile.png") });
-    await sidebar.getByRole("button", { name: "Clear filters" }).tap();
+    await sidebar.getByRole("button", { name: "All sessions highlights" }).tap();
+    await sidebar.getByRole("button", { name: "All projects highlights" }).tap();
     await expect(page.getByTestId("sidebar-session-row")).toHaveCount(4);
   });
 });

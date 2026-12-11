@@ -13,7 +13,7 @@ for (const width of [1440, 390]) {
       return route.fulfill({ status: 403, json: { error: "Unavailable in CityHall" } });
     });
     await page.goto("/session/pinch-test");
-    await expect(page.getByText("CityHall agent", { exact: true }).first()).toBeVisible();
+    await expect(page.getByText("CityHall agent", { exact: true }).filter({ visible: true }).first()).toBeVisible();
     await page.clock.runFor(31_000);
     await expect(page.getByTestId("session-info")).toHaveCount(0);
     expect(requests).toEqual([]);

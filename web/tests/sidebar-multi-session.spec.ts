@@ -254,7 +254,8 @@ test.describe("Sidebar multi-session (#956)", () => {
     await input.press("Enter");
     await expect(projectHeader.getByText("Client Alpha")).toBeVisible();
 
-    await page.getByLabel("Filter sessions").click();
+    await page.getByTestId("sidebar-view-toggle").click();
+    await page.getByTestId("sidebar-filter-toggle").click();
     const filter = page.locator("[data-testid='sidebar-filter-input']");
     await filter.fill("client alpha");
     await expect(page.locator("[data-testid='sidebar-group-header']")).toHaveCount(1);

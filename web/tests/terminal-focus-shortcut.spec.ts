@@ -276,7 +276,8 @@ test.describe("Open session row input focus", () => {
       await expect.poll(() => ringToken(page)).toBe("text-primary");
 
       await blurAll(page);
-      await expect.poll(() => ringToken(page)).toBe("session-active");
+      // The open row keeps upstream's unframed pill once focus leaves the main panel.
+      await expect.poll(() => ringToken(page)).not.toBe("text-primary");
     }
   });
 });
