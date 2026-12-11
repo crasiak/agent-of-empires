@@ -31,20 +31,20 @@ impl std::fmt::Display for HookStatus {
     }
 }
 
-pub enum DetectionMethod {
-    Which(&'static str),
-    RunWithArg(&'static str, &'static str),
+pub enum DetectionMethod<'a> {
+    Which(&'a str),
+    RunWithArg(&'a str, &'a str),
 }
 
-pub enum YoloMode {
-    CliFlag(&'static str),
-    EnvVar(&'static str, &'static str),
+pub enum YoloMode<'a> {
+    CliFlag(&'a str),
+    EnvVar(&'a str, &'a str),
     AlwaysYolo,
     /// Two generations, one contract: an agent spanning the rename declares
     /// both and `resolve` picks the one the installed build understands.
     EitherGeneration {
-        legacy: &'static YoloMode,
-        current: &'static YoloMode,
+        legacy: &'a YoloMode<'a>,
+        current: &'a YoloMode<'a>,
     },
 }
 
@@ -60,12 +60,12 @@ pub enum AgentGeneration {
     Unknown,
 }
 
-impl YoloMode {
+impl<'a> YoloMode<'a> {
     /// The mechanism the installed build understands. A mode that spans two
     /// generations resolves to the matching arm; any other mode is itself.
     /// `None` means the generation is unknown, so neither arm can be claimed
     /// and the caller has to refuse rather than pick one for the user.
-    pub fn resolve(&'static self, generation: AgentGeneration) -> Option<&'static YoloMode> {
+    pub fn resolve(&self, generation: AgentGeneration) -> Option<&YoloMode<'a>> {
         match self {
             YoloMode::EitherGeneration { legacy, current } => match generation {
                 AgentGeneration::Legacy => Some(legacy),
@@ -98,13 +98,13 @@ pub fn is_always_yolo(name: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResumeStrategy {
-    Flag(&'static str),
+pub enum ResumeStrategy<'a> {
+    Flag(&'a str),
     FlagPair {
-        existing: &'static str,
-        new_session: &'static str,
+        existing: &'a str,
+        new_session: &'a str,
     },
-    Subcommand(&'static str),
+    Subcommand(&'a str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,8 +179,8 @@ impl SessionCaptureSpec {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SessionSupport {
-    pub resume: ResumeStrategy,
+pub struct SessionSupport<'a> {
+    pub resume: ResumeStrategy<'a>,
     pub capture: Option<SessionCaptureSpec>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,7 +217,7 @@ impl ForkStrategy {
     /// generations resolves to the matching arm; any other is itself. `None`
     /// means the generation is unknown, so the caller has to refuse rather than
     /// pick one for the user.
-    pub fn resolve(&'static self, generation: AgentGeneration) -> Option<&'static ForkStrategy> {
+    pub fn resolve(&self, generation: AgentGeneration) -> Option<&ForkStrategy> {
         match self {
             ForkStrategy::EitherGeneration { legacy, current } => match generation {
                 AgentGeneration::Legacy => Some(legacy),
@@ -383,34 +383,37 @@ pub enum SidecarFormat {
     KimiToml,
 }
 
-pub struct AgentDef {
-    pub name: &'static str,
-    pub binary: &'static str,
+pub struct AgentDef<'a> {
+    pub name: &'a str,
+    pub binary: &'a str,
     /// Must not be combined with `ResumeStrategy::Subcommand`, which inserts after the binary.
-    pub launch_subcommand: Option<&'static str>,
-    pub aliases: &'static [&'static str],
-    pub detection: DetectionMethod,
-    pub yolo: Option<YoloMode>,
+    pub launch_subcommand: Option<&'a str>,
+    pub aliases: &'a [&'a str],
+    pub detection: DetectionMethod<'a>,
+    pub yolo: Option<YoloMode<'a>>,
     /// Set when this agent's `yolo` and `fork_strategy` each declare a legacy
     /// and a current arm, so a launch resolves both against the installed
     /// binary. Declaring it once keeps the two from disagreeing.
     pub spans_agent_generations: bool,
-    pub instruction_flag: Option<&'static str>,
+    pub instruction_flag: Option<&'a str>,
     /// One argv token placed before the prompt; never contains a `{}` placeholder.
-    pub oneshot_flag: Option<&'static str>,
+    pub oneshot_flag: Option<&'a str>,
+    pub model_flag: Option<&'a str>,
     pub set_default_command: bool,
     pub detect_status: fn(&str) -> Status,
-    pub container_env: &'static [(&'static str, &'static str)],
+    pub container_env: &'a [(&'a str, &'a str)],
     pub hook_config: Option<AgentHookConfig>,
     pub sidecar_hooks: Option<SidecarHooks>,
-    pub session_support: Option<SessionSupport>,
+    pub session_support: Option<SessionSupport<'a>>,
     pub fork_strategy: ForkStrategy,
     pub host_only: bool,
     /// Delay before Enter, for agents whose paste-burst detection swallows a fast Enter.
     pub send_keys_enter_delay_ms: u64,
-    pub ready_marker: Option<&'static str>,
-    pub install_hint: &'static str,
-    pub permission_response: Option<PermissionResponse>,
+    /// Case-insensitive screen text that shows the agent's input box is up;
+    /// any one suffices. Empty means readiness cannot be told from a dialog.
+    pub ready_markers: &'a [&'a str],
+    pub install_hint: &'a str,
+    pub permission_response: Option<PermissionResponse<'a>>,
     pub lifecycle: AgentLifecycle,
 }
 
@@ -421,10 +424,10 @@ pub enum KeyToken<'a> {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct PermissionResponse {
-    pub allow: &'static [KeyToken<'static>],
-    pub allow_always: Option<&'static [KeyToken<'static>]>,
-    pub deny: &'static [KeyToken<'static>],
+pub struct PermissionResponse<'a> {
+    pub allow: &'a [KeyToken<'a>],
+    pub allow_always: Option<&'a [KeyToken<'a>]>,
+    pub deny: &'a [KeyToken<'a>],
 }
 
 const fn hook(name: &'static str, status: HookStatus) -> HookEvent {
@@ -596,11 +599,11 @@ pub(crate) const KIMI_SIDECAR_EVENTS: &[SidecarHookEvent] = &[
 ];
 
 const fn session_support(
-    resume: ResumeStrategy,
+    resume: ResumeStrategy<'static>,
     backend: SessionCaptureBackend,
     host: SessionCaptureContext,
     sandbox: SessionCaptureContext,
-) -> Option<SessionSupport> {
+) -> Option<SessionSupport<'static>> {
     Some(SessionSupport {
         resume,
         capture: Some(SessionCaptureSpec {
@@ -611,7 +614,7 @@ const fn session_support(
     })
 }
 
-const fn resume_only(resume: ResumeStrategy) -> Option<SessionSupport> {
+const fn resume_only(resume: ResumeStrategy<'static>) -> Option<SessionSupport<'static>> {
     Some(SessionSupport {
         resume,
         capture: None,
@@ -636,7 +639,7 @@ pub(crate) const fn agent(
     name: &'static str,
     binary: &'static str,
     install_hint: &'static str,
-) -> AgentDef {
+) -> AgentDef<'static> {
     AgentDef {
         name,
         binary,
@@ -647,6 +650,7 @@ pub(crate) const fn agent(
         spans_agent_generations: false,
         instruction_flag: None,
         oneshot_flag: None,
+        model_flag: None,
         set_default_command: false,
         detect_status: status_detection::detect_hook_only_status,
         container_env: &[],
@@ -656,14 +660,14 @@ pub(crate) const fn agent(
         fork_strategy: ForkStrategy::Unsupported,
         host_only: false,
         send_keys_enter_delay_ms: 0,
-        ready_marker: None,
+        ready_markers: &[],
         install_hint,
         permission_response: None,
         lifecycle: AgentLifecycle::Active,
     }
 }
 
-pub const AGENTS: &[AgentDef] = &[
+pub const AGENTS: &[AgentDef<'static>] = &[
     AgentDef {
         oneshot_flag: Some("-p"),
         yolo: Some(YoloMode::CliFlag("--dangerously-skip-permissions")),
@@ -686,6 +690,9 @@ pub const AGENTS: &[AgentDef] = &[
             SessionCaptureContext::PaneScoped,
         ),
         fork_strategy: ForkStrategy::ClaudeFork,
+        // The mode line under the input box, which varies with the permission
+        // mode and the build. The trust dialog shows none of these.
+        ready_markers: &["shift+tab to cycle", "manual mode on", "for shortcuts", "for agents"],
         // Claude's 100ms paste completion window swallows an earlier Enter.
         send_keys_enter_delay_ms: 150,
         permission_response: Some(PermissionResponse {
@@ -723,7 +730,7 @@ pub const AGENTS: &[AgentDef] = &[
             current: &ForkStrategy::ServeFork,
         },
         spans_agent_generations: true,
-        ready_marker: Some("ask anything"),
+        ready_markers: &["ask anything"],
         permission_response: Some(PermissionResponse {
             allow: &[KeyToken::Named("Enter")],
             allow_always: Some(&[
@@ -744,6 +751,7 @@ pub const AGENTS: &[AgentDef] = &[
         )
     },
     AgentDef {
+        oneshot_flag: Some("-p"),
         aliases: &["mistral-vibe"],
         detection: DetectionMethod::RunWithArg("vibe", "--version"),
         yolo: Some(YoloMode::CliFlag("--agent auto-approve")),
@@ -1000,25 +1008,6 @@ pub const AGENTS: &[AgentDef] = &[
     },
     AgentDef {
         oneshot_flag: Some("-p"),
-        yolo: Some(YoloMode::CliFlag("--auto-approve")),
-        instruction_flag: Some("--append-system-prompt {}"),
-        detect_status: status_detection::detect_omp_status,
-        container_env: &[("PI_CODING_AGENT_DIR", "/root/.omp/agent")],
-        session_support: session_support(
-            ResumeStrategy::Flag("--resume"),
-            SessionCaptureBackend::Omp,
-            SessionCaptureContext::PaneScoped,
-            SessionCaptureContext::PaneScoped,
-        ),
-        permission_response: Some(PermissionResponse {
-            allow: &[KeyToken::Named("Enter")],
-            allow_always: None,
-            deny: &[KeyToken::Named("Down"), KeyToken::Named("Enter")],
-        }),
-        ..agent("omp", "omp", "curl -fsSL https://omp.sh/install | sh")
-    },
-    AgentDef {
-        oneshot_flag: Some("-p"),
         detect_status: status_detection::detect_native_only_status,
         yolo: Some(YoloMode::AlwaysYolo),
         instruction_flag: Some("--append-system-prompt {}"),
@@ -1047,7 +1036,7 @@ pub const AGENTS: &[AgentDef] = &[
     },
 ];
 
-impl AgentDef {
+impl AgentDef<'_> {
     /// Whether a fork can run in this context. A `ValueFlag` fork leaves the
     /// child id to the agent, so it needs a capture context that can read it.
     pub fn can_fork_in(&self, sandboxed: bool) -> bool {
@@ -1088,16 +1077,18 @@ impl AgentDef {
     pub fn oneshot_trailing_args(&self) -> &'static [&'static str] {
         match self.name {
             "copilot" => &["-s", "--allow-all-tools", "--no-ask-user"],
+            // Programmatic mode inherits the configured agent, which may edit files unasked.
+            "vibe" => &["--disabled-tools", "*"],
             _ => &[],
         }
     }
 
-    pub fn oneshot_model_flag(&self) -> Option<&'static str> {
-        match self.name {
-            "claude" | "copilot" | "omp" | "prime-agent" => Some("--model"),
+    pub fn oneshot_model_flag(&self) -> Option<&str> {
+        self.model_flag.or(match self.name {
+            "claude" | "copilot" | "prime-agent" | "vibe" => Some("--model"),
             "codex" | "gemini" | "opencode" | "kimi" => Some("-m"),
             _ => None,
-        }
+        })
     }
 
     /// Stable, non-dated aliases only: AoE pins no CLI version.
@@ -1108,10 +1099,10 @@ impl AgentDef {
         }
     }
 
-    /// Value-binding `-p` (copilot, gemini, kimi) takes the prompt as its value, so model args
-    /// must trail the prompt.
+    /// Value-binding `-p` (copilot, gemini, kimi, vibe) takes the prompt as its value, so model
+    /// args must trail the prompt.
     pub fn oneshot_flag_binds_prompt(&self) -> bool {
-        matches!(self.name, "copilot" | "gemini" | "kimi")
+        matches!(self.name, "copilot" | "gemini" | "kimi" | "vibe")
     }
 
     /// Documented flag naming the agent's own session at launch. Gated by
@@ -1205,6 +1196,25 @@ fn with_agent_help<R>(
     cache_success: bool,
     inspect: impl FnOnce(&str) -> R,
 ) -> R {
+    with_agent_help_in(command, cache_success, HelpBudget::default(), inspect)
+}
+
+/// How a launcher's `--help` probe runs, beyond the shared timeouts.
+#[derive(Clone, Copy, Default)]
+struct HelpBudget {
+    /// No probe gets less time than this.
+    minimum_timeout: std::time::Duration,
+    /// Kill the probe's whole process group on timeout, for launchers that start helpers.
+    process_group: bool,
+}
+
+/// `with_agent_help` under `budget`.
+fn with_agent_help_in<R>(
+    command: &std::process::Command,
+    cache_success: bool,
+    budget: HelpBudget,
+    inspect: impl FnOnce(&str) -> R,
+) -> R {
     let Ok(program) = std::fs::canonicalize(command.get_program()) else {
         return inspect("");
     };
@@ -1221,6 +1231,7 @@ fn with_agent_help<R>(
     let mut cache = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.minimum_timeout = cache.minimum_timeout.max(budget.minimum_timeout);
     let probe_cwd = command.get_current_dir().is_none().then(std::env::temp_dir);
     let launch_cwd = match command.get_current_dir() {
         Some(cwd) if cwd.is_absolute() => std::borrow::Cow::Borrowed(cwd),
@@ -1248,6 +1259,7 @@ fn with_agent_help<R>(
                 &launch_cwd,
                 probe_cwd.as_deref().unwrap_or(&launch_cwd),
                 timeout,
+                budget.process_group,
             )
         },
         inspect,
@@ -1320,7 +1332,7 @@ const CODEX_VARIADIC_OPTIONS: &[&str] = &["-i", "--image"];
 /// A flag the older generation's help lists and the current one's does not.
 const LEGACY_GENERATION_MARKER: &str = "--fork";
 
-impl AgentDef {
+impl AgentDef<'_> {
     /// Probe the executable and environment AoE itself would launch.
     pub fn detected_generation(&self) -> AgentGeneration {
         if !self.spans_agent_generations {
@@ -1359,6 +1371,7 @@ fn run_agent_help(
     launch_cwd: &std::path::Path,
     cwd: &std::path::Path,
     timeout: std::time::Duration,
+    process_group: bool,
 ) -> Option<String> {
     let mut cmd = std::process::Command::new(command.get_program());
     cmd.arg("--help")
@@ -1380,7 +1393,12 @@ fn run_agent_help(
         }
     }
     cmd.stdin(std::process::Stdio::null()).current_dir(cwd);
-    crate::process::run_with_timeout(&mut cmd, timeout)
+    let output = if process_group {
+        crate::process::run_with_timeout_process_group(&mut cmd, timeout)
+    } else {
+        crate::process::run_with_timeout(&mut cmd, timeout)
+    };
+    output
         .ok()
         .flatten()
         .filter(|output| output.status.success())
@@ -1425,6 +1443,7 @@ enum HelpAnswer {
 #[derive(Default)]
 struct ProgramHelpCache {
     retry_timeout_escalated: bool,
+    minimum_timeout: std::time::Duration,
     contexts: Vec<CachedHelp>,
 }
 
@@ -1466,7 +1485,8 @@ impl ProgramHelpCache {
             HELP_RETRY_TIMEOUT
         } else {
             HELP_PROBE_TIMEOUT
-        };
+        }
+        .max(self.minimum_timeout);
         let help = probe(timeout).filter(|help| !help.trim().is_empty());
         if !cache_success {
             if let Some(help) = &help {
@@ -1564,12 +1584,59 @@ pub(crate) fn pi_supports_pinned_fork() -> bool {
     pi_help_advertises("--fork") && pi_supports_session_id_flag()
 }
 
+/// The least time a declared Pi wrapper's `--help` gets. A Ledger launcher answers only after
+/// a full launch; a cold one took 12.7 s. The probe runs off the UI thread.
+pub(crate) const PI_WRAPPER_HELP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Inspects the `--help` of the declared Pi wrapper at `program`, or returns `None` when it
+/// did not answer in time or failed. The wrapper is asked itself, because it may run a
+/// different Pi than `which pi`. A launcher may start helpers, so a timeout kills the probe's
+/// process group; `run_agent_help` gives it null stdin, so it does not read the terminal.
+/// Every caller shares one cached answer per wrapper file.
+fn pi_wrapper_help<R>(program: &std::path::Path, inspect: impl FnOnce(&str) -> R) -> Option<R> {
+    let budget = HelpBudget {
+        minimum_timeout: PI_WRAPPER_HELP_TIMEOUT,
+        process_group: true,
+    };
+    // A real answer is never empty; the cache reports no answer as empty help.
+    with_agent_help_in(&ambient_help_command(program), true, budget, |help| {
+        (!help.is_empty()).then(|| inspect(help))
+    })
+}
+
+/// Whether the declared Pi wrapper at `program` forks with a pinned id, or `None` when its
+/// `--help` did not answer in time or failed.
+pub(crate) fn pi_wrapper_supports_pinned_fork(program: &std::path::Path) -> Option<bool> {
+    pi_wrapper_help(program, |help| {
+        help_advertises_flag(help, "--fork") && help_advertises_flag(help, "--session-id")
+    })
+}
+
+/// Whether the declared Pi wrapper at `program` loads AoE's identity extension (`--extension`),
+/// or `None` when its `--help` did not answer in time or failed.
+pub(crate) fn pi_wrapper_supports_extension_flag(program: &std::path::Path) -> Option<bool> {
+    pi_wrapper_help(program, |help| help_advertises_flag(help, "--extension"))
+}
+
 const HELP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const HELP_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-const HELP_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const HELP_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
 
-pub fn get_agent(name: &str) -> Option<&'static AgentDef> {
-    AGENTS.iter().find(|a| a.name == name)
+pub fn get_agent(name: &str) -> Option<&'static AgentDef<'static>> {
+    AGENTS
+        .iter()
+        .chain(crate::plugin::bundled_agents::available())
+        .find(|a| a.name == name)
+}
+
+/// The native identity for `name`, whether or not a declaration supersedes it
+/// in listings. A tool keeps the identity its own contract names, so mounts,
+/// stores and recovery do not depend on which plugin currently provides it.
+pub(crate) fn native_definition(name: &str) -> Option<&'static AgentDef<'static>> {
+    AGENTS
+        .iter()
+        .chain(crate::plugin::bundled_agents::definitions())
+        .find(|agent| agent.name == name)
 }
 
 pub(crate) fn registry_lifecycle(name: &str) -> AgentLifecycle {
@@ -1585,7 +1652,7 @@ pub fn terminal_tool_for_acp_agent(agent: &str) -> Option<&'static str> {
     } else {
         agent
     };
-    get_agent(tool).map(|def| def.name)
+    native_definition(tool).map(|def| def.name)
 }
 
 /// Only claude qualifies: claude-agent-acp's session id is the id `claude --resume` reads.
@@ -1719,7 +1786,7 @@ pub(crate) fn hook_install_required(agent: &AgentDef, status_hooks_enabled: bool
 }
 
 pub fn resolved_hook_events(
-    agent: &AgentDef,
+    agent: &AgentDef<'static>,
     config: &crate::session::config::Config,
 ) -> anyhow::Result<Vec<ResolvedHookEvent>> {
     let Some(hook_cfg) = &agent.hook_config else {
@@ -1753,7 +1820,7 @@ pub fn resolved_hook_events(
 }
 
 pub fn resolved_sidecar_hook_events(
-    agent: &AgentDef,
+    agent: &AgentDef<'static>,
     config: &crate::session::config::Config,
 ) -> anyhow::Result<Vec<ResolvedHookEvent>> {
     let Some(sidecar) = &agent.sidecar_hooks else {
@@ -1809,22 +1876,30 @@ fn is_safe_agent_name(name: &str) -> bool {
         && !name.contains('\\')
 }
 
+/// The built-in pause for `tool` between typing and Enter.
+///
+/// A declared integration paces through `Instance::send_keys_enter_delay`,
+/// which keeps this table as the fallback for every program it does not own.
 pub fn send_keys_enter_delay(tool: &str) -> u64 {
     get_agent(tool)
         .map(|a| a.send_keys_enter_delay_ms)
         .unwrap_or(0)
 }
 
-pub fn ready_marker(tool: &str) -> Option<&'static str> {
-    get_agent(tool).and_then(|a| a.ready_marker)
+pub fn ready_markers(tool: &str) -> &'static [&'static str] {
+    get_agent(tool).map_or(&[], |a| a.ready_markers)
 }
 
 pub fn agent_names() -> Vec<&'static str> {
-    AGENTS.iter().map(|a| a.name).collect()
+    AGENTS
+        .iter()
+        .chain(crate::plugin::bundled_agents::available())
+        .map(|a| a.name)
+        .collect()
 }
 
 /// The longest matching token wins: `prime-agent` contains cursor's `agent` alias.
-pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
+pub(crate) fn resolve_builtin_tool_name(cmd: &str) -> Option<&'static str> {
     let cmd_lower = cmd.to_lowercase();
     if cmd_lower.is_empty() {
         return Some("claude");
@@ -1840,6 +1915,25 @@ pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
     best.map(|(_, name)| name)
 }
 
+pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
+    let lower = cmd.to_lowercase();
+    if lower.is_empty() {
+        return Some("claude");
+    }
+    let mut best: Option<(usize, &'static str)> = None;
+    for agent in AGENTS
+        .iter()
+        .chain(crate::plugin::bundled_agents::available())
+    {
+        for token in std::iter::once(agent.name).chain(agent.aliases.iter().copied()) {
+            if lower.contains(token) && best.is_none_or(|(len, _)| token.len() > len) {
+                best = Some((token.len(), agent.name));
+            }
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
 pub fn install_hint(name: &str) -> Option<&'static str> {
     get_agent(name).map(|a| a.install_hint)
 }
@@ -1848,6 +1942,7 @@ pub fn settings_index_from_name(name: Option<&str>) -> usize {
     match name {
         Some(n) => AGENTS
             .iter()
+            .chain(crate::plugin::bundled_agents::available())
             .position(|a| a.name == n)
             .map(|i| i + 1)
             .unwrap_or(0),
@@ -1859,13 +1954,18 @@ pub fn name_from_settings_index(index: usize) -> Option<&'static str> {
     if index == 0 {
         None
     } else {
-        AGENTS.get(index - 1).map(|a| a.name)
+        AGENTS
+            .iter()
+            .chain(crate::plugin::bundled_agents::available())
+            .nth(index - 1)
+            .map(|a| a.name)
     }
 }
 
 pub fn oneshot_capable_names() -> Vec<&'static str> {
     AGENTS
         .iter()
+        .chain(crate::plugin::bundled_agents::available())
         .filter(|a| a.oneshot_flag.is_some())
         .map(|a| a.name)
         .collect()
@@ -1874,6 +1974,60 @@ pub fn oneshot_capable_names() -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A real Claude Code 2.1.326 footer as `capture-pane -e` returns it: every
+    /// word carries its own color escape, so a raw substring match misses it.
+    #[test]
+    fn claude_ready_markers_match_a_colored_footer_once_escapes_are_stripped() {
+        let capture = "\x1b[39m  \x1b[38;5;211m\u{23f5}\u{23f5}\x1b[39m \x1b[38;5;211mbypass\x1b[39m \x1b[38;5;211mpermissions\x1b[39m \x1b[38;5;211mon\x1b[38;5;246m (shift+tab\x1b[39m \x1b[38;5;246mto\x1b[39m \x1b[38;5;246mcycle)\x1b[39m \x1b[38;5;246m\u{b7}\x1b[39m \x1b[38;5;246mPR\x1b[39m\n";
+        let shows = |screen: &str| {
+            let screen = screen.to_lowercase();
+            ready_markers("claude").iter().any(|m| screen.contains(m))
+        };
+        assert!(!shows(capture));
+        assert!(shows(&crate::tmux::utils::strip_ansi(capture)));
+    }
+
+    /// A Terminal-view Claude session is only typed into once its input box is
+    /// up, which shows a mode line that differs by permission mode, and never
+    /// at the first-run trust dialog.
+    #[test]
+    fn claude_ready_markers_match_every_mode_line_but_not_the_trust_dialog() {
+        let markers = ready_markers("claude");
+        let matches = |screen: &str| {
+            let screen = screen.to_lowercase();
+            markers.iter().any(|m| screen.contains(m))
+        };
+        for footer in [
+            "  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle) \u{b7} PR #1 \u{b7} \u{2190} for agents",
+            "  \u{23f5}\u{23f5} bypass permissions on (shift+tab to cycle) \u{b7} \u{2190} for agents",
+            "  \u{23f8} manual mode on \u{b7} \u{2190} for agents",
+            "  \u{23f8} plan mode on (shift+tab to cycle) \u{b7} \u{2190} for agents",
+            "  \u{23f5}\u{23f5} accept edits on (shift+tab to cycle) \u{b7} \u{2190} for agents",
+            "  ? for shortcuts",
+        ] {
+            assert!(matches(footer), "not ready on: {footer}");
+        }
+        assert!(!matches(
+            " \u{276f} No, exit\n   Yes, I trust this folder\n Enter to confirm \u{b7} Esc to cancel"
+        ));
+    }
+
+    /// A structured session on the host OMP adapter can return to its terminal
+    /// while a declaration holds the listing; unknown identities still cannot.
+    #[test]
+    #[serial_test::serial]
+    fn acp_terminal_tool_resolves_retained_identities_but_not_unknown_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        // Declared first so it reloads after the app directory is restored.
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        crate::session::test_support::install_omp_takeover("omp-next");
+
+        assert!(get_agent("omp").is_none());
+        assert_eq!(terminal_tool_for_acp_agent("omp"), Some("omp"));
+        assert_eq!(terminal_tool_for_acp_agent("not-a-tool"), None);
+    }
 
     #[cfg(unix)]
     #[test]
@@ -2021,8 +2175,7 @@ mod tests {
             if agent.oneshot_flag_binds_prompt() {
                 assert!(agent.oneshot_extra_args().is_empty(), "{name}");
             }
-            if agent.oneshot_flag == Some("-p") && !matches!(name, "claude" | "omp" | "prime-agent")
-            {
+            if agent.oneshot_flag == Some("-p") && !matches!(name, "claude" | "prime-agent") {
                 assert!(agent.oneshot_flag_binds_prompt(), "{name}");
             }
             assert_eq!(agent.oneshot_cheap_model().is_some(), name == "claude");
@@ -2401,6 +2554,37 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
             "a symlink moved to a new version kept the old version's answer"
         );
         forget_agent_help_for_test();
+    }
+
+    #[test]
+    fn a_minimum_timeout_raises_the_first_probe_budget() {
+        let mut cache = ProgramHelpCache {
+            minimum_timeout: PI_WRAPPER_HELP_TIMEOUT,
+            ..ProgramHelpCache::default()
+        };
+        let cwd = std::env::temp_dir();
+        let mut command = std::process::Command::new("pi-wrapper");
+        command.env_clear().current_dir(&cwd);
+        let mut given = None;
+        let help = cache.with_help(
+            HelpContext {
+                command: &command,
+                launch_cwd: &cwd,
+                probe_cwd: None,
+            },
+            true,
+            std::time::Instant::now,
+            |timeout| {
+                given = Some(timeout);
+                Some("--fork".into())
+            },
+            str::to_owned,
+        );
+        assert_eq!(help, "--fork");
+        assert!(
+            given.unwrap() >= std::time::Duration::from_secs(30),
+            "{given:?}"
+        );
     }
 
     #[test]
@@ -2803,7 +2987,7 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
         assert_eq!(settings_index_from_name(None), 0);
         assert_eq!(settings_index_from_name(Some("unknown")), 0);
         assert_eq!(name_from_settings_index(0), None);
-        assert_eq!(name_from_settings_index(AGENTS.len() + 1), None);
+        assert_eq!(name_from_settings_index(agent_names().len() + 1), None);
         for (i, agent) in AGENTS.iter().enumerate() {
             assert_eq!(settings_index_from_name(Some(agent.name)), i + 1);
             assert_eq!(name_from_settings_index(i + 1), Some(agent.name));

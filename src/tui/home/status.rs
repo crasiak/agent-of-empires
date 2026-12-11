@@ -240,13 +240,21 @@ impl HomeView {
     }
 
     pub fn connect_runtime(&mut self) {
+        self.connect_runtime_prepared(None);
+    }
+
+    /// Connects the sidebar feed, reusing a connection startup already opened.
+    pub(in crate::tui) fn connect_runtime_prepared(
+        &mut self,
+        prepared: Option<crate::tui::session_feed::Prepared>,
+    ) {
         self.session_feed_reload_retry_at = None;
         self.session_feed_failed_cursor = None;
         self.canonical_metadata_lag = None;
         self.pending_created_attach = None;
         self.set_sidebar_source(crate::tui::session_feed::SidebarSource::Connecting, None);
         self.session_feed
-            .connect(self.active_profile.clone().unwrap_or_default());
+            .connect_prepared(self.active_profile.clone().unwrap_or_default(), prepared);
     }
 
     /// The Daemon state the footer's R entry and the Connections hub surface. None while
@@ -265,7 +273,7 @@ impl HomeView {
         }
         match self.sidebar_source {
             SidebarSource::Connecting => None,
-            SidebarSource::Disconnected => Some(DaemonAttention::Offline),
+            SidebarSource::Disconnected => Some(self.offline_attention),
             SidebarSource::Daemon
                 if self.session_feed.cityhall_mode()
                     || self.session_feed.any_pending()
@@ -311,14 +319,18 @@ impl HomeView {
         let reason = (source == SidebarSource::Disconnected)
             .then(|| reason.filter(|reason| !reason.is_empty()))
             .flatten();
-        if self.sidebar_source == source && reason == self.runtime_failure_reason.as_deref() {
+        let attention_cleared = std::mem::replace(
+            &mut self.offline_attention,
+            crate::tui::dialogs::DaemonAttention::Offline,
+        ) != crate::tui::dialogs::DaemonAttention::Offline;
+        if self.sidebar_source == source
+            && reason == self.runtime_failure_reason.as_deref()
+            && !attention_cleared
+        {
             return false;
         }
         self.runtime_failure_reason = reason.map(str::to_owned);
         self.sidebar_source = source;
-        if source == SidebarSource::Daemon {
-            self.project_registry_authoritative = true;
-        }
         if source != SidebarSource::Daemon {
             self.pending_created_attach = None;
             self.cancel_native_attachment();
@@ -342,6 +354,21 @@ impl HomeView {
             ),
         }
         true
+    }
+
+    /// Show the offline takeover in `attention`, with `reason` under it.
+    pub(in crate::tui) fn set_offline_attention(
+        &mut self,
+        attention: crate::tui::dialogs::DaemonAttention,
+        reason: Option<&str>,
+    ) -> bool {
+        let changed = self.set_sidebar_source(
+            crate::tui::session_feed::SidebarSource::Disconnected,
+            reason,
+        );
+        let attention_changed = self.offline_attention != attention;
+        self.offline_attention = attention;
+        changed || attention_changed
     }
 
     /// Whether applying this runtime revision would outrun the local storage
@@ -452,6 +479,7 @@ impl HomeView {
         &mut self,
         errors: Vec<crate::tui::session_feed::SessionCommandError>,
     ) -> bool {
+        self.note_bulk_restart_errors(&errors);
         if errors.is_empty() {
             return false;
         }
@@ -669,7 +697,10 @@ impl HomeView {
             instance.notify_on_waiting = row.notify_on_waiting;
             instance.notify_on_idle = row.notify_on_idle;
             instance.notify_on_error = row.notify_on_error;
-            instance.last_error.clone_from(&row.last_error);
+            match row.last_error.as_deref() {
+                Some(error) => instance.last_error.set(error),
+                None => instance.last_error.clear(),
+            }
             instance.pane_dead_observed = row.pane_dead_observed;
             if let Some(status) = Status::from_api_str(&row.status) {
                 instance.status = status;
@@ -698,10 +729,7 @@ impl HomeView {
                     &mut instance.idle_dormant_since,
                 ),
             ] {
-                *current = raw
-                    .map(chrono::DateTime::parse_from_rfc3339)
-                    .transpose()?
-                    .map(|stamp| stamp.with_timezone(&chrono::Utc));
+                *current = raw.map(crate::time::Timestamp::parse_rfc3339).transpose()?;
             }
             next.insert(row.id.clone(), instance);
         }
@@ -744,7 +772,12 @@ impl HomeView {
                 }
             }
         }
+        self.keep_steno_arcs(&mut next);
         self.instances = next;
+        // Before the next draw: settles each new or re-identified row's arc band height.
+        self.prime_steno_arcs(super::work_arc::STENO_PRIME_CAP);
+        self.badge_identities
+            .retain(|id, _| self.instances.contains_key(id));
         self.group_trees = trees;
         self.storages.extend(opened_storages);
         self.storages.retain(|name, _| {
@@ -846,6 +879,18 @@ impl HomeView {
     /// Apply a pending session-list result from the daemon. Returns true if
     /// the caller should redraw.
     pub fn apply_session_feed(&mut self) -> bool {
+        self.apply_session_feed_with_dialogs(true)
+    }
+
+    /// Apply a pending session-list result without promoting a runtime dialog.
+    /// The event loop dispatches the key that woke it before the next draw, so
+    /// a dialog promoted here would eat a key the user never saw. The tick path
+    /// promotes instead, always ahead of a draw.
+    pub fn apply_session_feed_before_input(&mut self) -> bool {
+        self.apply_session_feed_with_dialogs(false)
+    }
+
+    fn apply_session_feed_with_dialogs(&mut self, promote_dialogs: bool) -> bool {
         use crate::tui::session_feed::{SessionFeedResult, SidebarSource};
         use std::sync::mpsc::TryRecvError;
 
@@ -917,6 +962,8 @@ impl HomeView {
                                     self.instances.keys().map(String::as_str).collect();
                                 self.structured_pending_approvals
                                     .retain(|id, _| ids.contains(id.as_str()));
+                                self.badge_identities
+                                    .retain(|id, _| ids.contains(id.as_str()));
                                 self.refresh_projection_presentation();
                                 self.session_feed_reload_retry_at = None;
                                 self.session_feed_failed_cursor = None;
@@ -926,6 +973,7 @@ impl HomeView {
                                 metadata_changed |=
                                     self.session_feed.mark_snapshot_applied(snapshot);
                                 snapshot_applied = true;
+                                self.enforce_trash_read_only();
                             }
                         }
                         metadata_changed |= self.set_sidebar_source(SidebarSource::Daemon, None);
@@ -938,6 +986,13 @@ impl HomeView {
                     self.canonical_metadata_lag = None;
                     self.pending_created_attach = None;
                     self.set_sidebar_source(SidebarSource::Disconnected, Some(&reason))
+                }
+                SessionFeedResult::Mismatched { attention, summary } => {
+                    self.session_feed_reload_retry_at = None;
+                    self.session_feed_failed_cursor = None;
+                    self.canonical_metadata_lag = None;
+                    self.pending_created_attach = None;
+                    self.set_offline_attention(attention, Some(&summary))
                 }
             },
             Err(TryRecvError::Empty) => false,
@@ -957,7 +1012,10 @@ impl HomeView {
             self.session_feed
                 .applied_session(diff.session_id.as_deref()?)
                 .filter(|row| row.profile == diff.profile)
-                .and_then(|row| row.base_branch_override.as_deref())
+                .and_then(|row| match row.workspace_repos.as_slice() {
+                    [only] => only.base_branch_override.as_deref(),
+                    _ => row.base_branch_override.as_deref(),
+                })
         });
         let diff_changed = self
             .diff_view
@@ -977,7 +1035,7 @@ impl HomeView {
                 self.clear_unread_on_view(&id);
             }
         }
-        let outcomes_changed = self.apply_runtime_outcomes();
+        let outcomes_changed = self.apply_runtime_outcomes(promote_dialogs);
         let pending_after =
             self.session_feed.any_pending() || self.pending_namespace_intent.is_some();
         updated
@@ -987,6 +1045,25 @@ impl HomeView {
             || archive_cursor_changed
             || outcomes_changed
             || pending_before != pending_after
+    }
+
+    /// The launch identity the sidebar badge shows: the live one, or, while the daemon
+    /// republishes a still-running launch without it, the last one seen for the same
+    /// lifecycle generation. Rows whose launch is not live get none, as live does.
+    pub(super) fn badge_identity<'a>(
+        &'a self,
+        instance: &'a Instance,
+    ) -> Option<&'a crate::session::launch_identity::LaunchIdentity> {
+        instance.current_launch_identity().or_else(|| {
+            // A dead pane hides its identity, as `current_launch_identity` does.
+            if instance.pane_dead_observed || !launch_may_carry_identity(instance) {
+                return None;
+            }
+            self.badge_identities
+                .get(&instance.id)
+                .filter(|(generation, _)| *generation == instance.lifecycle_generation)
+                .map(|(_, identity)| identity)
+        })
     }
 
     pub(in crate::tui) fn apply_daemon_status_update(
@@ -1000,20 +1077,65 @@ impl HomeView {
             return false;
         };
         let mut changed = instance.status != status
-            || instance.last_error != row.last_error
+            || instance.last_error.as_deref() != row.last_error.as_deref()
             || instance.pane_dead_observed != row.pane_dead_observed;
         if instance.status != status {
             crate::sound::play_for_transition(instance.status, status, &self.sound_config);
         }
         instance.status = status;
-        instance.last_error.clone_from(&row.last_error);
+        match row.last_error.as_deref() {
+            Some(error) => instance.last_error.set(error),
+            None => instance.last_error.clear(),
+        }
         instance.pane_dead_observed = row.pane_dead_observed;
+        // A live launch whose known identity vanishes at the same generation is a
+        // publication gap, not a relaunch; count it so the owner can see it happen.
+        if row.lifecycle_generation == instance.lifecycle_generation
+            && row.launch_identity.is_none()
+            && instance.launch_identity.is_some()
+            && !row.pane_dead_observed
+            && launch_may_carry_identity(instance)
+            && self
+                .badge_identities
+                .get(&row.id)
+                .is_some_and(|(generation, _)| *generation == instance.lifecycle_generation)
+        {
+            self.launch_identity_gaps += 1;
+            tracing::warn!(
+                target: "tui.badge",
+                id = %row.id,
+                status = %row.status,
+                pane_dead_observed = row.pane_dead_observed,
+                lifecycle_generation = row.lifecycle_generation,
+                gaps = self.launch_identity_gaps,
+                "daemon dropped a known launch identity"
+            );
+        }
         // An identity observed for an older launch must not label the current one.
         if row.lifecycle_generation == instance.lifecycle_generation
             && instance.launch_identity != row.launch_identity
         {
             instance.launch_identity.clone_from(&row.launch_identity);
             changed = true;
+        }
+        // Remember the identity for the sidebar badge; a new launch forgets the old one.
+        match (&row.launch_identity, self.badge_identities.get(&row.id)) {
+            (Some(identity), cached)
+                if row.lifecycle_generation == instance.lifecycle_generation
+                    && cached.is_none_or(|(generation, known)| {
+                        *generation != instance.lifecycle_generation || known != identity
+                    }) =>
+            {
+                self.badge_identities.insert(
+                    row.id.clone(),
+                    (instance.lifecycle_generation, identity.clone()),
+                );
+            }
+            (_, Some((generation, _))) if *generation != instance.lifecycle_generation => {
+                self.badge_identities.remove(&row.id);
+                changed = true;
+            }
+            _ => {}
         }
         if row.view != crate::session::View::Structured
             || row.archived_at.is_some()
@@ -1165,14 +1287,23 @@ impl HomeView {
         self.runtime_outcome_messages.push(message);
     }
 
-    fn record_purge_outcome(&mut self, id: &str, outcome: crate::daemon::PurgeOutcome) {
+    pub(super) fn record_purge_outcome(
+        &mut self,
+        id: &str,
+        outcome: crate::daemon::PurgeOutcome,
+        notes: &mut Vec<(String, String)>,
+    ) {
         match outcome {
             crate::daemon::PurgeOutcome::Deleted {
                 messages,
                 cleanup_errors,
             } => {
+                // A committed deletion needs no acknowledgement, and a modal here
+                // can land under a permission or question dialog and swallow keys.
+                // Its cleanup notes belong in the status line and the log.
                 for message in messages {
-                    self.record_runtime_message(format!("{id}: {message}"));
+                    tracing::info!(target: "tui.runtime_outcome", session = %id, message = %message, "Session deletion cleanup");
+                    notes.push((id.to_owned(), message));
                 }
                 for error in cleanup_errors {
                     self.record_runtime_message(format!(
@@ -1199,12 +1330,13 @@ impl HomeView {
         }
     }
 
-    fn apply_runtime_outcomes(&mut self) -> bool {
+    fn apply_runtime_outcomes(&mut self, promote_dialogs: bool) -> bool {
         use crate::daemon::{NamespaceOutcome, ReorderOutcome};
         use crate::tui::session_feed::{CommandFailure, SessionCommandOutcome};
         let row_outcomes = self.session_feed.drain_session_outcomes();
         let namespace = self.session_feed.drain_namespace_result();
         let mut changed = !row_outcomes.is_empty() || namespace.is_some();
+        let mut purge_notes: Vec<(String, String)> = Vec::new();
         for (id, outcome) in row_outcomes {
             match outcome {
                 SessionCommandOutcome::Trashed(receipt) => match receipt.outcome.relocation {
@@ -1221,7 +1353,7 @@ impl HomeView {
                     | crate::daemon::TrashRelocationOutcome::Skipped => {}
                 },
                 SessionCommandOutcome::Purged(receipt) => {
-                    self.record_purge_outcome(&id, receipt.outcome)
+                    self.record_purge_outcome(&id, receipt.outcome, &mut purge_notes)
                 }
                 SessionCommandOutcome::Renamed(receipt) => {
                     for warning in receipt.outcome.warnings {
@@ -1284,7 +1416,9 @@ impl HomeView {
         if let Some(result) = namespace {
             let intent = self.pending_namespace_intent.take();
             match result {
-                Err(CommandFailure::Rejected(message)) => {
+                Err(
+                    CommandFailure::Rejected(message) | CommandFailure::CreateHookFailed(message),
+                ) => {
                     if matches!(&intent, Some(NamespaceIntent::Reveal { .. })) {
                         self.retained_reveal = intent;
                         self.offer_retained_reveal();
@@ -1324,7 +1458,11 @@ impl HomeView {
                             );
                         }
                         for session in outcome.sessions {
-                            self.record_purge_outcome(&session.id, session.outcome);
+                            self.record_purge_outcome(
+                                &session.id,
+                                session.outcome,
+                                &mut purge_notes,
+                            );
                         }
                         for failure in outcome.failures {
                             self.record_runtime_message(format!(
@@ -1392,7 +1530,14 @@ impl HomeView {
                 },
             }
         }
-        if self.info_dialog.is_none() && !self.runtime_outcome_messages.is_empty() {
+        if !purge_notes.is_empty() {
+            self.flash_status(purge_flash_text(&purge_notes));
+            changed = true;
+        }
+        if promote_dialogs
+            && !self.has_non_live_send_overlay()
+            && !self.runtime_outcome_messages.is_empty()
+        {
             let messages = std::mem::take(&mut self.runtime_outcome_messages);
             self.info_dialog = Some(InfoDialog::sized_to_fit(
                 "Runtime change",
@@ -1425,4 +1570,35 @@ impl HomeView {
         };
         self.open_indeterminate_dialog(&id, &message);
     }
+}
+
+/// Whether a row's launch can have an identity at all; rows that are not live never
+/// borrow a remembered one and losing it there is not a publication gap. An Error
+/// row (for example a missing tmux session) has had its identity cleared on purpose.
+fn launch_may_carry_identity(instance: &Instance) -> bool {
+    !(instance.is_structured()
+        || instance.is_archived()
+        || instance.is_trashed()
+        || matches!(
+            instance.status,
+            Status::Stopped | Status::Deleting | Status::Creating | Status::Error
+        ))
+}
+
+/// One clause per distinct cleanup note, naming every session that raised it,
+/// so a group delete cannot blur one session's cleanup into another's and no
+/// note is dropped on the way to the status line.
+pub(super) fn purge_flash_text(notes: &[(String, String)]) -> String {
+    let mut grouped: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (id, message) in notes {
+        match grouped.iter_mut().find(|(text, _)| *text == message) {
+            Some((_, ids)) => ids.push(id),
+            None => grouped.push((message, vec![id])),
+        }
+    }
+    grouped
+        .into_iter()
+        .map(|(message, ids)| format!("{}: {message}", ids.join(", ")))
+        .collect::<Vec<_>>()
+        .join("; ")
 }

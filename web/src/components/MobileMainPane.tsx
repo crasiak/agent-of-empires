@@ -1,16 +1,15 @@
-import { lazy, Suspense } from "react";
-
 import { StructuredSessionStack } from "./StructuredSessionStack";
 import { TerminalSessionStack } from "./TerminalSessionStack";
 import { SessionInfo } from "./SessionInfo";
 import { PairedShellPane, type ShellMode } from "./PairedTerminal";
-import { BackgroundAgentsPanel } from "./acp/BackgroundAgentsPanel";
+import type { AgentFocus } from "./acp/BackgroundAgentsPanel";
 import { hasStartedBefore } from "./acp/startupWait";
+import { recreateContainerBlock, recreateContainerTitle } from "./sidebar/sessionActionTargets";
+import type { NewSessionLike } from "./acp/ContainerGoneBanner";
 import { FilesPane } from "./FilesPane";
 import { DiffFileList } from "./diff/DiffFileList";
-import { DiffFileViewer } from "./diff/DiffFileViewer";
+import { FileContentViewer } from "./diff/FileContentViewer";
 import { CommentsBanner } from "./diff/comments/CommentsBanner";
-import { SendCommentsDialog } from "./diff/comments/SendCommentsDialog";
 import { PluginPaneBody } from "./plugin/PluginPane";
 import type { RightPanelView } from "../lib/rightPanelView";
 import { isPluginPaneId, type PluginPane } from "../lib/pluginPanes";
@@ -20,8 +19,20 @@ import type { WebSettings } from "../hooks/useWebSettings";
 import type { FileRef } from "../lib/fileRef";
 import type { ServerAbout } from "../lib/api";
 import { autoResumeSettingsHref } from "../lib/autoResumeSettingsHref";
+import { agentDefaultsHref } from "../lib/agentModelDefault";
+import { lazyView } from "../lib/lazyView";
+import { CloseOnEscape } from "./diff/comments/CloseOnEscape";
 
-const StructuredView = lazy(() => import("./acp/StructuredView").then((m) => ({ default: m.StructuredView })));
+const BackgroundAgentsPanel = lazyView(
+  () => import("./acp/BackgroundAgentsPanel").then((m) => m.BackgroundAgentsPanel),
+  null,
+);
+const DiffFileViewer = lazyView(() => import("./diff/DiffFileViewer").then((m) => m.DiffFileViewer), null);
+const SendCommentsDialog = lazyView(
+  () => import("./diff/comments/SendCommentsDialog").then((m) => m.SendCommentsDialog),
+  (p) => <CloseOnEscape onClose={p.onClose} />,
+);
+const StructuredView = lazyView(() => import("./acp/StructuredView").then((m) => m.StructuredView), null);
 
 interface Props {
   cityhall: boolean;
@@ -31,13 +42,16 @@ interface Props {
   view: RightPanelView;
   pluginPanes: PluginPane[];
   onBackToAgent: () => void;
-  onOpenAgentsPane: () => void;
+  onOpenAgentsPane: (agentId?: string) => void;
+  agentFocus: AgentFocus | null;
   /** Opens the switch-view confirmation for that Session; omitted where it can't switch. */
   onSwitchToTerminal?: (sessionId: string) => void;
   /** Shows that Session's paired shell in `mode`; omitted where the terminal can't be used. */
   onOpenTerminal?: (sessionId: string, mode: ShellMode) => void;
   /** Whether this server lets the dashboard restart an Agent. */
   canRestartAgent: boolean;
+  /** Opens the wizard for a Session like that one; undefined on a read-only server. */
+  newSessionLike?: (session: SessionResponse) => NewSessionLike | undefined;
   /** The active Session's mode for its primary paired shell. */
   shellMode: ShellMode;
   onShellModeChange: (mode: ShellMode) => void;
@@ -50,6 +64,7 @@ interface Props {
     "persistentTerminals" | "maxPersistentTerminals" | "persistentStructuredViews" | "maxPersistentStructuredViews"
   >;
   selectedFilePath: string | null;
+  selectedFileExternal?: boolean;
   selectedRepoName: string | undefined;
   selectedFileLine: number | undefined;
   revision: number;
@@ -72,6 +87,8 @@ interface Props {
   onClearSelectedFile: () => void;
   /** Decides whether the usage-limit banner links to Settings. */
   serverAbout: ServerAbout | null;
+  /** Opens a Settings link in the app. */
+  onOpenSettings: (href: string) => void;
 }
 
 function layerClass(active: boolean): string {
@@ -89,9 +106,11 @@ export function MobileMainPane({
   pluginPanes,
   onBackToAgent,
   onOpenAgentsPane,
+  agentFocus,
   onSwitchToTerminal,
   onOpenTerminal,
   canRestartAgent,
+  newSessionLike,
   shellMode,
   onShellModeChange,
   pairedMounted,
@@ -100,6 +119,7 @@ export function MobileMainPane({
   sessions,
   webSettings,
   selectedFilePath,
+  selectedFileExternal,
   selectedRepoName,
   selectedFileLine,
   revision,
@@ -121,6 +141,7 @@ export function MobileMainPane({
   onCloseSendDialog,
   onClearSelectedFile,
   serverAbout,
+  onOpenSettings,
 }: Props) {
   const activePluginPane = isPluginPaneId(view) ? (pluginPanes.find((p) => p.id === view) ?? null) : null;
   const viewLabel =
@@ -131,7 +152,7 @@ export function MobileMainPane({
         : view === "paired"
           ? "Paired terminal"
           : view === "agents"
-            ? "Sub agents"
+            ? "Background"
             : (activePluginPane?.title ?? "Plugin");
 
   return (
@@ -159,33 +180,39 @@ export function MobileMainPane({
               persistent={webSettings.persistentStructuredViews}
               maxPersistentViews={webSettings.maxPersistentStructuredViews}
               renderSession={(session, active, selected) => (
-                <Suspense fallback={null}>
-                  <StructuredView
-                    active={active}
-                    selected={selected}
-                    sessionId={session.id}
-                    acpWorkerState={session.acp_worker_state ?? "absent"}
-                    rateLimitAutoResume={session.rate_limit_auto_resume}
-                    settingsHref={autoResumeSettingsHref(session.profile, serverAbout)}
-                    tool={session.tool}
-                    acpAgent={session.acp_agent ?? null}
-                    startedBefore={hasStartedBefore(session)}
-                    acpProvider={session.acp_provider ?? null}
-                    clearAliases={session.clear_aliases}
-                    compactAliases={session.compact_aliases}
-                    onStartSession={onStartSession && (() => onStartSession(session.id))}
-                    archivedAt={session.archived_at ?? null}
-                    snoozedUntil={session.snoozed_until ?? null}
-                    trashedAt={session.trashed_at ?? null}
-                    onOpenFileRef={onOpenFileRef}
-                    fileRefSession={session}
-                    onOpenAgentsPane={onOpenAgentsPane}
-                    isSandboxed={session.is_sandboxed}
-                    onSwitchToTerminal={onSwitchToTerminal ? () => onSwitchToTerminal(session.id) : undefined}
-                    onOpenTerminal={onOpenTerminal ? (mode) => onOpenTerminal(session.id, mode) : undefined}
-                    canRestartAgent={canRestartAgent}
-                  />
-                </Suspense>
+                <StructuredView
+                  active={active}
+                  selected={selected}
+                  sessionId={session.id}
+                  acpWorkerState={session.acp_worker_state ?? "absent"}
+                  rateLimitAutoResume={session.rate_limit_auto_resume}
+                  rateLimitFailoverTo={session.rate_limit_failover_to}
+                  settingsHref={autoResumeSettingsHref(session.profile, serverAbout)}
+                  agentDefaultsHref={agentDefaultsHref(session.profile, serverAbout)}
+                  onOpenSettings={onOpenSettings}
+                  tool={session.tool}
+                  acpAgent={session.acp_agent ?? null}
+                  startedBefore={hasStartedBefore(session)}
+                  acpProvider={session.acp_provider ?? null}
+                  clearAliases={session.clear_aliases}
+                  compactAliases={session.compact_aliases}
+                  onStartSession={onStartSession && (() => onStartSession(session.id))}
+                  archivedAt={session.archived_at ?? null}
+                  snoozedUntil={session.snoozed_until ?? null}
+                  queuedCount={session.queued_count}
+                  trashedAt={session.trashed_at ?? null}
+                  onOpenFileRef={onOpenFileRef}
+                  fileRefSession={session}
+                  onOpenAgentsPane={onOpenAgentsPane}
+                  serverReadOnly={readOnly}
+                  isSandboxed={session.is_sandboxed}
+                  recreateContainerTitle={recreateContainerTitle(session)}
+                  recreateContainerBlock={recreateContainerBlock(session, !!session.archived_at)}
+                  onSwitchToTerminal={onSwitchToTerminal ? () => onSwitchToTerminal(session.id) : undefined}
+                  onOpenTerminal={onOpenTerminal ? (mode) => onOpenTerminal(session.id, mode) : undefined}
+                  canRestartAgent={canRestartAgent}
+                  newSessionLike={newSessionLike?.(session)}
+                />
               )}
             />
           ) : (
@@ -229,16 +256,25 @@ export function MobileMainPane({
             style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
           >
             {selectedFilePath && activeSessionId ? (
-              <DiffFileViewer
-                sessionId={activeSessionId}
-                filePath={selectedFilePath}
-                repoName={selectedRepoName}
-                targetLine={selectedFileLine}
-                revision={revision}
-                onClose={onCloseFile}
-                commentsEnabled={commentsEnabled}
-                commentsStore={diffComments}
-              />
+              selectedFileExternal ? (
+                <FileContentViewer
+                  sessionId={activeSessionId}
+                  filePath={selectedFilePath}
+                  structured={activeSession?.view === "structured"}
+                  onBack={onCloseFile}
+                />
+              ) : (
+                <DiffFileViewer
+                  sessionId={activeSessionId}
+                  filePath={selectedFilePath}
+                  repoName={selectedRepoName}
+                  targetLine={selectedFileLine}
+                  revision={revision}
+                  onClose={onCloseFile}
+                  commentsEnabled={commentsEnabled}
+                  commentsStore={diffComments}
+                />
+              )
             ) : (
               <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
                 {commentsEnabled && diffComments.count > 0 && (
@@ -273,7 +309,12 @@ export function MobileMainPane({
             className="absolute inset-0 z-10 flex flex-col min-h-0 overflow-hidden bg-surface-900"
             style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
           >
-            <BackgroundAgentsPanel sessionId={activeSessionId} />
+            <BackgroundAgentsPanel
+              sessionId={activeSessionId}
+              readOnly={readOnly || !!activeSession?.trashed_at || !!activeSession?.archived_at}
+              focus={agentFocus}
+              onShowThread={onBackToAgent}
+            />
           </div>
         )}
 
@@ -282,7 +323,11 @@ export function MobileMainPane({
             className="absolute inset-0 z-10 flex flex-col min-h-0 overflow-hidden bg-surface-900"
             style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
           >
-            <FilesPane key={activeSessionId ?? "none"} sessionId={activeSessionId} />
+            <FilesPane
+              key={activeSessionId ?? "none"}
+              sessionId={activeSessionId}
+              structured={activeSession?.view === "structured"}
+            />
           </div>
         )}
 

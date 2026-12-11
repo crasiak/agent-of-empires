@@ -2,10 +2,12 @@ import { Fragment, useId, useState } from "react";
 import {
   Archive,
   ArrowLeftRight,
+  UserRoundCog,
   ChevronRight,
   CircleDot,
   CircleStop,
   Container,
+  EyeOff,
   FolderPen,
   FolderPlus,
   Focus,
@@ -94,6 +96,7 @@ export interface SingleRowActions {
   editGroup: () => void;
   switchView: (sessionId: string) => void;
   switchAgent: (sessionId: string) => void;
+  switchAccount: (sessionId: string) => void;
   fork: (sessionId: string) => void;
   autoName: (sessionId: string) => void;
   summarize: (sessionId: string) => void;
@@ -111,6 +114,8 @@ export interface SingleRowActions {
   archive: () => void;
   openSnooze: () => void;
   unsnooze: () => void;
+  ignore: (sessionId: string) => void;
+  reclaimOwnership: (sessionId: string) => void;
   unread: () => void;
   remove: () => void;
 }
@@ -253,6 +258,12 @@ export function SingleRowMenuItems({
         glyph: icon(ArrowLeftRight),
         indent: true,
       }),
+      item("switchAccount", {
+        label: "Switch account",
+        testId: "sidebar-context-menu-switch-account",
+        glyph: icon(UserRoundCog),
+        indent: true,
+      }),
     ],
     [
       write && (
@@ -296,6 +307,23 @@ export function SingleRowMenuItems({
         testId: "sidebar-context-menu-recreate-container",
         glyph: icon(Container),
         indent: true,
+      }),
+    ],
+    [
+      item("ignore", {
+        label: "Ignore managed session",
+        singleLabel: (s) => (s.ignored_at != null ? "Unignore session" : "Ignore managed session"),
+        targetDetail: (s) => (s.ignored_at != null ? "ignored" : "not ignored"),
+        detail: "Keeps it live without archive or trash",
+        testId: "sidebar-context-menu-ignore",
+        glyph: icon(EyeOff),
+      }),
+      item("reclaimOwnership", {
+        label: "Take ownership",
+        singleLabel: (s) => (s.parent_session_id ? "Take ownership back" : "Take ownership"),
+        detail: "Removes the manager link and clears Ignore",
+        testId: "sidebar-context-menu-reclaim-ownership",
+        glyph: icon(UserRoundCog),
       }),
     ],
   ];

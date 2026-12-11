@@ -422,7 +422,7 @@ impl NativeSessionStore {
 
     pub(crate) fn retire_trash_reservation(&self, id: &str, generation: u64) -> Result<()> {
         self.settle_lifecycle_reservation(id, None, |row| {
-            row.retire_trash_reservation_if_owned(generation, chrono::Utc::now());
+            row.retire_trash_reservation_if_owned(generation, crate::time::Timestamp::now());
         })
     }
 
@@ -1032,11 +1032,13 @@ mod tests {
                 .unwrap();
             if active {
                 let event = Event::UserPromptSent {
+                    merged_prompt_ids: Vec::new(),
                     text: "hold this turn".into(),
                     attachments: vec![],
                     prompt_id: None,
                     synthesized: false,
                     origin_plugin: None,
+                    origin: crate::daemon::PromptOrigin::Unknown,
                 };
                 state.acp_event_store.record(&id, 1, &event).unwrap();
                 state
@@ -1229,7 +1231,7 @@ mod tests {
                         "first".into(),
                         vec![],
                         None,
-                        None,
+                        crate::server::session_service::QueueSender::default(),
                     );
                     tokio::pin!(enqueue);
                     assert!(futures_util::poll!(&mut enqueue).is_pending());
@@ -1242,7 +1244,14 @@ mod tests {
                     assert_eq!(
                         state
                             .session_service
-                            .enqueue_prompt(&id, "B".into(), "second".into(), vec![], None, None)
+                            .enqueue_prompt(
+                                &id,
+                                "B".into(),
+                                "second".into(),
+                                vec![],
+                                None,
+                                crate::server::session_service::QueueSender::default()
+                            )
                             .await
                             .unwrap()
                             .seq,
@@ -1280,18 +1289,20 @@ mod tests {
             let mut row = Instance::new("live structured", "/tmp");
             row.source_profile = "default".into();
             row.view = crate::session::View::Structured;
-            let prior_access = chrono::Utc::now() - chrono::Duration::days(2);
+            let prior_access = crate::time::Timestamp::now() - crate::time::Duration::days(2);
             row.last_accessed_at = Some(prior_access);
-            row.idle_entered_at = Some(chrono::Utc::now() - chrono::Duration::hours(3));
+            row.idle_entered_at =
+                Some(crate::time::Timestamp::now() - crate::time::Duration::hours(3));
             let storage = Storage::new_unwatched("default")?;
             storage.update(|rows, _| {
                 *rows = vec![row.clone()];
                 Ok(())
             })?;
             row.status = status;
-            row.idle_entered_at = Some(chrono::Utc::now() - chrono::Duration::minutes(7));
+            row.idle_entered_at =
+                Some(crate::time::Timestamp::now() - crate::time::Duration::minutes(7));
             row.plugin_revival_pending = true;
-            row.last_error = Some("live diagnostic".into());
+            row.last_error.set("live diagnostic");
             let idle = row.idle_entered_at;
             let id = row.id.clone();
             let state = crate::server::test_support::build_test_app_state(vec![row]);
@@ -1665,6 +1676,7 @@ mod tests {
             "read_only",
             "cityhall_terminal",
             "cityhall_structured",
+            "changed_branch",
             "broken_groups",
         ] {
             let _home = crate::session::test_support::isolate_app_dir();
@@ -1684,7 +1696,7 @@ mod tests {
                 branch: "work".into(),
                 main_repo_path: main.to_string_lossy().into_owned(),
                 managed_by_aoe: true,
-                created_at: chrono::Utc::now(),
+                created_at: crate::time::Timestamp::now(),
                 base_branch: None,
             });
             if policy == "cityhall_structured" {
@@ -1698,6 +1710,9 @@ mod tests {
                 if policy == "cityhall_terminal" {
                     cached.view = crate::session::View::Structured;
                 }
+            }
+            if policy == "changed_branch" {
+                moving.worktree_info.as_mut().unwrap().branch = "gone".into();
             }
             source.update(|rows, groups| {
                 *rows.iter_mut().find(|row| row.id == moving.id).unwrap() = moving.clone();
@@ -2472,7 +2487,7 @@ mod tests {
                         "accepted while cohort copy is unlocked".into(),
                         vec![],
                         None,
-                        None,
+                        crate::server::session_service::QueueSender::default(),
                     ),
                 )
                 .await
@@ -2487,7 +2502,7 @@ mod tests {
                 "accepted across checkpoint adoption".into(),
                 vec![],
                 None,
-                None,
+                crate::server::session_service::QueueSender::default(),
             );
             tokio::pin!(after_checkpoint);
             if queue_race {
@@ -2512,7 +2527,7 @@ mod tests {
                             "accepted after checkpoint".into(),
                             vec![],
                             None,
-                            None
+                            crate::server::session_service::QueueSender::default()
                         )
                         .await
                         .unwrap()

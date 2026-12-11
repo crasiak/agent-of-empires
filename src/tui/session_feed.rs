@@ -21,6 +21,29 @@ pub(crate) enum SessionFeedResult {
     Snapshot(Arc<RuntimeSnapshot>),
     /// No daemon answered. The reason is for the transition log only.
     Unavailable(String),
+    /// A local Daemon answered in another protocol, which reconnecting can't fix.
+    Mismatched {
+        attention: crate::tui::dialogs::DaemonAttention,
+        summary: String,
+    },
+}
+
+fn classify_connect_failure(error: &anyhow::Error) -> SessionFeedResult {
+    use crate::daemon::OutdatedDaemonRemedy as Remedy;
+    use crate::tui::dialogs::DaemonAttention;
+    let Some(skew) = error.downcast_ref::<crate::daemon::PinnedProtocolSkew>() else {
+        return SessionFeedResult::Unavailable(error.to_string());
+    };
+    let attention = match skew.remedy {
+        None => DaemonAttention::DaemonNewer,
+        Some(Remedy::Restart(daemon)) => DaemonAttention::Outdated(daemon),
+        Some(Remedy::Command) => DaemonAttention::OutdatedCommand,
+        Some(Remedy::External) => DaemonAttention::OutdatedManual,
+    };
+    SessionFeedResult::Mismatched {
+        attention,
+        summary: skew.summary.clone(),
+    }
 }
 
 /// Where the sidebar's daemon-owned state currently comes from.
@@ -35,9 +58,28 @@ pub(crate) enum SidebarSource {
 
 const COMMAND_CAPACITY: usize = 32;
 
+pub(crate) type Prepared = (RuntimeConnection, crate::daemon::DaemonClient);
+
+/// Opens the runtime feed and command client on a reached Daemon. `profile` is empty in
+/// all-profiles mode.
+pub(crate) async fn prepare(
+    endpoint: crate::daemon::DaemonEndpoint,
+    profile: &str,
+) -> anyhow::Result<Prepared> {
+    let connection =
+        RuntimeConnection::connect(&endpoint, (!profile.is_empty()).then_some(profile)).await?;
+    let client = crate::acp::client::HttpClient::new(endpoint)?
+        .daemon_client()
+        .await?;
+    Ok((connection, client))
+}
+
 pub(crate) enum SessionRequest {
     Mutation(SessionMutation),
-    Trash(crate::daemon::TrashSessionBody),
+    Trash {
+        body: crate::daemon::TrashSessionBody,
+        expected_epoch: String,
+    },
     Purge(crate::daemon::DeleteSessionBody),
     Restore,
     Rename(crate::daemon::RenameSessionBody),
@@ -110,6 +152,9 @@ impl CommandReply {
 #[derive(Debug, Clone)]
 pub(crate) enum CommandFailure {
     Rejected(String),
+    /// A refused creation whose `on_create` hook failed, with the daemon's text. Retrying, or
+    /// creating without setup, can succeed where an ordinary refusal can't.
+    CreateHookFailed(String),
     Unknown(String),
 }
 
@@ -118,7 +163,21 @@ impl CommandFailure {
     /// client construction and definitive non-timeout 4xx responses prove a
     /// refusal; every transport/server/2xx-decoding failure is indeterminate.
     fn creation(error: crate::daemon::DaemonClientError) -> Self {
-        Self::classify(error, false)
+        let hook_text = match &error {
+            crate::daemon::DaemonClientError::Status {
+                code: Some(crate::daemon::ApiErrorCode::CreateHookFailed),
+                body,
+                ..
+            } => Some(body.clone()),
+            _ => None,
+        };
+        match (Self::classify(error, false), hook_text) {
+            // A local owner gets the daemon's own text; otherwise the summary is all there is.
+            (Self::Rejected(message), Some(body)) => {
+                Self::CreateHookFailed(if body.is_empty() { message } else { body })
+            }
+            (failure, _) => failure,
+        }
     }
 
     /// Classify an already-submitted mutation. A definitive 4xx (except 408)
@@ -161,7 +220,9 @@ impl CommandFailure {
 
     fn message(self) -> String {
         match self {
-            Self::Rejected(message) | Self::Unknown(message) => message,
+            Self::Rejected(message) | Self::CreateHookFailed(message) | Self::Unknown(message) => {
+                message
+            }
         }
     }
 }
@@ -209,6 +270,33 @@ struct SessionCommand {
     lease: u64,
     native: Option<NativeLease>,
     result: tokio::sync::oneshot::Sender<Result<CommandReply, CommandFailure>>,
+}
+
+#[cfg(test)]
+pub(crate) struct CapturedRequest {
+    pub id: String,
+    pub request: SessionRequest,
+    reply: tokio::sync::oneshot::Sender<Result<CommandReply, CommandFailure>>,
+}
+#[cfg(test)]
+impl CapturedRequest {
+    pub fn finish(self, result: Result<SessionCommandOutcome, String>) {
+        let reply = result
+            .map(|outcome| match outcome {
+                SessionCommandOutcome::Trashed(receipt) => CommandReply::Trash(receipt),
+                SessionCommandOutcome::Purged(receipt) => CommandReply::Purge(receipt),
+                SessionCommandOutcome::Restored(receipt) => CommandReply::Restore(receipt),
+                SessionCommandOutcome::Renamed(receipt) => CommandReply::Rename(receipt),
+                SessionCommandOutcome::WorktreeEdited(receipt) => {
+                    CommandReply::WorktreeName(receipt)
+                }
+                SessionCommandOutcome::ProjectAttached(receipt) => {
+                    CommandReply::AttachProject(receipt)
+                }
+            })
+            .map_err(CommandFailure::Rejected);
+        assert!(self.reply.send(reply).is_ok());
+    }
 }
 
 struct PendingNamespace {
@@ -310,6 +398,22 @@ struct PendingCreation {
     receipt: Option<Box<MutationReceipt<crate::daemon::SessionResponse>>>,
 }
 
+/// Whether a snapshot status may accompany a confirmed agent-pane receipt.
+///
+/// Readiness comes from the receipt's identity (generation, profile, tmux
+/// name) and the snapshot's pane observation, so status only has to rule out a
+/// row that is stopped, failed, or mid-teardown. `Unknown` is the live state of
+/// a pane that is alive but whose screen the detector cannot classify (see
+/// `crate::session::instance::pane_status`), which is exactly what an agent
+/// whose status adapter has not reported yet looks like; it is not evidence the
+/// pane is gone.
+fn status_allows_attachment(status: &str) -> bool {
+    matches!(
+        status,
+        "Running" | "Waiting" | "Idle" | "Starting" | "Unknown"
+    )
+}
+
 fn set_grant(grant: &AtomicU64, allowed: bool) {
     // Renamed to try_update in the standard library; the MSRV this builds against
     // does not have it yet. Upstream carries the same allowance.
@@ -406,7 +510,7 @@ async fn run_command_writer(
             let epoch = epoch.clone();
             creations.spawn(async move {
                 let outcome = client
-                    .create_session(&body, &epoch)
+                    .create_session(&body, &epoch, crate::daemon::PromptOrigin::Tui)
                     .await
                     .map(|receipt| CommandReply::Created(Box::new(receipt)))
                     .map_err(CommandFailure::creation);
@@ -482,8 +586,11 @@ async fn run_queued_command(
                             })
                         })
                 }
-                SessionRequest::Trash(body) => client
-                    .trash_session(&id, &body, epoch)
+                SessionRequest::Trash {
+                    body,
+                    expected_epoch,
+                } => client
+                    .trash_session(&id, &body, &expected_epoch)
                     .await
                     .map(CommandReply::Trash),
                 SessionRequest::Purge(body) => client
@@ -592,6 +699,7 @@ async fn run_queued_command(
                             };
                             match &mut failure {
                                 CommandFailure::Rejected(message)
+                                | CommandFailure::CreateHookFailed(message)
                                 | CommandFailure::Unknown(message) => {
                                     message.insert_str(
                                         0,
@@ -710,10 +818,6 @@ impl SessionFeed {
         }
     }
 
-    pub fn connect(&mut self, profile: String) {
-        self.connect_prepared(profile, None);
-    }
-
     pub(crate) fn suspend_for_dashboard(&mut self) {
         set_grant(&self.grant, false);
         set_grant(&self.native_grant, false);
@@ -724,11 +828,7 @@ impl SessionFeed {
         self.commands = None;
     }
 
-    pub(crate) fn connect_prepared(
-        &mut self,
-        profile: String,
-        prepared: Option<(RuntimeConnection, crate::daemon::DaemonClient)>,
-    ) {
+    pub(crate) fn connect_prepared(&mut self, profile: String, prepared: Option<Prepared>) {
         set_grant(&self.grant, false);
         set_grant(&self.native_grant, false);
         self.quit_control.send_replace(None);
@@ -763,15 +863,7 @@ impl SessionFeed {
                         let endpoint =
                             crate::acp::client::daemon_manager::ensure_native_daemon(&profile)
                                 .await?;
-                        let connection = RuntimeConnection::connect(
-                            &endpoint,
-                            (!profile.is_empty()).then_some(profile.as_str()),
-                        )
-                        .await?;
-                        let client = crate::acp::client::HttpClient::new(endpoint)?
-                            .daemon_client()
-                            .await?;
-                        (connection, client)
+                        prepare(endpoint, &profile).await?
                     }
                 };
                 let epoch = connection.info().epoch.clone();
@@ -835,7 +927,7 @@ impl SessionFeed {
             quit_control.send_replace(None);
             sandbox_progress.send_replace(Vec::new());
             if let Err(error) = result {
-                sender.send_replace(Some(SessionFeedResult::Unavailable(error.to_string())));
+                sender.send_replace(Some(classify_connect_failure(&error)));
             }
         }));
     }
@@ -1777,15 +1869,13 @@ impl SessionFeed {
                                             && row.agent_pane.state == crate::session::PanePresence::Alive
                                             && receipt.outcome.target.as_ref().is_some_and(|target|
                                                 row.agent_pane.tmux_session.as_deref() == Some(target.tmux_session.as_str()))
-                                            && matches!(row.status.as_str(), "Running" | "Waiting" | "Idle" | "Starting"),
+                                            && status_allows_attachment(row.status.as_str()),
                                         CommandReply::Terminal(receipt) => {
                                             let identity_matches = row.lifecycle_generation
                                                 == receipt.outcome.lifecycle_generation
                                                 && row.profile == receipt.outcome.profile;
-                                            let status_ok = matches!(
-                                                row.status.as_str(),
-                                                "Running" | "Waiting" | "Idle" | "Starting"
-                                            );
+                                            let status_ok =
+                                                status_allows_attachment(row.status.as_str());
                                             let pane_ok = match row.agent_pane.state {
                                                 crate::session::PanePresence::Alive => {
                                                     row.agent_pane.tmux_session.as_deref()
@@ -2080,20 +2170,29 @@ impl SessionFeed {
 
     #[cfg(test)]
     pub(crate) fn creation_rejection_driver_for_test(&mut self) -> impl FnMut() -> String {
+        let mut fail = self.creation_failure_driver_for_test();
+        move || {
+            fail(CommandFailure::Rejected("denied".into()))
+                .idempotency_key
+                .expect("creation idempotency identity")
+        }
+    }
+
+    /// Answers the queued creation with `failure` and returns the body it was sent with.
+    #[cfg(test)]
+    pub(crate) fn creation_failure_driver_for_test(
+        &mut self,
+    ) -> impl FnMut(CommandFailure) -> CreateSessionBody {
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<SessionCommand>(COMMAND_CAPACITY);
         self.commands = Some(sender);
         set_grant(&self.grant, true);
-        move || {
+        move |failure| {
             let command = receiver.try_recv().expect("creation queued");
             let CommandRequest::Create(body) = command.request else {
                 panic!("expected creation");
             };
-            let key = body.idempotency_key.expect("creation idempotency identity");
-            assert!(command
-                .result
-                .send(Err(CommandFailure::Rejected("denied".into())))
-                .is_ok());
-            key
+            assert!(command.result.send(Err(failure)).is_ok());
+            *body
         }
     }
 
@@ -2127,6 +2226,27 @@ impl SessionFeed {
                 panic!("expected session mutation");
             };
             Some((id, mutation))
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capture_request_driver_for_test(
+        &mut self,
+    ) -> impl FnMut() -> Option<CapturedRequest> {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<SessionCommand>(COMMAND_CAPACITY);
+        self.commands = Some(sender);
+        set_grant(&self.grant, true);
+        set_grant(&self.native_grant, true);
+        move || {
+            let command = receiver.try_recv().ok()?;
+            let CommandRequest::Session { id, request } = command.request else {
+                panic!("expected a row command");
+            };
+            Some(CapturedRequest {
+                id,
+                request,
+                reply: command.result,
+            })
         }
     }
 
@@ -2221,6 +2341,65 @@ impl SessionFeed {
     pub(crate) fn set_cityhall_for_test(&self, cityhall: bool) {
         self.cityhall.store(cityhall, Ordering::SeqCst);
     }
+
+    /// Puts a store move on screen for an applied Session. Hold the receiver to keep the lane open.
+    #[cfg(test)]
+    pub(crate) fn show_sandbox_progress_for_test(&mut self, activity: &str) -> impl Sized {
+        let row = serde_json::from_value(serde_json::json!({
+            "id": "moving", "title": "moving-title", "profile": "test", "lifecycle_generation": 1,
+            "created_at": "2026-01-01T00:00:00Z", "status": "Idle",
+        }))
+        .unwrap();
+        self.applied = Some(Arc::new(RuntimeSnapshot {
+            cursor: RuntimeCursor {
+                epoch: "test".into(),
+                revision: 1,
+            },
+            contents: crate::daemon::RuntimeContents {
+                health: crate::daemon::RuntimeHealth::Healthy,
+                capabilities: crate::daemon::RuntimeCapabilities {
+                    mutations: true,
+                    native_interaction: true,
+                },
+                default_profile: "test".into(),
+                sessions: vec![row],
+                profiles: vec![],
+                workspace_ordering: vec![],
+                global_projects: vec![],
+            },
+        }));
+        let (commands, requests) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
+        self.commands = Some(commands);
+        set_grant(&self.native_grant, true);
+        self.pending.insert(
+            "moving".into(),
+            PendingCommand {
+                grant: self.native_grant.clone(),
+                lease: 0,
+                result: tokio::sync::oneshot::channel().1,
+                reply: None,
+                terminal: None,
+                marks_unread: false,
+                is_engagement: false,
+                deferred_native: None,
+                diff_save: None,
+            },
+        );
+        self.sandbox_progress
+            .send_replace(vec![crate::daemon::SandboxProgress {
+                operation_id: "move".into(),
+                session_id: "moving".into(),
+                profile: "test".into(),
+                activity: activity.into(),
+            }]);
+        requests
+    }
+
+    /// The Daemon's report that the store move finished: no progress left.
+    #[cfg(test)]
+    pub(crate) fn finish_sandbox_progress_for_test(&self) {
+        self.sandbox_progress.send_replace(Vec::new());
+    }
 }
 
 impl Default for SessionFeed {
@@ -2275,6 +2454,35 @@ mod tests {
                 truncated: false,
             }),
             CommandFailure::Rejected(_),
+        ));
+    }
+
+    #[test]
+    fn only_a_creation_refused_by_its_hook_is_told_apart() {
+        use crate::daemon::{ApiErrorCode, DaemonClientError};
+        let status = |code, body: &str| DaemonClientError::Status {
+            status: reqwest::StatusCode::BAD_REQUEST,
+            code,
+            body: body.into(),
+            truncated: false,
+        };
+        let hook = Some(ApiErrorCode::CreateHookFailed);
+        assert!(matches!(
+            CommandFailure::creation(status(hook, "on_create hook failed: exit 3")),
+            CommandFailure::CreateHookFailed(text) if text == "on_create hook failed: exit 3"
+        ));
+        // Without the body the summary still names the refusal.
+        assert!(matches!(
+            CommandFailure::creation(status(hook, "")),
+            CommandFailure::CreateHookFailed(text) if !text.is_empty()
+        ));
+        assert!(matches!(
+            CommandFailure::creation(status(None, "on_create hook failed: exit 3")),
+            CommandFailure::Rejected(_)
+        ));
+        assert!(matches!(
+            CommandFailure::submitted(status(hook, "x")),
+            CommandFailure::Rejected(_)
         ));
     }
 
@@ -2349,7 +2557,7 @@ mod tests {
         assert!(!errors[0].outcome_unknown);
         assert!(feed.can_submit("refused"));
 
-        feed.connect("test".into());
+        feed.connect_prepared("test".into(), None);
         feed.task.take().unwrap().abort();
         set_grant(&feed.grant, true);
         assert!(!feed.can_submit("unknown"));
@@ -4065,6 +4273,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn connect_failures_classify_by_what_can_fix_them() {
+        use crate::daemon::{
+            DaemonIncarnation, LocalRuntimeError as E, OutdatedDaemonRemedy as R,
+            PinnedProtocolSkew, RuntimeConnectionError,
+        };
+        use crate::tui::dialogs::DaemonAttention as A;
+        let daemon = DaemonIncarnation::sample("old");
+        let skew = |remedy| -> anyhow::Error {
+            PinnedProtocolSkew {
+                message: "full message".into(),
+                summary: "Daemon protocol 3, this aoe 4".into(),
+                remedy,
+            }
+            .into()
+        };
+        let cases: Vec<(anyhow::Error, Option<A>)> = vec![
+            (skew(Some(R::Restart(daemon))), Some(A::Outdated(daemon))),
+            (skew(Some(R::Command)), Some(A::OutdatedCommand)),
+            (skew(Some(R::External)), Some(A::OutdatedManual)),
+            // Restarting a newer Daemon with this binary would be a downgrade.
+            (skew(None), Some(A::DaemonNewer)),
+            (E::Identity.into(), None),
+            (RuntimeConnectionError::Protocol.into(), None),
+            (anyhow::anyhow!("connection refused"), None),
+        ];
+        for (error, expected) in cases {
+            let label = error.to_string();
+            match (classify_connect_failure(&error), expected) {
+                (SessionFeedResult::Mismatched { attention, summary }, Some(want)) => {
+                    assert_eq!(attention, want, "{label}");
+                    assert_eq!(summary, "Daemon protocol 3, this aoe 4", "{label}");
+                }
+                (SessionFeedResult::Unavailable(reason), None) => assert_eq!(reason, label),
+                (other, expected) => panic!("{label}: {other:?}, expected {expected:?}"),
+            }
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn reconnect_rejects_old_publications_and_reports_pending_outcomes() {
         let mut feed =
@@ -4079,7 +4326,7 @@ mod tests {
         feed.create_session("pending".into(), body).unwrap();
         let pending = requests.try_recv().unwrap();
 
-        feed.connect("test".into());
+        feed.connect_prepared("test".into(), None);
         feed.task.take().unwrap().abort();
         old_sender.send_replace(Some(SessionFeedResult::Snapshot(snapshot("old", 99))));
         assert!(matches!(feed.try_recv(), Err(TryRecvError::Empty)));
@@ -4269,6 +4516,82 @@ mod tests {
         assert!(feed.drain_command_errors().is_empty());
         assert!(prepared.result.try_recv().unwrap().is_ok());
     }
+
+    /// An agent whose screen the detector cannot classify keeps its pane alive
+    /// and alive-pane identity is what the receipt confirms, so the row must
+    /// attach instead of failing as a stale target. A stopped or failed row is
+    /// still refused.
+    #[test]
+    fn ensure_agent_accepts_an_unclassified_status_only_with_the_same_live_pane() {
+        use crate::session::PanePresence;
+        for (status, pane, tmux_session, generation, attach) in [
+            ("Unknown", PanePresence::Alive, Some("agent-4"), 4, true),
+            ("Idle", PanePresence::Alive, Some("agent-4"), 4, true),
+            ("Stopped", PanePresence::Alive, Some("agent-4"), 4, false),
+            ("Error", PanePresence::Alive, Some("agent-4"), 4, false),
+            ("Deleting", PanePresence::Alive, Some("agent-4"), 4, false),
+            (
+                "Unknown",
+                PanePresence::Alive,
+                Some("another-agent"),
+                4,
+                false,
+            ),
+            ("Unknown", PanePresence::Alive, Some("agent-4"), 5, false),
+            ("Unknown", PanePresence::Dead, Some("agent-4"), 4, false),
+            ("Unknown", PanePresence::Absent, Some("agent-4"), 4, false),
+        ] {
+            let mut row: crate::daemon::SessionResponse =
+                serde_json::from_value(serde_json::json!({
+                    "id": "session",
+                    "profile": "test",
+                    "lifecycle_generation": 4,
+                    "status": status,
+                    "agent_pane": {"state": "alive", "tmux_session": "agent-4"},
+                }))
+                .unwrap();
+            row.agent_pane.state = pane;
+            row.agent_pane.tmux_session = tmux_session.map(str::to_owned);
+            let mut initial = snapshot("test", 1);
+            Arc::make_mut(&mut initial).contents.sessions.push(row);
+            let mut feed =
+                SessionFeed::seeded_for_test(SessionFeedResult::Snapshot(initial.clone()));
+            feed.mark_snapshot_applied(initial.clone());
+            let (commands, mut requests) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
+            feed.commands = Some(commands);
+            set_grant(&feed.native_grant, true);
+            let mut prepared = feed.ensure_agent("session".into(), None).unwrap();
+            let command = requests.try_recv().unwrap();
+            command
+                .result
+                .send(Ok(CommandReply::Terminal(MutationReceipt {
+                    cursor: RuntimeCursor {
+                        epoch: "test".into(),
+                        revision: 2,
+                    },
+                    outcome: TerminalTarget {
+                        tmux_session: "agent-4".into(),
+                        status: crate::daemon::TerminalTargetStatus::Alive,
+                        lifecycle_generation: 4,
+                        profile: "test".into(),
+                    },
+                })))
+                .unwrap();
+            let mut next = initial;
+            Arc::make_mut(&mut next).cursor.revision = 2;
+            Arc::make_mut(&mut next).contents.sessions[0].lifecycle_generation = generation;
+            feed.publish_for_test(SessionFeedResult::Snapshot(next.clone()));
+            assert!(feed.drain_command_errors().is_empty());
+            feed.mark_snapshot_applied(next);
+            assert!(feed.drain_command_errors().is_empty());
+            assert_eq!(
+                prepared.result.try_recv().unwrap().is_ok(),
+                attach,
+                "{status} {pane:?} {tmux_session:?} generation={generation}"
+            );
+        }
+    }
+
     #[test]
     fn native_preparation_requires_current_permission_and_an_applied_live_target() {
         use crate::session::PanePresence;

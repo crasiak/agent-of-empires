@@ -10,6 +10,7 @@ import { StartupErrorScreen } from "../StartupErrorScreen";
 
 const fetchAgentInstallInfo = vi.fn();
 const installAcpAgent = vi.fn();
+const recreateSessionContainer = vi.fn();
 const writeClipboard = vi.fn().mockResolvedValue(true);
 vi.mock("../../../lib/clipboard", () => ({
   writeClipboard: (text: string) => writeClipboard(text),
@@ -18,6 +19,7 @@ vi.mock("../../../lib/api", async (importOriginal) => ({
   InstallAgentError: (await importOriginal<typeof import("../../../lib/api")>()).InstallAgentError,
   fetchAgentInstallInfo: (...args: unknown[]) => fetchAgentInstallInfo(...args),
   installAcpAgent: (...args: unknown[]) => installAcpAgent(...args),
+  recreateSessionContainer: (...args: unknown[]) => recreateSessionContainer(...args),
 }));
 
 const CLAUDE_NPM = "npm install -g @agentclientprotocol/claude-agent-acp@latest";
@@ -76,9 +78,13 @@ function expectValidatedText(screen: HTMLElement) {
   expect(screen.querySelectorAll(".text-status-running:not([aria-hidden])")).toHaveLength(0);
 }
 
-async function renderScreen(detail: IncompatibleAgentDetail, answer: AgentInstallInfo | null = info()) {
+async function renderScreen(
+  detail: IncompatibleAgentDetail,
+  answer: AgentInstallInfo | null = info(),
+  props: { isSandboxed?: boolean; recreateContainerTitle?: string } = {},
+) {
   fetchAgentInstallInfo.mockResolvedValue(answer);
-  const view = render(<StartupErrorScreen detail={detail} sessionId="s1" />);
+  const view = render(<StartupErrorScreen detail={detail} sessionId="s1" {...props} />);
   await waitFor(() => expect(fetchAgentInstallInfo).toHaveBeenCalledWith("s1"));
   if (answer) await waitFor(() => expect(view.getByRole("heading").textContent).toContain(answer.display_name));
   return view;
@@ -107,6 +113,7 @@ function expectStepsNameRenderedButtons(screen: HTMLElement, titles: string[]) {
 beforeEach(() => {
   fetchAgentInstallInfo.mockReset();
   installAcpAgent.mockReset();
+  recreateSessionContainer.mockReset();
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, text: () => Promise.resolve("") }));
 });
 
@@ -121,21 +128,28 @@ describe("StartupErrorScreen", () => {
       "out of date",
       incompatible(),
       info(),
-      "The Claude ACP adapter needs an update",
-      "@agentclientprotocol/claude-agent-acp 0.55.0 installed · needs 0.82.0 or newer",
+      "Claude needs an update",
+      "claude-agent-acp 0.55.0 · needs 0.82.0 or newer",
+    ],
+    [
+      "out of date, Sandbox",
+      incompatible(),
+      info(sandbox),
+      "Claude needs an update in this sandbox",
+      "claude-agent-acp 0.55.0 · needs 0.82.0 or newer",
     ],
     [
       "OpenCode",
       { ...incompatible(false, OPENCODE), package_name: "opencode-acp" },
       opencode,
-      "The OpenCode ACP adapter needs an update",
-      "opencode-acp 0.55.0 installed · needs 0.82.0 or newer",
+      "OpenCode needs an update",
+      "opencode-acp 0.55.0 · needs 0.82.0 or newer",
     ],
     [
       "no version",
       { kind: "missing_agent_info", expected_package: "pkg", install_command: CLAUDE_NPM, auto_install: true },
       info(),
-      "The Claude ACP adapter didn't report its version",
+      "Claude didn't report its version",
       "pkg · no version reported",
     ],
     [
@@ -148,7 +162,7 @@ describe("StartupErrorScreen", () => {
         auto_install: true,
       },
       info(),
-      "The Claude ACP adapter isn't the package aoe expects",
+      "Claude's adapter isn't the package AoE expects",
       "wrapper reported · expected pkg",
     ],
     [
@@ -162,15 +176,22 @@ describe("StartupErrorScreen", () => {
         auto_install: true,
       },
       info(),
-      "The Claude ACP adapter reported a version aoe can't read",
+      "Claude reported a version AoE can't read",
       'pkg "not-semver" · needs 0.82.0 or newer',
     ],
     [
       "protocol",
       { kind: "unsupported_protocol_version", expected: "V1", received: "V2" },
       info(),
-      "The Claude ACP adapter speaks an ACP protocol aoe doesn't support",
+      "Claude uses a protocol this AoE doesn't support",
       "protocol V2 · needs V1",
+    ],
+    [
+      "proxy hello",
+      { kind: "invalid_proxy_hello", reason: "unsupported proxy protocol_version 9" },
+      info(),
+      "Claude's plugin isn't compatible with this AoE",
+      "unsupported proxy protocol_version 9",
     ],
   ])("%s: names the Agent and what is wrong", async (_label, detail, answer, headline, version) => {
     const { getByRole, getByTestId } = await renderScreen(detail, answer);
@@ -187,10 +208,27 @@ describe("StartupErrorScreen", () => {
     await waitFor(() => expect(writeClipboard).toHaveBeenCalledWith(OPENCODE_COMMAND));
   });
 
-  it("names no Agent until install-info answers", () => {
+  it("explains a rejected proxy hello without blaming the version", async () => {
+    const detail: IncompatibleAgentDetail = {
+      kind: "invalid_proxy_hello",
+      reason: "proxy hello has an empty plugin_id",
+    };
+    const { getByTestId } = await renderScreen(detail);
+    fireEvent.click(getByTestId("startup-error-details"));
+    const body = getByTestId("startup-error-details-body").textContent;
+    expect(body).toContain("The plugin's proxy hello was rejected");
+    expect(body).not.toContain("contract version");
+  });
+
+  it.each([
+    [false, "The Agent needs an update"],
+    [true, "The Agent needs an update in this sandbox"],
+  ])("names no Agent until install-info answers (sandboxed=%s)", (isSandboxed, headline) => {
     fetchAgentInstallInfo.mockReturnValue(new Promise(() => {}));
-    const { getByRole } = render(<StartupErrorScreen detail={incompatible()} sessionId="s1" />);
-    expect(getByRole("heading").textContent).toBe("The ACP adapter needs an update");
+    const { getByRole } = render(
+      <StartupErrorScreen detail={incompatible()} sessionId="s1" isSandboxed={isSandboxed} />,
+    );
+    expect(getByRole("heading").textContent).toBe(headline);
   });
 
   it.each<{
@@ -211,42 +249,46 @@ describe("StartupErrorScreen", () => {
       detail: incompatible(),
       answer: info(),
       eyebrow: "Adapter out of date",
-      steps: ["Allow installs from the Web dashboard", "Click Update & restart"],
+      steps: ["Allow installs from the Web dashboard", "Update Claude"],
       stepOneDone: false,
       buttons: ["Update & restart", "Check again"],
       locked: true,
       command: CLAUDE_NPM,
+      text: "AoE installs it where the Daemon runs, then restarts the Agent.",
     },
     {
       label: "host, installs allowed",
       detail: incompatible(),
       answer: info(allowed),
       eyebrow: "Adapter out of date",
-      steps: ["Allow installs from the Web dashboardDone", "Click Update & restart"],
+      steps: ["Installs from the Web dashboard are allowed", "Update Claude"],
       stepOneDone: true,
       buttons: ["Update & restart", "Check again"],
       command: CLAUDE_NPM,
+      text: "AoE installs it where the Daemon runs, then restarts the Agent.",
     },
     {
       label: "Sandbox, installs off",
       detail: incompatible(),
       answer: info(sandbox),
       eyebrow: "Adapter out of date",
-      steps: ["Allow installs from the Web dashboard", "Click Update in Sandbox & restart"],
+      steps: ["Allow installs from the Web dashboard", "Update Claude in this sandbox"],
       stepOneDone: false,
-      buttons: ["Update in Sandbox & restart", "Check again"],
+      buttons: ["Update & restart", "Check again"],
       locked: true,
       command: IN_CONTAINER,
+      text: "AoE installs it in this Session's container, then restarts the Agent.",
     },
     {
       label: "Sandbox, installs allowed",
       detail: incompatible(),
       answer: info({ ...sandbox, ...allowed }),
       eyebrow: "Adapter out of date",
-      steps: ["Allow installs from the Web dashboardDone", "Click Update in Sandbox & restart"],
+      steps: ["Installs from the Web dashboard are allowed", "Update Claude in this sandbox"],
       stepOneDone: true,
-      buttons: ["Update in Sandbox & restart", "Check again"],
+      buttons: ["Update & restart", "Check again"],
       command: IN_CONTAINER,
+      text: "AoE installs it in this Session's container, then restarts the Agent.",
     },
     {
       label: "host, adapter npm can't install",
@@ -304,7 +346,10 @@ describe("StartupErrorScreen", () => {
     expectStepsNameRenderedButtons(screen, titles);
     expect(buttons(screen)).toEqual(c.buttons);
     if (c.stepOneDone !== undefined) {
-      expect(getByTestId("startup-error-step-1").hasAttribute("data-done")).toBe(c.stepOneDone);
+      const stepOne = getByTestId("startup-error-step-1");
+      expect(stepOne.hasAttribute("data-done")).toBe(c.stepOneDone);
+      // Done, it is its title alone: no settings path, no note about the Daemon's user.
+      if (c.stepOneDone) expect(stepOne.textContent).toBe("✓Installs from the Web dashboard are allowed");
     }
     const update = queryByTestId("startup-error-update-restart") as HTMLButtonElement | null;
     if (update) {
@@ -317,7 +362,7 @@ describe("StartupErrorScreen", () => {
     expect(queryByTestId("startup-error-install-command")?.textContent ?? null).toBe(c.command);
     if (c.locked) {
       expect(getByTestId("startup-error-step-1").textContent).toContain(
-        'Turn on TUI › Settings › Global › Acp › Advanced › "Allow agent install from web". The install runs npm install as the Daemon\'s user.',
+        'Turn on TUI › Settings › Global › Acp › Advanced › "Let the Web dashboard install Agents". The install runs npm install as the Daemon\'s user.',
       );
     }
     if (c.text) expect(screen.textContent).toContain(c.text);
@@ -379,13 +424,24 @@ describe("StartupErrorScreen", () => {
     expectValidatedText(screen);
   });
 
-  it("installing: the primary button shows progress and every action waits", async () => {
+  it.each([
+    ["Sandbox", info({ ...sandbox, ...allowed }), "Updating inside the container"],
+    ["host", info(allowed), "Updating Claude"],
+  ])("installing, %s: only the update shows and every action waits", async (_label, answer, title) => {
     installAcpAgent.mockReturnValue(new Promise(() => {}));
-    const { getByTestId } = await renderScreen(incompatible(), info(allowed));
+    const { getByTestId, queryByTestId } = await renderScreen(incompatible(), answer, {
+      recreateContainerTitle: "api-server",
+    });
+    expect(queryByTestId("startup-error-fallback")).not.toBeNull();
     fireEvent.click(getByTestId("startup-error-update-restart"));
     await waitFor(() => expect(getByTestId("startup-error-update-restart").textContent).toBe("Updating…"));
-    expect((getByTestId("startup-error-update-restart") as HTMLButtonElement).disabled).toBe(true);
-    expect((getByTestId("startup-error-restart") as HTMLButtonElement).disabled).toBe(true);
+    expect(stepTitles(getByTestId)).toEqual(["Installs from the Web dashboard are allowed", title]);
+    expect(getByTestId("startup-error-step-2").textContent).toBe(`2${title}Claude restarts when it's done.`);
+    expect(queryByTestId("startup-error-fallback")).toBeNull();
+    expect(queryByTestId("startup-error-install-command")).toBeNull();
+    const ids = ["startup-error-update-restart", "startup-error-restart"];
+    if (answer.sandboxed) ids.push("startup-error-recreate-container");
+    for (const id of ids) expect((getByTestId(id) as HTMLButtonElement).disabled, id).toBe(true);
   });
 
   it("a successful install respawns and reports Sessions queued for recovery", async () => {
@@ -397,18 +453,147 @@ describe("StartupErrorScreen", () => {
     await waitFor(() => expect(container.textContent).toContain("3 other Sessions"));
   });
 
-  it("install failed: the exit code, npm output and command stay outside Details", async () => {
-    installAcpAgent.mockResolvedValue({ ...installOk(), success: false, exit_code: 243, stderr: "npm ERR! EACCES" });
-    const { getByTestId, findByTestId, queryByTestId } = await renderScreen(
-      incompatible(),
+  it.each<[string, AgentInstallInfo, () => void, string, string, string | null]>([
+    [
+      "npm exits non-zero in a Sandbox",
       info({ ...sandbox, ...allowed }),
+      () =>
+        installAcpAgent.mockResolvedValue({
+          ...installOk(),
+          success: false,
+          exit_code: 243,
+          stderr: "npm ERR! EACCES",
+        }),
+      "Claude couldn't be updated in this sandbox",
+      "npm exited with code 243",
+      "added 1 package\nnpm ERR! EACCES",
+    ],
+    [
+      "npm exits non-zero on the host",
+      info(allowed),
+      () => installAcpAgent.mockResolvedValue({ ...installOk(), success: false, exit_code: 1, stdout: "npm ERR! 404" }),
+      "Claude couldn't be updated",
+      "npm exited with code 1",
+      "npm ERR! 404",
+    ],
+    [
+      "npm is killed, so there's no code",
+      info(allowed),
+      () => installAcpAgent.mockResolvedValue({ ...installOk(), success: false, exit_code: null, stdout: "" }),
+      "Claude couldn't be updated",
+      "npm stopped before it exited",
+      null,
+    ],
+    [
+      "the Daemon refuses the request",
+      info({ ...sandbox, ...allowed }),
+      () => installAcpAgent.mockRejectedValue(new InstallAgentError("npm is not on PATH", "npm_missing")),
+      "Claude couldn't be updated in this sandbox",
+      "npm isn't on the Daemon's PATH. Restart aoe serve from a shell where `which npm` works, or run the install command yourself.",
+      null,
+    ],
+    [
+      "npm fails to start",
+      info(allowed),
+      () => installAcpAgent.mockRejectedValue(new InstallAgentError("failed to run npm: EACCES", "npm_start_failed")),
+      "Claude couldn't be updated",
+      "failed to run npm: EACCES",
+      null,
+    ],
+  ])(
+    "update failed, %s: its own card, with Try again and the command",
+    async (_l, answer, fail, headline, line, output) => {
+      fail();
+      const { getByTestId, getByRole, getByText, queryByTestId, queryByText } = await renderScreen(
+        incompatible(),
+        answer,
+      );
+      fireEvent.click(getByTestId("startup-error-update-restart"));
+      await waitFor(() => expect(getByRole("heading").textContent).toBe(headline));
+      const screen = getByTestId("startup-error-screen");
+      getByText("Update failed");
+      expect(queryByTestId("startup-error-steps")).toBeNull();
+      expect(getByTestId("startup-error-version").textContent).toBe(line);
+      expect(queryByTestId("adapter-install-error")).toBeNull();
+      expect(buttons(screen)).toEqual(["Try again", "Check again"]);
+      expectStepsNameRenderedButtons(screen, []);
+      expect(getByTestId("startup-error-fallback").textContent).toContain(
+        "Try again, or run this where the Daemon runs, then Check again:",
+      );
+      expect(getByTestId("startup-error-install-command").textContent).toBe(
+        answer.sandboxed ? IN_CONTAINER : CLAUDE_NPM,
+      );
+
+      // npm's output is under Details, not under the buttons.
+      if (output) expect(screen.textContent).not.toContain(output);
+      fireEvent.click(getByTestId("startup-error-details"));
+      expect(queryByTestId("startup-error-install-output")?.textContent ?? null).toBe(output);
+      expectValidatedText(screen);
+      expect(fetch).not.toHaveBeenCalled();
+
+      // Try again runs the install again, and the card gives way to the update while it does.
+      installAcpAgent.mockReset().mockReturnValue(new Promise(() => {}));
+      fireEvent.click(getByTestId("startup-error-update-restart"));
+      expect(installAcpAgent).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(getByTestId("startup-error-update-restart").textContent).toBe("Updating…"));
+      expect(queryByText("Update failed")).toBeNull();
+    },
+  );
+
+  /** Fails the install with npm's exit code 1, then lets install-info answer `next` on the next focus. */
+  async function failThenRefresh(answer: AgentInstallInfo, next: AgentInstallInfo) {
+    installAcpAgent.mockResolvedValue({ ...installOk(), success: false, exit_code: 1, stdout: "npm ERR! 404" });
+    const view = await renderScreen(incompatible(), answer);
+    fireEvent.click(view.getByTestId("startup-error-update-restart"));
+    await waitFor(() => view.getByText("Update failed"));
+    fetchAgentInstallInfo.mockResolvedValue(next);
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    return view;
+  }
+
+  it("an npm failure, then install-info reports the container stopped: the stopped-container steps replace the card", async () => {
+    const view = await failThenRefresh(
+      info({ ...sandbox, ...allowed }),
+      info({ ...sandbox, install_allowed: false, install_blocked: "container_not_running" }),
     );
-    fireEvent.click(getByTestId("startup-error-update-restart"));
-    expect((await findByTestId("adapter-install-error")).textContent).toBe("Install exited with code 243.");
-    expect(getByTestId("startup-error-screen").textContent).toContain("npm ERR! EACCES");
-    expect(getByTestId("startup-error-install-command").textContent).toBe(IN_CONTAINER);
-    expect(queryByTestId("startup-error-details-body")).toBeNull();
-    expect(fetch).not.toHaveBeenCalled();
+    const { getByTestId, findByTestId, queryByTestId, queryByText, getByRole } = view;
+    await findByTestId("startup-error-container-down");
+    const screen = getByTestId("startup-error-screen");
+    expect(queryByText("Update failed")).toBeNull();
+    expect(getByRole("heading").textContent).toBe("Claude needs an update in this sandbox");
+    expect(buttons(screen)).toEqual(["Start the container"]);
+    expect(stepTitles(getByTestId)).toEqual(["Click Start the container", "Then update the adapter"]);
+    expectStepsNameRenderedButtons(screen, stepTitles(getByTestId));
+    // The earlier npm failure doesn't sit under Start the container.
+    expect(queryByTestId("adapter-install-error")).toBeNull();
+    expect(screen.textContent).not.toContain("npm ERR! 404");
+    expect(screen.textContent).not.toContain("Try again");
+  });
+
+  it("an npm failure, then installs turned off: Try again is disabled and described by the permission step", async () => {
+    const view = await failThenRefresh(info(allowed), info());
+    const { getByTestId, getByText, queryByTestId } = view;
+    const update = getByTestId("startup-error-update-restart") as HTMLButtonElement;
+    await waitFor(() => expect(update.disabled).toBe(true));
+    const screen = getByTestId("startup-error-screen");
+    getByText("Update failed");
+    expect(update.textContent).toBe("Try again");
+    expect(buttons(screen)).toEqual(["Try again", "Check again"]);
+    const stepOne = getByTestId("startup-error-step-1");
+    expect(stepOne.textContent).toContain(
+      'Allow installs from the Web dashboardTurn on TUI › Settings › Global › Acp › Advanced › "Let the Web dashboard install Agents".',
+    );
+    const describedBy = update.getAttribute("aria-describedby");
+    expect(describedBy ? document.getElementById(describedBy) : null).toBe(stepOne);
+    // npm's failure stays on the version line and its output under Details, apart from the action's description.
+    expect(getByTestId("startup-error-version").textContent).toBe("npm exited with code 1");
+    expect(stepOne.textContent).not.toContain("exited");
+    expect(getByTestId("startup-error-install-command").textContent).toBe(CLAUDE_NPM);
+    fireEvent.click(getByTestId("startup-error-details"));
+    expect(queryByTestId("startup-error-install-output")?.textContent).toBe("npm ERR! 404");
+    expectValidatedText(screen);
   });
 
   it("container not running: its own steps, then Update returns once the container runs", async () => {
@@ -429,7 +614,7 @@ describe("StartupErrorScreen", () => {
     spawnCall();
     // The started container runs the adapter, which fails the version check again.
     view.rerender(<StartupErrorScreen detail={incompatible()} sessionId="s1" />);
-    await waitFor(() => expect(buttons(screen)).toEqual(["Update in Sandbox & restart", "Check again"]));
+    await waitFor(() => expect(buttons(screen)).toEqual(["Update & restart", "Check again"]));
     expect(queryByTestId("startup-error-container-down")).toBeNull();
     expect(queryByTestId("startup-error-fails-again")).toBeNull();
     expect(queryByTestId("adapter-install-error")).toBeNull();
@@ -456,7 +641,7 @@ describe("StartupErrorScreen", () => {
       spawnCall();
       fetchAgentInstallInfo.mockResolvedValue(started);
       view.rerender(<StartupErrorScreen detail={incompatible()} sessionId="s1" />);
-      await waitFor(() => expect(buttons(screen)).toEqual(["Update in Sandbox & restart", "Check again"]));
+      await waitFor(() => expect(buttons(screen)).toEqual(["Update & restart", "Check again"]));
       expect(queryByTestId("startup-error-container-down")).toBeNull();
       expect(getByTestId("startup-error-step-1").getAttribute("data-done")).toBe(done);
     },
@@ -494,6 +679,78 @@ describe("StartupErrorScreen", () => {
     }
   });
 
+  it("offers Recreate container in every state of a sandboxed Session the dashboard may recreate", async () => {
+    const title = { recreateContainerTitle: "api-server" };
+    const stopped = { ...sandbox, install_allowed: false, install_blocked: "container_not_running" } as const;
+    const protocol: IncompatibleAgentDetail = { kind: "unsupported_protocol_version", expected: "V1", received: "V2" };
+    const proxy: IncompatibleAgentDetail = { kind: "invalid_proxy_hello", reason: "bad hello" };
+    const cases: [string, IncompatibleAgentDetail, AgentInstallInfo | null, typeof title | object, string[]][] = [
+      [
+        "web install",
+        incompatible(),
+        info({ ...sandbox, ...allowed }),
+        title,
+        ["Update & restart", "Check again", "Recreate container"],
+      ],
+      ["installs off", incompatible(), info(sandbox), title, ["Update & restart", "Check again", "Recreate container"]],
+      ["stopped container", incompatible(), info(stopped), title, ["Start the container", "Recreate container"]],
+      [
+        "manual only",
+        incompatible(false, OPENCODE),
+        { ...opencode, ...sandbox, container_install_command: null },
+        title,
+        ["Check again", "Recreate container"],
+      ],
+      ["protocol", protocol, info(sandbox), title, ["Check again", "Recreate container"]],
+      ["proxy hello", proxy, info(sandbox), title, ["Check again", "Recreate container"]],
+      // install-info outranks the Session list's flag.
+      [
+        "install-info says sandboxed",
+        protocol,
+        info(sandbox),
+        { ...title, isSandboxed: false },
+        ["Check again", "Recreate container"],
+      ],
+      ["install-info says host", protocol, info(), { ...title, isSandboxed: true }, ["Check again"]],
+      ["not eligible", protocol, info(sandbox), {}, ["Check again"]],
+      ["before install-info answers", protocol, null, { ...title, isSandboxed: true }, ["Check again"]],
+      ["read-only", protocol, info({ ...sandbox, install_blocked: "read_only" }), title, []],
+      ["CityHall", protocol, info({ ...sandbox, install_blocked: "cityhall" }), title, []],
+    ];
+    for (const [label, detail, answer, props, expected] of cases) {
+      const { getByTestId } = await renderScreen(detail, answer, props);
+      expect(buttons(getByTestId("startup-error-screen")), label).toEqual(expected);
+      cleanup();
+    }
+  });
+
+  it.each([
+    ["offered", info(sandbox), { recreateContainerTitle: "api-server" }, true],
+    ["not eligible", info(sandbox), {}, false],
+    ["read-only", info({ ...sandbox, install_blocked: "read_only" }), { recreateContainerTitle: "api-server" }, false],
+  ] as const)(
+    "Details describes Recreate container only where it's offered: %s",
+    async (_label, answer, props, shown) => {
+      const { getByTestId } = await renderScreen(incompatible(), answer, props);
+      fireEvent.click(getByTestId("startup-error-details"));
+      const text = getByTestId("startup-error-details-body").textContent ?? "";
+      expect(text).toContain("keeps the image it started with");
+      expect(text.includes("Recreate container restarts this Session on the current image")).toBe(shown);
+    },
+  );
+
+  it("Recreate container opens the Session menu's confirmation, and Cancel sends nothing", async () => {
+    const { getByTestId, findByRole, queryByRole } = await renderScreen(incompatible(), info(sandbox), {
+      recreateContainerTitle: "api-server",
+    });
+    fireEvent.click(getByTestId("startup-error-recreate-container"));
+    const dialog = await findByRole("dialog", { name: "Recreate container" });
+    expect(dialog.textContent).toContain("api-server");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(queryByRole("dialog")).toBeNull());
+    expect(recreateSessionContainer).not.toHaveBeenCalled();
+  });
+
   it("fails again: a version failure after the install says it changed nothing", async () => {
     installAcpAgent.mockResolvedValue(installOk());
     const view = await renderScreen(incompatible(), info({ ...sandbox, ...allowed }));
@@ -514,6 +771,9 @@ describe("StartupErrorScreen", () => {
     const { getByTestId, queryByTestId } = await renderScreen(incompatible(), info(sandboxed ? sandbox : {}));
     const toggle = getByTestId("startup-error-details");
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    // Neutral: the card's red border already marks the error.
+    expect(toggle.parentElement!.className).toContain("border-surface-700");
+    expect(toggle.parentElement!.className).not.toContain("status-error");
     expect(queryByTestId("startup-error-details-body")).toBeNull();
     fireEvent.click(toggle);
     const body = getByTestId("startup-error-details-body").textContent ?? "";
@@ -536,6 +796,7 @@ describe("StartupErrorScreen", () => {
     ["sandboxed", incompatible(), info({ ...sandbox, ...allowed })],
     ["not npm-installable", { ...incompatible(false, OPENCODE), package_name: "opencode-acp" }, opencode],
     ["protocol", { kind: "unsupported_protocol_version", expected: "V1", received: "V2" }, info()],
+    ["proxy hello", { kind: "invalid_proxy_hello", reason: "bad version" }, info()],
   ])("keeps every line on a validated text colour: %s", async (_label, detail, answer) => {
     const { getByTestId } = await renderScreen(detail, answer);
     fireEvent.click(getByTestId("startup-error-details"));

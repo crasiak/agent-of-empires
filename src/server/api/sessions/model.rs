@@ -4,7 +4,7 @@ use super::*;
 use crate::session::config::repo_config::ResolvedConfigCache;
 use crate::session::config::StructuredView;
 use crate::session::projection::SessionProjection;
-use chrono::{DateTime, Utc};
+use crate::time::Timestamp;
 use std::sync::Arc;
 
 /// Convert session facts with the user fullscreen setting read once per request.
@@ -13,7 +13,7 @@ pub(crate) fn session_response_from_instance(
     inst: &Instance,
     claude_fullscreen: bool,
 ) -> SessionResponse {
-    session_response_from_instance_with_plan(
+    let mut response = session_response_from_instance_with_plan(
         inst,
         claude_fullscreen,
         None,
@@ -21,7 +21,9 @@ pub(crate) fn session_response_from_instance(
         None,
         None,
         None,
-    )
+    );
+    response.context_resume = Some(context_resume_for(inst));
+    response
 }
 
 /// Convert backend session facts with the request's plan and runtime snapshots.
@@ -48,7 +50,7 @@ pub(super) fn session_response_from_instance_with_plan(
             .filter(|s| !s.is_empty())
             .unwrap_or(inst.tool.as_str()),
     );
-    let timestamp = |value: Option<DateTime<Utc>>| value.map(|t| t.to_rfc3339());
+    let timestamp = |value: Option<Timestamp>| value.map(|t| t.to_rfc3339());
     let status = if inst
         .lifecycle_reservation
         .as_ref()
@@ -86,6 +88,14 @@ pub(super) fn session_response_from_instance_with_plan(
         last_accessed_at: timestamp(row.last_accessed_at),
         idle_entered_at: timestamp(row.idle_entered_at),
         last_error: row.last_error.map(str::to_string),
+        initial_prompt_error: inst
+            .pending_initial_turn
+            .as_ref()
+            .and_then(|turn| turn.error.clone()),
+        initial_prompt_error_code: inst
+            .pending_initial_turn
+            .as_ref()
+            .and_then(|turn| turn.error_code.clone()),
         branch: row.worktree.map(|w| w.branch.clone()),
         main_repo_path: row.worktree.map(|w| w.main_repo_path.clone()),
         base_branch: row.worktree.and_then(|w| w.base_branch.clone()),
@@ -102,12 +112,14 @@ pub(super) fn session_response_from_instance_with_plan(
             && inst.workspace_info.is_none()
             && outside_repository_cached(&inst.project_path),
         scratch: inst.scratch,
+        created_without_setup: inst.created_without_setup,
         favorited: inst.is_favorited(),
         favorited_at: inst.favorited_at.map(|t| t.to_rfc3339()),
         color: inst.color.clone(),
         urgent: inst.is_urgent(),
         pinned_at: timestamp(row.pinned_at),
         archived_at: timestamp(row.archived_at),
+        ignored_at: timestamp(row.ignored_at),
         snoozed_until: timestamp(row.active_snoozed_until),
         trashed_at: timestamp(row.trashed_at),
         trash_lifecycle_id: inst.trash_lifecycle_id.clone(),
@@ -137,13 +149,18 @@ pub(super) fn session_response_from_instance_with_plan(
         notify_on_idle: inst.notify_on_idle,
         notify_on_error: inst.notify_on_error,
         view: inst.view,
-        context_resume: Some(context_resume_for(inst)),
+        // Overlaid by callers, which resolve each profile's config once.
+        context_resume: None,
         acp_worker_state,
         acp_worker_start: None,
         update_restart: false,
         pending_approvals: Vec::new(),
         rate_limit: None,
         rate_limit_auto_resume: None,
+        rate_limit_failover_to: None,
+        queued_count: inst.queued_prompts.len(),
+        // Overlaid in list_sessions; single-session responses omit it.
+        queue_reason: None,
         // Built-in ACP capability resolves here from a process-wide
         // registry (no IO). Custom agents depend on profile config, which
         // the list and create handlers overlay without a per-row read.
@@ -169,8 +186,9 @@ pub(super) fn session_response_from_instance_with_plan(
             (!resolved.is_empty()).then(|| resolved.to_string())
         },
         acp_provider: inst.agent_provider.clone(),
-        // The create-time guard calls the same classifier, so the web
-        // "Fork" affordance and server-side acceptance cannot drift.
+        // The create-time guard calls the same classifiers, so the web
+        // "Fork" affordance and server-side acceptance cannot drift. Custom
+        // agents are overlaid in list_sessions, like `acp_capable`.
         acp_can_fork: crate::session::fork::structured_fork_capable(
             &inst.tool,
             inst.agent_name.as_deref(),
@@ -306,6 +324,18 @@ pub(super) fn update_restart_resumable(
 }
 
 pub(super) fn context_resume_for(inst: &Instance) -> ContextResumeAvailability {
+    let mut resolved = None;
+    context_resume_with(inst, || {
+        resolved.insert(crate::session::resume_profile_config(&inst.source_profile))
+    })
+}
+
+/// [`context_resume_for`] reading a terminal row's profile config from the
+/// caller, which a projection resolves once per profile.
+pub(super) fn context_resume_with<'a>(
+    inst: &Instance,
+    profile_config: impl FnOnce() -> &'a crate::session::ResumeProfileConfig,
+) -> ContextResumeAvailability {
     if inst.is_structured() {
         return if inst.fork_pending.is_some() {
             ContextResumeAvailability::Unavailable {
@@ -328,7 +358,7 @@ pub(super) fn context_resume_for(inst: &Instance) -> ContextResumeAvailability {
         };
     }
 
-    match inst.terminal_context_resume_cached() {
+    match inst.terminal_context_resume_cached_with(profile_config) {
         TerminalContextResume::Available => ContextResumeAvailability::Available,
         TerminalContextResume::RuntimeCheckRequired => ContextResumeAvailability::Indeterminate {
             reason: ContextResumeIndeterminateReason::RuntimeCheckRequired,
@@ -383,14 +413,14 @@ pub(super) fn custom_agent_acp_capable(
         || crate::acp::inherited_acp_base(tool, &session.agent_detect_as).is_some()
 }
 
-/// Per-request view of the `(profile, project_path)` config resolutions the
-/// `list_sessions` overlays share, so a repo-local override is read from disk
-/// once per unique pair rather than once per row (#2603). Backed by the
-/// cross-publication [`ResolvedConfigCache`] on `AppState`, so an unchanged
-/// pair is not re-read on the next publication either.
+/// Request-local resolutions, backed by the cross-publication config cache.
 pub(super) struct SessionCfgCache<'a> {
-    entries: HashMap<(String, String), Arc<crate::session::config::Config>>,
+    entries: HashMap<(String, std::path::PathBuf), Arc<crate::session::config::Config>>,
     shared: &'a ResolvedConfigCache,
+    /// `project_path` to its repo config source; discovery can open the repo through libgit2.
+    sources: HashMap<String, std::path::PathBuf>,
+    #[cfg(test)]
+    pub(super) discoveries: usize,
     /// Where this cache reports its disk reads. The counter belongs to the
     /// request, not to the cache, so every cache the request opens adds to
     /// one total: splitting the shared cache per overlay then shows up as
@@ -407,17 +437,47 @@ impl<'a> SessionCfgCache<'a> {
         Self {
             entries: HashMap::new(),
             shared,
+            sources: HashMap::new(),
+            #[cfg(test)]
+            discoveries: 0,
             misses,
         }
     }
+
+    fn source(&mut self, project_path: &str) -> std::path::PathBuf {
+        if let Some(source) = self.sources.get(project_path) {
+            return source.clone();
+        }
+        #[cfg(test)]
+        let before = self
+            .shared
+            .source_discoveries
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let source = self.shared.source_path(std::path::Path::new(project_path));
+        #[cfg(test)]
+        {
+            self.discoveries += self
+                .shared
+                .source_discoveries
+                .load(std::sync::atomic::Ordering::Relaxed)
+                - before;
+        }
+        self.sources
+            .insert(project_path.to_string(), source.clone());
+        source
+    }
+
     /// Resolve `(profile, project_path)`, reading from disk only when the
     /// shared cache has no fresh entry.
     fn entry(&mut self, profile: &str, project_path: &str) -> &crate::session::config::Config {
+        let profile = crate::session::config::effective_profile(profile);
+        let profile = profile.as_str();
         let (misses, shared) = (self.misses, self.shared);
+        let source = self.source(project_path);
         self.entries
-            .entry((profile.to_string(), project_path.to_string()))
+            .entry((profile.to_string(), source.clone()))
             .or_insert_with(|| {
-                let resolved = shared.resolve_or_warn(profile, std::path::Path::new(project_path));
+                let resolved = shared.resolve_source_or_warn(profile, &source);
                 if resolved.miss {
                     misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -427,6 +487,15 @@ impl<'a> SessionCfgCache<'a> {
 
     pub(super) fn resolve(&mut self, profile: &str, project_path: &str) -> &SessionConfig {
         &self.entry(profile, project_path).session
+    }
+
+    pub(super) fn profile_config(
+        &mut self,
+        profile: &str,
+        project_path: &str,
+    ) -> (&SessionConfig, &str) {
+        let config = self.entry(profile, project_path);
+        (&config.session, config.acp.resolved_default_agent())
     }
 
     pub(super) fn structured_view(&mut self, profile: &str, project_path: &str) -> StructuredView {

@@ -4,10 +4,15 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use crate::time::Timestamp;
 
 use super::{is_resumable, query_store, resolve_per_profile, AppState};
 use crate::acp::state::RATE_LIMIT_EXHAUSTED_RETRIES_REASON;
+
+mod failover;
+#[cfg(test)]
+pub(crate) use failover::in_flight as failover_in_flight;
+pub(crate) use failover::{pending_target as failover_target, Settings as FailoverSettings};
 
 pub(super) const RATE_LIMIT_RESUME_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -28,31 +33,45 @@ const RATE_LIMIT_UNKNOWN_RESET_MAX_SHIFT: u32 = 4;
 const RATE_LIMIT_AUTO_RESUME_MAX_REDELIVERIES: i64 = 5;
 
 /// The later of the reported reset plus grace and the minimum park floor.
-fn rate_limit_resume_at(
-    resets_at: DateTime<Utc>,
-    recorded_at_ms: i64,
-    grace_secs: u32,
-) -> DateTime<Utc> {
-    let resets_plus_grace = resets_at + chrono::Duration::seconds(i64::from(grace_secs));
-    match DateTime::from_timestamp_millis(recorded_at_ms)
-        .map(|t| t + chrono::Duration::seconds(RATE_LIMIT_MIN_PARK_SECS))
+fn rate_limit_resume_at(resets_at: Timestamp, recorded_at_ms: i64, grace_secs: u32) -> Timestamp {
+    let resets_plus_grace = resets_at
+        .checked_add(crate::time::Duration::seconds(i64::from(grace_secs)))
+        .unwrap_or(Timestamp::MAX);
+    match Timestamp::from_millis(recorded_at_ms)
+        .map(|t| t + crate::time::Duration::seconds(RATE_LIMIT_MIN_PARK_SECS))
     {
         Some(floor) if floor > resets_plus_grace => floor,
         _ => resets_plus_grace,
     }
 }
 
-fn rate_limit_unknown_reset_retry_at(recorded_at_ms: i64, redeliveries: i64) -> DateTime<Utc> {
+/// When a park's window is expected to end: the reported reset plus grace, else the
+/// unknown-reset schedule for the redeliveries spent.
+fn scheduled_resume_at(
+    info: &crate::acp::state::RateLimitInfo,
+    recorded_at_ms: i64,
+    streak: i64,
+) -> Timestamp {
+    match info.resets_at {
+        Some(resets_at) => {
+            rate_limit_resume_at(resets_at, recorded_at_ms, RATE_LIMIT_AUTO_RESUME_GRACE_SECS)
+        }
+        None => rate_limit_unknown_reset_retry_at(recorded_at_ms, streak),
+    }
+}
+
+fn rate_limit_unknown_reset_retry_at(recorded_at_ms: i64, redeliveries: i64) -> Timestamp {
     let shift = redeliveries.clamp(0, i64::from(RATE_LIMIT_UNKNOWN_RESET_MAX_SHIFT)) as u32;
-    let retry_after =
-        chrono::Duration::seconds(RATE_LIMIT_UNKNOWN_RESET_RETRY_SECS.saturating_mul(1 << shift));
-    DateTime::from_timestamp_millis(recorded_at_ms).unwrap_or_else(Utc::now) + retry_after
+    let retry_after = crate::time::Duration::seconds(
+        RATE_LIMIT_UNKNOWN_RESET_RETRY_SECS.saturating_mul(1 << shift),
+    );
+    Timestamp::from_millis(recorded_at_ms).unwrap_or_else(Timestamp::now) + retry_after
 }
 
 fn row_minted_at_ms(entry: &crate::daemon::QueuedPromptEntry) -> Option<i64> {
-    DateTime::parse_from_rfc3339(&entry.created_at)
+    Timestamp::parse_rfc3339(&entry.created_at)
         .ok()
-        .map(|queued_at| queued_at.timestamp_millis())
+        .map(|queued_at| queued_at.as_millis())
 }
 
 /// Whether any queued prompt was minted after the limit that interrupted the
@@ -188,7 +207,7 @@ pub(crate) async fn install_rate_limit_continuation(
     }
     state
         .session_service
-        .set_pending_initial_turn(id, text, attachments)
+        .set_pending_initial_turn(id, text, attachments, crate::daemon::PromptOrigin::Aoe)
         .await;
     ContinuationOutcome::Installed
 }
@@ -198,51 +217,51 @@ pub(crate) async fn install_rate_limit_continuation(
 /// delivered continuation, and free the `attempted` slot so this tick
 /// respawns. The park and its times come from the durable event store (#3514).
 /// Returns the released ids so the resume loop does not re-hold them.
-pub(super) async fn reap_rate_limit_resumes(
+pub(crate) async fn reap_rate_limit_resumes(
     state: &Arc<AppState>,
     attempted: &mut HashSet<String>,
     parked: &HashSet<String>,
 ) -> HashSet<String> {
     let mut released = HashSet::new();
-    let candidates: Vec<(String, String, bool)> = {
+    let candidates: Vec<crate::session::Instance> = {
         let instances = state.instances.read().await;
         instances
             .iter()
             .filter(|i| is_resumable(i) && attempted.contains(&i.id))
-            .map(|i| {
-                (
-                    i.id.clone(),
-                    i.source_profile.clone(),
-                    !i.queued_prompts.is_empty(),
-                )
-            })
+            .cloned()
             .collect()
     };
     // Only a workerless session is parked; a crash-loop park waits for a manual retry.
     let mut workerless = Vec::new();
     for candidate in candidates {
-        if parked.contains(&candidate.0) {
-            tracing::trace!(target: "acp.supervisor", session = %candidate.0, "rate-limit auto-resume: skipped, session is crash-loop parked");
-        } else if !state.acp_supervisor.is_running(&candidate.0).await {
+        if parked.contains(&candidate.id) {
+            tracing::trace!(target: "acp.supervisor", session = %candidate.id, "rate-limit auto-resume: skipped, session is crash-loop parked");
+        } else if !state.acp_supervisor.is_running(&candidate.id).await {
             workerless.push(candidate);
         }
     }
     if workerless.is_empty() {
         return released;
     }
-    let enabled_by_profile = resolve_per_profile(workerless.iter().map(|c| c.1.clone()), |c| {
-        c.acp.rate_limit_auto_resume
-    })
+    let settings_by_profile = resolve_per_profile(
+        workerless.iter().map(|row| row.source_profile.clone()),
+        |c| (c.acp.rate_limit_auto_resume, failover::Settings::of(c)),
+    )
     .await;
 
-    let now = Utc::now();
-    for (id, profile, has_queued_prompts) in workerless {
+    let now = Timestamp::now();
+    for row in workerless {
+        let id = row.id.clone();
+        let has_queued_prompts = !row.queued_prompts.is_empty();
         let skip = |reason: &str| {
             tracing::trace!(target: "acp.supervisor", session = %id, "rate-limit auto-resume: skipped, {reason}");
         };
-        if !enabled_by_profile.get(&profile).copied().unwrap_or(false) {
-            skip("not enabled for this profile");
-            continue;
+        let (auto_resume, failover_settings) = settings_by_profile
+            .get(&row.source_profile)
+            .cloned()
+            .unwrap_or_default();
+        if failover_settings.enabled {
+            failover::note_auth_failure(state, &row).await;
         }
         let Some(park) = query_store(
             &state.acp_event_store,
@@ -259,6 +278,10 @@ pub(super) async fn reap_rate_limit_resumes(
             continue;
         };
         if park.cap_reached {
+            if !auto_resume {
+                skip("not enabled for this profile");
+                continue;
+            }
             // The held slot keeps the resume pass off; a queued prompt has no other route to a worker.
             if has_queued_prompts {
                 tracing::info!(target: "acp.supervisor", session = %id, "rate-limit auto-resume: releasing the redelivery-cap park for a queued prompt");
@@ -284,29 +307,18 @@ pub(super) async fn reap_rate_limit_resumes(
         else {
             continue;
         };
-        let mut resume_at = match info.resets_at {
-            Some(resets_at) => rate_limit_resume_at(
-                resets_at,
-                park.recorded_at_ms,
-                RATE_LIMIT_AUTO_RESUME_GRACE_SECS,
-            ),
-            None => rate_limit_unknown_reset_retry_at(park.recorded_at_ms, streak),
+        // The account table serves the failover alone; with it off the schedule is unchanged.
+        let reported = if failover_settings.enabled {
+            failover::reported_deadline(state, &row, &info).await
+        } else {
+            None
         };
-        // A resume that fired but got no worker retries on the minimum park window.
-        if let Some(last_attempt) = park
-            .last_resume_attempt_ms
-            .and_then(DateTime::from_timestamp_millis)
-        {
-            resume_at =
-                resume_at.max(last_attempt + chrono::Duration::seconds(RATE_LIMIT_MIN_PARK_SECS));
-        }
-        if now < resume_at {
-            skip("park window has not elapsed");
-            continue;
-        }
-        if state.acp_supervisor.is_running(&id).await {
-            skip("worker is already live");
-            continue;
+        let scheduled_at =
+            reported.unwrap_or_else(|| scheduled_resume_at(&info, park.recorded_at_ms, streak));
+        // A park a swap or resume already touched belongs to the account it ran on then.
+        let first_sight = park.last_resume_attempt_ms.is_none();
+        if failover_settings.enabled && first_sight && reported.is_none() {
+            failover::record_limit(state, &row, &info, scheduled_at, park.recorded_at_ms).await;
         }
         let Some(latest_seq) = query_store(
             &state.acp_event_store,
@@ -318,6 +330,41 @@ pub(super) async fn reap_rate_limit_resumes(
         else {
             continue;
         };
+        // Below the redelivery cap only: an entirely limited pool finds no target and
+        // falls through to the timed resume, whose budget ends in the terminal park.
+        if failover_settings.enabled
+            && first_sight
+            && streak < RATE_LIMIT_AUTO_RESUME_MAX_REDELIVERIES
+            && failover::maybe_fail_over(
+                state,
+                &row,
+                &failover_settings.accounts,
+                latest_seq,
+                park.recorded_at_ms,
+            )
+            .await
+        {
+            skip("an account failover owns this park");
+            continue;
+        }
+        if !auto_resume {
+            skip("not enabled for this profile");
+            continue;
+        }
+        let mut resume_at = scheduled_at;
+        // A resume that fired but got no worker retries on the minimum park window.
+        if let Some(last_attempt) = park.last_resume_attempt_ms.and_then(Timestamp::from_millis) {
+            resume_at = resume_at
+                .max(last_attempt + crate::time::Duration::seconds(RATE_LIMIT_MIN_PARK_SECS));
+        }
+        if now < resume_at {
+            skip("park window has not elapsed");
+            continue;
+        }
+        if state.acp_supervisor.is_running(&id).await {
+            skip("worker is already live");
+            continue;
+        }
         if streak >= RATE_LIMIT_AUTO_RESUME_MAX_REDELIVERIES {
             // `/acp/spawn` holds this lock through its continuation install, so
             // the CAS plus clear cannot interleave with it. `try_lock` because
@@ -383,32 +430,30 @@ mod tests {
     };
     use super::*;
     use crate::acp::Event;
-    use chrono::TimeZone;
 
     /// #3152 / #3688: no reported reset still retries, doubling per redelivery.
     #[test]
     fn unknown_reset_backs_off_per_redelivery_spent() {
-        let recorded_at = Utc.timestamp_opt(1_500_000, 0).unwrap();
-        let at =
-            |n| rate_limit_unknown_reset_retry_at(recorded_at.timestamp_millis(), n) - recorded_at;
-        let hour = chrono::Duration::seconds(RATE_LIMIT_UNKNOWN_RESET_RETRY_SECS);
+        let recorded_at = crate::time::Timestamp::from_unix_secs(1_500_000).unwrap();
+        let at = |n| rate_limit_unknown_reset_retry_at(recorded_at.as_millis(), n) - recorded_at;
+        let hour = crate::time::Duration::seconds(RATE_LIMIT_UNKNOWN_RESET_RETRY_SECS);
         for (n, factor) in [(0, 1), (1, 2), (2, 4), (3, 8), (4, 16)] {
             assert_eq!(at(n), hour * factor);
         }
         let total = (0..RATE_LIMIT_AUTO_RESUME_MAX_REDELIVERIES)
-            .fold(chrono::Duration::zero(), |acc, n| acc + at(n));
+            .fold(crate::time::Duration::ZERO, |acc, n| acc + at(n));
         assert_eq!(total, hour * 31);
         assert_eq!(at(RATE_LIMIT_AUTO_RESUME_MAX_REDELIVERIES + 50), hour * 16);
 
-        let recorded = Utc.timestamp_opt(1_000_000, 0).unwrap();
-        let ms = recorded.timestamp_millis();
-        let secs = chrono::Duration::seconds;
+        let recorded = crate::time::Timestamp::from_unix_secs(1_000_000).unwrap();
+        let ms = recorded.as_millis();
+        let secs = crate::time::Duration::seconds;
         let cases = [
             (
                 "far future reset",
-                recorded + chrono::Duration::hours(1),
+                recorded + crate::time::Duration::hours(1),
                 15,
-                recorded + chrono::Duration::hours(1) + secs(15),
+                recorded + crate::time::Duration::hours(1) + secs(15),
             ),
             (
                 "past reset floors",
@@ -440,7 +485,7 @@ mod tests {
         let (home, state, project) = test_state(id);
         enable_auto_resume(true);
         let store = &state.acp_event_store;
-        let long_ago = Utc::now() - chrono::Duration::hours(1);
+        let long_ago = Timestamp::now() - crate::time::Duration::hours(1);
         let rate_limit = || Event::RateLimit {
             info: crate::acp::state::RateLimitInfo {
                 status: "limited".into(),
@@ -449,11 +494,13 @@ mod tests {
             },
         };
         let prompt = || Event::UserPromptSent {
+            merged_prompt_ids: Vec::new(),
             text: "run the nightly task".into(),
             attachments: Vec::new(),
             prompt_id: None,
             synthesized: false,
             origin_plugin: None,
+            origin: crate::daemon::PromptOrigin::Unknown,
         };
         let stopped = || Event::Stopped {
             reason: "rate_limited".into(),
@@ -468,7 +515,7 @@ mod tests {
         }
         for (seq, event) in events.iter().enumerate() {
             store
-                .record_at(id, seq as u64 + 1, event, long_ago.timestamp_millis())
+                .record_at(id, seq as u64 + 1, event, long_ago.as_millis())
                 .unwrap();
         }
         state
@@ -490,7 +537,12 @@ mod tests {
         let (home, state, project) = parked(id, redeliveries).await;
         state
             .session_service
-            .set_pending_initial_turn(id, "run the nightly task".into(), Vec::new())
+            .set_pending_initial_turn(
+                id,
+                "run the nightly task".into(),
+                Vec::new(),
+                crate::daemon::PromptOrigin::Unknown,
+            )
             .await;
         (home, state, project)
     }
@@ -527,7 +579,7 @@ mod tests {
         let (_home, state, _project) = parked_with_continuation(id, 0).await;
         state
             .acp_supervisor
-            .publish_rate_limit_auto_resumed(id, Utc::now(), false);
+            .publish_rate_limit_auto_resumed(id, Timestamp::now(), false);
         state
             .acp_supervisor
             .publish_startup_error(id, "spawn failed".into());
@@ -670,7 +722,7 @@ mod tests {
         let id = "sess-4373-continue";
         let (_home, state, _project) = test_state(id);
         enable_auto_resume(true);
-        let long_ago = Utc::now() - chrono::Duration::hours(1);
+        let long_ago = Timestamp::now() - crate::time::Duration::hours(1);
         let events = [
             Event::AgentMessageChunk {
                 text: "x".into(),
@@ -690,7 +742,7 @@ mod tests {
         for (seq, event) in events.iter().enumerate() {
             state
                 .acp_event_store
-                .record_at(id, seq as u64 + 1, event, long_ago.timestamp_millis())
+                .record_at(id, seq as u64 + 1, event, long_ago.as_millis())
                 .unwrap();
         }
         state
@@ -731,8 +783,8 @@ mod tests {
     /// interrupted request is the older one and losing it is final.
     #[test]
     fn only_a_row_minted_after_the_limit_supersedes() {
-        let limit = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
-        let limit_ms = limit.timestamp_millis();
+        let limit = crate::time::Timestamp::from_unix_secs(1_700_000_000).unwrap();
+        let limit_ms = limit.as_millis();
         let row = |seq: u64, created_at: &str| crate::daemon::QueuedPromptEntry {
             id: format!("q-{seq}"),
             seq,
@@ -741,9 +793,14 @@ mod tests {
             created_at: created_at.into(),
             origin_device: None,
             origin_plugin: None,
+            origin: crate::daemon::PromptOrigin::Unknown,
         };
-        let after = Utc.timestamp_opt(1_700_000_001, 0).unwrap().to_rfc3339();
-        let before = Utc.timestamp_opt(1_699_999_999, 0).unwrap().to_rfc3339();
+        let after = crate::time::Timestamp::from_unix_secs(1_700_000_001)
+            .unwrap()
+            .to_rfc3339();
+        let before = crate::time::Timestamp::from_unix_secs(1_699_999_999)
+            .unwrap()
+            .to_rfc3339();
         let times = |rows: &[crate::daemon::QueuedPromptEntry]| {
             rows.iter().filter_map(row_minted_at_ms).collect::<Vec<_>>()
         };
@@ -789,8 +846,8 @@ mod tests {
     #[serial_test::serial]
     async fn only_a_prompt_queued_after_the_park_supersedes_the_continuation() {
         // The `parked` fixture backdates the limit an hour, so these straddle it.
-        let after = Utc::now();
-        let before = Utc::now() - chrono::Duration::hours(2);
+        let after = Timestamp::now();
+        let before = Timestamp::now() - crate::time::Duration::hours(2);
         // (label, continuation installed, queued at, turn kept, breadcrumbs)
         let cases = [
             ("queued-after", false, after.to_rfc3339(), None, 0),
@@ -810,7 +867,12 @@ mod tests {
             if installed {
                 state
                     .session_service
-                    .set_pending_initial_turn(&id, "run the nightly task".into(), Vec::new())
+                    .set_pending_initial_turn(
+                        &id,
+                        "run the nightly task".into(),
+                        Vec::new(),
+                        crate::daemon::PromptOrigin::Unknown,
+                    )
                     .await;
             }
             state.instances.write().await[0].queued_prompts.push(
@@ -822,6 +884,7 @@ mod tests {
                     created_at: queued_at,
                     origin_device: None,
                     origin_plugin: None,
+                    origin: crate::daemon::PromptOrigin::Unknown,
                 },
             );
             assert!(
@@ -870,7 +933,7 @@ mod tests {
                 &Event::AcpSessionAssigned {
                     acp_session_id: "sid-1".into(),
                 },
-                Utc::now().timestamp_millis(),
+                Timestamp::now().as_millis(),
             )
             .unwrap();
         assert!(
@@ -925,5 +988,470 @@ mod tests {
         );
         assert_eq!(pending_turn(&state, id).await, None);
         assert_eq!(auto_resumed_breadcrumbs(&state, id), 0);
+    }
+
+    /// Two accounts of one agent, failover on with `claude-b` in the pool, and the
+    /// session's row on `claude-a`.
+    async fn failover_session(
+        id: &str,
+        redeliveries: usize,
+    ) -> (
+        crate::session::test_support::AppDirGuard,
+        Arc<AppState>,
+        tempfile::TempDir,
+        crate::tmux::status_rules::ProfileRegistryGuard,
+    ) {
+        let (home, state, project) = parked(id, redeliveries).await;
+        let app = crate::session::get_app_dir().unwrap();
+        std::fs::write(
+            app.join("config.toml"),
+            "[acp]\nrate_limit_auto_resume = true\nrate_limit_failover = true\n\
+             rate_limit_failover_accounts = [\"claude-a\", \"claude-b\"]\n\
+             [session.agent_detect_as]\nclaude-a = \"claude\"\nclaude-b = \"claude\"\nclaude-c = \"claude\"\n\
+             [session.agent_config_dir]\nclaude-a = \"~/.claude-a\"\nclaude-b = \"~/.claude-b\"\n",
+        )
+        .unwrap();
+        let profile = crate::session::config::effective_profile("default");
+        let registry = crate::tmux::status_rules::ProfileRegistryGuard::take(&profile);
+        crate::session::config::profile_config::resolve_config_or_warn(&profile);
+        {
+            let mut rows = state.instances.write().await;
+            rows[0].tool = "claude-a".into();
+            rows[0].detect_as = "claude".into();
+        }
+        (home, state, project, registry)
+    }
+
+    fn account_key_of(tool: &str) -> String {
+        failover::path_key(&dirs::home_dir().unwrap().join(format!(".{tool}")))
+    }
+
+    /// A pool name without its own `[session.agent_config_dir]` entry would resolve to the
+    /// environment's or the default directory, an account the pool never named.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_pool_account_needs_a_declared_config_directory() {
+        let (_home, state, _project, _registry) = failover_session("sess-pool-declared", 0).await;
+        let row = state.instances.read().await[0].clone();
+        let pool = failover::resolve_pool(&row, &["claude-b".into(), "claude-c".into()]);
+        assert_eq!(
+            pool.iter().map(|a| a.tool.as_str()).collect::<Vec<_>>(),
+            ["claude-b"],
+            "claude-c declares no directory"
+        );
+    }
+
+    /// With the failover off the account table is never touched: a park keeps its own schedule
+    /// and nothing it reports lands in, or is read from, the table.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_park_leaves_the_account_table_alone_when_failover_is_off() {
+        let id = "sess-failover-off";
+        let (_home, state, _project, _registry) = failover_session(id, 0).await;
+        std::fs::write(
+            crate::session::get_app_dir().unwrap().join("config.toml"),
+            "[acp]\nrate_limit_auto_resume = true\nrate_limit_failover = false\n\
+             [session.agent_detect_as]\nclaude-a = \"claude\"\n\
+             [session.agent_config_dir]\nclaude-a = \"~/.claude-a\"\n",
+        )
+        .unwrap();
+        crate::session::config::profile_config::resolve_config_or_warn(
+            &crate::session::config::effective_profile("default"),
+        );
+        let mut attempted: HashSet<String> = [id.to_string()].into();
+
+        reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
+
+        assert!(
+            state
+                .acp_event_store
+                .account_state(&account_key_of("claude-a"))
+                .is_none(),
+            "no account state is written while the failover is off"
+        );
+    }
+
+    /// A running swap has already moved the row onto its target, so the list still names that
+    /// target instead of recomputing one from the moved row.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_list_keeps_naming_the_target_of_a_running_swap() {
+        let id = "sess-failover-running";
+        let (_home, state, _project, _registry) = failover_session(id, 0).await;
+        state.instances.write().await[0].tool = "claude-b".into();
+        let _running = failover::hold_in_flight(id, "claude-b");
+
+        state.runtime.publish(&state).await.unwrap();
+        let response = crate::server::api::list_sessions(
+            axum::extract::State(Arc::clone(&state)),
+            axum::extract::Query(crate::daemon::ListSessionsQuery { state: None }),
+            axum::http::HeaderMap::new(),
+        )
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let envelope: crate::daemon::SessionsEnvelope = serde_json::from_slice(&body).unwrap();
+        let row = envelope.sessions.into_iter().find(|s| s.id == id).unwrap();
+        assert_eq!(row.rate_limit_failover_to.as_deref(), Some("claude-b"));
+    }
+
+    /// While a swap runs, its launch can fail and leave the row naming the target before the
+    /// rollback puts the old account back. A park seen in that window belongs to the old account:
+    /// the reaper must not write its window under the target, whether it reads the row during the
+    /// swap or holds a snapshot of it past the rollback.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_park_seen_mid_swap_never_lands_on_the_swap_target() {
+        let id = "sess-failover-midswap";
+        let (_home, state, _project, _registry) = failover_session(id, 0).await;
+        let before = state.instances.read().await[0].clone();
+        state.instances.write().await[0].tool = "claude-b".into();
+        let target_snapshot = state.instances.read().await[0].clone();
+        let key_b = account_key_of("claude-b");
+        let weekly = crate::acp::state::RateLimitInfo {
+            status: "limited".into(),
+            resets_at: Some(Timestamp::now() + crate::time::Duration::days(7)),
+            kind: "seven_day".into(),
+        };
+        let until = Timestamp::now() + crate::time::Duration::days(7);
+
+        // The reaper pass runs while the claim is held and the row still names the target.
+        let running = failover::hold_in_flight(id, "claude-b");
+        let mut attempted: HashSet<String> = [id.to_string()].into();
+        reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
+        assert!(
+            state.acp_event_store.account_state(&key_b).is_none(),
+            "nothing is recorded for the target during the swap"
+        );
+
+        // A snapshot taken then, used after the rollback restored the old account.
+        state.instances.write().await[0].tool = before.tool.clone();
+        drop(running);
+        failover::record_limit(&state, &target_snapshot, &weekly, until, 1).await;
+        assert!(
+            state.acp_event_store.account_state(&key_b).is_none(),
+            "a stale snapshot of the target cannot write the old account's window"
+        );
+        assert!(failover::reported_deadline(
+            &state,
+            &target_snapshot,
+            &crate::acp::state::RateLimitInfo {
+                resets_at: None,
+                ..weekly
+            }
+        )
+        .await
+        .is_none());
+    }
+
+    /// An agent whose conversation AoE cannot locate in an account root has no account here: its
+    /// limit must not be written under, or read back from, the default Claude account.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_non_claude_agent_takes_no_part_in_the_account_limits() {
+        let id = "sess-non-claude-limits";
+        let (_home, state, _project, _registry) = failover_session(id, 0).await;
+        {
+            let mut rows = state.instances.write().await;
+            rows[0].tool = "codex".into();
+            rows[0].detect_as = "codex".into();
+        }
+        let row = state.instances.read().await[0].clone();
+        let claude_default = dirs::home_dir().unwrap().join(".claude");
+        let claude_key = claude_default.to_string_lossy().into_owned();
+        let now_ms = Timestamp::now().as_millis();
+        state.acp_event_store.record_account_limit(
+            &claude_key,
+            now_ms + 3_600_000,
+            "usage",
+            now_ms,
+            false,
+        );
+
+        assert_eq!(failover::account_key(&row), None);
+        let undated = crate::acp::state::RateLimitInfo {
+            status: "limited".into(),
+            resets_at: None,
+            kind: "usage".into(),
+        };
+        assert_eq!(
+            failover::reported_deadline(&state, &row, &undated).await,
+            None,
+            "the non-Claude park inherits no Claude deadline"
+        );
+
+        let mut attempted: HashSet<String> = [id.to_string()].into();
+        reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
+        let claude = state.acp_event_store.account_state(&claude_key).unwrap();
+        assert_eq!(
+            claude.window("usage").map(|w| w.until_ms),
+            Some(now_ms + 3_600_000),
+            "the Claude account's window is untouched by the non-Claude park"
+        );
+    }
+
+    /// Waits for the detached failover task to finish.
+    async fn failover_settled(id: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while failover::in_flight(id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the failover task must finish");
+    }
+
+    /// A park records its account's limit, and a failover the swap refuses (this row has
+    /// no recorded conversation) leaves the park to the timed resume: one redelivery, never
+    /// a second failover for the same park.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_refused_failover_falls_back_to_the_timed_resume() {
+        let id = "sess-failover-refused";
+        let (_home, state, _project, _registry) = failover_session(id, 0).await;
+        let mut attempted: HashSet<String> = [id.to_string()].into();
+
+        let released = reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
+        assert!(
+            released.is_empty(),
+            "the failover owns the park while it runs"
+        );
+        failover_settled(id).await;
+
+        let key = account_key_of("claude-a");
+        let limit = state.acp_event_store.account_state(&key);
+        assert!(
+            limit.is_some_and(|s| s.window("usage").is_some()),
+            "limit recorded under {key}"
+        );
+        assert_eq!(state.instances.read().await[0].tool, "claude-a");
+        assert_eq!(auto_resumed_breadcrumbs(&state, id), 0);
+
+        let released = reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
+        assert!(released.contains(id), "the timed resume takes over");
+        assert_eq!(auto_resumed_breadcrumbs(&state, id), 1);
+        assert_eq!(pending_turn(&state, id).await, Some(true));
+    }
+
+    /// With every pool account limited there is no target: the park runs the timed
+    /// resume under its budget, and at the cap it still ends in the terminal park.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_entirely_limited_pool_keeps_the_redelivery_budget() {
+        let max = RATE_LIMIT_AUTO_RESUME_MAX_REDELIVERIES as usize;
+        for (streak, released, reason) in [
+            (0, true, "rate_limited"),
+            (max, false, RATE_LIMIT_EXHAUSTED_RETRIES_REASON),
+        ] {
+            let id = "sess-failover-pool-limited";
+            let (_home, state, _project, _registry) = failover_session(id, streak).await;
+            for tool in ["claude-a", "claude-b"] {
+                state.acp_event_store.record_account_limit(
+                    &account_key_of(tool),
+                    Timestamp::now().as_millis() + 3_600_000,
+                    "usage",
+                    Timestamp::now().as_millis(),
+                    false,
+                );
+            }
+            let mut attempted: HashSet<String> = [id.to_string()].into();
+
+            let out = reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
+
+            assert!(!failover::in_flight(id), "no failover was started");
+            assert_eq!(out.contains(id), released, "streak={streak}");
+            assert_eq!(latest_stop_reason(&state, id).as_deref(), Some(reason));
+        }
+    }
+
+    /// The list response names the account a failover is about to move a parked session to, so
+    /// the banner shows the switch instead of a choice; with no headroom in the pool, or with
+    /// the failover off, it stays absent and the choice remains.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_session_list_announces_a_pending_failover_only_while_one_can_happen() {
+        let id = "sess-failover-signal";
+        let (_home, state, _project, _registry) = failover_session(id, 0).await;
+        let listed = || async {
+            state.runtime.publish(&state).await.unwrap();
+            let response = crate::server::api::list_sessions(
+                axum::extract::State(Arc::clone(&state)),
+                axum::extract::Query(crate::daemon::ListSessionsQuery { state: None }),
+                axum::http::HeaderMap::new(),
+            )
+            .await;
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let envelope: crate::daemon::SessionsEnvelope = serde_json::from_slice(&body).unwrap();
+            let row = envelope.sessions.into_iter().find(|s| s.id == id).unwrap();
+            assert!(row.rate_limit.is_some(), "the fixture session is parked");
+            row.rate_limit_failover_to
+        };
+        assert_eq!(listed().await.as_deref(), Some("claude-b"));
+
+        let now_ms = Timestamp::now().as_millis();
+        state.acp_event_store.record_account_limit(
+            &account_key_of("claude-b"),
+            now_ms + 3_600_000,
+            "usage",
+            now_ms,
+            false,
+        );
+        assert_eq!(listed().await, None, "no pool account has headroom");
+
+        state.acp_event_store.record_account_limit(
+            &account_key_of("claude-b"),
+            now_ms - 1,
+            "usage",
+            now_ms + 1,
+            false,
+        );
+        assert_eq!(listed().await.as_deref(), Some("claude-b"), "it freed up");
+
+        crate::session::config::update_config(|c| c.acp.rate_limit_failover = false).unwrap();
+        assert_eq!(listed().await, None, "failover is off");
+    }
+
+    /// A park made while the whole pool was limited fails over on a later pass once an
+    /// account frees up, as long as the timed resume has not fired yet.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_park_made_while_the_pool_was_limited_fails_over_when_an_account_frees_up() {
+        let id = "sess-failover-later";
+        let (_home, state, _project, _registry) = failover_session(id, 0).await;
+        let now_ms = Timestamp::now().as_millis();
+        // The park's own window is two hours out, and both accounts are limited that long.
+        let resets_at = Timestamp::now() + crate::time::Duration::hours(2);
+        let next = state.acp_event_store.highest_seq(id);
+        for (offset, event) in [
+            Event::RateLimit {
+                info: crate::acp::state::RateLimitInfo {
+                    status: "limited".into(),
+                    resets_at: Some(resets_at),
+                    kind: "usage".into(),
+                },
+            },
+            Event::Stopped {
+                reason: "rate_limited".into(),
+            },
+        ]
+        .iter()
+        .enumerate()
+        {
+            state
+                .acp_event_store
+                .record_at(id, next + 1 + offset as u64, event, now_ms)
+                .unwrap();
+        }
+        state
+            .acp_supervisor
+            .hydrate_seqs([(id.to_string(), state.acp_event_store.highest_seq(id))]);
+        for tool in ["claude-a", "claude-b"] {
+            state.acp_event_store.record_account_limit(
+                &account_key_of(tool),
+                now_ms + 7_200_000,
+                "usage",
+                now_ms,
+                false,
+            );
+        }
+        let park = state
+            .acp_event_store
+            .rate_limit_park(id)
+            .unwrap()
+            .recorded_at_ms;
+        let mut attempted: HashSet<String> = [id.to_string()].into();
+
+        let released = reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
+        assert!(released.is_empty(), "the window has not elapsed");
+        assert!(
+            failover::attempts_made(id, park).is_none(),
+            "no pool account had headroom, so nothing was tried"
+        );
+
+        state.acp_event_store.record_account_limit(
+            &account_key_of("claude-b"),
+            now_ms - 1,
+            "usage",
+            now_ms + 1,
+            false,
+        );
+        reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
+        failover_settled(id).await;
+        assert!(
+            failover::attempts_made(id, park).is_some(),
+            "the freed account was tried on the next pass"
+        );
+    }
+
+    /// A fresh session parked on an account-wide limit never saw the dated reset, so its own
+    /// park has none. The account's reported deadline, still in force for the same window,
+    /// stands in for it: the timed resume waits for it instead of the 1h estimate, and the
+    /// estimate never overwrites it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_undated_park_uses_the_accounts_reported_deadline() {
+        let id = "sess-failover-undated";
+        let (_home, state, _project, _registry) = failover_session(id, 0).await;
+        // The park carries no reset time; it was recorded two hours ago.
+        let two_hours_ago = (Timestamp::now() - crate::time::Duration::hours(2)).as_millis();
+        let next = state.acp_event_store.highest_seq(id);
+        for (offset, event) in [
+            Event::RateLimit {
+                info: crate::acp::state::RateLimitInfo::undated(),
+            },
+            Event::Stopped {
+                reason: "rate_limited".into(),
+            },
+        ]
+        .iter()
+        .enumerate()
+        {
+            state
+                .acp_event_store
+                .record_at(id, next + 1 + offset as u64, event, two_hours_ago)
+                .unwrap();
+        }
+        state
+            .acp_supervisor
+            .hydrate_seqs([(id.to_string(), state.acp_event_store.highest_seq(id))]);
+        let kind = state
+            .acp_event_store
+            .latest_rate_limit_event(id)
+            .map(|(info, _)| info.kind)
+            .unwrap();
+        // The weekly reset was reported on another session two days out; the pool has no room.
+        let now_ms = Timestamp::now().as_millis();
+        let two_days = now_ms + 2 * 24 * 3600 * 1000;
+        state.acp_event_store.record_account_limit(
+            &account_key_of("claude-a"),
+            two_days,
+            &kind,
+            now_ms - 1_000,
+            false,
+        );
+        state.acp_event_store.record_account_limit(
+            &account_key_of("claude-b"),
+            two_days,
+            &kind,
+            now_ms - 1_000,
+            false,
+        );
+        let mut attempted: HashSet<String> = [id.to_string()].into();
+
+        let released = reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
+
+        assert!(
+            released.is_empty() && attempted.contains(id),
+            "the 1h estimate elapsed long ago; the reported deadline is two days out"
+        );
+        let stored = state
+            .acp_event_store
+            .account_state(&account_key_of("claude-a"))
+            .unwrap();
+        let window = stored.window(&kind).unwrap();
+        assert_eq!((window.until_ms, window.estimated), (two_days, false));
     }
 }

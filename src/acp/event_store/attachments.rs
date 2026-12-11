@@ -5,6 +5,7 @@ use crate::daemon::PromptAttachmentKind;
 use crate::events;
 
 /// A decoded attachment ready to persist; the storage side of `PromptAttachmentUpload`.
+#[derive(Clone)]
 pub struct AttachmentBlob {
     pub id: String,
     pub kind: PromptAttachmentKind,
@@ -13,11 +14,24 @@ pub struct AttachmentBlob {
     pub data: Vec<u8>,
 }
 
+impl AttachmentBlob {
+    /// The metadata-only ref events carry in place of the bytes.
+    pub fn to_ref(&self) -> crate::daemon::PromptAttachmentRef {
+        crate::daemon::PromptAttachmentRef {
+            id: self.id.clone(),
+            kind: self.kind,
+            mime_type: self.mime_type.clone(),
+            name: self.name.clone(),
+            size: self.data.len() as u64,
+        }
+    }
+}
+
 impl EventStore {
     /// Persist a blob keyed to its `UserPromptSent` seq, so retention and
     /// session delete drop it with that event.
     pub fn record_attachment(&self, session_id: &str, seq: u64, blob: &AttachmentBlob) -> bool {
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = crate::time::Timestamp::now().as_millis();
         events::insert_attachment(
             &self.conn(),
             &self.schema,
@@ -53,7 +67,7 @@ impl EventStore {
         ref_id: &str,
         blob: &AttachmentBlob,
     ) -> bool {
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = crate::time::Timestamp::now().as_millis();
         events::insert_pending_attachment(
             &self.conn(),
             &self.schema,
@@ -99,7 +113,8 @@ impl EventStore {
     /// Prune queued blobs older than `max_age`, so a prompt queued against a
     /// session that never idles again cannot buffer bytes forever.
     pub fn prune_pending_attachments_older_than(&self, max_age: std::time::Duration) -> usize {
-        let cutoff_ms = chrono::Utc::now().timestamp_millis() - (max_age.as_millis() as i64).max(0);
+        let cutoff_ms =
+            crate::time::Timestamp::now().as_millis() - (max_age.as_millis() as i64).max(0);
         events::prune_pending_attachments_older_than(&self.conn(), &self.schema, cutoff_ms)
     }
 }
@@ -122,6 +137,7 @@ mod tests {
 
     fn record_prompt_with_attachment(store: &EventStore, session_id: &str, id: &str) {
         let prompt = Event::UserPromptSent {
+            merged_prompt_ids: Vec::new(),
             prompt_id: None,
             text: "look at this".into(),
             attachments: vec![crate::daemon::PromptAttachmentRef {
@@ -133,6 +149,7 @@ mod tests {
             }],
             synthesized: false,
             origin_plugin: None,
+            origin: crate::daemon::PromptOrigin::Unknown,
         };
         store.record(session_id, 1, &prompt).unwrap();
         assert!(store.record_attachment(session_id, 1, &img_blob(id)));

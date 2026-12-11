@@ -4,16 +4,47 @@
 use agent_client_protocol::v1::schema::ContentBlock;
 use tokio::sync::oneshot;
 
+use crate::daemon::PromptAttachmentRef;
+
 use super::delete::DeleteSessionOutcome;
 use super::reset::ResetSessionOutcome;
 
+/// A user prompt as `send_prompt` built it (#1000): the blocks the agent
+/// receives, and refs to the stored attachments among them, which a refusal
+/// hands back so Retry resends the same payload.
+#[derive(Debug, Clone, Default)]
+pub(super) struct PromptInput {
+    pub(super) blocks: Vec<ContentBlock>,
+    pub(super) attachments: Vec<PromptAttachmentRef>,
+}
+
+impl PromptInput {
+    /// The text the retry pill shows and resends.
+    pub(super) fn text(&self) -> String {
+        super::steer::first_text_block(&self.blocks)
+    }
+}
+
+#[cfg(test)]
+impl From<Vec<ContentBlock>> for PromptInput {
+    fn from(blocks: Vec<ContentBlock>) -> Self {
+        Self {
+            blocks,
+            attachments: Vec::new(),
+        }
+    }
+}
+
 /// Commands sent from `AcpClient` methods to the background connection task.
 pub(super) enum ClientCmd {
-    /// The fully-built prompt content blocks (text first, then any
-    /// attachments). Built in `send_prompt` so the connection task just
-    /// forwards them to `session/prompt`. See #1000.
-    Prompt(Vec<ContentBlock>),
+    Prompt(PromptInput),
     Cancel,
+    /// `session/cancel` for one subagent session. Answers whether it was sent:
+    /// false when the child is unknown or did not advertise `cancel`.
+    CancelChild {
+        session_id: String,
+        respond_to: oneshot::Sender<bool>,
+    },
     /// Force-stop now: end the in-flight turn with `user_forced` and let
     /// the drain task kill the worker process group + respawn. See #1727.
     ForceStop,
@@ -25,6 +56,8 @@ pub(super) enum ClientCmd {
     SetConfigOption {
         config_id: String,
         value: String,
+        /// A `model_config` pick that a conversation reset must re-send.
+        remember: bool,
     },
     /// Send the experimental `session/delete` RPC for the given ACP
     /// session id and report the outcome via `respond_to`. Issued by
@@ -87,5 +120,8 @@ pub(super) enum ConnectMode {
     Resume {
         acp_session_id: String,
         in_flight_turn: bool,
+        /// Confirmation deadline for recovery of the same verified runner.
+        /// Once confirmed, replay and silence belong to the runner's live turn.
+        live_recovery: Option<tokio::time::Instant>,
     },
 }

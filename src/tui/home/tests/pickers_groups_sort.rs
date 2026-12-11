@@ -152,7 +152,7 @@ pub(super) async fn settle_row_command(
         let base = format!("/api/sessions/{id}");
         match request {
             SessionRequest::Rename(body) => ("PATCH", base, serde_json::to_value(body).unwrap()),
-            SessionRequest::Trash(body) => (
+            SessionRequest::Trash { body, .. } => (
                 "POST",
                 format!("{base}/trash"),
                 serde_json::to_value(body).unwrap(),
@@ -173,23 +173,33 @@ pub(super) async fn settle_row_command(
         }
     }
     let before_rows = serde_json::to_value(view.cloned_instances()).unwrap();
-    let mut respond = view.session_feed.request_driver_for_test();
+    let mut capture = view.session_feed.capture_request_driver_for_test();
+    let opened_epoch = view.session_feed.applied_epoch().unwrap().to_owned();
     action(view)?;
     assert_eq!(
         serde_json::to_value(view.cloned_instances()).unwrap(),
         before_rows
     );
-    let (method, path, body) = wire(id, &expected);
-    let (status, headers, value) = request_with_headers(state, method, &path, body.clone()).await;
+    let captured = capture().expect("typed request admitted");
+    assert_eq!(captured.id, id);
+    assert_eq!(
+        std::mem::discriminant(&captured.request),
+        std::mem::discriminant(&expected)
+    );
+    let epoch = match &captured.request {
+        SessionRequest::Trash { expected_epoch, .. } => expected_epoch.as_str(),
+        _ => &opened_epoch,
+    };
+    let (method, path, body) = wire(&captured.id, &captured.request);
+    let (status, headers, value) =
+        request_at_epoch_with_headers(state, method, &path, body, epoch).await;
     if !status.is_success() {
         assert!(
             status.is_client_error(),
             "unknown commit is not rejection: {status} {value}"
         );
         let error = value.to_string();
-        let (captured_id, captured) = respond(Err(error.clone())).expect("typed request admitted");
-        assert_eq!(captured_id, id);
-        assert_eq!(wire(id, &captured), (method, path, body));
+        captured.finish(Err(error.clone()));
         view.apply_session_feed();
         apply_published(view, state).await;
         assert!(
@@ -199,12 +209,12 @@ pub(super) async fn settle_row_command(
         anyhow::bail!("{error}");
     }
     let cursor = receipt_cursor(&headers);
-    let outcome = match expected {
+    let outcome = match &captured.request {
         SessionRequest::Rename(_) => SessionCommandOutcome::Renamed(MutationReceipt {
             cursor,
             outcome: serde_json::from_value(value["outcome"].clone()).unwrap(),
         }),
-        SessionRequest::Trash(_) => SessionCommandOutcome::Trashed(MutationReceipt {
+        SessionRequest::Trash { .. } => SessionCommandOutcome::Trashed(MutationReceipt {
             cursor,
             outcome: serde_json::from_value(value["outcome"].clone()).unwrap(),
         }),
@@ -230,9 +240,7 @@ pub(super) async fn settle_row_command(
         }
         _ => unreachable!("wire rejected non-edit command"),
     };
-    let (captured_id, captured) = respond(Ok(outcome)).expect("typed request admitted");
-    assert_eq!(captured_id, id);
-    assert_eq!(wire(id, &captured), (method, path, body));
+    captured.finish(Ok(outcome));
     view.apply_session_feed();
     assert_eq!(
         serde_json::to_value(view.cloned_instances()).unwrap(),
@@ -504,14 +512,20 @@ pub(super) async fn settle_trash(
     id: &str,
 ) {
     let generation = view.get_instance(id).unwrap().lifecycle_generation;
+    let expected_profile = view.get_instance(id).unwrap().source_profile.clone();
+    let expected_epoch = view.session_feed.applied_epoch().unwrap().to_owned();
     settle_row_command(
         state,
         view,
         id,
-        crate::tui::session_feed::SessionRequest::Trash(crate::daemon::TrashSessionBody {
-            kill_pane: true,
-            expected_generation: Some(generation),
-        }),
+        crate::tui::session_feed::SessionRequest::Trash {
+            body: crate::daemon::TrashSessionBody {
+                kill_pane: true,
+                expected_generation: Some(generation),
+                expected_profile: Some(expected_profile),
+            },
+            expected_epoch,
+        },
         |view| {
             view.trash_session_by_id(id);
             Ok(())
@@ -752,7 +766,7 @@ fn test_group_has_managed_worktrees_and_containers() {
         branch: "feature-branch".to_string(),
         main_repo_path: "/tmp/main".to_string(),
         managed_by_aoe: true,
-        created_at: chrono::Utc::now(),
+        created_at: crate::time::Timestamp::now(),
         base_branch: None,
     });
     let mut sandboxed = Instance::new("box-session", "/tmp/box");
@@ -913,7 +927,7 @@ async fn test_delete_selected_group_updates_groups_field() {
     assert!(!group_paths.contains(&"work/projects"));
 
     // A reload from storage agrees with the in-memory tree.
-    env.view.reload().unwrap();
+    env.view.reload();
     let reloaded_groups = env.view.all_group_paths();
     let tree_groups: Vec<_> = env
         .view
@@ -1174,6 +1188,94 @@ fn test_prompt_archive_selected_group() {
     assert!(env.view.confirm_dialog.is_none());
 }
 
+#[test]
+#[serial]
+fn status_group_archive_preserves_prompt_membership_and_eligibility() {
+    use crate::session::config::GroupByMode;
+    use crate::session::Status;
+
+    for scenario in ["joins", "trashed", "removed"] {
+        let temp = TempDir::new().unwrap();
+        let _guard = setup_test_home(&temp);
+        let storage = Storage::new_unwatched("test").unwrap();
+
+        let mut kept = Instance::new("kept", "/tmp/kept");
+        kept.status = Status::Running;
+        let mut changed = Instance::new("changed", "/tmp/changed");
+        changed.status = if scenario == "joins" {
+            Status::Idle
+        } else {
+            Status::Running
+        };
+        let instances = vec![kept, changed];
+        storage
+            .update(|i, g| {
+                *i = instances.to_vec();
+                *g = GroupTree::new_with_groups(&instances, &[]).get_all_groups();
+                Ok(())
+            })
+            .unwrap();
+
+        let mut view = HomeView::new_for_test(
+            Some("test".to_string()),
+            AvailableTools::with_tools(&["claude"]),
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        view.group_by = GroupByMode::Status;
+        view.flat_items = view.build_flat_items();
+        view.cursor = view
+            .flat_items
+            .iter()
+            .position(|item| matches!(item, Item::Group { path, .. } if path == "Running"))
+            .expect("Running header");
+        view.update_selected();
+        assert_eq!(view.selected_group.as_deref(), Some("Running"));
+        view.handle_key(key(crossterm::event::KeyCode::Char('z')), None);
+        assert_eq!(
+            view.confirm_dialog.as_ref().map(|d| d.action()),
+            Some("archive_group")
+        );
+
+        let id_of = |view: &HomeView, title: &str| {
+            view.instances()
+                .find(|i| i.title == title)
+                .map(|i| i.id.clone())
+                .expect("seeded instance")
+        };
+        let kept_id = id_of(&view, "kept");
+        let changed_id = id_of(&view, "changed");
+        match scenario {
+            "joins" => view.instances.get_mut(&changed_id).unwrap().status = Status::Running,
+            "trashed" => view.instances.get_mut(&changed_id).unwrap().trash(),
+            "removed" => {
+                view.instances.shift_remove(&changed_id);
+            }
+            _ => unreachable!(),
+        }
+        view.rebuild_flat_items();
+
+        let mut respond = view.session_feed.command_driver_for_test();
+        view.handle_key(key(crossterm::event::KeyCode::Char('y')), None);
+        assert!(view.confirm_dialog.is_none());
+        let cursor = || crate::daemon::RuntimeCursor {
+            epoch: "test".into(),
+            revision: 2,
+        };
+        let (id, mutation) = respond(Ok(cursor())).unwrap();
+        assert!(
+            matches!(mutation, crate::daemon::SessionMutation::Archive(body) if body.archived && body.kill_pane),
+            "{scenario}"
+        );
+        assert_eq!(id, kept_id, "{scenario}");
+        assert!(respond(Ok(cursor())).is_none(), "{scenario}");
+        if scenario == "trashed" {
+            let trashed = view.instances.get(&changed_id).expect("trashed instance");
+            assert!(trashed.is_trashed() && !trashed.is_archived());
+        }
+    }
+}
+
 #[tokio::test]
 #[serial]
 async fn test_delete_group_with_sessions_updates_groups_field() {
@@ -1193,7 +1295,7 @@ async fn test_delete_group_with_sessions_updates_groups_field() {
     hidden.lifecycle_reservation = Some(LifecycleReservation {
         op: LifecycleOperation::Launch,
         generation: 1,
-        at: chrono::Utc::now(),
+        at: crate::time::Timestamp::now(),
     });
     storage
         .update(|instances, groups| {
@@ -1417,7 +1519,7 @@ async fn test_group_collapsed_state_persists_across_reload() {
     );
 
     // Reload (simulates the periodic refresh); the group index may change.
-    env.view.reload().unwrap();
+    env.view.reload();
     let still_collapsed = env.view.flat_items.iter().find_map(|item| match item {
         Item::Group {
             path, collapsed, ..
@@ -2070,7 +2172,8 @@ fn test_non_strict_w_cycles_through_all_idle_sessions_in_attention_sort() {
         let mut inst = Instance::new(&title, &path);
         inst.source_profile = "test".to_string();
         inst.status = Status::Idle;
-        inst.last_accessed_at = Some(chrono::Utc::now() - chrono::Duration::minutes(minutes_ago));
+        inst.last_accessed_at =
+            Some(crate::time::Timestamp::now() - crate::time::Duration::minutes(minutes_ago));
         env.view.add_instance(inst);
     }
     env.view.flat_items = env.view.build_flat_items();
@@ -2709,7 +2812,7 @@ fn test_ctrl_arrows_do_not_reorder_under_a_computed_sort() {
 #[serial]
 fn test_alt_arrows_jump_between_just_finished_sessions() {
     use crate::session::Status;
-    use chrono::{Duration as ChronoDuration, Utc};
+    use crate::time::{Duration as SignedDuration, Timestamp};
 
     let mut env = create_test_env_with_mixed_sessions();
     env.view.idle_decay_window = std::time::Duration::from_secs(30 * 60);
@@ -2725,8 +2828,8 @@ fn test_alt_arrows_jump_between_just_finished_sessions() {
     assert!(ids.len() >= 3);
 
     // One finished a minute ago and one is working; the one between them went idle yesterday.
-    let fresh = Utc::now() - ChronoDuration::minutes(1);
-    let stale = Utc::now() - ChronoDuration::days(1);
+    let fresh = Timestamp::now() - SignedDuration::minutes(1);
+    let stale = Timestamp::now() - SignedDuration::days(1);
     for (idx, status, entered) in [
         (0, Status::Idle, Some(fresh)),
         (1, Status::Idle, Some(stale)),
@@ -2941,7 +3044,7 @@ async fn test_ctrl_down_stops_at_the_last_group() {
 #[serial]
 fn test_alt_arrows_leave_live_send_before_jumping() {
     use crate::session::Status;
-    use chrono::{Duration as ChronoDuration, Utc};
+    use crate::time::{Duration as SignedDuration, Timestamp};
 
     let mut env = create_test_env_with_mixed_sessions();
     env.view.idle_decay_window = std::time::Duration::from_secs(30 * 60);
@@ -2958,7 +3061,7 @@ fn test_alt_arrows_leave_live_send_before_jumping() {
 
     env.view.mutate_instance(&ids[2], |inst| {
         inst.status = Status::Idle;
-        inst.idle_entered_at = Some(Utc::now() - ChronoDuration::minutes(1));
+        inst.idle_entered_at = Some(Timestamp::now() - SignedDuration::minutes(1));
     });
     env.view.rebuild_flat_items();
     env.view.cursor = 0;
@@ -3781,7 +3884,7 @@ async fn test_a_hidden_destination_moves_the_selection_to_its_header() {
 #[serial]
 fn test_ctrl_alt_arrows_do_not_jump_out_of_live_send() {
     use crate::session::Status;
-    use chrono::{Duration as ChronoDuration, Utc};
+    use crate::time::{Duration as SignedDuration, Timestamp};
 
     let mut env = create_test_env_with_mixed_sessions();
     env.view.idle_decay_window = std::time::Duration::from_secs(30 * 60);
@@ -3799,7 +3902,7 @@ fn test_ctrl_alt_arrows_do_not_jump_out_of_live_send() {
     // The same fixture the Alt+Down jump lands on, so a jump here would be unmistakable.
     env.view.mutate_instance(&ids[2], |inst| {
         inst.status = Status::Idle;
-        inst.idle_entered_at = Some(Utc::now() - ChronoDuration::minutes(1));
+        inst.idle_entered_at = Some(Timestamp::now() - SignedDuration::minutes(1));
     });
     env.view.rebuild_flat_items();
     env.view.cursor = 0;

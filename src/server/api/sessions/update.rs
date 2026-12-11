@@ -119,6 +119,10 @@ where
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("profile update refused")]
+struct ProfileUpdateRefused;
+
 pub(super) async fn commit_profile_update<F, R>(
     state: &Arc<AppState>,
     profile: String,
@@ -130,33 +134,73 @@ where
     F: FnOnce(&mut Vec<Instance>) -> R + Send + 'static,
     R: Send + 'static,
 {
+    commit_profile_update_with_refusal(
+        state,
+        profile,
+        label,
+        move |rows| Ok(mutate(rows)),
+        status_id,
+    )
+    .await
+}
+
+/// Like [`commit_profile_update`], but the mutation may refuse with the response
+/// to return. A refusal aborts the write, so eligibility checks run against the
+/// rows the commit would actually persist.
+pub(super) async fn commit_profile_update_with_refusal<F, R>(
+    state: &Arc<AppState>,
+    profile: String,
+    label: &'static str,
+    mutate: F,
+    status_id: Option<String>,
+) -> Result<R, axum::response::Response>
+where
+    F: FnOnce(&mut Vec<Instance>) -> Result<R, axum::response::Response> + Send + 'static,
+    R: Send + 'static,
+{
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
     }
     let commit_state = state.clone();
     let commit_profile = profile.clone();
     let persisted = tokio::task::spawn_blocking(move || {
-        let store = crate::server::session_store::NativeSessionStore::open(
+        let store = match crate::server::session_store::NativeSessionStore::open(
             commit_state,
             &commit_profile,
             status_id,
-        )?;
-        (&store as &dyn crate::session::SessionStore).update(|rows, _| Ok(mutate(rows)))
+        ) {
+            Ok(store) => store,
+            Err(error) => return (Err(error), None),
+        };
+        let mut mutate = Some(mutate);
+        let mut refusal = None;
+        let result = (&store as &dyn crate::session::SessionStore).update(|rows, _| {
+            let mutate = mutate.take().expect("profile mutation invoked twice");
+            match mutate(rows) {
+                Ok(value) => Ok(value),
+                Err(response) => {
+                    refusal = Some(response);
+                    Err(ProfileUpdateRefused.into())
+                }
+            }
+        });
+        (result, refusal)
     })
     .await;
     match persisted {
-        Ok(Ok(result)) => Ok(result),
-        Ok(Err(error)) if error.is::<crate::session::SessionCommitApplied>() => Err(
+        Ok((Ok(result), _)) => Ok(result),
+        Ok((Err(_), Some(response))) => Err(response),
+        Ok((Err(error), None)) if error.is::<crate::session::SessionCommitApplied>() => Err(
             super::super::api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "outcome_unconfirmed",
                 "The change committed, but runtime publication is unconfirmed. Check canonical state before retrying.",
             ),
         ),
-        Ok(Err(error)) if error.is::<crate::session::NativeStoreUnavailable>() => {
+        Ok((Err(error), None)) if error.is::<crate::session::NativeStoreUnavailable>() => {
             Err(StatusCode::SERVICE_UNAVAILABLE.into_response())
         }
-        Ok(Err(error)) => {
+        Ok((Err(error), None)) => {
             tracing::error!(target: "http.api.sessions", %error, %label, "session commit failed");
             Err(persist_failed_response())
         }
@@ -300,6 +344,29 @@ pub(super) fn apply_diff_base_override(
     }
 }
 
+/// The repo entry a diff-base write lands on. Rejects a target that names no
+/// entry, so a stale client cannot write an override the diff never reads. A
+/// single-repo workspace has one unambiguous entry, so an unnamed write lands
+/// there, matching the diff's one named entry.
+pub(super) fn diff_base_target(
+    inst: &crate::session::Instance,
+    repo: Option<String>,
+) -> Result<Option<String>, String> {
+    match (repo, inst.all_repos()) {
+        (Some(name), repos) if repos.iter().any(|r| r.name == name) => Ok(Some(name)),
+        (Some(_), _) => Err("unknown workspace repo".to_string()),
+        (None, [only]) => Ok(Some(only.name.clone())),
+        (None, []) => Ok(None),
+        (None, repos) => {
+            let names: Vec<&str> = repos.iter().map(|r| r.name.as_str()).collect();
+            Err(format!(
+                "this session is a multi-repo workspace; name the repo to set a diff base for ({})",
+                names.join(", ")
+            ))
+        }
+    }
+}
+
 pub async fn update_session_diff_base(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -308,7 +375,7 @@ pub async fn update_session_diff_base(
     if state.read_only {
         return crate::server::api::read_only_response();
     }
-    let Json(body) = match body {
+    let Json(mut body) = match body {
         Ok(b) => b,
         Err(rej) => return rej.into_response(),
     };
@@ -325,28 +392,9 @@ pub async fn update_session_diff_base(
         let Some(inst) = instances.iter().find(|i| i.id == id) else {
             return crate::server::api::session_not_found();
         };
-        // Reject a target that names no entry, so a stale client cannot write
-        // an override the diff never reads.
-        match body.repo.as_deref() {
-            Some(name) => {
-                if !inst.all_repos().iter().any(|r| r.name == name) {
-                    return api_error(
-                        StatusCode::BAD_REQUEST,
-                        "bad_request",
-                        "unknown workspace repo",
-                    );
-                }
-            }
-            None => {
-                if inst.workspace_info.is_some() {
-                    let names: Vec<&str> =
-                        inst.all_repos().iter().map(|r| r.name.as_str()).collect();
-                    return api_error(StatusCode::BAD_REQUEST, "bad_request", format!(
-                                "this session is a multi-repo workspace; name the repo to set a diff base for ({})",
-                                names.join(", ")
-                            ));
-                }
-            }
+        match diff_base_target(inst, body.repo.take()) {
+            Ok(target) => body.repo = target,
+            Err(message) => return api_error(StatusCode::BAD_REQUEST, "bad_request", message),
         }
         inst.source_profile.clone()
     };

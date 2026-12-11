@@ -11,11 +11,14 @@ A session runs in one of the modes its adapter advertises. For `claude-agent-acp
 | Mode | Meaning |
 |------|---------|
 | `default` | Every Write/Edit/Bash routes through an approval card. |
+| `auto` | Claude decides which actions need approval. The default for a new session on `claude-agent-acp` 0.101.0+ when no mode is configured. |
 | `acceptEdits` | Edit-kind tools auto-approved; Bash and unknown tools still prompt. |
 | `bypassPermissions` | All tools auto-approved (YOLO). |
 | `plan` | Read-only; the agent drafts a plan but runs no side-effectful tools. |
 
 Other adapters report their own ids (Gemini's `auto_edit` and `yolo` map onto `acceptEdits` and `bypassPermissions`).
+
+YOLO sessions are unaffected by Auto. To keep Manual, set `mode = "default"` under `[acp.acp_defaults.claude]` (or the dashboard's Default mode control), or set `permissions.defaultMode: "default"` or `disableAutoMode: "disable"` in Claude settings. A model without Auto support starts in `default`.
 
 `[session] yolo_mode_default`, or the wizard's "Yolo mode" switch, asks the adapter to start in `bypassPermissions`. This is best-effort: if the adapter refuses, an amber notice appears and the session keeps whatever mode it landed in. `claude-agent-acp` offers `bypassPermissions` only when `aoe serve` was launched with `ALLOW_BYPASS=1` in its environment; without it, use `acceptEdits` or approve as you go. An Agent that always runs in yolo mode shows the switch locked on.
 
@@ -59,6 +62,8 @@ When an approval lands and you are away from the dashboard, two channels fire:
 ## Model and reasoning effort
 
 When the adapter advertises them, the composer footer shows a model dropdown and a reasoning-effort selector beside the mode pill. `claude-agent-acp` v0.39.0+ advertises a model selector for every session, and a reasoning-effort selector when the current model reports `supportsEffort`. Adapters advertising neither show no pickers, by design.
+
+Below the models, the model dropdown has a **Default for new {Agent} Sessions in Structured view** checkbox. Ticking it saves the model this Session is on as the Agent's default model in the Session's profile, so new Structured view Sessions of that Agent in the profile start on it. The Agent is the one the Session's Structured view spawn runs as. For a custom Agent detected as another (`agent_detect_as`) with no ACP command of its own, that's the base Agent, such as Claude Code, when the base has a Structured view adapter, and the default Structured view Agent otherwise. Only that Agent's model changes: its other Agent defaults, and the other Agents', stay as they are. The box shows ticked when the Session's model already is the default, and a toast confirms the save with a link to **Agent defaults** in Settings. If the profile's settings pin the Agent's model (`pin_model`), the row reads **Pinned in Agent defaults ›** instead and opens that setting, since a pinned model can only be changed there. The row is hidden on read-only and CityHall dashboards, which can't write settings.
 
 The chip keeps the previous value until the adapter confirms, so it never snaps back on a slow connection. The effort dropdown's `Default` option drops any session-level pin so the model uses its own budget. A rejected switch (rate limit, transient error) shows an amber non-blocking notice with the adapter's reason, which clears when a later snapshot reports the requested value. The selector list clears when you switch agents but survives `/clear`. How the two underlying ACP channels are normalized is in [Structured View Internals](../development/internals/structured-view.md#permission-modes-and-model-channels).
 

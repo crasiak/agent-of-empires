@@ -47,11 +47,25 @@ pub enum ActionId {
     SearchNext,
     NewSession,
     TailoredSessions,
+    Intake,
     NewFromSelection,
     NewFromProject,
     AttachTerminal,
     ToggleView,
     SendMessage,
+    /// Toggle the Mark on the cursor row (a Group header toggles all its Sessions).
+    ToggleMark,
+    /// Mark the cursor row and the row above it, moving the cursor up.
+    ExtendMarkUp,
+    /// Mark the cursor row and the row below it, moving the cursor down.
+    ExtendMarkDown,
+    /// Drop every Mark (palette and `Esc`; no chord of its own).
+    ClearMarks,
+    /// Open the menu of Bulk actions on the Marked set.
+    BulkMenu,
+    /// Close every Breakout window on this Mac, whichever TUI opened it (palette and the
+    /// Marked set's menu; no chord).
+    CloseBreakout,
     RespondToPermission,
     Stop,
     Delete,
@@ -109,6 +123,8 @@ pub enum ActionId {
     AutoName,
     /// Permanently purge every trashed session after a confirm (palette only; no chord).
     EmptyTrash,
+    RestoreTrash,
+    RetryTrash,
     ToggleSplitTerminal,
     /// Open the command palette (any hotkey mode).
     OpenCommandPalette,
@@ -121,6 +137,36 @@ pub enum ActionId {
 }
 
 impl ActionId {
+    /// The accessory feature this action counts as a use of. Sort and group-by
+    /// count at apply time, since their actions only open a picker; tips and the
+    /// command palette count in their openers, which mouse and leader paths also reach.
+    pub fn feature_use(self) -> Option<crate::telemetry::feature_use::FeatureUse> {
+        use crate::telemetry::feature_use::FeatureUse as F;
+        Some(match self {
+            ActionId::NewFromSelection => F::NewFromSelection,
+            ActionId::SearchStart => F::Search,
+            ActionId::ToggleArchive => F::ArchiveToggle,
+            ActionId::ToggleFavorite => F::FavoriteToggle,
+            ActionId::MoveRowUp | ActionId::MoveRowDown => F::RowReorder,
+            ActionId::JumpPrevFinished | ActionId::JumpNextFinished => F::JumpFinished,
+            ActionId::ToggleSnooze => F::SnoozeToggle,
+            ActionId::ToggleUnread => F::UnreadToggle,
+            ActionId::ToggleContainer => F::ContainerTerminalToggle,
+            ActionId::TogglePreviewInfo => F::PreviewInfoToggle,
+            ActionId::ToggleDiagnostics => F::DiagnosticsToggle,
+            ActionId::ToggleHideStopped => F::HideStoppedToggle,
+            ActionId::OpenSystemHealth => F::SystemHealth,
+            ActionId::NextWaiting => F::AttentionJump,
+            ActionId::ToggleProjectPin => F::ProjectPinToggle,
+            ActionId::Fork => F::Fork,
+            ActionId::AutoName => F::AutoName,
+            ActionId::EmptyTrash => F::TrashEmpty,
+            ActionId::RestoreTrash => F::TrashRestore,
+            ActionId::ToggleSplitTerminal => F::SplitTerminalToggle,
+            _ => return None,
+        })
+    }
+
     /// Whether acting on this variant needs a canonical session behind the
     /// cursor. The creating stub is a sidebar placeholder the daemon owns end
     /// to end: it has neither a runtime nor a published row, so these actions
@@ -137,6 +183,8 @@ impl ActionId {
                 | Self::RespondToPermission
                 | Self::Stop
                 | Self::Delete
+                | Self::RestoreTrash
+                | Self::RetryTrash
                 | Self::Rename
                 | Self::SetWorktreeName
                 | Self::AddProject
@@ -187,9 +235,17 @@ const fn ctrl(c: char) -> Chord {
 }
 
 const TAILORED_CHORD: Chord = ctrl('y');
+const LAUNCHER_CHORD: Chord = ctrl('1');
+
+pub(in crate::tui) fn is_launcher_shortcut(key: &KeyEvent) -> bool {
+    key.kind == crossterm::event::KeyEventKind::Press && chord_matches(&LAUNCHER_CHORD, key)
+}
 
 pub(in crate::tui) fn is_tailored_shortcut(key: &KeyEvent) -> bool {
-    key.kind == crossterm::event::KeyEventKind::Press && chord_matches(&TAILORED_CHORD, key)
+    key.kind == crossterm::event::KeyEventKind::Press
+        && [LAUNCHER_CHORD, TAILORED_CHORD]
+            .iter()
+            .any(|chord| chord_matches(chord, key))
 }
 
 const fn f(n: u8) -> Chord {
@@ -331,7 +387,9 @@ fn context_holds(context: Context, ctx: &Ctx) -> bool {
 /// are listed before the unguarded entries that share their chord.
 pub fn resolve(key: &KeyEvent, strict: bool, ctx: &Ctx) -> Option<ActionId> {
     for b in BINDINGS {
-        if b.id == ActionId::TailoredSessions && key.kind != crossterm::event::KeyEventKind::Press {
+        if matches!(b.id, ActionId::TailoredSessions | ActionId::Intake)
+            && key.kind != crossterm::event::KeyEventKind::Press
+        {
             continue;
         }
         let chords = if strict { b.strict } else { b.non_strict };
@@ -498,6 +556,9 @@ pub fn key_event(id: ActionId, strict: bool) -> Option<KeyEvent> {
 }
 
 fn format_chord(c: &Chord) -> String {
+    if c.code == KeyCode::Char(' ') && !c.ctrl && !c.alt {
+        return "Space".to_string();
+    }
     let key = match c.code {
         KeyCode::Char(ch) => ch.to_ascii_uppercase().to_string(),
         KeyCode::F(n) => format!("F{n}"),
@@ -874,14 +935,14 @@ pub static BINDINGS: &[Binding] = &[
         context: Context::Always,
         help: Some(HelpMeta {
             section: HelpSection::Other,
-            desc: "Search",
+            desc: "Search (then n for next match)",
         }),
         palette: None,
     },
     Binding {
         id: ActionId::TailoredSessions,
-        non_strict: &[TAILORED_CHORD],
-        strict: &[TAILORED_CHORD],
+        non_strict: &[LAUNCHER_CHORD, TAILORED_CHORD],
+        strict: &[LAUNCHER_CHORD, TAILORED_CHORD],
         context: Context::Always,
         help: Some(HelpMeta {
             section: HelpSection::Actions,
@@ -890,6 +951,18 @@ pub static BINDINGS: &[Binding] = &[
         palette: Some(PaletteMeta {
             title: "Tailored Sessions",
             keywords: &["capture", "idea", "preset"],
+            group: PaletteGroup::Actions,
+        }),
+    },
+    Binding {
+        id: ActionId::Intake,
+        non_strict: &[],
+        strict: &[],
+        context: Context::Always,
+        help: None,
+        palette: Some(PaletteMeta {
+            title: "Intake task brief",
+            keywords: &["intake", "brief", "task", "tailored"],
             group: PaletteGroup::Actions,
         }),
     },
@@ -982,6 +1055,78 @@ pub static BINDINGS: &[Binding] = &[
         palette: Some(PaletteMeta {
             title: "Send message to agent",
             keywords: &["prompt", "tell", "say"],
+            group: PaletteGroup::Actions,
+        }),
+    },
+    Binding {
+        id: ActionId::ToggleMark,
+        non_strict: &[k(' ')],
+        strict: &[k(' ')],
+        context: Context::Always,
+        help: Some(HelpMeta {
+            section: HelpSection::Actions,
+            desc: "Mark or unmark for bulk actions",
+        }),
+        palette: None,
+    },
+    Binding {
+        id: ActionId::ExtendMarkUp,
+        non_strict: &[shift_code(KeyCode::Up)],
+        strict: &[shift_code(KeyCode::Up)],
+        context: Context::Always,
+        help: Some(HelpMeta {
+            section: HelpSection::Actions,
+            desc: "Extend marks upward",
+        }),
+        palette: None,
+    },
+    Binding {
+        id: ActionId::ExtendMarkDown,
+        non_strict: &[shift_code(KeyCode::Down)],
+        strict: &[shift_code(KeyCode::Down)],
+        context: Context::Always,
+        help: Some(HelpMeta {
+            section: HelpSection::Actions,
+            desc: "Extend marks downward",
+        }),
+        palette: None,
+    },
+    Binding {
+        id: ActionId::ClearMarks,
+        non_strict: &[],
+        strict: &[],
+        context: Context::Always,
+        help: None,
+        palette: Some(PaletteMeta {
+            title: "Clear marks",
+            keywords: &["unmark", "deselect", "bulk"],
+            group: PaletteGroup::Actions,
+        }),
+    },
+    Binding {
+        id: ActionId::CloseBreakout,
+        non_strict: &[],
+        strict: &[],
+        context: Context::Always,
+        help: None,
+        palette: Some(PaletteMeta {
+            title: "Close breakout windows",
+            keywords: &["breakout", "windows", "ghostty", "close"],
+            group: PaletteGroup::Actions,
+        }),
+    },
+    Binding {
+        id: ActionId::BulkMenu,
+        non_strict: &[k('K')],
+        strict: &[k('K')],
+        context: Context::Always,
+        help: Some(HelpMeta {
+            section: HelpSection::Actions,
+            desc: "Bulk actions on marked sessions",
+        }),
+        palette: Some(PaletteMeta {
+            title: "Bulk actions on marked sessions",
+            keywords: &["marked", "bulk", "many", "multi", "all"],
             group: PaletteGroup::Actions,
         }),
     },
@@ -1100,9 +1245,9 @@ pub static BINDINGS: &[Binding] = &[
         help: Some(HelpMeta {
             section: HelpSection::Other,
             desc: if cfg!(feature = "web") {
-                "Connections: Web dashboard (browser / phone)"
+                "Connections; twice for the Web dashboard"
             } else {
-                "Connections: API server (LAN / Tunnel)"
+                "Connections; twice for the API server"
             },
         }),
         palette: Some(PaletteMeta {
@@ -1144,9 +1289,8 @@ pub static BINDINGS: &[Binding] = &[
         }),
     },
     // Pin toggle shares `p` (Shift+P in strict) with Projects but fires only on a project
-    // header, so it must precede the Projects binding. The help desc names that gate
-    // ("group header only") because the `?` overlay has no notion of context and lists both
-    // `p` rows unconditionally, which is what made the shared key look ambiguous in #3133.
+    // header, so it must precede the Projects binding. The `?` overlay lists both rows
+    // unconditionally, so each desc names its context (#3133).
     Binding {
         id: ActionId::ToggleProjectPin,
         non_strict: &[k('p')],
@@ -1154,7 +1298,7 @@ pub static BINDINGS: &[Binding] = &[
         context: Context::ProjectGroupSelected,
         help: Some(HelpMeta {
             section: HelpSection::Actions,
-            desc: "Pin/unpin project (group header only)",
+            desc: "Pin/unpin project (on a project header)",
         }),
         palette: None,
     },
@@ -1167,7 +1311,7 @@ pub static BINDINGS: &[Binding] = &[
         context: Context::Always,
         help: Some(HelpMeta {
             section: HelpSection::Other,
-            desc: "Projects",
+            desc: "Projects (except on a project header)",
         }),
         palette: Some(PaletteMeta {
             title: "Manage projects",
@@ -1410,6 +1554,30 @@ pub static BINDINGS: &[Binding] = &[
             group: PaletteGroup::Actions,
         }),
     },
+    Binding {
+        id: ActionId::RestoreTrash,
+        non_strict: &[],
+        strict: &[],
+        context: Context::Always,
+        help: None,
+        palette: Some(PaletteMeta {
+            title: "Restore selected Trash session",
+            keywords: &["trash", "restore", "recovery"],
+            group: PaletteGroup::Actions,
+        }),
+    },
+    Binding {
+        id: ActionId::RetryTrash,
+        non_strict: &[],
+        strict: &[],
+        context: Context::Always,
+        help: None,
+        palette: Some(PaletteMeta {
+            title: "Retry selected unfinished Trash session",
+            keywords: &["trash", "retry", "recovery"],
+            group: PaletteGroup::Actions,
+        }),
+    },
     // The mnemonic keys (a/A, n/N, r/R, t/T) are taken and the home keyspace is saturated
     // (see Fork), so "Auto-name now" lands on the free v/V pair. Gated to a
     // still-default-named session by the daemon handler.
@@ -1457,11 +1625,18 @@ pub fn palette_id(id: ActionId) -> &'static str {
     match id {
         ActionId::NewSession => "new-session",
         ActionId::TailoredSessions => "tailored-sessions",
+        ActionId::Intake => "intake",
         ActionId::NewFromSelection => "new-from-selection",
         ActionId::NewFromProject => "new-from-project",
         ActionId::AttachTerminal => "attach-terminal",
         ActionId::ToggleView => "toggle-view",
         ActionId::SendMessage => "send-message",
+        ActionId::ToggleMark => "toggle-mark",
+        ActionId::ExtendMarkUp => "extend-mark-up",
+        ActionId::ExtendMarkDown => "extend-mark-down",
+        ActionId::ClearMarks => "clear-marks",
+        ActionId::BulkMenu => "bulk-menu",
+        ActionId::CloseBreakout => "close-breakout",
         ActionId::RespondToPermission => "respond-to-permission",
         ActionId::Stop => "stop",
         ActionId::Delete => "delete",
@@ -1510,6 +1685,8 @@ pub fn palette_id(id: ActionId) -> &'static str {
         ActionId::Fork => "fork",
         ActionId::AutoName => "auto-name",
         ActionId::EmptyTrash => "empty-trash",
+        ActionId::RestoreTrash => "restore-trash",
+        ActionId::RetryTrash => "retry-trash",
         ActionId::OpenCommandPalette => "command-palette",
         ActionId::DismissUpdateBanner => "dismiss-update-banner",
         ActionId::PreviewScrollUp => "preview-scroll-up",
@@ -1820,13 +1997,14 @@ mod tests {
     /// The `?` overlay renders one row per help-listed binding and never
     /// consults `Context`, so two bindings sharing a chord show the same key
     /// twice (#3133: `p` for the pin toggle and `p` for the projects dialog).
-    /// The convention that keeps that readable is that the guarded one states
-    /// when it applies. Enforced here rather than by asserting a desc string,
-    /// so it also catches a future guarded binding added onto a shared chord.
+    /// Every row on a shared chord states when it applies.
     #[test]
     fn shared_help_chords_document_their_guard() {
-        // A qualifier the desc can use to say when the guarded action fires.
-        let qualifies = |d: &str| ["only", "when ", "selected"].iter().any(|q| d.contains(q));
+        let qualifies = |d: &str| {
+            ["only", "when ", "selected", "on a ", "except"]
+                .iter()
+                .any(|q| d.contains(q))
+        };
         for strict in [false, true] {
             let rows: Vec<(String, Context, &str)> = BINDINGS
                 .iter()
@@ -1838,7 +2016,7 @@ mod tests {
                 .collect();
             for (l, context, desc) in &rows {
                 let shared = rows.iter().filter(|(other, ..)| other == l).count() > 1;
-                if shared && *context != Context::Always {
+                if shared {
                     assert!(
                         qualifies(desc),
                         "strict={strict}: {l:?} is shared, so the {context:?} row \

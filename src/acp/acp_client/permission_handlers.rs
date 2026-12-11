@@ -14,7 +14,7 @@ use agent_client_protocol::v1::schema::{
     SelectedPermissionOutcome,
 };
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, MutexGuard};
 use tracing::{trace, warn};
 
 use super::fs_handlers::enter_timestamp_ns;
@@ -24,7 +24,7 @@ use super::pending::{
 };
 use super::plan::approval_plan_text;
 use super::tool_context::{permission_raw_input_with_context, ToolContextCache};
-use super::tool_output::{preview_optional_args, tool_kind_str};
+use super::tool_output::{full_prompt, preview_optional_args, tool_kind_str};
 
 /// A kind we cannot map back is dropped rather than guessed at, so no client
 /// offers a button whose meaning is unknown.
@@ -122,7 +122,7 @@ pub(super) async fn emit_permission_denied(
             is_error: true,
             content: content.to_string(),
             output: Vec::new(),
-            completed_at: chrono::Utc::now(),
+            completed_at: crate::time::Timestamp::now(),
             async_subagent: false,
         })
         .await;
@@ -147,6 +147,7 @@ pub(super) async fn handle_permission_request(
     pending: PendingResponders,
     profile: &'static agent_profiles::AgentProfile,
     tool_context_cache: ToolContextCache,
+    admission: Option<MutexGuard<'_, ()>>,
 ) -> Result<RequestPermissionResponse, agent_client_protocol::Error> {
     let enter_ns = enter_timestamp_ns();
     let tool_call_id = request.tool_call.tool_call_id.0.to_string();
@@ -176,6 +177,7 @@ pub(super) async fn handle_permission_request(
     );
     let args_preview = preview_optional_args(enriched_raw_input.as_ref());
     let tool_call = ToolCall {
+        prompt: enriched_raw_input.as_ref().and_then(full_prompt),
         id: request.tool_call.tool_call_id.0.to_string(),
         name: title,
         kind: request
@@ -186,7 +188,7 @@ pub(super) async fn handle_permission_request(
             .map(tool_kind_str)
             .unwrap_or_else(|| "other".into()),
         args_preview,
-        started_at: chrono::Utc::now(),
+        started_at: crate::time::Timestamp::now(),
         parent_tool_call_id: profile.parent_tool_use_id_from_meta(&request.tool_call.meta),
         memory_recall: None,
         diffs: Vec::new(),
@@ -241,6 +243,8 @@ pub(super) async fn handle_permission_request(
         ));
     }
 
+    // The wait is on the human, so it must not stall the dispatch loop.
+    drop(admission);
     // #1147: comparing this against the exit trace shows how long approval
     // blocked the agent's turn.
     let await_enter_ns = enter_timestamp_ns();
@@ -327,17 +331,19 @@ pub(super) async fn handle_elicitation_request(
     request: CreateElicitationRequest,
     event_tx: mpsc::Sender<Event>,
     pending: PendingResponders,
+    admission: Option<MutexGuard<'_, ()>>,
 ) -> Result<CreateElicitationResponse, agent_client_protocol::Error> {
     let nonce = Nonce::new();
-    let elicitation = match parse_elicitation(nonce.clone(), &request, chrono::Utc::now()) {
-        Ok(elicitation) => elicitation,
-        Err(e) => {
-            // Cancel, not Decline: the question was never shown, so "user
-            // skipped" would misrepresent it.
-            warn!(target: "acp.protocol", "unsupported elicitation, cancelling: {e}");
-            return Ok(CreateElicitationResponse::new(ElicitationAction::Cancel));
-        }
-    };
+    let elicitation =
+        match parse_elicitation(nonce.clone(), &request, crate::time::Timestamp::now()) {
+            Ok(elicitation) => elicitation,
+            Err(e) => {
+                // Cancel, not Decline: the question was never shown, so "user
+                // skipped" would misrepresent it.
+                warn!(target: "acp.protocol", "unsupported elicitation, cancelling: {e}");
+                return Ok(CreateElicitationResponse::new(ElicitationAction::Cancel));
+            }
+        };
 
     let (resolve_tx, resolve_rx) = oneshot::channel::<ElicitationResolutionMessage>();
     pending.lock().await.insert(
@@ -361,6 +367,7 @@ pub(super) async fn handle_elicitation_request(
         return Ok(CreateElicitationResponse::new(ElicitationAction::Cancel));
     }
 
+    drop(admission);
     // `resolve_elicitation` validates before sending, so what arrives is
     // already a valid response. A dropped resolver cancels the tool call.
     let ElicitationResolutionMessage {
@@ -517,6 +524,7 @@ mod tests {
             pending.clone(),
             &crate::acp::agent_profiles::GEMINI,
             cache,
+            None,
         ));
         let nonce = loop {
             if let Event::ApprovalRequested { approval } = event_rx.recv().await.expect("events") {
@@ -597,6 +605,7 @@ mod tests {
                 pending,
                 &crate::acp::agent_profiles::CLAUDE,
                 cache,
+                None,
             ));
             let approval = loop {
                 if let Event::ApprovalRequested { approval } =

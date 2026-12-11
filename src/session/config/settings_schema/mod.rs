@@ -220,6 +220,8 @@ pub enum ValidationKind {
     EnvList,
     /// `host:container` numeric port entries.
     PortMappingList,
+    /// Relative workspace paths or globs: no `:`, `..`, absolute paths, or NUL.
+    VolumeIgnoreList,
     CapabilityList,
     SecurityOptList,
     /// Empty, `none`, `bridge`, or a named network; `host` would defeat isolation.
@@ -251,6 +253,9 @@ pub struct FieldDescriptor {
     pub category: String,
     pub label: String,
     pub description: String,
+    /// One user-facing line for the row; the doc-comment `description` stays for developers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
     pub widget: WidgetKind,
     pub web_write: WebWritePolicy,
     #[serde(skip)]
@@ -264,6 +269,13 @@ pub struct FieldDescriptor {
     /// Read only by the TUI; the web folds it apart from dashboard settings.
     #[serde(default)]
     pub tui_only: bool,
+    /// Read only by the web dashboard; both surfaces tag it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub web_only: bool,
+    /// Read once when an AoE process starts, so a change applies after AoE
+    /// restarts; both surfaces tag it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restart: bool,
     /// Manifest default for plugin fields; core fields always have a value in `Config`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<serde_json::Value>,

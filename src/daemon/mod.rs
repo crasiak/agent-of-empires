@@ -41,20 +41,25 @@ pub use wire::{
     DeleteProfileQuery, DeleteSessionBody, EmptyTrashBody, EmptyTrashOutcome, EnsureToolBody,
     GroupLocation, GroupSessionFailure, GroupSessionFailureCode, GroupSessionOutcome,
     ListSessionsQuery, MoveDirection, MoveGroupBody, PendingApproval, PlanSummary,
-    PromptAttachmentKind, PromptAttachmentRef, PurgeOutcome, QueuedPromptEntry, RenameOutcome,
-    RenameProfileBody, RenameSessionBody, ReorderBody, ReorderOutcome, RepoBaseInput,
-    RestartOutcome, RestartSessionBody, RestoreOutcome, SessionResponse, SessionsEnvelope,
-    SetWorktreeNameBody, StartSessionBody, StopAuxiliaryBody, TerminalSize, TerminalTarget,
-    TerminalTargetStatus, TrashOutcome, TrashRelocationOutcome, TrashSessionBody, Tristate,
-    UpdateArchiveBody, UpdateColorBody, UpdateDiffBaseBody, UpdateFavoriteBody, UpdateGroupBody,
-    UpdateNotificationsBody, UpdatePinBody, UpdateSnoozeBody, UpdateUnreadBody,
-    WorkspaceRepoSummary, WorktreeEditOutcome,
+    PromptAttachmentKind, PromptAttachmentRef, PromptOrigin, PurgeOutcome, QueuedPromptEntry,
+    ReclaimOwnershipBody, RenameOutcome, RenameProfileBody, RenameSessionBody, ReorderBody,
+    ReorderOutcome, RepoBaseInput, RestartOutcome, RestartSessionBody, RestoreOutcome,
+    SessionResponse, SessionsEnvelope, SetWorktreeNameBody, StartSessionBody, StopAuxiliaryBody,
+    TerminalSize, TerminalTarget, TerminalTargetStatus, TrashOutcome, TrashRelocationOutcome,
+    TrashSessionBody, Tristate, UpdateArchiveBody, UpdateColorBody, UpdateDiffBaseBody,
+    UpdateFavoriteBody, UpdateGroupBody, UpdateIgnoredBody, UpdateNotificationsBody, UpdatePinBody,
+    UpdateSnoozeBody, UpdateUnreadBody, WorkspaceRepoSummary, WorktreeEditOutcome,
+};
+pub use wire::{
+    ApplyUpdateBody, InstallPreviewBody, PluginJob, PluginJobAccepted, PluginJobKind, PluginJobLog,
+    PluginJobResponse, PluginJobStatus, StartInstallBody,
 };
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Sandbox copies, image pulls and launch hooks can take minutes.
-const LIFECYCLE_TIMEOUT: Duration =
-    Duration::from_secs(crate::session::Instance::SANDBOX_PREPARATION_WINDOW.num_seconds() as u64);
+const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(
+    crate::session::Instance::SANDBOX_PREPARATION_WINDOW.whole_seconds() as u64,
+);
 /// A destroy hook may run for minutes per row, so the bulk purge outlives `DEFAULT_TIMEOUT`.
 const EMPTY_TRASH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
@@ -142,10 +147,89 @@ pub(crate) enum LocalRuntimeError {
     Client(#[from] DaemonClientError),
     #[error("Local daemon protocol {actual} does not match {expected}; run `aoe serve --restart`")]
     Protocol { expected: u16, actual: u16 },
+    #[error(
+        "Running daemon (PID {pid}) predates this build's local runtime transport. \
+         Run `aoe serve --restart` with the new binary, or stop it through its manager"
+    )]
+    PredatesTransport { pid: u32 },
     #[error("Local daemon owner or namespace does not match")]
     Identity,
     #[error("Local daemon profile '{0}' is unavailable")]
     ProfileUnavailable(String),
+}
+
+/// How a reachable local Daemon's protocol differs from this client's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProtocolSkew {
+    pub(crate) daemon_older: bool,
+    pub(crate) summary: String,
+}
+
+/// One process incarnation of the local Daemon; a PID alone can be reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaemonIncarnation {
+    pub(crate) pid: u32,
+    pub(crate) birth: crate::process::ProcessBirthFingerprint,
+}
+
+impl DaemonIncarnation {
+    pub(crate) fn of(pid: u32) -> anyhow::Result<Option<Self>> {
+        Ok(
+            crate::process::process_birth_identity(pid)?.map(|birth| Self {
+                pid,
+                birth: birth.fingerprint(),
+            }),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sample(start_id: &str) -> Self {
+        let birth = crate::process::ProcessBirthIdentity {
+            boot_id: "boot".into(),
+            start_id: start_id.into(),
+        };
+        Self {
+            pid: 1,
+            birth: birth.fingerprint(),
+        }
+    }
+}
+
+/// What can bring an older local Daemon back in step with this aoe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutdatedDaemonRemedy {
+    /// This aoe may restart this incarnation in place.
+    Restart(DaemonIncarnation),
+    /// aoe launched it, but restarting is left to `aoe serve --restart`.
+    Command,
+    /// Only its own terminal or service manager can restart it.
+    External,
+}
+
+/// A protocol skew, judged while the lifecycle transaction pinned the Daemon
+/// that reported it. `remedy` is `None` for a Daemon newer than this aoe.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub(crate) struct PinnedProtocolSkew {
+    pub(crate) message: String,
+    pub(crate) summary: String,
+    pub(crate) remedy: Option<OutdatedDaemonRemedy>,
+}
+
+impl LocalRuntimeError {
+    pub(crate) fn protocol_skew(&self) -> Option<ProtocolSkew> {
+        match *self {
+            Self::Protocol { expected, actual } => Some(ProtocolSkew {
+                daemon_older: actual < expected,
+                summary: format!("Daemon protocol {actual}, this aoe {expected}"),
+            }),
+            Self::PredatesTransport { .. } => Some(ProtocolSkew {
+                daemon_older: true,
+                summary: "Daemon predates this aoe's local connection".to_owned(),
+            }),
+            Self::Client(_) | Self::Identity | Self::ProfileUnavailable(_) => None,
+        }
+    }
 }
 
 fn committed_failure_message(code: ApiErrorCode) -> &'static str {
@@ -184,6 +268,14 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
             "Resume failed; the conversation is preserved for explicit retry".into()
         }
         Some(ApiErrorCode::StartFailed) => "Session start failed".into(),
+        // The body names the path or branch when this client may read it.
+        Some(ApiErrorCode::WorkingDirMissing) if body.is_empty() => {
+            "A project or repository path does not exist where the Daemon runs".into()
+        }
+        Some(ApiErrorCode::BranchNotFound) if body.is_empty() => {
+            "The worktree branch was not found".into()
+        }
+        Some(ApiErrorCode::WorkingDirMissing | ApiErrorCode::BranchNotFound) => body.into(),
         Some(ApiErrorCode::PurgeFailed) => "Session purge failed".into(),
         Some(ApiErrorCode::AccountSwapUnavailable) => "Account swap refused, nothing changed. The target must be another account (a tool with its own `agent_config_dir`) of the same agent, the session needs a recorded Claude conversation and a launch that can carry it, and a terminal session needs `auto_resume_on_restart` on for the target profile".into(),
         Some(ApiErrorCode::LifecycleLocked) => {
@@ -217,7 +309,9 @@ fn public_creation_failure(body: &str, local_owner: bool) -> String {
             | "hook_failed"
             | "sandbox_unavailable"
             | "sandbox_image_pull_failed"
+            | "sandbox_image_update_failed"
             | "working_dir_missing"
+            | "branch_not_found"
             | "create_outcome_unknown"
             | "creation_cancelled"
             | "creation_trust_changed"
@@ -417,15 +511,17 @@ impl DaemonClient {
         &self,
         body: &CreateSessionBody,
         epoch: &str,
+        origin: PromptOrigin,
     ) -> Result<MutationReceipt<SessionResponse>, DaemonClientError> {
-        self.request_mutation_with_outcome(
-            self.http
-                .post(self.sessions_url.clone())
-                .timeout(Duration::from_secs(30 * 60))
-                .json(body),
-            epoch,
-        )
-        .await
+        let mut request = self
+            .http
+            .post(self.sessions_url.clone())
+            .timeout(Duration::from_secs(30 * 60))
+            .json(body);
+        if let Some(origin) = origin.as_header_value() {
+            request = request.header(PromptOrigin::HEADER, origin);
+        }
+        self.request_mutation_with_outcome(request, epoch).await
     }
 
     /// Request deferred cancellation; the returned cursor confirms the daemon
@@ -1428,7 +1524,10 @@ mod tests {
                 "path": "/tmp", "tool": "claude", "cli": {},
             }))
             .unwrap();
-            let error = client.create_session(&body, "epoch").await.unwrap_err();
+            let error = client
+                .create_session(&body, "epoch", PromptOrigin::Unknown)
+                .await
+                .unwrap_err();
             assert!(matches!(
                 &error,
                 DaemonClientError::Status {
@@ -1460,11 +1559,23 @@ mod tests {
         assert!(!remote.contains("SECRET"));
         assert!(public_creation_failure(private, true).contains("private configured command"));
         assert!(!public_creation_failure("raw stderr SECRET", false).contains("SECRET"));
-        let public = r#"{"error":"hook_failed","message":"An on_create hook exited with code 7.","stage":"running_hooks","reference":"creation-ref"}"#;
-        let rendered = public_creation_failure(public, false);
-        assert!(rendered.contains("exited with code 7"));
-        assert!(rendered.contains("running_hooks"));
-        assert!(rendered.contains("creation-ref"));
+        for (public, message, stage) in [
+            (
+                r#"{"error":"hook_failed","message":"An on_create hook exited with code 7.","stage":"running_hooks","reference":"creation-ref"}"#,
+                "exited with code 7",
+                "running_hooks",
+            ),
+            (
+                r#"{"error":"sandbox_image_update_failed","message":"Couldn't download the sandbox image: not enough disk space.","stage":"pulling_image","reference":"creation-ref"}"#,
+                "Couldn't download the sandbox image: not enough disk space.",
+                "pulling_image",
+            ),
+        ] {
+            let rendered = public_creation_failure(public, false);
+            assert!(rendered.contains(message), "{rendered}");
+            assert!(rendered.contains(stage), "{rendered}");
+            assert!(rendered.contains("creation-ref"), "{rendered}");
+        }
     }
 
     #[tokio::test]
@@ -1478,6 +1589,7 @@ mod tests {
             owner_diagnostics: Vec::new(),
             owner_instance_id: None,
             protocol_version: RUNTIME_PROTOCOL_VERSION,
+            app_version: None,
             cli_creation: true,
             epoch: "native-epoch".into(),
             namespace: root.path().to_str().unwrap().into(),

@@ -33,26 +33,36 @@
 //!   same origin when forwarding pointer cells. Single-pane frames serialize
 //!   `pane0` as `null`. The origin fields are optional for older clients and
 //!   default to zero for frames from older servers. Every frame carries a
-//!   monotonic `seq`.
+//!   monotonic `seq`. `wrapped`, when present, lists the rows whose line
+//!   continues on the next row (a soft wrap), so the client can join them
+//!   before finding URLs. Rows carry OSC 8 hyperlinks on both transports, each
+//!   row opening and closing its own.
 //!   `{"type":"patch","seq":..,"base":..,"shift":k,"lines":[[i,"<ANSI>"],..],
 //!     ...same geometry/cursor/flag fields as a frame}`: sent instead of a
 //!   frame when the client advertised `caps.patch` and few rows changed. The
 //!   client drops the first `shift` rows of its previous window (history
 //!   grew by that many lines), appends `shift` blank rows, then replaces the
-//!   listed rows. `base` names the `seq` the patch applies to; a client that
+//!   listed rows; `wrapped` describes the whole patched window. `base` names
+//!   the `seq` the patch applies to; a client that
 //!   is not at `base` sends `{"type":"resync"}` and receives a full frame.
-//!   `{"type":"size_owner","is_owner":bool}`: whether this client holds
-//!     the session's size-owner lock. Only the owner resizes the shared
-//!     tmux window and may type; a non-owner renders best-effort at the
-//!     owner's grid and shows a "take over" affordance. A visible
+//!   `{"type":"size_owner","is_owner":bool,"owner"?:"web"|"tui"}`: whether
+//!     this client holds the session's size-owner lock. Only the owner
+//!     resizes the shared tmux window and may type; a non-owner renders
+//!     best-effort at the owner's grid until it sends `claim`.
+//!     `owner` names the holder for a non-owner when its lock id says what
+//!     it is (`live-*` is a Web dashboard view, `tui-*` a TUI in live mode),
+//!     and is absent otherwise. A visible
 //!     non-owner at fast cadence auto-reclaims the lock (claim, never
 //!     steal) once the holder releases it, so ownership returns without
-//!     another "take over" tap.
+//!     another `claim`.
 //!   `{"type":"transport","grid":bool,"reason"?:"pipe_owned"}`: which transport
 //!     is producing frames, sent on the first frame and whenever it flips.
 //!     `false` means the capture fallback, which cannot suppress a half-drawn
 //!     repaint; `reason` is present when another process owns the pane's
-//!     `pipe-pane`.
+//!     `pipe-pane`. After a `claim` succeeds on such a socket, the daemon
+//!     keeps trying to arm the grid on it for a few seconds (the other
+//!     process frees the pipe when it loses the lock), then sends
+//!     `grid: true`; the client does not reconnect.
 //!   `{"type":"clipboard","text":"..."}`: an OSC 52 clipboard write emitted
 //!     by the pane. The browser resolves it against the user gesture that
 //!     triggered the agent's copy action.
@@ -111,7 +121,8 @@ use super::pane::{
 };
 use super::AppState;
 use crate::daemon::live::{
-    LiveClientMessage, LiveCursor, LivePane0, LivePaneMeta, LiveServerMessage, LiveTransportReason,
+    LiveClientMessage, LiveCursor, LiveOwnerKind, LivePane0, LivePaneMeta, LiveServerMessage,
+    LiveTransportReason,
 };
 use crate::tmux::{SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL};
 
@@ -148,6 +159,15 @@ const FIRST_PUBLISH_MAX_WAIT_MS: u64 = 150;
 /// A channel older than this was seeded long before this viewer connected;
 /// its grid has been reconciled by live output and needs no opening hold.
 const FRESH_SEED_MAX_AGE: Duration = Duration::from_secs(1);
+/// How long after a take-over a socket that opened on the capture fallback,
+/// because another process held the pane's pipe, keeps trying to arm the
+/// grid. The TUI frees the pipe on its next tick, and a holder that died lets
+/// its lease lapse within one TTL.
+#[cfg(unix)]
+const GRID_REARM_WINDOW: Duration = Duration::from_secs(crate::tmux::VT_OWNER_TTL.as_secs() * 2);
+/// Gap between those arming attempts.
+#[cfg(unix)]
+const GRID_REARM_RETRY: Duration = Duration::from_millis(250);
 /// How often the grid path re-checks the window's pane count. A split window
 /// is composited from `capture-pane`, which the single-pane grid cannot do.
 const PANE_COUNT_PROBE_INTERVAL: Duration = Duration::from_secs(1);
@@ -252,13 +272,14 @@ fn paste_payload(mut text: String, submit: bool) -> String {
 
 /// Paste, then Enter after the agent's paste-burst delay when submitting. A live input
 /// channel (tmux 3.8) is the pane's single writer, so the paste and the Enter ride it to
-/// stay ordered with keystrokes; otherwise tmux's paste path takes them.
-fn deliver_paste(tmux_name: &str, text: &str, submit: bool, enter_delay_ms: u64) {
+/// stay ordered with keystrokes; otherwise tmux's paste path takes them. `false` when the
+/// pane took nothing.
+fn deliver_paste(tmux_name: &str, text: &str, submit: bool, enter_delay_ms: u64) -> bool {
     #[cfg(unix)]
     if crate::tmux::vt::input_mode(tmux_name).is_some()
         && deliver_paste_via_channel(tmux_name, text, submit, enter_delay_ms)
     {
-        return;
+        return true;
     }
     let session = crate::tmux::Session::from_name(tmux_name);
     let result = if submit {
@@ -266,9 +287,10 @@ fn deliver_paste(tmux_name: &str, text: &str, submit: bool, enter_delay_ms: u64)
     } else {
         session.paste_text(text)
     };
-    if let Err(e) = result {
+    if let Err(e) = &result {
         warn!(target: "terminal.ws", tmux = %tmux_name, kind = "live", "paste failed: {}", e);
     }
+    result.is_ok()
 }
 
 /// `send_keys_with_delay` over the input channel; `false` when the channel is gone before
@@ -293,6 +315,47 @@ fn deliver_paste_via_channel(
         try_send_input(tmux_name, b"\r");
     }
     sent
+}
+
+/// Input the pane accepted is the operator typing in this session, so an ignored row wakes
+/// the way `send` wakes it rather than staying hidden under its own keystrokes.
+///
+/// The check reads the canonical store, which decodes every session and group behind a lock,
+/// so the receive loop hands wakes to a worker instead of awaiting a decode per accepted
+/// frame. Requests coalesce into one read per burst; input that lands while a read is in
+/// flight queues one more.
+struct InputWake {
+    requests: tokio::sync::mpsc::Sender<()>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl InputWake {
+    fn spawn(wake: (Arc<AppState>, String)) -> Self {
+        let (requests, mut queued) = tokio::sync::mpsc::channel::<()>(1);
+        let worker = tokio::spawn(async move {
+            let (state, id) = wake;
+            while queued.recv().await.is_some() {
+                if let Err(error) = state.session_service.touch_after_direct_input(&id).await {
+                    warn!(target: "terminal.ws", session = %id, %error,
+                        "failed to wake an ignored session after input");
+                }
+            }
+        });
+        Self { requests, worker }
+    }
+
+    /// A full queue already holds a wake that runs after this input, so a dropped request
+    /// is not a missed one.
+    fn request(&self) {
+        let _ = self.requests.try_send(());
+    }
+
+    /// Closing the sender lets a queued wake, or one already reading the store, finish, so
+    /// input the pane accepted is not lost when the tab closes.
+    async fn stop(self) {
+        drop(self.requests);
+        let _ = self.worker.await;
+    }
 }
 
 /// Which transport renders a live surface. The agent pane takes the shared VT
@@ -330,6 +393,13 @@ struct LiveSettings {
     /// [`live_now_ms`] until which frames at a pane geometry other than the
     /// requested grid are withheld after an owner resize; 0 when none.
     resize_settle_until_ms: AtomicU64,
+    /// [`live_now_ms`] until which the capture loop retries arming the grid
+    /// after a take-over; 0 when none.
+    #[cfg(unix)]
+    grid_rearm_until_ms: AtomicU64,
+    /// The holder kind the last `size_owner` sent named; `None` until the first one. Held
+    /// while a `size_owner` is built and sent, so a holder update can't overtake a claim reply.
+    sent_holder: tokio::sync::Mutex<Option<Option<LiveOwnerKind>>>,
 }
 
 impl LiveSettings {
@@ -344,7 +414,23 @@ impl LiveSettings {
             patch: AtomicBool::new(false),
             force_full: AtomicBool::new(false),
             resize_settle_until_ms: AtomicU64::new(0),
+            #[cfg(unix)]
+            grid_rearm_until_ms: AtomicU64::new(0),
+            sent_holder: tokio::sync::Mutex::new(None),
         }
+    }
+
+    #[cfg(unix)]
+    fn request_grid_rearm(&self) {
+        self.grid_rearm_until_ms.store(
+            live_now_ms() + GRID_REARM_WINDOW.as_millis() as u64,
+            Ordering::Relaxed,
+        );
+    }
+
+    #[cfg(unix)]
+    fn grid_rearm_pending(&self) -> bool {
+        live_now_ms() < self.grid_rearm_until_ms.load(Ordering::Relaxed)
     }
 
     /// Withhold frames still at the old geometry after a resize this connection
@@ -534,9 +620,80 @@ fn plan_patch<'a>(
 }
 
 /// JSON control frame telling the client whether it currently owns the
-/// session's size (and may resize/type) or is a read-only viewer.
-fn size_owner_json(is_owner: bool) -> String {
-    live_json(&LiveServerMessage::SizeOwner { is_owner })
+/// session's size (and may resize/type) or is a read-only viewer. A non-owner
+/// also learns which kind of window holds the lock, unless the lock still
+/// names this connection.
+fn size_owner_json(is_owner: bool, holder: Option<&str>, own_id: &str) -> String {
+    let owner = holder_kind(is_owner, holder, own_id);
+    live_json(&LiveServerMessage::SizeOwner { is_owner, owner })
+}
+
+fn holder_kind(is_owner: bool, holder: Option<&str>, own_id: &str) -> Option<LiveOwnerKind> {
+    holder
+        .filter(|holder| !is_owner && *holder != own_id)
+        .and_then(LiveOwnerKind::from_owner_id)
+}
+
+/// The `size_owner` a non-owner gets after re-reading the holder: `None` when the client
+/// has had none yet, or the last one named the same kind.
+fn holder_update(
+    sent: &mut Option<Option<LiveOwnerKind>>,
+    holder: Option<&str>,
+    own_id: &str,
+) -> Option<String> {
+    let kind = holder_kind(false, holder, own_id);
+    if (*sent)? == kind {
+        return None;
+    }
+    *sent = Some(kind);
+    Some(size_owner_json(false, holder, own_id))
+}
+
+async fn read_size_holder(tmux_name: &str) -> Option<String> {
+    let name = tmux_name.to_string();
+    tokio::task::spawn_blocking(move || crate::tmux::Session::from_name(&name).size_owner())
+        .await
+        .ok()
+        .flatten()
+        .map(|(id, _)| id)
+}
+
+/// Sends [`size_owner_json`], reading the holder from tmux for a non-owner, and records the
+/// kind it named.
+async fn send_size_owner(
+    tx: &tokio::sync::mpsc::Sender<Message>,
+    settings: &LiveSettings,
+    tmux_name: &str,
+    is_owner: bool,
+    own_id: &str,
+) {
+    let mut sent = settings.sent_holder.lock().await;
+    let holder = if is_owner {
+        None
+    } else {
+        read_size_holder(tmux_name).await
+    };
+    *sent = Some(holder_kind(is_owner, holder.as_deref(), own_id));
+    let json = size_owner_json(is_owner, holder.as_deref(), own_id);
+    let _ = tx.send(Message::Text(json.into())).await;
+}
+
+/// Tells a non-owner when the kind of window holding the lock changes, such as the TUI
+/// taking it from another tab or the lock going vacant.
+async fn refresh_size_holder(
+    tx: &tokio::sync::mpsc::Sender<Message>,
+    settings: &LiveSettings,
+    tmux_name: &str,
+    own_id: &str,
+) {
+    let mut sent = settings.sent_holder.lock().await;
+    if settings.is_owner.load(Ordering::Relaxed) {
+        return;
+    }
+    let holder = read_size_holder(tmux_name).await;
+    if let Some(json) = holder_update(&mut sent, holder.as_deref(), own_id) {
+        let _ = tx.send(Message::Text(json.into())).await;
+    }
 }
 
 fn clipboard_json(text: &str) -> String {
@@ -635,9 +792,9 @@ impl FrameDeflater {
 /// One iteration's fetch result, normalizing the vt100-grid sample and the
 /// legacy capture-pane fork onto the same downstream publish/death logic.
 enum CaptureOutcome {
-    /// A renderable frame: ANSI content plus the (already reliability-filtered)
-    /// cursor.
-    Frame(String, Option<crate::tmux::PaneCursor>),
+    /// A renderable frame: ANSI content, the cursor (reliability-filtered
+    /// before publishing), and the rows that soft-wrap.
+    Frame(String, Option<crate::tmux::PaneCursor>, Vec<u32>),
     /// The pane looks gone (dead channel, or an empty capture). Counts toward
     /// the dead-probe threshold before the connection closes.
     Dead,
@@ -658,15 +815,21 @@ pub async fn live_terminal_ws(
     let target = instances.iter().find(|i| i.id == id).map(|inst| {
         (
             crate::tmux::Session::resolve_name(&inst.id, &inst.title),
-            crate::agents::send_keys_enter_delay(&inst.tool),
+            inst.clone(),
         )
     });
     drop(instances);
+    // The pace is read from configuration for a plugin-declared tool, so it
+    // resolves after the guard is dropped: resolving it under the read guard
+    // blocks a worker, and every writer of `instances` behind it, on disk I/O.
+    let target = target.map(|(tmux_name, instance)| (tmux_name, instance.send_keys_enter_delay()));
 
     let read_only = state.read_only;
     let shutdown = state.shutdown.clone();
     let work = state.runtime.work.clone();
 
+    // Input into the pane is the operator typing in this session, which wakes it.
+    let wake = Some((state.clone(), id.clone()));
     match target {
         Some((tmux_name, enter_delay_ms)) => ws
             .protocols(["aoe-auth"])
@@ -677,7 +840,7 @@ pub async fn live_terminal_ws(
                         handle_live_ws(
                             socket,
                             tmux_name,
-                            read_only,
+                            LiveInput { read_only, wake },
                             shutdown,
                             LiveTransport::Grid,
                             enter_delay_ms,
@@ -821,6 +984,7 @@ async fn live_shell_ws(
     let read_only = state.read_only;
     let shutdown = state.shutdown.clone();
     let work = state.runtime.work.clone();
+    let wake = Some((state.clone(), id.clone()));
     ws.protocols(["aoe-auth"])
         .on_upgrade(move |socket| async move {
             let _ = work
@@ -829,7 +993,7 @@ async fn live_shell_ws(
                     handle_live_ws(
                         socket,
                         tmux_name,
-                        read_only,
+                        LiveInput { read_only, wake },
                         shutdown,
                         LiveTransport::Snapshot,
                         0,
@@ -840,11 +1004,18 @@ async fn live_shell_ws(
         .into_response()
 }
 
+/// Where a pane's input goes: whether this viewer may type, and the session it belongs to,
+/// so accepted input clears that row's Ignore marker.
+struct LiveInput {
+    read_only: bool,
+    wake: Option<(Arc<AppState>, String)>,
+}
+
 /// `enter_delay_ms` is the agent's paste-burst guard before a submitting Enter; 0 for shells.
 async fn handle_live_ws(
     socket: WebSocket,
     tmux_name: String,
-    read_only: bool,
+    input: LiveInput,
     shutdown: tokio_util::sync::CancellationToken,
     transport: LiveTransport,
     enter_delay_ms: u64,
@@ -852,7 +1023,7 @@ async fn handle_live_ws(
     handle_live_ws_inner(
         socket,
         tmux_name,
-        read_only,
+        input,
         shutdown,
         transport,
         enter_delay_ms,
@@ -881,12 +1052,14 @@ impl Drop for CaptureCycleWitness {
 async fn handle_live_ws_inner(
     mut socket: WebSocket,
     tmux_name: String,
-    read_only: bool,
+    input: LiveInput,
     shutdown: tokio_util::sync::CancellationToken,
     transport: LiveTransport,
     enter_delay_ms: u64,
     #[cfg(test)] witness_cycles: bool,
 ) {
+    let LiveInput { read_only, wake } = input;
+    let wake = wake.map(InputWake::spawn);
     match wait_for_tmux_ready(&tmux_name).await {
         PaneReadiness::Ready => {}
         PaneReadiness::Dead => {
@@ -936,6 +1109,11 @@ async fn handle_live_ws_inner(
     );
     #[cfg(unix)]
     let vt = vt_acquired.and_then(Result::ok);
+    // The grid this socket renders from. The capture loop fills it when a
+    // take-over lets a socket that opened on the fallback arm one; resizes
+    // read it to reseed that grid.
+    #[cfg(unix)]
+    let vt_slot = Arc::new(std::sync::Mutex::new(vt.clone()));
     #[cfg(not(unix))]
     let _ = transport;
     // Snapshot surfaces keep OSC 52 through a raw observer that builds no grid.
@@ -961,7 +1139,9 @@ async fn handle_live_ws_inner(
     #[cfg(unix)]
     let capture_osc52 = osc52;
     #[cfg(unix)]
-    let capture_vt = vt.clone();
+    let mut capture_vt = vt.clone();
+    #[cfg(unix)]
+    let capture_slot = Arc::clone(&vt_slot);
     let capture_stop = shutdown.child_token();
     let capture_cancelled = capture_stop.clone();
     let capture_task = tokio::spawn(async move {
@@ -974,6 +1154,10 @@ async fn handle_live_ws_inner(
         // This connection's own change receiver.
         #[cfg(unix)]
         let mut vt_rx = capture_vt.as_ref().map(|ch| ch.subscribe());
+        #[cfg(unix)]
+        let mut vt_pipe_owned = vt_pipe_owned;
+        #[cfg(unix)]
+        let mut last_grid_rearm = Instant::now() - GRID_REARM_RETRY;
         // Pane count of the window, re-probed at most once per PANE_COUNT_PROBE_INTERVAL
         // while the grid path is in use.
         #[cfg(unix)]
@@ -981,7 +1165,7 @@ async fn handle_live_ws_inner(
             (None, Instant::now() - PANE_COUNT_PROBE_INTERVAL);
         #[cfg(unix)]
         let mut first_publish_wait_started: Option<Instant> = None;
-        let mut last_published: Option<(String, Option<crate::tmux::PaneCursor>)> = None;
+        let mut last_published: Option<(String, Option<crate::tmux::PaneCursor>, Vec<u32>)> = None;
         // Announced on the first frame and whenever it flips, so a client can
         // report the transport rather than infer it.
         let mut announced_transport: Option<(bool, Option<LiveTransportReason>)> = None;
@@ -999,9 +1183,37 @@ async fn handle_live_ws_inner(
         let mut reassert_guard = ReassertGuard::new(STUCK_REASSERT_RETRY);
         let mut last_heartbeat = std::time::Instant::now() - SIZE_OWNER_HEARTBEAT;
         let mut last_reclaim = std::time::Instant::now() - SIZE_OWNER_HEARTBEAT;
+        let mut last_holder_check = std::time::Instant::now();
         loop {
             if capture_cancelled.is_cancelled() {
                 break;
+            }
+            // A take-over freed the pipe another process held when this socket
+            // opened: arm the grid here rather than make the client reconnect,
+            // which would release the lock it just took.
+            #[cfg(unix)]
+            if vt_pipe_owned
+                && capture_vt.is_none()
+                && capture_settings.grid_rearm_pending()
+                && last_grid_rearm.elapsed() >= GRID_REARM_RETRY
+            {
+                let name = capture_tmux.clone();
+                let armed = tokio::task::spawn_blocking(move || {
+                    let deadline = crate::tmux::TmuxCommandDeadline::new();
+                    crate::tmux::vt::VtChannel::acquire_with_deadline(&name, &deadline)
+                })
+                .await;
+                last_grid_rearm = Instant::now();
+                if let Ok(Ok(ch)) = armed {
+                    vt_clipboard_seen = ch.clipboard_sequence();
+                    vt_rx = Some(ch.subscribe());
+                    *capture_slot.lock().unwrap() = Some(Arc::clone(&ch));
+                    capture_vt = Some(ch);
+                    vt_pipe_owned = false;
+                    // A fresh seed gets the same settle wait as a socket that opened on it.
+                    last_published = None;
+                    first_publish_wait_started = None;
+                }
             }
             // The grid serves single-pane windows within its scrollback depth;
             // a split window is composited from capture-pane.
@@ -1060,7 +1272,7 @@ async fn handle_live_ws_inner(
                         {
                             Ok(sample) => {
                                 grid_incomplete = sample.incomplete;
-                                CaptureOutcome::Frame(sample.content, sample.cursor)
+                                CaptureOutcome::Frame(sample.content, sample.cursor, sample.wrapped)
                             }
                             Err(_) => break,
                         }
@@ -1068,16 +1280,22 @@ async fn handle_live_ws_inner(
                     _ => {
                         let name = capture_tmux.clone();
                         match tokio::task::spawn_blocking(move || {
-                            crate::tmux::Session::from_name(&name)
-                                .capture_window_composited_with_cursor(lines)
+                            crate::tmux::Session::from_name(&name).capture_window_with_wraps(lines)
                         })
                         .await
                         {
-                            Ok(Ok((content, cursor)))
-                                if !content.is_empty()
-                                    || cursor.as_ref().is_some_and(|c| c.position_reliable) =>
+                            Ok(Ok(capture))
+                                if !capture.content.is_empty()
+                                    || capture
+                                        .cursor
+                                        .as_ref()
+                                        .is_some_and(|c| c.position_reliable) =>
                             {
-                                CaptureOutcome::Frame(content, cursor)
+                                CaptureOutcome::Frame(
+                                    capture.content,
+                                    capture.cursor,
+                                    capture.wrapped,
+                                )
                             }
                             Ok(Ok(_)) => CaptureOutcome::Dead,
                             _ => break,
@@ -1089,16 +1307,15 @@ async fn handle_live_ws_inner(
             {
                 let name = capture_tmux.clone();
                 outcome = match tokio::task::spawn_blocking(move || {
-                    crate::tmux::Session::from_name(&name)
-                        .capture_window_composited_with_cursor(lines)
+                    crate::tmux::Session::from_name(&name).capture_window_with_wraps(lines)
                 })
                 .await
                 {
-                    Ok(Ok((content, cursor)))
-                        if !content.is_empty()
-                            || cursor.as_ref().is_some_and(|c| c.position_reliable) =>
+                    Ok(Ok(capture))
+                        if !capture.content.is_empty()
+                            || capture.cursor.as_ref().is_some_and(|c| c.position_reliable) =>
                     {
-                        CaptureOutcome::Frame(content, cursor)
+                        CaptureOutcome::Frame(capture.content, capture.cursor, capture.wrapped)
                     }
                     Ok(Ok(_)) => CaptureOutcome::Dead,
                     _ => break,
@@ -1139,7 +1356,7 @@ async fn handle_live_ws_inner(
             stats.sample_micros += sample_started.elapsed().as_micros() as u64;
 
             match outcome {
-                CaptureOutcome::Frame(content, cursor) => {
+                CaptureOutcome::Frame(content, cursor, wrapped) => {
                     dead_probes = 0;
                     let cursor = cursor.filter(|c| c.position_reliable);
                     // Keep the size-owner lock alive while we hold it, and
@@ -1159,9 +1376,14 @@ async fn handle_live_ws_inner(
                         .unwrap_or(false);
                         if !still_owner {
                             capture_settings.is_owner.store(false, Ordering::Relaxed);
-                            let _ = capture_tx
-                                .send(Message::Text(size_owner_json(false).into()))
-                                .await;
+                            send_size_owner(
+                                &capture_tx,
+                                &capture_settings,
+                                &capture_tmux,
+                                false,
+                                &capture_owner,
+                            )
+                            .await;
                         }
                     }
                     // Auto-reclaim.
@@ -1203,11 +1425,29 @@ async fn handle_live_ws_inner(
                             if claimed {
                                 capture_settings.is_owner.store(true, Ordering::Relaxed);
                                 last_heartbeat = std::time::Instant::now();
-                                let _ = capture_tx
-                                    .send(Message::Text(size_owner_json(true).into()))
-                                    .await;
+                                send_size_owner(
+                                    &capture_tx,
+                                    &capture_settings,
+                                    &capture_tmux,
+                                    true,
+                                    &capture_owner,
+                                )
+                                .await;
                             }
                         }
+                    }
+                    if !read_only
+                        && !capture_settings.is_owner.load(Ordering::Relaxed)
+                        && last_holder_check.elapsed() >= SIZE_OWNER_HEARTBEAT
+                    {
+                        last_holder_check = std::time::Instant::now();
+                        refresh_size_holder(
+                            &capture_tx,
+                            &capture_settings,
+                            &capture_tmux,
+                            &capture_owner,
+                        )
+                        .await;
                     }
                     // Only the owner drives the window size.
                     if !read_only && capture_settings.is_owner.load(Ordering::Relaxed) {
@@ -1267,9 +1507,14 @@ async fn handle_live_ws_inner(
                                 capture_settings.record_owner_resize(still_owner);
                                 if !still_owner {
                                     capture_settings.is_owner.store(false, Ordering::Relaxed);
-                                    let _ = capture_tx
-                                        .send(Message::Text(size_owner_json(false).into()))
-                                        .await;
+                                    send_size_owner(
+                                        &capture_tx,
+                                        &capture_settings,
+                                        &capture_tmux,
+                                        false,
+                                        &capture_owner,
+                                    )
+                                    .await;
                                 }
                             }
                             if !drifted {
@@ -1408,7 +1653,7 @@ async fn handle_live_ws_inner(
                             break;
                         }
                     }
-                    let frame = (content, cursor);
+                    let frame = (content, cursor, wrapped);
                     // A resync republishes even when the frame is unchanged.
                     let force_full = capture_settings.force_full.swap(false, Ordering::Relaxed);
                     if force_full || last_published.as_ref() != Some(&frame) {
@@ -1432,9 +1677,9 @@ async fn handle_live_ws_inner(
                         let json = match patch {
                             Some((changed, shift)) => {
                                 stats.patches += 1;
-                                patch_json(&changed, shift, seq, frame.1.as_ref())
+                                patch_json(&changed, shift, seq, frame.1.as_ref(), &frame.2)
                             }
-                            None => frame_json(&frame.0, frame.1.as_ref(), seq),
+                            None => frame_json(&frame.0, frame.1.as_ref(), seq, &frame.2),
                         };
                         last_sent = Some((lines.iter().map(|l| l.to_string()).collect(), history));
                         stats.publishes += 1;
@@ -1573,21 +1818,31 @@ async fn handle_live_ws_inner(
                         // otherwise input goes through tmux send-keys. Cursor
                         // keys are re-encoded for the pane's DECCKM state
                         // before either.
-                        let _ = tokio::task::spawn_blocking(move || {
+                        let sent = tokio::task::spawn_blocking(move || {
                             #[cfg(unix)]
                             let bytes = pane_input_bytes(&name, bytes);
                             #[cfg(unix)]
                             if crate::tmux::vt::input_mode(&name).is_some()
                                 && crate::tmux::vt::try_send_input(&name, &bytes)
                             {
-                                return;
+                                return true;
                             }
                             let session = crate::tmux::Session::from_name(&name);
-                            if let Err(e) = session.send_raw_bytes(&bytes) {
-                                warn!(target: "terminal.ws", tmux = %name, kind = "live", "send_raw_bytes failed: {}", e);
+                            match session.send_raw_bytes(&bytes) {
+                                Ok(()) => true,
+                                Err(e) => {
+                                    warn!(target: "terminal.ws", tmux = %name, kind = "live", "send_raw_bytes failed: {}", e);
+                                    false
+                                }
                             }
                         })
-                        .await;
+                        .await
+                        .unwrap_or(false);
+                        if sent {
+                            if let Some(wake) = wake.as_ref() {
+                                wake.request();
+                            }
+                        }
                         // Capture the echo promptly rather than waiting out
                         // the current sleep.
                         send_nudge.notify_one();
@@ -1614,12 +1869,12 @@ async fn handle_live_ws_inner(
                                 }
                                 // Claim the cross-process size-owner lock; only
                                 // the owner resizes the shared window. A
-                                // non-owner keeps rendering best-effort at the
-                                // owner's grid and shows a "take over" banner.
+                                // non-owner renders at the owner's grid until
+                                // it sends `claim`.
                                 let name = tmux_name.clone();
                                 let who = owner_id.clone();
                                 #[cfg(unix)]
-                                let resize_vt = vt.clone();
+                                let resize_vt = vt_slot.lock().unwrap().clone();
                                 let owned = tokio::task::spawn_blocking(move || {
                                     let session = crate::tmux::Session::from_name(&name);
                                     if !session.claim_size_owner(&who, SIZE_OWNER_TTL) {
@@ -1641,9 +1896,7 @@ async fn handle_live_ws_inner(
                                 .unwrap_or(false);
                                 settings.record_owner_resize(owned);
                                 settings.is_owner.store(owned, Ordering::Relaxed);
-                                let _ = out_tx
-                                    .send(Message::Text(size_owner_json(owned).into()))
-                                    .await;
+                                send_size_owner(&out_tx, &settings, &tmux_name, owned, &owner_id).await;
                                 nudge.notify_one();
                             }
                             LiveClientMessage::Window { lines } => {
@@ -1661,9 +1914,7 @@ async fn handle_live_ws_inner(
                             }
                             LiveClientMessage::ClaimIfVacant => {
                                 if read_only {
-                                    let _ = out_tx
-                                        .send(Message::Text(size_owner_json(false).into()))
-                                        .await;
+                                    send_size_owner(&out_tx, &settings, &tmux_name, false, &owner_id).await;
                                     continue;
                                 }
                                 // A keyboard-open mobile pane intentionally postpones its
@@ -1678,16 +1929,12 @@ async fn handle_live_ws_inner(
                                 .await
                                 .unwrap_or(false);
                                 settings.is_owner.store(owned, Ordering::Relaxed);
-                                let _ = out_tx
-                                    .send(Message::Text(size_owner_json(owned).into()))
-                                    .await;
+                                send_size_owner(&out_tx, &settings, &tmux_name, owned, &owner_id).await;
                                 nudge.notify_one();
                             }
                             LiveClientMessage::Claim => {
                                 if read_only {
-                                    let _ = out_tx
-                                        .send(Message::Text(size_owner_json(false).into()))
-                                        .await;
+                                    send_size_owner(&out_tx, &settings, &tmux_name, false, &owner_id).await;
                                     continue;
                                 }
                                 // Explicit take-over.
@@ -1696,7 +1943,9 @@ async fn handle_live_ws_inner(
                                 let cols = settings.screen_cols.load(Ordering::Relaxed) as u16;
                                 let rows = settings.screen_rows.load(Ordering::Relaxed) as u16;
                                 #[cfg(unix)]
-                                let claim_vt = vt.clone();
+                                let claim_vt = vt_slot.lock().unwrap().clone();
+                                #[cfg(unix)]
+                                let rearm = vt_pipe_owned && claim_vt.is_none();
                                 let (owned, resized) = tokio::task::spawn_blocking(move || {
                                     let session = crate::tmux::Session::from_name(&name);
                                     if !session.steal_size_owner(&who) {
@@ -1721,9 +1970,11 @@ async fn handle_live_ws_inner(
                                 .unwrap_or((false, false));
                                 settings.record_owner_resize(resized);
                                 settings.is_owner.store(owned, Ordering::Relaxed);
-                                let _ = out_tx
-                                    .send(Message::Text(size_owner_json(owned).into()))
-                                    .await;
+                                #[cfg(unix)]
+                                if owned && rearm {
+                                    settings.request_grid_rearm();
+                                }
+                                send_size_owner(&out_tx, &settings, &tmux_name, owned, &owner_id).await;
                                 nudge.notify_one();
                             }
                             LiveClientMessage::Caps { deflate, patch } => {
@@ -1745,10 +1996,16 @@ async fn handle_live_ws_inner(
                                 }
                                 let name = tmux_name.clone();
                                 // Awaited like binary input, so it lands after earlier keystrokes.
-                                let _ = tokio::task::spawn_blocking(move || {
+                                let sent = tokio::task::spawn_blocking(move || {
                                     deliver_paste(&name, &text, submit, enter_delay_ms)
                                 })
-                                .await;
+                                .await
+                                .unwrap_or(false);
+                                if sent {
+                                    if let Some(wake) = wake.as_ref() {
+                                        wake.request();
+                                    }
+                                }
                                 nudge.notify_one();
                             }
                             LiveClientMessage::Resync => {
@@ -1772,6 +2029,9 @@ async fn handle_live_ws_inner(
     let _ = capture_task.await;
     drop(out_tx);
     let _ = send_task.await;
+    if let Some(wake) = wake {
+        wake.stop().await;
+    }
 
     // Release only this viewer's size lease. The last owner restores
     // window-size latest; another viewer's lease remains untouched.
@@ -1890,7 +2150,7 @@ fn live_json(message: &LiveServerMessage) -> String {
 }
 
 /// The geometry, cursor and mode fields every frame and patch carries.
-fn frame_meta(cursor: Option<&crate::tmux::PaneCursor>) -> LivePaneMeta {
+fn frame_meta(cursor: Option<&crate::tmux::PaneCursor>, wrapped: &[u32]) -> LivePaneMeta {
     // The cursor is pane relative while composited content uses the window grid.
     let pane0 = cursor.and_then(|c| c.composite_pane0);
     let (origin_x, origin_y) = pane0.map_or((0, 0), |p| (p.left, p.top));
@@ -1912,6 +2172,7 @@ fn frame_meta(cursor: Option<&crate::tmux::PaneCursor>) -> LivePaneMeta {
             left: p.left,
             top: p.top,
         }),
+        wrapped: wrapped.to_vec(),
     }
 }
 
@@ -1921,21 +2182,27 @@ fn patch_json(
     shift: usize,
     seq: u64,
     cursor: Option<&crate::tmux::PaneCursor>,
+    wrapped: &[u32],
 ) -> String {
     live_json(&LiveServerMessage::Patch {
         seq,
         base: seq - 1,
         shift,
         lines: changed.iter().map(|(i, row)| (*i, (*row).into())).collect(),
-        meta: frame_meta(cursor),
+        meta: frame_meta(cursor, wrapped),
     })
 }
 
-fn frame_json(content: &str, cursor: Option<&crate::tmux::PaneCursor>, seq: u64) -> String {
+fn frame_json(
+    content: &str,
+    cursor: Option<&crate::tmux::PaneCursor>,
+    seq: u64,
+    wrapped: &[u32],
+) -> String {
     live_json(&LiveServerMessage::Frame {
         seq,
         content: content.into(),
-        meta: frame_meta(cursor),
+        meta: frame_meta(cursor, wrapped),
     })
 }
 
@@ -2117,7 +2384,7 @@ mod tests {
                 position_reliable: true,
                 composite_pane0: pane0,
             };
-            let json = frame_json("hello\nworld", Some(&cursor), 1);
+            let json = frame_json("hello\nworld", Some(&cursor), 1, &[]);
             let v: serde_json::Value = serde_json::from_str(&json).unwrap();
             assert_eq!(v["type"], "frame");
             assert_eq!(v["content"], "hello\nworld");
@@ -2149,7 +2416,7 @@ mod tests {
             composite_pane0: None,
         };
         let v: serde_json::Value =
-            serde_json::from_str(&frame_json("x", Some(&cursor), 1)).unwrap();
+            serde_json::from_str(&frame_json("x", Some(&cursor), 1, &[])).unwrap();
         assert_eq!(v["altScreen"], true);
         assert_eq!(v["mouse"], true);
         assert_eq!(v["mouseSgr"], false);
@@ -2172,14 +2439,14 @@ mod tests {
             composite_pane0: None,
         };
         let v: serde_json::Value =
-            serde_json::from_str(&frame_json("x", Some(&cursor), 1)).unwrap();
+            serde_json::from_str(&frame_json("x", Some(&cursor), 1, &[])).unwrap();
         assert!(v["cursor"].is_null());
         assert_eq!(v["rows"], 46);
     }
 
     #[test]
     fn frame_json_null_cursor() {
-        let v: serde_json::Value = serde_json::from_str(&frame_json("x", None, 1)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&frame_json("x", None, 1, &[])).unwrap();
         assert!(v["cursor"].is_null());
         assert_eq!(v["rows"], 0);
     }
@@ -2201,7 +2468,8 @@ mod tests {
             composite_pane0: None,
         };
         let v: serde_json::Value =
-            serde_json::from_str(&patch_json(&[(1, "B"), (3, "e")], 1, 7, Some(&cursor))).unwrap();
+            serde_json::from_str(&patch_json(&[(1, "B"), (3, "e")], 1, 7, Some(&cursor), &[]))
+                .unwrap();
         assert_eq!(v["type"], "patch");
         assert_eq!(v["seq"], 7);
         assert_eq!(v["base"], 6);
@@ -2254,13 +2522,13 @@ mod tests {
         let screen: String = (0..50)
             .map(|i| format!("\x1b[38;5;208mline {i} with some agent output text\x1b[0m\n"))
             .collect();
-        let frame1 = frame_json(&screen, None, 1);
+        let frame1 = frame_json(&screen, None, 1, &[]);
         // Frame 2.
         let scrolled = format!(
             "{}\x1b[38;5;208mline 50 with some agent output text\x1b[0m\n",
             screen.split_once('\n').unwrap().1
         );
-        let frame2 = frame_json(&scrolled, None, 2);
+        let frame2 = frame_json(&scrolled, None, 2, &[]);
 
         let mut d = FrameDeflater::new();
         let c1 = d.frame(&frame1).unwrap();
@@ -2385,11 +2653,9 @@ mod tests {
     fn a_resize_whose_reseed_missed_withholds_frames_until_it_lands() {
         use futures_util::FutureExt;
 
-        let home = crate::session::test_support::isolate_app_dir();
-        let _socket = crate::session::test_support::EnvGuard::set(&[(
-            "AOE_TMUX_SOCKET",
-            home.path().join("tmux.sock"),
-        )]);
+        // Unit tests already get a per-process tmux socket; a per-test override would be
+        // cached by the first tmux call and outlive this test's home.
+        let _home = crate::session::test_support::isolate_app_dir();
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
             eprintln!("Skipping test: tmux unavailable");
             return;
@@ -2447,7 +2713,10 @@ mod tests {
                             handle_live_ws_inner(
                                 socket,
                                 name,
-                                true,
+                                LiveInput {
+                                    read_only: true,
+                                    wake: None,
+                                },
                                 shutdown,
                                 LiveTransport::Grid,
                                 0,
@@ -2548,6 +2817,295 @@ mod tests {
     }
 
     #[test]
+    fn a_non_owner_learns_the_holders_kind_from_its_lock_id() {
+        let own = "live-7";
+        // (is_owner, holder, expected owner field)
+        let cases = [
+            (false, Some("tui-4812-2"), Some("tui")),
+            (false, Some("live-3"), Some("web")),
+            (false, Some("pty-1"), None),
+            (false, None, None),
+            (false, Some(own), None),
+            (true, Some("tui-4812-2"), None),
+        ];
+        for (is_owner, holder, owner) in cases {
+            let json: serde_json::Value =
+                serde_json::from_str(&size_owner_json(is_owner, holder, own)).unwrap();
+            assert_eq!(json["is_owner"], is_owner, "{holder:?}");
+            assert_eq!(
+                json.get("owner").and_then(|v| v.as_str()),
+                owner,
+                "{is_owner} {holder:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_owner_hears_again_only_when_the_holders_kind_changes() {
+        use LiveOwnerKind::{Tui, Web};
+        let own = "live-7";
+        // (kind last sent, holder now, owner field sent (outer None: nothing sent), kind after)
+        let cases = [
+            (None, Some("tui-1"), None, None),
+            (Some(Some(Web)), Some("live-3"), None, Some(Some(Web))),
+            (
+                Some(Some(Web)),
+                Some("tui-1"),
+                Some(Some("tui")),
+                Some(Some(Tui)),
+            ),
+            (Some(Some(Tui)), None, Some(None), Some(None)),
+            (Some(None), Some(own), None, Some(None)),
+            (Some(None), Some("pty-1"), None, Some(None)),
+            (
+                Some(None),
+                Some("live-3"),
+                Some(Some("web")),
+                Some(Some(Web)),
+            ),
+        ];
+        for (before, holder, sent, after) in cases {
+            let mut state = before;
+            let json = holder_update(&mut state, holder, own)
+                .map(|j| serde_json::from_str::<serde_json::Value>(&j).unwrap());
+            if let Some(json) = &json {
+                assert_eq!(json["is_owner"], false);
+            }
+            let owner = json
+                .as_ref()
+                .map(|j| j.get("owner").and_then(|v| v.as_str()));
+            assert_eq!(owner, sent, "{before:?} {holder:?}");
+            assert_eq!(state, after, "{before:?} {holder:?}");
+        }
+    }
+
+    /// A tab that opened while the TUI was in live mode is on the capture fallback. Taking
+    /// control must bring it onto the grid on the same socket: reconnecting would release the
+    /// lock it just took. The TUI's VT lease here is a stand-in that is never refreshed;
+    /// `test_web_claim_moves_the_socket_onto_the_tuis_released_pipe` in tests/e2e covers the
+    /// real TUI's release.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_take_over_from_the_tui_moves_the_same_socket_onto_the_grid() {
+        use futures_util::FutureExt;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("Skipping test: tmux unavailable");
+            return;
+        }
+        let pane = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_ws_takeover");
+        let output = crate::tmux::tmux_command()
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                pane.name(),
+                "-x",
+                "40",
+                "-y",
+                "6",
+                "printf 'TAKEOVER'; exec cat",
+            ])
+            .output()
+            .expect("create pane");
+        assert!(output.status.success());
+        let target = crate::tmux::test_helpers::only_pane_id(pane.name());
+        crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
+        // The TUI in live mode: it holds the size lock and the pane's pipe.
+        let session = crate::tmux::Session::from_name(pane.name());
+        let (tui_size, tui_vt) = ("tui-test-1", "tui-test-vt");
+        assert!(session.claim_size_owner(tui_size, SIZE_OWNER_TTL));
+        assert!(session.claim_vt_owner(tui_vt, crate::tmux::VT_OWNER_TTL));
+        let grid_dir = tempfile::tempdir().unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let progress_timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+            let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel();
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let route_shutdown = shutdown.clone();
+            let name = pane.name().to_string();
+            let router = axum::Router::new().route(
+                "/live",
+                axum::routing::get(move |ws: WebSocketUpgrade| {
+                    let name = name.clone();
+                    let shutdown = route_shutdown.clone();
+                    let closed_tx = closed_tx.clone();
+                    async move {
+                        ws.on_upgrade(move |socket| async move {
+                            handle_live_ws_inner(
+                                socket,
+                                name,
+                                LiveInput {
+                                    read_only: false,
+                                    wake: None,
+                                },
+                                shutdown,
+                                LiveTransport::Grid,
+                                0,
+                                false,
+                            )
+                            .await;
+                            let _ = closed_tx.send(());
+                        })
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server_shutdown = shutdown.clone();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(server_shutdown.cancelled_owned())
+                    .await
+                    .unwrap();
+            });
+            let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{address}/live"))
+                .await
+                .unwrap();
+            let checked = std::panic::AssertUnwindSafe(async {
+                // Reads text frames until `done` accepts one, within the progress budget.
+                async fn until<S>(
+                    client: &mut S,
+                    timeout: Duration,
+                    what: &str,
+                    mut done: impl FnMut(&serde_json::Value) -> bool,
+                ) -> serde_json::Value
+                where
+                    S: futures_util::Stream<
+                            Item = Result<Ws, tokio_tungstenite::tungstenite::Error>,
+                        > + Unpin,
+                {
+                    tokio::time::timeout(timeout, async {
+                        loop {
+                            let message = client
+                                .next()
+                                .await
+                                .expect("open websocket")
+                                .expect("websocket message");
+                            if let Ws::Text(text) = message {
+                                let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                                if done(&value) {
+                                    return value;
+                                }
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+                }
+
+                client
+                    .send(Ws::Text(r#"{"type":"resize","cols":40,"rows":6}"#.into()))
+                    .await
+                    .unwrap();
+                // The capture loop announces the transport on its own task, so it may arrive before
+                // or after the resize's size_owner reply.
+                let (mut refused, mut fallback) = (None, None);
+                until(
+                    &mut client,
+                    progress_timeout,
+                    "size_owner and transport",
+                    |v| {
+                        match v["type"].as_str() {
+                            Some("size_owner") if refused.is_none() => refused = Some(v.clone()),
+                            Some("transport") if fallback.is_none() => fallback = Some(v.clone()),
+                            _ => {}
+                        }
+                        refused.is_some() && fallback.is_some()
+                    },
+                )
+                .await;
+                let (refused, fallback) = (refused.unwrap(), fallback.unwrap());
+                assert_eq!(refused["is_owner"], false, "{refused}");
+                assert_eq!(refused["owner"], "tui", "{refused}");
+                assert_eq!(fallback["grid"], false, "{fallback}");
+                assert_eq!(fallback["reason"], "pipe_owned", "{fallback}");
+
+                // Keep the TUI's pipe lease fresh, so an arming attempt fails on it rather than
+                // fork a real pipe helper: the pipe helper is the `aoe` binary.
+                assert!(session.claim_vt_owner(tui_vt, crate::tmux::VT_OWNER_TTL));
+                client
+                    .send(Ws::Text(r#"{"type":"claim"}"#.into()))
+                    .await
+                    .unwrap();
+                let claimed = until(&mut client, progress_timeout, "claimed size_owner", |v| {
+                    v["type"] == "size_owner" && v["is_owner"] == true
+                })
+                .await;
+                assert!(claimed.get("owner").is_none(), "{claimed}");
+
+                // Two frames captured after the claim: the loop pass that captured the second
+                // began after the claim, so it already made an arming attempt, which failed
+                // with no grid to adopt.
+                for marker in ["FIRST", "SECOND"] {
+                    let typed = crate::tmux::tmux_command()
+                        .args(["send-keys", "-t", &target, "-l", marker])
+                        .output()
+                        .expect("type into pane");
+                    assert!(typed.status.success());
+                    until(&mut client, progress_timeout, marker, |v| {
+                        v["type"] == "frame"
+                            && v["content"].as_str().is_some_and(|c| c.contains(marker))
+                    })
+                    .await;
+                }
+
+                // The grid a later attempt adopts, sized to the pane as an armed channel
+                // seeds. Unit tests cannot arm a real one.
+                let grid = crate::tmux::vt::register_live_for_test(
+                    pane.name(),
+                    grid_dir.path(),
+                    false,
+                    false,
+                );
+                let mut drain = grid.hold_drain_for_test();
+                drain.acknowledge_next();
+                assert_eq!(
+                    grid.set_grid_size_with_deadline(
+                        40,
+                        6,
+                        &crate::tmux::TmuxCommandDeadline::new()
+                    ),
+                    crate::tmux::vt::VtRefreshResult::Refreshed
+                );
+                let grid = until(&mut client, progress_timeout, "grid transport", |v| {
+                    v["type"] == "transport"
+                })
+                .await;
+                assert_eq!(grid["grid"], true, "{grid}");
+                assert!(grid.get("reason").is_none(), "{grid}");
+                assert!(closed_rx.try_recv().is_err(), "the socket was not reopened");
+                drop(drain);
+            })
+            .catch_unwind()
+            .await;
+            let close = tokio::time::timeout(progress_timeout, client.close(None)).await;
+            shutdown.cancel();
+            let closed = tokio::time::timeout(progress_timeout, closed_rx.recv()).await;
+            let served = server.await;
+            crate::tmux::vt::unregister_for_test(pane.name());
+            if let Err(panic) = checked {
+                std::panic::resume_unwind(panic);
+            }
+            close
+                .expect("websocket close completes")
+                .expect("close websocket");
+            closed
+                .expect("upgraded handler exits")
+                .expect("handler completion witness");
+            served.expect("HTTP server exits");
+        });
+        session.release_size_owner(tui_size);
+    }
+
+    #[test]
     fn pipe_contention_is_named_only_when_it_is_why_the_grid_is_unused() {
         let within = crate::tmux::vt::SCROLLBACK_LINES;
         let cases = [
@@ -2571,6 +3129,39 @@ mod tests {
                 "grid={grid} owned={owned} panes={panes:?} lines={lines}"
             );
         }
+    }
+
+    /// Closing the tab right after the pane accepts input must not drop the wake that
+    /// clears a peer's Ignore. The worker is only polled when the test awaits, so a queued
+    /// request that survives `stop` is one this test can see land.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_accepted_input_wake_survives_disconnect() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut managed = crate::session::Instance::new("typed", "/tmp/aoe-typed");
+        managed.id = "typed".into();
+        managed.source_profile = "default".into();
+        managed.parent_session_id = Some("manager".into());
+        managed.ignore();
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            "default",
+            vec![managed.clone()],
+        );
+        let state = crate::server::test_support::build_test_app_state(vec![managed]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let wake = InputWake::spawn((Arc::clone(&state), "typed".into()));
+        wake.request();
+        wake.stop().await;
+
+        assert!(
+            !state
+                .session_service
+                .is_ignored_on_disk("typed")
+                .await
+                .unwrap(),
+            "accepted input must clear the canonical marker even if the tab closed"
+        );
     }
 
     #[test]

@@ -80,6 +80,15 @@ mod v065_sound_volume_split;
 mod v066_structured_view;
 mod v067_runtime_filter_acp_target;
 mod v068_runtime_filter_reset;
+mod v069_retained_history_identity;
+mod v070_global_max_concurrent_workers;
+mod v071_launch_resolved_executable;
+mod v072_worker_launch_executable;
+mod v073_account_limits_window_shape;
+mod v074_owner_only_event_logs;
+mod v075_terminal_handoff_outcome;
+mod v076_unpin_default_sandbox_image;
+mod v077_plugin_staging_evidence;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -122,7 +131,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 68;
+const CURRENT_VERSION: u32 = 77;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -341,6 +350,47 @@ const MIGRATIONS: &[Migration] = &[
         v067_runtime_filter_acp_target::run,
     ),
     (68, "runtime_filter_reset", v068_runtime_filter_reset::run),
+    (
+        69,
+        "retained_history_identity",
+        v069_retained_history_identity::run,
+    ),
+    (
+        70,
+        "global_max_concurrent_workers",
+        v070_global_max_concurrent_workers::run,
+    ),
+    (
+        71,
+        "launch_resolved_executable",
+        v071_launch_resolved_executable::run,
+    ),
+    (
+        72,
+        "worker_launch_executable",
+        v072_worker_launch_executable::run,
+    ),
+    (
+        73,
+        "account_limits_window_shape",
+        v073_account_limits_window_shape::run,
+    ),
+    (74, "owner_only_event_logs", v074_owner_only_event_logs::run),
+    (
+        75,
+        "terminal_handoff_outcome",
+        v075_terminal_handoff_outcome::run,
+    ),
+    (
+        76,
+        "unpin_default_sandbox_image",
+        v076_unpin_default_sandbox_image::run,
+    ),
+    (
+        77,
+        "plugin_staging_evidence",
+        v077_plugin_staging_evidence::run,
+    ),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
@@ -438,6 +488,13 @@ pub(crate) fn reconcile_serve_launch_under_transaction(
     transaction: &crate::daemon::lifecycle::Transaction,
 ) -> Result<()> {
     v059_reconcile_serve_passphrase_policy::run_with_transaction(transaction)
+}
+
+/// Whether reconciliation accepts this `serve.launch` schema and shape.
+pub(crate) fn validate_serve_launch_schema(
+    record: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    v059_reconcile_serve_passphrase_policy::validate_record_schema(record)
 }
 
 pub(crate) fn run_migrations_under_exclusion(
@@ -576,7 +633,9 @@ fn run_explicit_recovery(
         }
     };
     crate::cli::serve::with_inactive_serve_state(transaction, Some(serve), |_| {
-        recovery::reconcile_repaired_components()
+        recovery::reconcile_repaired_components()?;
+        // Explicit recovery also retries repaired handoff metadata after the schema pass.
+        v075_terminal_handoff_outcome::run()
     })?;
     legacy_scope_recovery::run_under_exclusion(transaction, serve)
 }
@@ -602,6 +661,154 @@ fn set_version(version: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn deployed73_upgrade_appends_upstream_migrations_and_preserves_fork_state() {
+        use std::os::unix::fs::PermissionsExt;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let app = crate::session::get_app_dir().unwrap();
+        let profile = app.join("profiles/personal");
+        fs::create_dir_all(&profile).unwrap();
+        let config = "default_profile = 'personal'\n[session]\nshow_session_colors = true\n[sandbox]\ndefault_image = 'ghcr.io/agent-of-empires/aoe-sandbox:latest'\n";
+        fs::write(app.join("config.toml"), config).unwrap();
+        fs::write(
+            profile.join("config.toml"),
+            "[sandbox]\ndefault_image = 'my-private-image:1'\n",
+        )
+        .unwrap();
+        let state = b"[repo_appearances]\nalias = 'Keep my alias'\ncolor = 'purple'\n";
+        fs::write(app.join("state.toml"), state).unwrap();
+        fs::write(app.join("afk-retained"), b"retained authority").unwrap();
+        let mut row = crate::session::Instance::new("retained color", "/tmp/repo");
+        row.source_profile = "personal".into();
+        let intent = crate::session::test_support::launch_owed_handoff(&row);
+        let mut row = serde_json::to_value(row).unwrap();
+        let mut handoff = serde_json::to_value(&intent).unwrap();
+        handoff.as_object_mut().unwrap().remove("outcome");
+        row["terminal_handoff"] = handoff;
+        row["color"] = serde_json::json!("purple");
+        row["opaque_fork_state"] = serde_json::json!({"retain": 17});
+        let sessions = profile.join("sessions.json");
+        fs::write(&sessions, serde_json::to_vec(&vec![row.clone()]).unwrap()).unwrap();
+        let log = app.join("acp_events.db.bak");
+        fs::write(&log, b"retained event log backup").unwrap();
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o644)).unwrap();
+        let evidence = b"Plugin staging acquisition started; verify the volume and its writers before removing this marker.\nmount=/unproven/legacy-stage\n";
+        fs::write(app.join(crate::plugin::install::STAGING_MARKER), evidence).unwrap();
+        set_version(73).unwrap();
+
+        for _ in 0..2 {
+            run_migrations().unwrap();
+            assert_eq!(get_current_version(), 77);
+            let migrated: serde_json::Value =
+                serde_json::from_slice(&fs::read(&sessions).unwrap()).unwrap();
+            let mut expected = row.clone();
+            expected["terminal_handoff"]["outcome"] = serde_json::to_value(intent.outcome).unwrap();
+            assert_eq!(migrated, serde_json::json!([expected]));
+            assert_eq!(fs::read(app.join("state.toml")).unwrap(), state);
+            assert_eq!(
+                fs::read(app.join("afk-retained")).unwrap(),
+                b"retained authority"
+            );
+            assert_eq!(fs::read(&log).unwrap(), b"retained event log backup");
+            assert_eq!(
+                fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let config: toml::Table = fs::read_to_string(app.join("config.toml"))
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(
+                config["session"]["show_session_colors"].as_bool(),
+                Some(true)
+            );
+            assert!(config["sandbox"].get("default_image").is_none());
+            let profile_config: toml::Table = fs::read_to_string(profile.join("config.toml"))
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(
+                profile_config["sandbox"]["default_image"].as_str(),
+                Some("my-private-image:1")
+            );
+            assert_eq!(
+                fs::read(app.join(crate::plugin::install::STAGING_MARKER)).unwrap(),
+                evidence
+            );
+            assert!(app.join(crate::plugin::install::RECOVERY_MARKER).is_file());
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn fork68_upgrade_preserves_history_and_promotes_the_served_worker_cap() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let app = crate::session::get_app_dir().unwrap();
+        for (path, bytes) in [
+            (
+                "config.toml",
+                "default_profile = 'personal'\n[acp]\nmax_concurrent_workers = 100\n",
+            ),
+            (
+                "profiles/personal/config.toml",
+                "[acp]\nmax_concurrent_workers = 3\n",
+            ),
+            (
+                "profiles/work/config.toml",
+                "[acp]\nmax_concurrent_workers = 7\n",
+            ),
+            ("serve.rollback.launch", r#"{"profile":"work"}"#),
+            ("afk-authority-v3/retained.json", "retained fork authority"),
+        ] {
+            let path = app.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let schema = crate::events::Schema::new("acp").unwrap();
+        let database = app.join("acp_events.db");
+        let conn = crate::events::open(&database, &schema).unwrap();
+        let event = serde_json::to_string(&crate::acp::state::Event::ThinkingStarted).unwrap();
+        crate::events::insert_event(&conn, &schema, "retained", 7, &event, 1).unwrap();
+        drop(conn);
+        set_version(68).unwrap();
+        let mut identity = None;
+        for _ in 0..2 {
+            run_migrations().unwrap();
+            assert_eq!(get_current_version(), CURRENT_VERSION);
+            let conn = rusqlite::Connection::open(&database).unwrap();
+            let observed: (String, String) = conn.query_row(
+                "SELECT e.event_json, v.version FROM acp_events e JOIN acp_history_versions v USING(session_id) WHERE e.session_id = 'retained' AND e.seq = 7",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            assert_eq!(observed.0, event);
+            if let Some(prior) = &identity {
+                assert_eq!(&observed.1, prior);
+            }
+            identity = Some(observed.1);
+            let global: toml::Table = fs::read_to_string(app.join("config.toml"))
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(
+                global["acp"]["max_concurrent_workers"].as_integer(),
+                Some(7)
+            );
+            for profile in ["personal", "work"] {
+                let config: toml::Table =
+                    fs::read_to_string(app.join(format!("profiles/{profile}/config.toml")))
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                assert!(config.is_empty());
+            }
+            assert_eq!(
+                fs::read(app.join("afk-authority-v3/retained.json")).unwrap(),
+                b"retained fork authority"
+            );
+        }
+    }
 
     #[test]
     #[serial_test::serial]
@@ -844,6 +1051,7 @@ mod tests {
             assert!(*version > prev, "Migration {version} should be > {prev}");
             prev = *version;
         }
+        assert_eq!(prev, CURRENT_VERSION);
     }
 
     #[test]
@@ -871,11 +1079,16 @@ mod tests {
         let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
         let app = crate::session::get_app_dir().unwrap();
         fs::create_dir_all(&app).unwrap();
-        fs::write(app.join(VERSION_FILE), (CURRENT_VERSION + 1).to_string()).unwrap();
+        let marker = (CURRENT_VERSION + 1).to_string();
+        fs::write(app.join(VERSION_FILE), &marker).unwrap();
+        let retained = b"[session]\nshow_session_colors = true\n";
+        fs::write(app.join("config.toml"), retained).unwrap();
 
         let error = run_migrations().unwrap_err().to_string();
 
         assert!(error.contains("refusing to downgrade"));
+        assert_eq!(fs::read_to_string(app.join(VERSION_FILE)).unwrap(), marker);
+        assert_eq!(fs::read(app.join("config.toml")).unwrap(), retained);
     }
 
     #[test]

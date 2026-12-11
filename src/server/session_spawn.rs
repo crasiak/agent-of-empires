@@ -8,6 +8,23 @@ use anyhow::Context;
 
 use super::session_service::SessionService;
 
+/// The Agent a structured spawn of `instance` reads its defaults and pin under, with the
+/// config it reads them from. `GET /api/sessions/{id}/acp-default-model` answers with this too.
+pub(crate) fn spawn_defaults_agent(instance: &Instance) -> (String, crate::session::Config) {
+    let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+        &instance.source_profile,
+        instance.repo_config_path(),
+    );
+    let key = crate::acp::pick_acp_agent_name(
+        &crate::acp::AgentRegistry::with_defaults(),
+        &config.session,
+        &config.acp,
+        &instance.tool,
+        instance.agent_name.as_deref(),
+    );
+    (key, config)
+}
+
 /// Validated creation inputs shared by HTTP and plugin callers.
 pub(crate) struct StructuredSessionSpec {
     pub document: Option<crate::session::tailored::document::DocumentRequest>,
@@ -23,6 +40,8 @@ pub(crate) struct StructuredSessionSpec {
     pub base_branch: Option<String>,
     pub sandbox: bool,
     pub sandbox_image: Option<String>,
+    /// Force-pull the Sandbox image before the create hooks.
+    pub pull_latest_image: bool,
     pub yolo_mode: bool,
     pub extra_env: Vec<String>,
     /// Host-only env for `host_hooks.before_start`; never enters the container.
@@ -30,11 +49,14 @@ pub(crate) struct StructuredSessionSpec {
     pub extra_args: String,
     pub command_override: String,
     pub extra_repo_paths: Vec<String>,
+    pub workspace: bool,
     /// Per-repo creation bases as `(selector, base)` pairs. See #3329.
     pub repo_base_branches: Vec<(String, String)>,
     pub scratch: bool,
     pub trust_hooks: Option<bool>,
     pub trust_review: Option<crate::daemon::CreationTrustFingerprint>,
+    /// Create without setup: skip `on_create` and tag the row.
+    pub skip_on_create: bool,
     pub custom_instruction: Option<String>,
     /// External work-queue dispatcher completion callback, persisted onto
     /// the created instance. See #3156.
@@ -51,9 +73,9 @@ pub(crate) struct StructuredSessionSpec {
     /// Plugin create-idempotency record to persist with the instance,
     /// stamped alongside `created_by_plugin`.
     pub plugin_create_idempotency: Option<crate::session::PluginCreateIdempotency>,
-    /// Initial prompt to persist with the instance and deliver once the ACP
-    /// worker is live, stamped by `SessionService::create_structured_session`.
-    pub pending_initial_turn: Option<String>,
+    /// Initial prompt and its origin, persisted with the instance and delivered once
+    /// the ACP worker is live. Stamped by `SessionService::create_structured_session`.
+    pub pending_initial_turn: Option<(String, crate::daemon::PromptOrigin)>,
     /// The session this one is a sub-session of, already checked by the caller.
     pub parent_session_id: Option<String>,
     /// Explicit ACP approval-mode id to persist on the instance; the
@@ -101,6 +123,84 @@ impl std::fmt::Display for SessionBuildPanicked {
 
 impl std::error::Error for SessionBuildPanicked {}
 
+/// A create's requested pull of the latest Sandbox image failed; `detail` is the
+/// runtime's sanitized stderr.
+#[derive(Debug, thiserror::Error)]
+#[error("Couldn't pull the latest Sandbox image {image}: {}", match .failure { UpdateFailure::Cancelled => CANCELLED_UPDATE, UpdateFailure::Pull(_) => .detail.as_str() })]
+pub(crate) struct ImageUpdateFailed {
+    pub image: String,
+    /// The runtime's output; local owners only.
+    pub detail: String,
+    pub failure: UpdateFailure,
+}
+
+/// Why a create's pull of the latest image failed; every caller may be told either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdateFailure {
+    Pull(crate::containers::image_pull::PullFailureReason),
+    /// The shared pull was cancelled for everyone.
+    Cancelled,
+}
+
+pub(crate) const CANCELLED_UPDATE: &str = "the update was cancelled";
+
+/// A CLI Terminal create with no `on_create` to run needs only an installed runtime; a pull needs it running.
+fn sandbox_readiness(
+    cli: bool,
+    view: crate::session::View,
+    on_create_runs: bool,
+    pull_latest_image: bool,
+) -> crate::session::builder::SandboxReadiness {
+    if cli && view == crate::session::View::Terminal && !on_create_runs && !pull_latest_image {
+        crate::session::builder::SandboxReadiness::InstalledOnly
+    } else {
+        crate::session::builder::SandboxReadiness::RequireRunning
+    }
+}
+
+/// Force-pulls `image` for a create that asked for the latest one; a cancel kills the pull.
+fn pull_latest(
+    image: &str,
+    progress: Option<&crate::server::create_progress::CreateProgress>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> anyhow::Result<()> {
+    if let Some(progress) = progress {
+        progress.set_stage(crate::server::create_progress::CreateStage::PullingImage);
+    }
+    let runtime = crate::containers::get_container_runtime();
+    runtime
+        .pull_image_until_cancelled(image, cancel)
+        .map_err(create_pull_error)?;
+    crate::server::api::invalidate_sandbox_image_status(&runtime, image);
+    Ok(())
+}
+
+/// A create's own cancel stops the create; a pull cancelled for everyone fails it.
+fn create_pull_error(error: crate::containers::error::DockerError) -> anyhow::Error {
+    use crate::containers::error::DockerError;
+    match error {
+        DockerError::Cancelled(_) => crate::server::session_service::CreationCancelled.into(),
+        DockerError::ImagePullFailed {
+            image,
+            detail,
+            reason,
+            ..
+        } => ImageUpdateFailed {
+            image,
+            detail,
+            failure: UpdateFailure::Pull(reason),
+        }
+        .into(),
+        DockerError::PullCancelled(image) => ImageUpdateFailed {
+            image,
+            detail: String::new(),
+            failure: UpdateFailure::Cancelled,
+        }
+        .into(),
+        other => other.into(),
+    }
+}
+
 /// Build, persist, and register a session, spawning its ACP worker when the
 /// resolved view is structured. Returns the created instance and any build
 /// warnings; a build-time panic is surfaced as a [`SessionBuildPanicked`] error
@@ -139,16 +239,19 @@ pub(crate) async fn spawn_structured_session(
             base_branch,
             sandbox,
             sandbox_image,
+            pull_latest_image,
             yolo_mode,
             extra_env,
             before_start_hook_env,
             extra_args,
             command_override,
             extra_repo_paths,
+            workspace,
             repo_base_branches,
             scratch,
             trust_hooks,
             trust_review,
+            skip_on_create,
             custom_instruction,
             callback_url,
             idempotency_key,
@@ -169,14 +272,8 @@ pub(crate) async fn spawn_structured_session(
             cli,
         } = spec;
 
-        let sandbox_image = sandbox_image.unwrap_or_else(|| {
-            if config.sandbox.default_image.is_empty() {
-                "ubuntu:latest".to_string()
-            } else {
-                config.sandbox.default_image.clone()
-            }
-        });
-
+        // Blank resolves against the profile-merged config in the builder.
+        let sandbox_image = sandbox_image.unwrap_or_default();
 
         let extra_repo_paths: Vec<String> = extra_repo_paths
             .into_iter()
@@ -185,7 +282,7 @@ pub(crate) async fn spawn_structured_session(
 
         // Persist approval against the source repository before provisioning can run Git hooks.
         let original_path = path.clone();
-        let hook_plan = crate::server::api::sessions::resolve_create_hook_plan(
+        let mut hook_plan = crate::server::api::sessions::resolve_create_hook_plan(
             &profile,
             &config.hooks,
             std::path::Path::new(&original_path),
@@ -193,6 +290,7 @@ pub(crate) async fn spawn_structured_session(
             trust_hooks,
             trust_review.as_ref(),
         )?;
+        let created_without_setup = hook_plan.apply_skip_on_create(skip_on_create);
         if let Some((hooks_hash, mcp_hash)) = &hook_plan.trust_write {
             crate::session::config::repo_config::trust_repo(
                 std::path::Path::new(&original_path), hooks_hash.as_deref(), mcp_hash.as_deref(),
@@ -204,14 +302,12 @@ pub(crate) async fn spawn_structured_session(
             .map(|b| b.trim().to_string())
             .filter(|b| !b.is_empty());
 
-        let sandbox_readiness = if cli.is_some()
-            && view == crate::session::View::Terminal
-            && hook_plan.on_create().is_empty()
-        {
-            builder::SandboxReadiness::InstalledOnly
-        } else {
-            builder::SandboxReadiness::RequireRunning
-        };
+        let sandbox_readiness = sandbox_readiness(
+            cli.is_some(),
+            view,
+            !hook_plan.on_create().is_empty(),
+            pull_latest_image,
+        );
         let params = InstanceParams {
             title,
             title_typed,
@@ -240,6 +336,7 @@ pub(crate) async fn spawn_structured_session(
             extra_args,
             command_override,
             extra_repo_paths,
+            workspace,
             repo_base_branches: if create_new_branch {
                 repo_base_branches
             } else {
@@ -301,14 +398,19 @@ pub(crate) async fn spawn_structured_session(
         instance.created_by_plugin = created_by_plugin;
         instance.plugin_create_idempotency = plugin_create_idempotency;
         instance.pending_initial_turn =
-            pending_initial_turn.map(|text| crate::session::PendingInitialTurn {
+            pending_initial_turn.map(|(text, origin)| crate::session::PendingInitialTurn {
                 text,
                 attachments: Vec::new(),
                 synthesized: false,
+                error: None,
+                error_code: None,
+                id: crate::session::PendingInitialTurn::fresh_id(),
+                origin,
             });
         instance.acp_mode_id = acp_mode_id;
         instance.callback_url = callback_url;
         instance.idempotency_key = idempotency_key;
+        instance.created_without_setup = created_without_setup;
 
         // Apply per-session sandbox overrides from the request body.
         if let Some(ref mut sandbox) = instance.sandbox_info {
@@ -365,7 +467,7 @@ pub(crate) async fn spawn_structured_session(
             let _title = crate::session::acquire_session_title_lock(&instance.id)?;
             let _lifecycle = native.storage().acquire_instance_lifecycle_lock(&instance.id)?;
             let generation = instance.try_acquire_lifecycle_reservation(
-                LifecycleOperation::Launch, Instance::LIFECYCLE_RESERVATION_TTL, chrono::Utc::now(),
+                LifecycleOperation::Launch, Instance::LIFECYCLE_RESERVATION_TTL, crate::time::Timestamp::now(),
             )?;
             instance.status = Status::Creating;
             store.update(|rows, groups| {
@@ -403,20 +505,8 @@ pub(crate) async fn spawn_structured_session(
             _ => None,
         };
         let agent_effort = if provision_error.is_none() {
-            let resolved_config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
-                &instance.source_profile,
-                std::path::Path::new(&instance.project_path),
-            );
+            let (agent_key, resolved_config) = spawn_defaults_agent(&instance);
             let acp_registry = crate::acp::AgentRegistry::with_defaults();
-            // The defaults, and the pin, are keyed by the agent the spawn
-            // runs, resolved the way the supervisor resolves it.
-            let agent_key = crate::acp::pick_acp_agent_name(
-                &acp_registry,
-                &resolved_config.session,
-                &resolved_config.acp,
-                &instance.tool,
-                instance.agent_name.as_deref(),
-            );
             let defaults = resolved_config.acp.acp_defaults_for(&agent_key);
             // Preserve the explicit request model separately (trimmed to match the
             // resolver's normalization) so a terminal fallback below can keep it while
@@ -457,6 +547,7 @@ pub(crate) async fn spawn_structured_session(
                         std::path::Path::new(&original_path),
                         scratch,
                         trust_hooks,
+                        skip_on_create,
                     ),
                 };
                 if let Err(error) = validate_structured_choice(&choice, &resolved_config) {
@@ -523,6 +614,7 @@ pub(crate) async fn spawn_structured_session(
                 instance.agent_model = explicit_model;
                 // acp_effort is ACP-only too: nothing applies it in tmux mode.
                 instance.acp_effort = None;
+                instance.acp_model_config.clear();
             }
 
             agent_effort
@@ -631,6 +723,11 @@ pub(crate) async fn spawn_structured_session(
                 .map_err(anyhow::Error::from)
                 .and_then(|()| {
                     creation_guard.phase(CreationPhase::CreateHooks);
+                    if let Some(sandbox) = instance.sandbox_info.as_ref().filter(|_| pull_latest_image) {
+                        pull_latest(&sandbox.image, progress.as_deref(), &creation_guard.cancellation())?;
+                        // A cancel that lands as the pull exits must still stop the hooks.
+                        creation_guard.check()?;
+                    }
                     if instance.sandbox_info.is_some() {
                         if let Some(progress) = progress.as_deref() {
                             progress.set_stage(
@@ -642,6 +739,7 @@ pub(crate) async fn spawn_structured_session(
                         &mut instance,
                         &hook_plan,
                         store,
+                        &creation_guard.cancellation(),
                         Some(&creation_progress),
                     )
                     .map_err(|error| {
@@ -649,12 +747,10 @@ pub(crate) async fn spawn_structured_session(
                             .hooks
                             .as_ref()
                             .and_then(|hooks| hooks.origin_hint("on_create"));
-                        anyhow::Error::new(
-                            crate::server::api::sessions::CreateHookFailed::new(
-                                error,
-                                hint.as_deref(),
-                                hook_plan.on_create_from_repo,
-                            ),
+                        crate::server::api::sessions::CreateHookFailed::wrap(
+                            error,
+                            hint.as_deref(),
+                            hook_plan.on_create_from_repo,
                         )
                     })
                 })
@@ -725,10 +821,12 @@ pub(crate) async fn spawn_structured_session(
         }
 
         creation_guard.phase(CreationPhase::LaunchHooks);
-        let hooks = instance.run_pre_launch_hooks(false, store, Some(&creation_progress), Some(generation));
+        // With no on_create, this is where a missing image is pulled, under the create's cancel.
+        let cancel = creation_guard.cancellation();
+        let hooks = instance.run_pre_launch_hooks(false, store, Some(&creation_progress), Some(generation), &cancel);
         if let Err(error) = hooks {
             rollback(native, instance, false);
-            return Err(error);
+            return Err(crate::server::session_service::CreationCancelled::or_error(&cancel, error));
         }
         if let Err(error) = creation_guard.commit() {
             rollback(native, instance, false);
@@ -833,6 +931,7 @@ pub(crate) async fn spawn_structured_session(
                     agent_effort,
                     instance.acp_effort.is_some(),
                     instance.project_path.clone(),
+                    instance.repo_config_path().to_path_buf(),
                     instance.acp_session_id.clone(),
                     instance.source_profile.clone(),
                     instance.yolo_mode,
@@ -840,6 +939,7 @@ pub(crate) async fn spawn_structured_session(
                     instance.command.clone(),
                     instance.import_pending == Some(true),
                     instance.fork_pending.clone(),
+                    instance.workspace_info.clone(),
                 ))
             } else {
                 None
@@ -847,9 +947,7 @@ pub(crate) async fn spawn_structured_session(
             let response_instance = instance.clone();
 
             // Count the create for the opt-in telemetry trend counter.
-            service
-                .telemetry_session_creates
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::telemetry::consent::bump(&service.telemetry_session_creates);
             // `record_lifecycle` does blocking file/SQLite I/O; keep it off this async
             // task by handing it to a blocking thread rather than awaiting it here.
             let lifecycle_instance = response_instance.clone();
@@ -868,6 +966,7 @@ pub(crate) async fn spawn_structured_session(
                 effort,
                 effort_explicit,
                 project_path,
+                config_path,
                 stored_acp_session_id,
                 source_profile,
                 yolo_mode,
@@ -875,6 +974,7 @@ pub(crate) async fn spawn_structured_session(
                 command,
                 seed_history_replay,
                 fork_from,
+                workspace_info,
             )) = acp_spawn_target
             {
                 let reservation = acp_reservation.expect("spawn target owns its ACP lease");
@@ -884,7 +984,7 @@ pub(crate) async fn spawn_structured_session(
                         &tool,
                         agent_override.as_deref(),
                         &source_profile,
-                        std::path::Path::new(&project_path),
+                        &config_path,
                     )
                     .await;
                 let command_override =
@@ -892,14 +992,20 @@ pub(crate) async fn spawn_structured_session(
                 let cwd = std::path::PathBuf::from(project_path);
                 let supervisor = service.acp_supervisor.clone();
                 let service_for_check = service.clone();
-                let has_pending_initial_turn = {
+                let (has_pending_initial_turn, origin) = {
                     let instances = service.instances.read().await;
-                    instances
-                        .iter()
-                        .find(|i| i.id == id)
-                        .is_some_and(|i| i.pending_initial_turn.is_some())
+                    let row = instances.iter().find(|i| i.id == id);
+                    (
+                        row.is_some_and(|i| i.pending_initial_turn.is_some()),
+                        if row.is_some_and(|i| i.created_by_plugin.is_some()) {
+                            crate::server::sandbox_login::LaunchOrigin::Unattended
+                        } else {
+                            crate::server::sandbox_login::LaunchOrigin::Interactive
+                        },
+                    )
                 };
                 let launch_native = native.clone();
+                let admission_row = response_instance.clone();
                 let sandbox_info = response_instance.sandbox_info.clone();
                 let generation = response_instance.lifecycle_generation;
                 let spawn_state = state.clone();
@@ -916,6 +1022,7 @@ pub(crate) async fn spawn_structured_session(
                         return;
                     };
                     let check_id = id.clone();
+                    let check_config_path = config_path.clone();
                     let checked = tokio::task::spawn_blocking(move || {
                         use crate::session::SessionStore;
                         let validation = (|| -> anyhow::Result<()> {
@@ -923,7 +1030,8 @@ pub(crate) async fn spawn_structured_session(
                             let _lifecycle = native
                                 .storage()
                                 .acquire_instance_lifecycle_lock(&check_id)?;
-                            (native.as_ref() as &dyn SessionStore).launch_configuration(&cwd)?;
+                            (native.as_ref() as &dyn SessionStore)
+                                .launch_configuration(&check_config_path)?;
                             let rows = native.load()?;
                             let row = rows
                                 .iter()
@@ -960,6 +1068,12 @@ pub(crate) async fn spawn_structured_session(
                             return;
                         }
                     };
+                    // The sandbox login admission of this launch, with the guards released: a
+                    // `before_start` hook it has to resolve may call `aoe` on this session.
+                    let validation = match validation {
+                        Ok(()) => admit_created_sandbox(native.clone(), admission_row).await,
+                        refused => refused,
+                    };
                     let source_profile_for_spawn = Some(source_profile);
                     let spawned = match validation {
                         Err(error) => Err(error),
@@ -978,17 +1092,20 @@ pub(crate) async fn spawn_structured_session(
                                     agent: agent.clone(),
                                     tool,
                                     cwd,
+                                    config_path,
                                     additional_dirs: vec![],
                                     provider_env: vec![],
                                     provider: None,
                                     model,
                                     effort,
                                     effort_explicit,
+                                    model_config: Default::default(),
                                     stored_acp_session_id,
                                     fork_from,
                                     sandbox_continuation:
                                         crate::acp::supervisor::SandboxContinuation::Persisted,
                                     sandbox_info,
+                                    workspace_info,
                                     source_profile: source_profile_for_spawn,
                                     yolo_mode,
                                     acp_mode_id,
@@ -1007,9 +1124,7 @@ pub(crate) async fn spawn_structured_session(
                             }),
                     };
                     if let Err(error) = &spawned {
-                        tracing::warn!(target: "acp.supervisor", session = %id,
-                            "auto-spawn after create failed: {error}");
-                        supervisor.publish_startup_error(&id, error.to_string());
+                        report_failed_auto_spawn(&service_for_check, &id, origin, error);
                     }
                     let settled =
                         finish_structured_launch(&spawn_state, native, &id, generation, spawned)
@@ -1023,6 +1138,14 @@ pub(crate) async fn spawn_structured_session(
                         Err(error) => tracing::warn!(target: "acp.supervisor", session = %id,
                             "created session completion failed: {error}"),
                     }
+                });
+            } else if !response_instance.is_structured()
+                && response_instance.pending_initial_turn.is_some()
+            {
+                let id = response_instance.id.clone();
+                let service_for_drain = service.clone();
+                service.work.spawn("tmux.initial_turn", async move {
+                    service_for_drain.drain_terminal_initial_turn(&id).await;
                 });
             }
 
@@ -1041,6 +1164,45 @@ pub(crate) async fn spawn_structured_session(
 struct DocumentCreateUncertain {
     #[source]
     source: anyhow::Error,
+}
+
+/// Reports an auto-spawn after a create that did not start: the startup error every client
+/// shows, and for a launch refused for the sandbox login the hold that releases it when the
+/// login appears (a push notice only for an unattended origin).
+fn report_failed_auto_spawn(
+    service: &SessionService,
+    id: &str,
+    origin: crate::server::sandbox_login::LaunchOrigin,
+    error: &anyhow::Error,
+) {
+    if let Some(blocked) = error.downcast_ref::<crate::session::SandboxLoginRequired>() {
+        tracing::warn!(target: "acp.supervisor", session = %id,
+            "auto-spawn after create held: {blocked}");
+        service.sandbox_login.hold(id, origin, blocked);
+    } else {
+        tracing::warn!(target: "acp.supervisor", session = %id,
+            "auto-spawn after create failed: {error}");
+    }
+    service
+        .acp_supervisor
+        .publish_startup_error(id, error.to_string());
+}
+
+/// The sandbox login admission of the auto-spawn after a create, on the row the create
+/// published. It holds no lock, so a `before_start` hook it resolves may call back.
+async fn admit_created_sandbox(
+    native: Arc<crate::server::session_store::NativeSessionStore>,
+    row: crate::session::Instance,
+) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let mut row = row;
+        if !row.is_sandboxed() {
+            return Ok(());
+        }
+        row.ensure_sandbox_launchable(&*native)
+    })
+    .await
+    .map_err(anyhow::Error::from)?
 }
 
 /// Takes the namespace, submission and instance guards, or `None` once a stop
@@ -1119,6 +1281,45 @@ pub(crate) async fn finish_structured_launch(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_pull_cancelled_for_everyone_fails_the_create_but_its_own_cancel_stops_it() {
+        use crate::containers::error::DockerError;
+        let own = create_pull_error(DockerError::Cancelled("pull of img".into()));
+        assert!(own
+            .downcast_ref::<crate::server::session_service::CreationCancelled>()
+            .is_some());
+
+        let shared = create_pull_error(DockerError::PullCancelled("img".into()));
+        let failed = shared
+            .downcast_ref::<ImageUpdateFailed>()
+            .expect("the create fails instead of reading as cancelled");
+        assert_eq!(failed.image, "img");
+        assert_eq!(failed.failure, UpdateFailure::Cancelled);
+    }
+
+    #[test]
+    fn only_a_cli_terminal_create_with_nothing_to_run_or_pull_skips_a_running_runtime() {
+        use crate::session::View::{Structured, Terminal};
+        // (cli, view, on_create runs, pull, installed only)
+        for case in [
+            (true, Terminal, false, false, true),
+            (true, Terminal, false, true, false),
+            (true, Terminal, true, false, false),
+            (true, Structured, false, false, false),
+            (false, Terminal, false, false, false),
+        ] {
+            let (cli, view, on_create_runs, pull, installed_only) = case;
+            assert_eq!(
+                matches!(
+                    sandbox_readiness(cli, view, on_create_runs, pull),
+                    crate::session::builder::SandboxReadiness::InstalledOnly
+                ),
+                installed_only,
+                "{case:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn spawn_guard_wait_yields_to_lease_cancellation() {
         let state = crate::server::test_support::build_test_app_state(Vec::new());
@@ -1191,16 +1392,19 @@ mod tests {
             base_branch: None,
             sandbox: false,
             sandbox_image: None,
+            pull_latest_image: false,
             yolo_mode: false,
             extra_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             extra_args: String::new(),
             command_override: String::new(),
             extra_repo_paths: Vec::new(),
+            workspace: false,
             repo_base_branches: Vec::new(),
             scratch: true,
             trust_hooks: None,
             trust_review: None,
+            skip_on_create: false,
             custom_instruction: None,
             callback_url: None,
             idempotency_key: None,
@@ -1243,6 +1447,206 @@ mod tests {
         );
     }
 
+    /// With no `on_create`, a sandbox create's pre-launch setup pulls a missing image under the
+    /// create's cancel. Joined to another create's pull of that image, a create cancelled itself
+    /// reads as cancelled, even when the pull is cancelled for everyone too, and the other pull
+    /// goes on; a pull cancelled only for everyone fails the create.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_create_without_hooks_cancelled_during_its_setup_pull_reads_as_cancelled() {
+        use crate::containers::error::DockerError;
+        use crate::containers::image_pull::{self, PullKey};
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+        const IMAGE: &str = "aoe-test/launch-setup-pull:1";
+        async fn until(what: &str, done: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let app = crate::session::get_app_dir().unwrap();
+        crate::session::purge_owners::initialize(&app).unwrap();
+        crate::tmux::tool_retirement::initialize(&app).unwrap();
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true;
+        })
+        .unwrap();
+        crate::session::config::update_config(|config| {
+            config.systemd.enabled = false;
+        })
+        .unwrap();
+        std::fs::create_dir(root.path().join(".claude")).unwrap();
+        std::fs::write(root.path().join(".claude/settings.json"), "{}").unwrap();
+        // The runtime is up, but the image and the container are missing, so setup pulls.
+        let bin = root.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for binary in ["docker", "podman", "container"] {
+            let script = bin.join(binary);
+            std::fs::write(
+                &script,
+                "#!/bin/sh\ncase \"$*\" in --version|info|'system status') exit 0;; \
+                 *inspect*) echo 'Error: No such container (container not found)' >&2; exit 1;; esac\n\
+                 exit 1\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _path = crate::session::test_support::path_prepended(&bin);
+        let project = root.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let profile = "default";
+        crate::session::Storage::new_unwatched(profile)
+            .unwrap()
+            .update(|instances, _| {
+                *instances = Vec::new();
+                Ok(())
+            })
+            .unwrap();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let key = PullKey {
+            runtime: crate::containers::get_container_runtime().display_name(),
+            image: IMAGE.to_string(),
+        };
+        let rows = || {
+            crate::session::Storage::open_unwatched(profile)
+                .unwrap()
+                .load()
+                .unwrap()
+        };
+
+        // (create cancelled, pull cancelled for everyone)
+        for (own, shared) in [(true, true), (false, true), (true, false)] {
+            let case = format!("own={own} shared={shared}");
+            // It outlasts the test's own waits, so setup ending first shows the cancel ended it.
+            let other = image_pull::join_with(key.clone(), |pull| {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !pull.kill.is_cancelled() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(DockerError::Cancelled(format!("pull of {IMAGE}")))
+            });
+            let title = format!("setup-pull-{own}-{shared}");
+            let spec = StructuredSessionSpec {
+                title: Some(title.clone()),
+                title_typed: true,
+                size: None,
+                path: project.to_string_lossy().into_owned(),
+                group: String::new(),
+                tool: "claude".into(),
+                worktree_enabled: false,
+                worktree_branch: None,
+                create_new_branch: false,
+                base_branch: None,
+                sandbox: true,
+                sandbox_image: Some(IMAGE.into()),
+                pull_latest_image: false,
+                yolo_mode: false,
+                extra_env: Vec::new(),
+                before_start_hook_env: Vec::new(),
+                extra_args: String::new(),
+                command_override: String::new(),
+                extra_repo_paths: Vec::new(),
+                workspace: false,
+                repo_base_branches: Vec::new(),
+                scratch: false,
+                trust_hooks: None,
+                trust_review: None,
+                skip_on_create: false,
+                custom_instruction: None,
+                callback_url: None,
+                idempotency_key: None,
+                profile: profile.into(),
+                created_by_plugin: None,
+                plugin_create_idempotency: None,
+                document: None,
+                pending_initial_turn: None,
+                parent_session_id: None,
+                acp_mode_id: None,
+                view: crate::session::View::Terminal,
+                agent_name: None,
+                agent_model: None,
+                agent_effort: None,
+                import_acp_session_id: None,
+                import_binding: None,
+                fork_seed: None,
+                progress: None,
+                cli: None,
+            };
+            let create = tokio::spawn({
+                let service = state.session_service.clone();
+                async move { spawn_structured_session(&service, spec).await.map(|_| ()) }
+            });
+            until(
+                &format!("{case}: setup never joined the shared pull"),
+                || create.is_finished() || image_pull::waiters_for_test(&key) == 2,
+            )
+            .await;
+            if create.is_finished() {
+                panic!(
+                    "{case}: the create ended before its pull: {:?}",
+                    create.await
+                );
+            }
+            if own {
+                let id = rows()
+                    .into_iter()
+                    .find(|row| row.title == title)
+                    .expect("the creation published its row before setup")
+                    .id;
+                assert!(state.session_service.cancel_creation(&id), "{case}");
+            }
+            if shared {
+                tokio::task::spawn_blocking(|| {
+                    crate::containers::get_container_runtime()
+                        .cancel_pull(IMAGE, Duration::from_secs(5))
+                })
+                .await
+                .unwrap();
+            } else {
+                until(
+                    &format!("{case}: the create's cancel didn't end its setup"),
+                    || create.is_finished(),
+                )
+                .await;
+                assert_eq!(
+                    image_pull::waiters_for_test(&key),
+                    1,
+                    "{case}: the other create's pull goes on"
+                );
+            }
+            let error = tokio::time::timeout(Duration::from_secs(30), create)
+                .await
+                .expect("a cancel ends the create")
+                .unwrap()
+                .expect_err("a cancelled pull fails the create");
+            let case = format!("{case}: {error:#}");
+            assert_eq!(
+                error.is::<crate::server::session_service::CreationCancelled>(),
+                own,
+                "{case}"
+            );
+            if !own {
+                assert!(
+                    error.chain().any(|cause| matches!(
+                        cause.downcast_ref::<DockerError>(),
+                        Some(DockerError::PullCancelled(_))
+                    )),
+                    "{case}"
+                );
+            }
+            drop(other);
+            until("the stand-in pull never ended", || {
+                image_pull::waiters_for_test(&key) == 0
+            })
+            .await;
+        }
+    }
+
     /// `aoe add --sandbox -w`: `on_create` needs the container while the creation holds its
     /// Launch reservation. Peers stay out until it settles, and a failure rolls back only itself.
     #[tokio::test]
@@ -1250,11 +1654,46 @@ mod tests {
     async fn sandboxed_cli_create_runs_on_create_and_rolls_back_only_itself() {
         use crate::session::{LifecycleOperation, LifecycleReservationError, Storage};
         use std::os::unix::fs::PermissionsExt;
-        for (label, hook) in [
-            ("no hook", None),
-            ("hook", Some("echo created")),
-            ("slow hook", Some("echo slow")),
-            ("failing hook", Some("exit 7")),
+        // The fake runtime's answer to `pull`: None when the create asks for none.
+        for (label, hook, skip, pull) in [
+            ("no hook", None, false, None),
+            ("hook", Some("echo created"), false, None),
+            ("slow hook", Some("echo slow"), false, None),
+            ("failing hook", Some("exit 7"), false, None),
+            (
+                "failing hook created without setup",
+                Some("exit 7"),
+                true,
+                None,
+            ),
+            ("no hook created without setup", None, true, None),
+            (
+                "pull, then hook",
+                Some("echo created"),
+                false,
+                Some("exit 0"),
+            ),
+            (
+                "pull, created without setup",
+                Some("echo created"),
+                true,
+                Some("exit 0"),
+            ),
+            ("pull without hooks", None, false, Some("exit 0")),
+            (
+                "failed pull",
+                Some("echo created"),
+                false,
+                Some("echo 'write /var/lib/docker/tmp: no space left on device' >&2; exit 1"),
+            ),
+            ("cancelled pull", Some("echo created"), false, Some("block")),
+            // Exits 0 inside the cancel's grace, so the pull itself reports success.
+            (
+                "pull finishes as it is cancelled",
+                Some("echo created"),
+                false,
+                Some("finish"),
+            ),
         ] {
             let root = tempfile::tempdir().unwrap();
             let _app = crate::session::test_support::isolate_app_dir_at(root.path());
@@ -1278,9 +1717,30 @@ mod tests {
             let calls = root.path().join("calls");
             let started = root.path().join("hook-started");
             let release = root.path().join("hook-release");
+            let pulling = root.path().join("pull-pid");
+            let pull_gate = root.path().join("pull-gate");
+            let pull_exited = root.path().join("pull-exited");
+            let pull_answer = match pull {
+                Some("finish") => {
+                    nix::unistd::mkfifo(&pull_gate, nix::sys::stat::Mode::S_IRWXU).unwrap();
+                    format!(
+                        "echo $$ > '{}'; read _ < '{}'; touch '{}'; exit 0",
+                        pulling.display(),
+                        pull_gate.display(),
+                        pull_exited.display()
+                    )
+                }
+                Some("block") => format!(
+                    "echo $$ > '{}'; i=0; until [ $i -ge 1200 ]; do sleep 0.05; i=$((i+1)); done",
+                    pulling.display()
+                ),
+                Some(answer) => answer.to_string(),
+                None => "exit 0".to_string(),
+            };
             let script = format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\ncase \"$*\" in\n\
                  'image inspect'*) exit 0;;\n\
+                 pull\\ *) {pull_answer};;\n\
                  *inspect*) echo 'Error: No such container (container not found)' >&2; exit 1;;\n\
                  run\\ *|create\\ *) echo fake-id;;\n\
                  exec*'echo slow'*) touch '{started}'; i=0; \
@@ -1291,6 +1751,12 @@ mod tests {
                 started = started.display(),
                 release = release.display(),
             );
+            let runtime = crate::containers::get_container_runtime();
+            let invalidated = || {
+                crate::server::api::sandbox_image_status_generation_for_test(&runtime, "test-image")
+            };
+            let generation = invalidated();
+            let progress = Arc::new(crate::server::create_progress::CreateProgress::default());
             for runtime in ["docker", "podman", "container"] {
                 let path = bin.join(runtime);
                 std::fs::write(&path, &script).unwrap();
@@ -1347,16 +1813,19 @@ mod tests {
                 base_branch: None,
                 sandbox: true,
                 sandbox_image: Some("test-image".into()),
+                pull_latest_image: pull.is_some(),
                 yolo_mode: false,
                 extra_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 extra_args: String::new(),
                 command_override: String::new(),
                 extra_repo_paths: Vec::new(),
+                workspace: false,
                 repo_base_branches: Vec::new(),
                 scratch: false,
                 trust_hooks: None,
                 trust_review: None,
+                skip_on_create: skip,
                 custom_instruction: None,
                 callback_url: None,
                 idempotency_key: Some("create-key".into()),
@@ -1373,7 +1842,7 @@ mod tests {
                 import_acp_session_id: None,
                 import_binding: None,
                 fork_seed: None,
-                progress: None,
+                progress: Some(Arc::clone(&progress)),
                 cli: Some(crate::daemon::CliCreationOptions {
                     parent: None,
                     projects: Vec::new(),
@@ -1381,6 +1850,7 @@ mod tests {
                     fork_source: None,
                     generated_name: false,
                     no_submodules: false,
+                    workspace: None,
                     worktree_path_id: None,
                 }),
             };
@@ -1404,7 +1874,7 @@ mod tests {
                         .try_acquire_lifecycle_reservation(
                             LifecycleOperation::Capture,
                             Instance::LIFECYCLE_RESERVATION_TTL,
-                            chrono::Utc::now(),
+                            crate::time::Timestamp::now(),
                         )
                         .map_err(anyhow::Error::from)
                 });
@@ -1415,7 +1885,63 @@ mod tests {
                 );
                 std::fs::write(&release, "").unwrap();
             }
-            let result = create.await.unwrap();
+            let mut pull_pid = None;
+            if matches!(label, "cancelled pull" | "pull finishes as it is cancelled") {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while !pulling.exists() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the pull never started"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                assert_eq!(
+                    progress.stage(),
+                    crate::server::create_progress::CreateStage::PullingImage
+                );
+                let id = Storage::open_unwatched(profile)
+                    .unwrap()
+                    .load()
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row.title == "hooked")
+                    .expect("the creation published its row before the pull")
+                    .id;
+                assert!(state.session_service.cancel_creation(&id));
+                if pull == Some("finish") {
+                    // A blocking open would hang forever if the grace kill already took the reader.
+                    use std::io::Write as _;
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    let mut gate = loop {
+                        match std::fs::OpenOptions::new()
+                            .write(true)
+                            .custom_flags(libc::O_NONBLOCK)
+                            .open(&pull_gate)
+                        {
+                            Ok(gate) => break gate,
+                            Err(err) if err.raw_os_error() == Some(libc::ENXIO) => {
+                                assert!(
+                                    std::time::Instant::now() < deadline,
+                                    "the fake pull stopped reading before its gate opened"
+                                );
+                                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                            }
+                            Err(err) => panic!("opening the pull gate: {err}"),
+                        }
+                    };
+                    gate.write_all(b"\n").unwrap();
+                }
+                pull_pid = Some(
+                    std::fs::read_to_string(&pulling)
+                        .unwrap()
+                        .trim()
+                        .to_string(),
+                );
+            }
+            let result = tokio::time::timeout(std::time::Duration::from_secs(30), create)
+                .await
+                .expect("a cancel stops the pull well before its own 60 s loop ends")
+                .unwrap();
             let log = std::fs::read_to_string(&calls).unwrap_or_default();
             let rows = Storage::open_unwatched(profile).unwrap().load().unwrap();
             for peer in &peers {
@@ -1434,21 +1960,100 @@ mod tests {
                 );
             }
             let branch = repo.find_branch("feature", git2::BranchType::Local);
-            if label == "failing hook" {
-                let error = format!("{:#}", result.expect_err("the hook failed"));
-                assert!(error.contains("on_create"), "{error}");
+            let pulled_at = log.lines().position(|line| line == "pull test-image");
+            let hooked_at = log.lines().position(|line| line.contains("bash -c echo"));
+            assert_eq!(pulled_at.is_some(), pull.is_some(), "{label}: {log}");
+            assert_eq!(
+                invalidated() - generation,
+                u64::from(matches!(pull, Some("exit 0" | "finish"))),
+                "{label}: only a successful pull invalidates the image status"
+            );
+            if matches!(
+                label,
+                "failing hook"
+                    | "failed pull"
+                    | "cancelled pull"
+                    | "pull finishes as it is cancelled"
+            ) {
+                let error = result.expect_err("the create failed");
+                match label {
+                    "failing hook" => {
+                        assert!(format!("{error:#}").contains("on_create"), "{error:#}")
+                    }
+                    "failed pull" => {
+                        let failed = error
+                            .downcast_ref::<ImageUpdateFailed>()
+                            .expect("typed pull failure");
+                        // A classified reason, not the `Other` a dropped one would read as.
+                        assert_eq!(
+                            (
+                                failed.image.as_str(),
+                                failed.detail.as_str(),
+                                failed.failure
+                            ),
+                            (
+                                "test-image",
+                                "write /var/lib/docker/tmp: no space left on device",
+                                UpdateFailure::Pull(
+                                    crate::containers::image_pull::PullFailureReason::DiskSpace
+                                )
+                            )
+                        );
+                    }
+                    "pull finishes as it is cancelled" => {
+                        assert!(
+                            error.is::<crate::server::session_service::CreationCancelled>(),
+                            "{error:#}"
+                        );
+                        assert!(
+                            pull_exited.exists(),
+                            "the pull was killed, so the post-pull window went untested"
+                        );
+                    }
+                    _ => {
+                        assert!(
+                            error.is::<crate::server::session_service::CreationCancelled>(),
+                            "{error:#}"
+                        );
+                        let alive = std::process::Command::new("kill")
+                            .args(["-0", pull_pid.as_deref().unwrap()])
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .unwrap()
+                            .success();
+                        assert!(!alive, "the cancelled pull is still running");
+                    }
+                }
+                if label != "failing hook" {
+                    assert_eq!(
+                        hooked_at, None,
+                        "{label}: a hook ran after the pull failed: {log}"
+                    );
+                }
                 assert!(!rows.iter().any(|row| row.title == "hooked"), "{label}");
                 assert!(branch.is_err(), "{label}: the created branch was kept");
             } else {
+                if let (Some(pulled_at), Some(hooked_at)) = (pulled_at, hooked_at) {
+                    assert!(
+                        pulled_at < hooked_at,
+                        "{label}: the pull ran after the hook: {log}"
+                    );
+                }
                 result.unwrap_or_else(|error| panic!("{label}: {error:#}\n{log}"));
                 let created = rows.iter().find(|row| row.title == "hooked").expect(label);
                 assert_eq!(created.status, crate::session::Status::Stopped, "{label}");
                 assert!(created.lifecycle_reservation.is_none(), "{label}");
                 assert!(branch.is_ok(), "{label}");
+                let ran = hook.is_some_and(|hook| {
+                    log.lines()
+                        .any(|line| line.contains(&format!("bash -c {hook}")))
+                });
+                assert_eq!(ran, hook.is_some() && !skip, "{label}: {log}");
+                // A skip with nothing to skip leaves no setup missing.
                 assert_eq!(
-                    log.lines().any(|line| line.contains("bash -c echo")),
-                    hook.is_some(),
-                    "{label}: {log}"
+                    created.created_without_setup,
+                    skip && hook.is_some(),
+                    "{label}"
                 );
             }
         }
@@ -1486,6 +2091,7 @@ mod tests {
                     Query(crate::server::api::sessions::CreateSessionQuery { wait: None }),
                     None,
                     None,
+                    axum::http::HeaderMap::new(),
                     Ok(Json(body)),
                 )
                 .await
@@ -1553,6 +2159,7 @@ mod tests {
                     Query(crate::server::api::sessions::CreateSessionQuery { wait: None }),
                     None,
                     None,
+                    axum::http::HeaderMap::new(),
                     Ok(Json(body)),
                 )
                 .await
@@ -1657,6 +2264,7 @@ mod tests {
             Query(crate::server::api::sessions::CreateSessionQuery { wait: None }),
             None,
             None,
+            axum::http::HeaderMap::new(),
             Ok(Json(body)),
         )
         .await
@@ -1707,5 +2315,189 @@ mod tests {
         })
         .await
         .expect("the refused handshake reports a startup error");
+    }
+    /// The auto-spawn after a create holds a session the login gate refuses: a
+    /// plugin-created one unattended (with the push notice), a user's interactive. The
+    /// create itself brings the container up before any launch, so this drives the
+    /// admission and the report the auto-spawn makes of its refusal.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sandbox_login_hold_origin_by_site_create() {
+        use crate::server::sandbox_login::LaunchOrigin;
+        for (created_by_plugin, origin) in [
+            (None, LaunchOrigin::Interactive),
+            (Some("cron".to_string()), LaunchOrigin::Unattended),
+        ] {
+            let home = crate::session::test_support::isolate_app_dir();
+            let _auth = crate::session::test_support::unset_claude_auth_routes();
+            let (_runtime, calls) =
+                crate::session::test_support::probing_container_runtime(home.path());
+            let mut row = crate::session::Instance::new("login-hold", "/tmp/aoe-login-hold");
+            row.view = crate::session::View::Structured;
+            row.created_by_plugin = created_by_plugin.clone();
+            crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+            let id = row.id.clone();
+            let state =
+                crate::server::test_support::build_native_test_app_state(vec![row.clone()]).await;
+            let login = &state.session_service.sandbox_login;
+            let mut notices = login.subscribe();
+            let exclusion =
+                crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &id, false)
+                    .await
+                    .unwrap();
+            let (native, _exclusion) =
+                crate::server::session_store::NativeSessionStore::open_for_launch(
+                    state.clone(),
+                    &row,
+                    exclusion,
+                )
+                .await
+                .unwrap();
+
+            let error = admit_created_sandbox(native, row)
+                .await
+                .expect_err("the launch needs the login");
+            assert!(
+                error.is::<crate::session::SandboxLoginRequired>(),
+                "{created_by_plugin:?}: {error:#}"
+            );
+            report_failed_auto_spawn(&state.session_service, &id, origin, &error);
+
+            assert_eq!(
+                login.held_origin(&id),
+                Some(origin),
+                "{created_by_plugin:?}"
+            );
+            assert_eq!(
+                notices.try_recv().is_ok(),
+                origin == LaunchOrigin::Unattended,
+                "{created_by_plugin:?}"
+            );
+            let messages: Vec<String> = state
+                .acp_event_store
+                .replay_from(&id, 0)
+                .into_iter()
+                .filter_map(|(_, e)| match e {
+                    crate::acp::Event::AgentStartupError { message, .. } => Some(message),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                messages,
+                vec![crate::session::test_support::login_required("claude").to_string()]
+            );
+            // No runtime call concerns this session. Other tests may run a container command
+            // meanwhile (the fake runtime is on the process PATH), so the file is not
+            // required to be empty.
+            let own = format!("aoe-sandbox-{}", &id[..8]);
+            assert!(
+                !std::fs::read_to_string(&calls)
+                    .unwrap_or_default()
+                    .contains(&own),
+                "the admission runs before any runtime call for the session"
+            );
+        }
+    }
+
+    /// The detached spawn after a create re-resolves MCP servers from the session's workspace,
+    /// so a multi-repo create must hand the new workspace layout to the supervisor.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn create_spawn_carries_the_new_workspace() {
+        use crate::server::test_support as support;
+        use axum::extract::{Query, State};
+        use axum::response::IntoResponse;
+        use axum::Json;
+
+        fn init_repo(path: &std::path::Path) {
+            std::fs::create_dir_all(path).unwrap();
+            for args in [
+                &["init", "-q"][..],
+                &["config", "user.email", "test@example.com"],
+                &["config", "user.name", "Test"],
+                &["commit", "-q", "--allow-empty", "-m", "init"],
+            ] {
+                let out = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(path)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "git {args:?}: {out:?}");
+            }
+        }
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true;
+        })
+        .expect("acknowledge the agent hook paths");
+        let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+        let repos = tempfile::tempdir().unwrap();
+        let (alpha, beta) = (repos.path().join("alpha"), repos.path().join("beta"));
+        init_repo(&alpha);
+        init_repo(&beta);
+        support::seed_instances_on_disk_for_test("test", Vec::new());
+        let (launcher, seen) = support::workspace_capturing_launcher();
+        let state = support::build_test_app_state_with_launcher(Vec::new(), launcher);
+        support::refresh_canonical_metadata_for_test(&state).await;
+        let body = serde_json::from_value(serde_json::json!({
+            "title": "created-workspace", "path": alpha, "tool": "claude",
+            "view": "structured", "profile": "test",
+            "extra_repo_paths": [beta],
+            "worktree_enabled": true, "worktree_branch": "feat/ws", "create_new_branch": true,
+        }))
+        .unwrap();
+        let response = crate::server::api::sessions::create_session(
+            State(state.clone()),
+            Query(crate::server::api::sessions::CreateSessionQuery { wait: None }),
+            None,
+            None,
+            axum::http::HeaderMap::new(),
+            Ok(Json(body)),
+        )
+        .await
+        .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            axum::http::StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let created = support::load_instances_from_disk_for_test("test")
+            .into_iter()
+            .find(|inst| inst.title == "created-workspace")
+            .expect("create persisted its row");
+        assert_eq!(
+            created.workspace_info.as_ref().map(|w| w.repos.len()),
+            Some(2),
+            "the create built a two-repo workspace"
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while seen.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the post-create spawn reaches the launcher");
+        // The launcher records before it fails; the creation guard drops only after
+        // the detached task has finished its storage and publication work.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while state.session_service.has_profile_creation("test") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the detached create settles before the app dir goes away");
+        support::assert_carries_workspace(
+            seen.lock().unwrap()[0].as_ref(),
+            &created,
+            "session_spawn acp_spawn_target",
+        );
     }
 }

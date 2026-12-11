@@ -44,8 +44,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::time::Timestamp;
 use anyhow::{bail, Context, Result};
-use chrono::Utc;
 
 use super::builder;
 use super::instance::{WorkspaceInfo, WorkspaceRepo};
@@ -694,7 +694,7 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
             .workspace_info
             .as_ref()
             .map(|ws| ws.created_at)
-            .unwrap_or_else(Utc::now),
+            .unwrap_or_else(Timestamp::now),
         cleanup_on_delete: true,
     };
 
@@ -1218,7 +1218,7 @@ mod tests {
                 base_branch: None,
                 base_branch_override: None,
             }],
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             cleanup_on_delete: true,
         });
         inst
@@ -1249,8 +1249,8 @@ mod tests {
                 |i| i.status = Status::Deleting,
                 "being created or is being deleted",
             ),
-            (|i| i.trashed_at = Some(Utc::now()), "in the trash"),
-            (|i| i.archived_at = Some(Utc::now()), "archived"),
+            (|i| i.trashed_at = Some(Timestamp::now()), "in the trash"),
+            (|i| i.archived_at = Some(Timestamp::now()), "archived"),
             (|i| i.status = Status::Running, "not a git repository"),
         ];
         for (setup, want) in cases {
@@ -1363,9 +1363,27 @@ mod tests {
                 base_branch: None,
                 base_branch_override: None,
             }],
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             cleanup_on_delete: true,
         });
+        // A single-repo workspace with a bound conversation still appends: its
+        // cwd is already the workspace dir, so the conversation stays resumable.
+        inst.agent_session_id = Some("conversation".to_string());
+        inst.agent_session_binding = Some(crate::session::ConversationBinding {
+            session_id: "conversation".into(),
+            execution: Some(crate::session::ExecutionBinding {
+                agent: "claude".into(),
+                stores: Vec::new(),
+                configuration: Vec::new(),
+                cwd: workspace.clone(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+                exported_default_store: None,
+            }),
+            provenance: crate::session::ConversationProvenance::Observed,
+            transcript_path: None,
+        });
+        assert!(conversation_cannot_follow(&inst));
 
         let plan = plan(&inst, "attach-append", &frontend, ExistingBranch::Refuse)
             .expect("attaching to a workspace session must be accepted");
@@ -1428,7 +1446,7 @@ mod tests {
             super::plan(&current, "attach-append", &third, ExistingBranch::Refuse).unwrap();
         storage
             .update(|rows, _| {
-                rows[0].trashed_at = Some(Utc::now());
+                rows[0].trashed_at = Some(Timestamp::now());
                 Ok(())
             })
             .unwrap();
@@ -1569,7 +1587,7 @@ mod tests {
             branch: "featx".to_string(),
             main_repo_path: backend.to_string_lossy().to_string(),
             managed_by_aoe: true,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             base_branch: None,
         });
 
@@ -1635,7 +1653,7 @@ mod tests {
             branch: "featx".to_string(),
             main_repo_path: backend.to_string_lossy().to_string(),
             managed_by_aoe: true,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             base_branch: Some("develop".to_string()),
         });
         inst.base_branch_override = Some("upstream/main".to_string());
@@ -1682,7 +1700,7 @@ mod tests {
             branch: "feature/abc".to_string(),
             main_repo_path: "/tmp/src/backend".to_string(),
             managed_by_aoe: true,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             base_branch: None,
         });
         // (session, repo, leaf, expected error fragment; None = accepted)
@@ -1745,7 +1763,7 @@ mod tests {
             branch: "fix/xyz".to_string(),
             main_repo_path: "/tmp/src/backend".to_string(),
             managed_by_aoe: true,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             base_branch: None,
         });
         assert_eq!(session_branch(&wt), Some("fix/xyz"));

@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { useSessions } from "./useSessions";
 import * as api from "../lib/api";
+import { onDaemonChanged, setServerDown } from "../lib/connectionState";
+import { restoreSessions } from "../lib/trashActions";
 import type { SessionResponse } from "../lib/types";
 
 describe("useSessions / loaded sentinel", () => {
@@ -55,6 +57,22 @@ describe("useSessions / pushed status", () => {
 
   const cursor = (revision: bigint, epoch = "boot") => ({ epoch, revision });
 
+  it.each([
+    { name: "a read from a new Daemon epoch, with no disconnect between", epoch: "boot-2", changed: 1 },
+    { name: "a newer read of the same epoch", epoch: "boot", changed: 0 },
+  ])("signals a Daemon change for $name", async ({ epoch, changed }) => {
+    // An earlier failed read may have left the flag down, which would make the first read a reconnect.
+    setServerDown(false);
+    const seen = vi.fn();
+    onTestFinished(onDaemonChanged(seen));
+    const { result, resolvers, row, envelope } = mountWithReads();
+    await act(async () => resolvers[0]!(envelope([row("a", "Running")], 1n)));
+    expect(seen).not.toHaveBeenCalled();
+    act(() => result.current.refresh());
+    await act(async () => resolvers[1]!(envelope([row("a", "Running")], 2n, epoch)));
+    expect(seen).toHaveBeenCalledTimes(changed);
+  });
+
   it("keeps a push over an older read that lands after it, until a newer read supersedes it", async () => {
     const { result, resolvers, row, envelope } = mountWithReads();
     await act(async () => resolvers[0]!(envelope([row("a", "Running")], 1n)));
@@ -81,6 +99,37 @@ describe("useSessions / pushed status", () => {
     act(() => result.current.applyPushedStatus("a", "Waiting", cursor(3n)));
     act(() => result.current.applySessionMutation({ session: row("a", "Running", "renamed"), cursor: cursor(2n) }));
     expect(result.current.sessions[0]).toMatchObject({ status: "Waiting", title: "renamed" });
+  });
+
+  it("keeps a newer Restore receipt over a late Retry without fencing unrelated rows", async () => {
+    const { result, resolvers, row, envelope } = mountWithReads();
+    const pending = { ...row("a", "Stopped"), trashed_at: "2026-01-01T00:00:00Z", lifecycle_generation: 2 };
+    await act(async () => resolvers[0]!(envelope([pending, row("b", "Stopped")], 1n)));
+    const retry = Promise.withResolvers<api.SessionMutation>();
+    const lateRetry = retry.promise.then((mutation) => result.current.applySessionMutation(mutation));
+    const restored = { ...pending, trashed_at: null, lifecycle_generation: 3 };
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify(restored), {
+        headers: { "content-type": "application/json", "aoe-runtime-epoch": "boot", "aoe-runtime-revision": "5" },
+      }),
+    );
+    await act(async () => {
+      expect(
+        await restoreSessions(["a"], { applySessionMutation: result.current.applySessionMutation, notify: null }),
+      ).toBe(true);
+    });
+    await act(async () => {
+      retry.resolve({ session: pending, cursor: cursor(2n) });
+      await lateRetry;
+    });
+    expect(result.current.sessions.find((session) => session.id === "a")).toMatchObject({
+      trashed_at: null,
+      lifecycle_generation: 3,
+    });
+    act(() =>
+      result.current.applySessionMutation({ session: row("b", "Stopped", "unrelated edit"), cursor: cursor(3n) }),
+    );
+    expect(result.current.sessions.find((session) => session.id === "b")!.title).toBe("unrelated edit");
   });
 
   it("applies a push to a row whose own observation is older, whatever another row's receipt advanced", async () => {
@@ -165,6 +214,25 @@ describe("useSessions / on-demand trash", () => {
     expect(result.current.trashError).toBe(false);
     expect(result.current.sessions.map((s) => s.id)).toEqual(["a", "t"]);
     expect(trashed).toHaveBeenCalledTimes(2);
+  });
+
+  it("flags a trash read that throws before the fetch starts and lets a later sync retry", async () => {
+    vi.spyOn(api, "fetchSessions").mockResolvedValue(envelope([row("a")], 1n, 1));
+    const trashed = vi.spyOn(api, "fetchTrashedSessions").mockResolvedValue(envelope([row("t", true)], 1n, 1));
+    vi.spyOn(AbortSignal, "timeout").mockImplementationOnce(() => {
+      throw new TypeError("unsupported");
+    });
+
+    const { result } = renderHook(() => useSessions());
+    await waitFor(() => expect(result.current.loaded).toBe(true));
+    act(() => result.current.loadTrash());
+    await waitFor(() => expect(result.current.trashError).toBe(true));
+    expect(trashed).not.toHaveBeenCalled();
+
+    act(() => result.current.loadTrash());
+    await waitFor(() => expect(result.current.trashLoaded).toBe(true));
+    expect(result.current.trashError).toBe(false);
+    expect(trashed).toHaveBeenCalledTimes(1);
   });
 
   it("ignores a trash read of another epoch", async () => {

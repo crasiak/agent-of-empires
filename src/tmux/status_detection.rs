@@ -14,7 +14,11 @@ pub fn detect_status_from_content_in(profile: &str, content: &str, tool: &str) -
     if let Some(status) = super::status_rules::detect(profile, tool, &clean) {
         return status;
     }
+    // A launch-only declaration hides the fallback from the agent list, but a
+    // pane running that fallback still needs its detector: without it a Running
+    // pane reads as Idle, and Smart rename would run its one-shot mid-turn.
     crate::agents::get_agent(tool)
+        .or_else(|| crate::plugin::bundled_agents::definition(tool))
         .map(|a| (a.detect_status)(&clean))
         .unwrap_or(Status::Idle)
 }
@@ -412,6 +416,7 @@ mod tests {
             detect_cursor_status,
             Status::Idle,
             &[
+                "  changes were allowed, shallow copy approved\n\n  \u{2192} Add a follow-up",
                 "\
   → Add a follow-up
 
@@ -810,7 +815,7 @@ To continue this session, run codex resume 019e270b-5139-7752-ac61-86fe4bb5170c
             Status::Waiting,
             &[
                 "run this command? (y/n)",
-                "approve changes?",
+                "\u{25cf} 1. Allow once\n  2. Allow always",
                 "execute this action? [y/n]",
                 r#"
 ■ Conversation interrupted - tell the model what to do differently. Something went wrong? Hit `/feedback` to report the issue.
@@ -958,7 +963,7 @@ run this command? (y/n)
             Status::Waiting,
             &[
                 "run this command? (y/n)",
-                "approve changes?",
+                "\u{25cf} 1. Allow once\n  2. Allow always",
                 "execute this action? [y/n]",
                 "ready\n>",
             ],
@@ -985,6 +990,9 @@ run this command? (y/n)
             &[
                 "run command? (y/n)",
                 "Allow this tool to run?",
+                "Do you want to run this command?\n\u{276f} 1. Yes\n  \
+                    2. Yes, and approve `ls` for the rest of the running session\n  \
+                    3. No, and tell Copilot what to do differently (Esc)",
                 "pick an option\nenter to select",
                 "done\n>",
                 "done\ncopilot>",
@@ -1011,6 +1019,7 @@ run this command? (y/n)
                 "file saved",
                 "random output text",
                 "need more? help is available; use tab next tab to switch",
+                "You can approve it for the rest of the running session, or tell Copilot what to do differently.",
             ],
         );
         assert_all(
@@ -1055,8 +1064,10 @@ run this command? (y/n)
             Status::Waiting,
             &[
                 "run this command? (y/n)",
-                "approve changes?",
+                "\u{25cf} 1. Allow once\n  2. Allow always",
                 "execute this action? [y/n]",
+                "Command to approve\n  ls -la\n\n\u{276f} Yes, allow\n  Yes, and always allow low\n  \
+                    No, cancel\n\n\u{2191}\u{2193} navigate \u{b7} Enter select \u{b7} Esc cancel",
                 "ready\ndroid>",
                 "done\n>",
             ],
@@ -1064,7 +1075,11 @@ run this command? (y/n)
         assert_all(
             detect_droid_status,
             Status::Idle,
-            &["file saved", "random output text"],
+            &[
+                "file saved",
+                "random output text",
+                "Yes, allow it only after review\nNo, cancel the job if it hangs",
+            ],
         );
         assert_all(
             detect_hermes_status,
@@ -1090,6 +1105,8 @@ run this command? (y/n)
                 "some output\n❯",
                 "some output\n❯ ",
                 "some output\n⚡",
+                // No prompt: `ready_prompt` would outrank the approval rule.
+                "changes were allowed, shallow copy approved",
                 "pondering the question\ntask complete\n❯",
                 "anything",
                 "",
@@ -1113,7 +1130,7 @@ run this command? (y/n)
             Status::Waiting,
             &[
                 "run command? (y/n)",
-                "Allow this tool to run?",
+                "Allow execution of: 'ls'?\n\u{25cf} 1. Yes, allow once",
                 "pick an option\nenter to select",
                 "done\n>",
                 "done\nqwen>",
@@ -1162,6 +1179,11 @@ path: /workspace/secrets.env
   Yes, allow always
   No, deny access",
                 "I'll read that file now.\n awaiting user approval.",
+                "\
+\u{2503} self needs approval for Bash
+\u{2503} \u{25cf} Bash(free -m)
+\u{2503}
+\u{2503} ctrl+k approve \u{b7} alt+j manage",
             ],
         );
         assert_all(
@@ -1989,6 +2011,399 @@ report the issue.
    esc to interrupt
 ";
 
+    /// Codex 0.167.0 opening a fresh git repository, 72 columns.
+    const CODEX_FOLDER_TRUST_PROMPT: &str = "\
+  Folder access
+  /tmp/scratch/proj
+
+  Trust this folder? Codex can read, edit, and run files here, subject
+  to your permission settings. Folder settings can run code
+  automatically, even without a model request. Continue only if you
+  trust these files. Your trust decision will be saved.
+
+\u{203a} 1. Trust and continue
+  2. Back to Agent Command Center
+
+  enter continue \u{b7} esc back
+";
+
+    /// The same Codex at its first prompt, where the welcome list says "allowed".
+    const CODEX_WELCOME: &str = "\
+  >_ OpenAI Codex (v0.167.0)
+     /tmp/scratch/proj
+
+  To get started, describe a task or try one of these commands:
+
+  /init - create an AGENTS.md file with instructions for Codex
+  /status - show current session configuration
+  /permissions - choose what Codex is allowed to do
+  /model - choose what model and reasoning effort to use
+  /review - review any changes and find issues
+
+\u{203a} Ask Codex to do anything
+
+  gpt-5.1-codex default \u{b7} /tmp/scratch/proj
+  \u{2190} for agents \u{b7} ? for shortcuts               \u{26a0} 1 warning \u{b7} f2 to view
+";
+
+    /// Codex 0.167.0 asking to run a command outside its sandbox, 72 columns.
+    const CODEX_APPROVAL_PROMPT: &str = "\
+  >_ OpenAI Codex (v0.167.0)
+     /tmp/scratch/proj
+
+\u{203a} make a probe file
+
+\u{2022} Running touch approval-probe.txt
+
+  Would you like to run the following command?
+
+  Environment: local
+
+  Reason: Create the probe file outside the sandbox
+
+  $ touch approval-probe.txt
+
+\u{203a} 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with `touch
+     approval-probe.txt` (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel
+";
+
+    /// Gemini CLI 0.67.0 opening an untrusted folder, 72 columns.
+    const GEMINI_FOLDER_TRUST_PROMPT: &str = "\
+ \u{259d}\u{259c}\u{2584}     Gemini CLI v0.67.0
+   \u{259d}\u{259c}\u{2584}
+  \u{2597}\u{259f}\u{2580}    Authenticated with gemini-api-key /auth
+ \u{259d}\u{2580}
+
+Tips for getting started:
+1. Create GEMINI.md files to customize your interactions
+2. /help for more information
+3. Ask coding questions, edit code or run commands
+4. Be specific for the best results
+
+\u{2139} Skipping project agents due to untrusted folder. To enable, ensure
+  that the project root is trusted.
+
+ \u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e}
+ \u{2502}                                                                    \u{2502}
+ \u{2502} Do you trust the files in this folder?                             \u{2502}
+ \u{2502}                                                                    \u{2502}
+ \u{2502} Trusting a folder allows Gemini CLI to load its local              \u{2502}
+ \u{2502} configurations, including custom commands, hooks, MCP servers,     \u{2502}
+ \u{2502} agent skills, and settings. These configurations could execute     \u{2502}
+ \u{2502} code on your behalf or change the behavior of the CLI.             \u{2502}
+ \u{2502}                                                                    \u{2502}
+ \u{2502}                                                                    \u{2502}
+ \u{2502} \u{25cf} 1. Trust folder (proj)                                           \u{2502}
+ \u{2502}   2. Trust parent folder (scratch)                                 \u{2502}
+ \u{2502}   3. Don't trust                                                   \u{2502}
+ \u{2502}                                                                    \u{2502}
+ \u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f}
+";
+
+    /// The same Gemini, 100 columns, restarted into its composer under the answered dialog.
+    const GEMINI_AFTER_TRUST: &str = "\
+ \u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502} Do you trust the files in this folder?                                                         \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502} Trusting a folder allows Gemini CLI to load its local configurations, including custom         \u{2502}
+ \u{2502} commands, hooks, MCP servers, agent skills, and settings. These configurations could execute   \u{2502}
+ \u{2502} code on your behalf or change the behavior of the CLI.                                         \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502} \u{25cf} 1. Trust folder (proj)                                                                       \u{2502}
+ \u{2502}   2. Trust parent folder (scratch)                                                             \u{2502}
+ \u{2502}   3. Don't trust                                                                               \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f}
+
+ Gemini CLI is restarting to apply the trust changes...
+
+ \u{259d}\u{259c}\u{2584}     Gemini CLI v0.67.0
+   \u{259d}\u{259c}\u{2584}
+  \u{2597}\u{259f}\u{2580}    Authenticated with gemini-api-key /auth
+ \u{259d}\u{2580}
+
+Tips for getting started:
+1. Create GEMINI.md files to customize your interactions
+2. /help for more information
+3. Ask coding questions, edit code or run commands
+4. Be specific for the best results
+
+                                                                                    ? for shortcuts
+\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}
+ Shift+Tab to accept edits
+
+ >   Type your message or @path/to/file
+
+ workspace (/directory)                                 sandbox                              /model
+ /tmp/scratch/proj                                  no sandbox                      gemini-2.5-pro
+";
+
+    /// Gemini CLI 0.67.0 confirming a shell command, 72 columns.
+    const GEMINI_APPROVAL_PROMPT: &str = "\
+ \u{259d}\u{259c}\u{2584}     Gemini CLI v0.67.0
+   \u{259d}\u{259c}\u{2584}
+  \u{2597}\u{259f}\u{2580}    Authenticated with gemini-api-key /auth
+ \u{259d}\u{2580}
+
+Tips for getting started:
+1. Create GEMINI.md files to customize your interactions
+2. /help for more information
+3. Ask coding questions, edit code or run commands
+4. Be specific for the best results
+
+ > make a probe file
+
+\u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e}
+\u{2502} ? Shell  touch approval-probe.txt                                    \u{2502}
+\u{2502} \u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e} \u{2502}
+\u{2502} \u{2502} touch approval-probe.txt                                         \u{2502} \u{2502}
+\u{2502} \u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f} \u{2502}
+\u{2502} Allow execution of [Shell]?                                          \u{2502}
+\u{2502}                                                                      \u{2502}
+\u{2502} \u{25cf} 1. Allow once                                                      \u{2502}
+\u{2502}   2. Allow for this session                                          \u{2502}
+\u{2502}   3. No, suggest changes (esc)                                       \u{2502}
+\u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f}
+";
+
+    /// A shell confirmation right after trusting, banner and tips hidden, 100 columns.
+    const GEMINI_APPROVAL_AFTER_TRUST: &str = "\
+\u{2139} Skipping project agents due to untrusted folder. To enable, ensure that the project root is
+  trusted.
+
+ \u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502} Do you trust the files in this folder?                                                         \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502} Trusting a folder allows Gemini CLI to load its local configurations, including custom         \u{2502}
+ \u{2502} commands, hooks, MCP servers, agent skills, and settings. These configurations could execute   \u{2502}
+ \u{2502} code on your behalf or change the behavior of the CLI.                                         \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2502} \u{25cf} 1. Trust folder (proj)                                                                       \u{2502}
+ \u{2502}   2. Trust parent folder (scratch)                                                             \u{2502}
+ \u{2502}   3. Don't trust                                                                               \u{2502}
+ \u{2502}                                                                                                \u{2502}
+ \u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f}
+
+ Gemini CLI is restarting to apply the trust changes...
+
+ > make a probe file
+
+\u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e}
+\u{2502} ? Shell  touch approval-probe.txt                                                                \u{2502}
+\u{2502} \u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e} \u{2502}
+\u{2502} \u{2502} touch approval-probe.txt                                                                     \u{2502} \u{2502}
+\u{2502} \u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f} \u{2502}
+\u{2502} Allow execution of [Shell]?                                                                      \u{2502}
+\u{2502}                                                                                                  \u{2502}
+\u{2502} \u{25cf} 1. Allow once                                                                                  \u{2502}
+\u{2502}   2. Allow for this session                                                                      \u{2502}
+\u{2502}   3. No, suggest changes (esc)                                                                   \u{2502}
+\u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f}
+";
+
+    #[test]
+    fn codex_and_gemini_first_run_screens() {
+        let detected = |agent: &str, content: &str| {
+            let content = strip_ansi(content);
+            let observation = Observation::new("", None, true);
+            let d = super::super::detect::detect(agent, &content, &observation)
+                .expect("agent has a manifest");
+            (d.rule, d.status.unwrap_or(Status::Idle))
+        };
+        let codex_quoting = "\
+\u{2022} The dialog reads: Trust this folder? Codex can read, edit, and run files
+  here, subject to your permission settings.
+  \u{203a} 1. Trust and continue
+    2. Back to Agent Command Center
+
+\u{2500} Worked for 12s \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}
+
+\u{203a} Ask Codex to do anything
+
+  gpt-5.1-codex default \u{b7} ~/proj
+";
+        let codex_quoting_bare =
+            codex_quoting.replace("\u{203a} Ask Codex to do anything", "\u{203a}");
+        let gemini_quoting = "\
+\u{2726} The first-run dialog asks: Do you trust the files in this folder? It
+  offers 1. Trust folder (proj), 2. Trust parent folder, 3. Don't trust.
+
+                                                    ? for shortcuts
+\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}
+ >   Type your message or @path/to/file
+";
+        let gemini_quoting_wrapped = gemini_quoting.replace(
+            "offers 1. Trust folder (proj),",
+            "offers 1. Trust folder\n  (proj),",
+        );
+        let gemini_trust_unnumbered =
+            GEMINI_FOLDER_TRUST_PROMPT.replace("1. Trust folder (", "Trust folder (");
+        let gemini_after_trust_unnumbered =
+            GEMINI_AFTER_TRUST.replace("1. Trust folder (", "Trust folder (");
+        // A composer repeating the choice label must not stand in for the dialog's row.
+        let composer = " >   Type your message or @path/to/file";
+        let gemini_composer_repeats =
+            GEMINI_AFTER_TRUST.replace(composer, " > explain 1. Trust folder (proj)");
+        let gemini_composer_repeats_wrapped =
+            GEMINI_AFTER_TRUST.replace(composer, " > explain 1. Trust folder\n   (proj)");
+        // (agent, screen, deciding rule, status)
+        let cases = [
+            (
+                "codex",
+                CODEX_FOLDER_TRUST_PROMPT,
+                "folder_trust_prompt",
+                Status::Waiting,
+            ),
+            (
+                "codex",
+                CODEX_APPROVAL_PROMPT,
+                "numbered_choice_prompt",
+                Status::Waiting,
+            ),
+            ("codex", CODEX_WELCOME, "no_rule", Status::Idle),
+            (
+                "codex",
+                codex_quoting,
+                "completed_turn_prompt",
+                Status::Idle,
+            ),
+            (
+                "codex",
+                codex_quoting_bare.as_str(),
+                "no_rule",
+                Status::Idle,
+            ),
+            (
+                "gemini",
+                GEMINI_FOLDER_TRUST_PROMPT,
+                "folder_trust_prompt",
+                Status::Waiting,
+            ),
+            (
+                "gemini",
+                GEMINI_APPROVAL_PROMPT,
+                "approval_choice",
+                Status::Waiting,
+            ),
+            (
+                "gemini",
+                GEMINI_APPROVAL_AFTER_TRUST,
+                "approval_choice",
+                Status::Waiting,
+            ),
+            ("gemini", GEMINI_AFTER_TRUST, "no_rule", Status::Idle),
+            ("gemini", gemini_quoting, "no_rule", Status::Idle),
+            (
+                "gemini",
+                gemini_quoting_wrapped.as_str(),
+                "no_rule",
+                Status::Idle,
+            ),
+            (
+                "gemini",
+                gemini_trust_unnumbered.as_str(),
+                "folder_trust_prompt",
+                Status::Waiting,
+            ),
+            (
+                "gemini",
+                gemini_after_trust_unnumbered.as_str(),
+                "no_rule",
+                Status::Idle,
+            ),
+            (
+                "gemini",
+                gemini_composer_repeats.as_str(),
+                "no_rule",
+                Status::Idle,
+            ),
+            (
+                "gemini",
+                gemini_composer_repeats_wrapped.as_str(),
+                "no_rule",
+                Status::Idle,
+            ),
+        ];
+        for (agent, screen, rule, status) in cases {
+            assert_eq!(detected(agent, screen), (rule, status), "{agent}: {screen}");
+        }
+        // Codex's approval dialog is decided by its menu, but its approval rule still holds.
+        assert!(super::super::detect::rule_matches(
+            "codex",
+            "approval_prompt",
+            &strip_ansi(CODEX_APPROVAL_PROMPT),
+            "",
+            None
+        ));
+    }
+
+    #[test]
+    fn approval_prompt_ignores_allow_and_approve_in_prose() {
+        let prose = "\
+The flag allows three retries, and the reviewer approved the plan.
+Writes are allowed once the lock is released.
+The policy will allow once the lock is released, and admins allow always.
+Allow once the lock is released.
+Allow once
+\u{203a} Allow always
+> Allow once
+\u{276f} Allow always
+";
+        for agent in [
+            "antigravity",
+            "claude",
+            "codex",
+            "copilot",
+            "droid",
+            "gemini",
+            "qwen",
+        ] {
+            for rule in ["approval_prompt", "approval_choice"] {
+                assert!(
+                    !super::super::detect::rule_matches(agent, rule, prose, "", None),
+                    "{agent} {rule}"
+                );
+            }
+        }
+        let droid_dialog = "Command to approve\n  ls -la\n\n\u{276f} Yes, allow\n  \
+            Yes, and always allow low\n  No, cancel\n\n\u{2191}\u{2193} navigate \u{b7} \
+            Enter select \u{b7} Esc cancel";
+        for (screen, want) in [
+            (droid_dialog, true),
+            ("Pick Yes, allow to run it, or No, cancel to stop.", false),
+            (
+                "Yes, allow it only after review\nNo, cancel the job if it hangs",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                super::super::detect::rule_matches("droid", "permission_choice", screen, "", None),
+                want,
+                "{screen}"
+            );
+        }
+        let prompt_above_dialog =
+            format!(" > summarize the readme\n\n{GEMINI_FOLDER_TRUST_PROMPT}");
+        let d = super::super::detect::detect(
+            "gemini",
+            &prompt_above_dialog,
+            &Observation::new("", None, true),
+        )
+        .expect("gemini has a manifest");
+        assert_eq!(
+            (d.rule, d.status),
+            ("folder_trust_prompt", Some(Status::Waiting))
+        );
+    }
+
     #[test]
     fn claude_prose_carrying_a_numbered_list_is_not_waiting() {
         let cases = [
@@ -2012,6 +2427,12 @@ report the issue.
   \u{203a} 1. Yes
     2. No
 \u{2736} Herding\u{2026} (53s \u{b7} \u{2193} 7.0k tokens)",
+            "\
+ The tool's permission menu offers:
+ 1. Allow once
+ 2. Allow always
+ 3. Deny
+ \u{2733} Puttering\u{2026} (26s \u{b7} thinking more with high effort)",
         ];
         for content in cases {
             assert!(
@@ -2137,10 +2558,22 @@ report the issue.
         let cursor_prompt = "Run this command?\n\n> Allow this command\n  Deny\n\n\
 enter to select · esc to cancel";
         for (agent, cleared, kept) in [
-            ("codex", "file saved", "approve changes?"),
+            (
+                "codex",
+                "file saved",
+                "\u{25cf} 1. Allow once\n  2. Allow always",
+            ),
             ("cursor", "→ add a follow-up", cursor_prompt),
-            ("qwen", "random output text", "Allow this tool to run?"),
-            ("gemini", "file saved", "approve changes?"),
+            (
+                "qwen",
+                "random output text",
+                "Allow execution of: 'ls'?\n\u{25cf} 1. Yes, allow once",
+            ),
+            (
+                "gemini",
+                "file saved",
+                "\u{25cf} 1. Allow once\n  2. Allow always",
+            ),
         ] {
             assert_hook_all(agent, stale_wait(), Status::Idle, &[cleared]);
             assert_hook_all(agent, stale_wait(), Status::Waiting, &[kept]);
@@ -2512,6 +2945,15 @@ enter to select · esc to cancel";
             Status::Idle
         );
 
+        for line in ["❯ Allow once", "❯ 1. Allow once"] {
+            let draft = format!("✻ Cooked for 49s\n{box_}\n{line}\n{box_}");
+            assert_eq!(
+                detect_via_manifest("claude", &draft, "", stale),
+                Status::Idle,
+                "{line}"
+            );
+        }
+
         let interrupted = "\
 ⎿  Interrupted · What should Claude do instead?\n\
 ❯ half-typed next prompt\n\
@@ -2611,6 +3053,62 @@ Do you want to proceed?\n\
 
         assert_eq!(detect_vibe_status("Working…"), Status::Running);
         assert_eq!(detect_vibe_status("Loading..."), Status::Running);
+    }
+
+    #[test]
+    fn vibe_captured_screens_separate_parked_from_working() {
+        const LOGO_3: &str = " ⢠⢢    ⡠⡀⡠⡀   Mistral Vibe v3.1.0\n \
+                              ⢸⢸⣀⡔⢉⢑⠇⠨⡠⢇   mock[off]\n \
+                              ⠈⠒⠒⠣⠤⠵⠭⠭⠯⠇   Type /help for more information\n";
+        const LOGO_2: &str = "  ⡠⣒⠄  ⡔⢄⠔⡄\n \
+                              ⢸⠸⣀⡔⢉⠱⣃⡢⣂⡣\n  \
+                              ⠉⠒⠣⠤⠵⠤⠬⠮⠆\n\
+                              Mistral Vibe v2.26.1 · mock[off] · unified harness\n";
+        const TURN: &str = "> run the tests\n──────────\n  Reading and writing finished.\n";
+        const INPUT: &str = "─── mock[off] · accept edits ─\n>\n──────────\n\
+                             …/data-processing ⧉       ctx ▁ 0%\n";
+        const DRAFT: &str = "──────────\n> keep reading\n──────────\n\
+                             …/proj ⧉       ctx ▁ 0%\n";
+        const APPROVAL: &str = "■ Running sleep 12\n\
+                                ⠤⡄ Running command… (0s Esc/Ctrl+C to interrupt)\n\
+                                ┌──────────┐\n\
+                                │ Permission for the file_system.bash tool\n\
+                                │   1. Allow once\n\
+                                │   4. Deny\n\
+                                │ ↑↓/jk navigate  Enter select  Esc reject\n\
+                                └──────────┘\n";
+
+        let cases = [
+            (format!("{LOGO_3}{INPUT}"), Status::Idle),
+            (format!("{LOGO_2}{INPUT}"), Status::Idle),
+            (format!("{LOGO_3}{TURN}{INPUT}"), Status::Idle),
+            (format!("{TURN}{INPUT}"), Status::Idle),
+            (format!("{LOGO_3}{DRAFT}"), Status::Idle),
+            (
+                "  Reading it.\n──────────\n! ls\n──────────\n".into(),
+                Status::Idle,
+            ),
+            (
+                "  Reading it.\n──────────\n/ hel\n──────────\n".into(),
+                Status::Idle,
+            ),
+            (
+                format!("{LOGO_3}⠒⠂ Generating… (3s Esc/Ctrl+C to interrupt)\n{INPUT}"),
+                Status::Running,
+            ),
+            (
+                format!("{LOGO_3}⠋  Generating… (4s Esc/Ctrl+C to i\n{INPUT}"),
+                Status::Running,
+            ),
+            (
+                format!("{LOGO_2}{TURN} ⣠ Generating… (4s Esc/Ctrl+C to interrupt)\n{INPUT}"),
+                Status::Running,
+            ),
+            (format!("{LOGO_3}{APPROVAL}"), Status::Waiting),
+        ];
+        for (pane, expected) in cases {
+            assert_eq!(detect_vibe_status(&pane), expected, "{pane}");
+        }
     }
 
     const PI_RUNNING_PANE: &str = "\

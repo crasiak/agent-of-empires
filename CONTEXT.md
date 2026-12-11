@@ -41,8 +41,9 @@ A new Session seeded from a parent Session's Agent conversation.
 A Session with no Project. It runs in a temporary directory AoE owns.
 
 **Tailored Session**:
-A Session launched from a purpose-scoped preset with its own minimal Ledger profile,
-shown in an overlay without leaving the current Session. See
+A Session launched from a purpose-scoped preset, usually with its own minimal Ledger
+profile and an overlay. Intake instead reviews the existing profile and creates one
+task Session through the normal launch form. See
 [the capture workflow](docs/guides/tailored-sessions.md).
 
 **Group**:
@@ -63,18 +64,42 @@ _Avoid_: delete, hard delete
 **Snooze**:
 Hiding a Session until a chosen time. Expired snoozes lift on their own.
 
+**Ignored**:
+A Session managed by another Session, hidden from attention without being Archived or Trashed. It stays live, stays in the list, and accepts direct user input, which clears the marker. Non-user sends (MCP `send_to`, plugin messages and turns) are rejected with an `ignored` error until it is unignored or reclaimed. Archive, Pin, Favorite, or Snooze cancels Ignore, and Archive takes precedence over it; Ignoring clears a Pin but changes no other state. Reclaiming ownership clears the manager link and Ignore together.
+_Avoid_: archived, snoozed, deleted
+
+**Managed session**:
+A Session whose `parent_session_id` names the Session that created or drives it. The manager is metadata, not a bucket: the row still appears in the list even while Ignored, which only removes it from attention.
+
 **Dismissed**:
-A Session that is trashed, snoozed or archived. The "do not bother me" states as one set.
+A Session that is trashed, snoozed, archived or ignored. The "do not bother me" states as one set.
 
 **Pin**:
-Forcing a Session to the top of the dashboard. Pinning cancels Archive and Snooze.
+Forcing a Session to the top of the dashboard. Pinning cancels Archive, Ignore and Snooze.
 
 **Favorite**:
-A user mark on a Session. Favoriting cancels Archive and Snooze, like Pin. In the TUI, favorites-first (on by default) lifts favorites to the top of their scope, except that Attention sort ranks a favorite only within its tier after urgency and Custom sort keeps manual order; the web sidebar uses favorite only as a tiebreak within its attention tier.
+A user mark on a Session. Favoriting cancels Archive, Ignore and Snooze, like Pin. In the TUI, favorites-first (on by default) lifts favorites to the top of their scope, except that Attention sort ranks a favorite only within its tier after urgency and Custom sort keeps manual order; the web sidebar uses favorite only as a tiebreak within its attention tier.
 _Avoid_: star, pin (different concept)
 
 **Unread**:
 A Session with output the user has not looked at since it last changed.
+
+**Mark**:
+A transient flag the user puts on a Session in the sidebar so a Bulk action can target it. Local to one TUI and never saved.
+_Avoid_: select, selection (that is the cursor row)
+
+**Marked set**:
+Every Session currently carrying a Mark.
+
+**Bulk action**:
+An action applied to every eligible Session in the Marked set, such as sending one message or restarting.
+
+**Breakout**:
+Opening the Marked set as tiled terminal windows (or one split window) outside the aoe TUI, each attached to its Session. aoe stays open.
+_Avoid_: focus (that is a focus request), pop-out
+
+**Breakout agent**:
+A listener on the machine with the screen that opens Breakout windows for an aoe TUI running on another host over ssh.
 
 **Work arc**:
 A short, provenance-bound orientation cue for one Session's Agent conversation: goal, current progress, remaining work and next permissible action. It is derived from bounded conversation evidence, not the Session's Title, Status, a progress percentage or an independent verification of the Agent's claims. A stale arc does not describe the current branch.
@@ -137,6 +162,16 @@ Agent Client Protocol. The JSON-RPC protocol AoE speaks to an Agent in Structure
 **ACP adapter**:
 The ACP-speaking program for an Agent, either native or a bundled shim.
 _Avoid_: ACP server, agent (for the adapter process)
+
+**Proxy**:
+A plugin-shipped per-session process between the Worker and an ACP adapter that translates the adapter's own `_meta` into Primitives. It announces itself with a hello on `initialize`.
+
+**Primitive**:
+A generic, versioned `_meta.aoe` annotation core consumes in place of any agent-specific `_meta`.
+
+**Lease**:
+An expiring hold in a Primitive that keeps a Session working with no further frames; it drains on its own if the Proxy dies.
+_Avoid_: lock
 
 **Agent capability**:
 A feature an Agent advertises over ACP: models, modes, thinking levels.

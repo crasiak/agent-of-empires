@@ -53,6 +53,27 @@ impl Status {
             .map(|(status, _, _)| *status)
     }
 
+    /// Sidebar attention rank for a bare status. The Attention sort and the status
+    /// grouping axis both read it, so they can never disagree.
+    pub(crate) fn attention_tier(self) -> u8 {
+        match self {
+            Status::Waiting => 0, // agent paused, needs human input, TOP priority
+            Status::Error => 1,   // broken, needs attention
+            Status::Idle => 2,    // turn complete, ready for next prompt
+            Status::Unknown => 3, // status undetermined, glance warranted
+            Status::Running => 4, // actively working, leave alone
+            Status::Stopped => 5, // dormant, sinks below running so live sessions show first
+            Status::Starting | Status::Creating | Status::Deleting => 6, // transient, sink to bottom
+        }
+    }
+
+    /// Every status in [`Self::attention_tier`] order, ties broken by the API spelling.
+    pub(crate) fn attention_order() -> Vec<Status> {
+        let mut all: Vec<Status> = Self::ALL.iter().map(|(status, _, _)| *status).collect();
+        all.sort_by_key(|status| (status.attention_tier(), status.wire_str()));
+        all
+    }
+
     /// Whether the worktree may be mid-use, so an in-place worktree edit must wait.
     pub fn blocks_worktree_edit(self) -> bool {
         matches!(
@@ -69,6 +90,24 @@ impl Status {
 /// `last_error` for a confirmed-absent pane; rendered as the calm "Stopped" case.
 pub const TMUX_SESSION_GONE_ERROR: &str =
     "tmux session is gone. The agent process may have exited or been killed.";
+
+/// Opens the `last_error` of a confirmed-absent pane whose restart is refused, ahead of its remedy.
+pub(crate) const TMUX_SESSION_GONE_LEAD: &str = "The tmux session is gone.";
+
+/// The same lead for a tmux server that couldn't be reached.
+pub(crate) const TMUX_SERVER_UNREACHABLE_LEAD: &str = "The tmux server could not be reached.";
+
+/// Introduces the remedy a refused restart needs.
+pub(crate) const REFUSED_RESTART: &str = "Terminal view can't start this Session again:";
+
+/// Opens the `last_error` of a Terminal handoff that ended because its launch is refused.
+pub(crate) const HANDOFF_ENDED: &str = "Terminal view couldn't start this Session";
+
+/// Whether `last_error` is the latch for a confirmed-absent pane. Its text can't tell: a pane can
+/// print anything.
+pub(crate) fn reports_tmux_session_gone(last_error: &LastError) -> bool {
+    last_error.absence() == Some(TmuxAbsence::Gone)
+}
 
 /// `last_error` for a sustained unreachable tmux server; not evidence the pane is gone.
 pub const TMUX_SERVER_UNREACHABLE_ERROR: &str =
@@ -87,9 +126,9 @@ pub(super) const UNKNOWN_ERROR_WINDOW_CONFIRMED_PRESENT: std::time::Duration =
 pub(crate) struct PassiveStatusPatch {
     pub status: Status,
     pub lifecycle_generation: u64,
-    pub idle_entered_at: Option<DateTime<Utc>>,
+    pub idle_entered_at: Option<Timestamp>,
     /// Stays `None` for a never-touched row; idle-reap and freshness sort rely on it.
-    pub last_accessed_at: Option<DateTime<Utc>>,
+    pub last_accessed_at: Option<Timestamp>,
 }
 
 impl PassiveStatusPatch {

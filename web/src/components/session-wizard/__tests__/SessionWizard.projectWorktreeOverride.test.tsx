@@ -39,11 +39,20 @@ vi.mock("../../../lib/api", () => ({
   fetchProjects: (...args: unknown[]) => fetchProjects(...args),
   createSession: (...args: unknown[]) => createSession(...args),
   fetchDockerStatus: (...args: unknown[]) => fetchDockerStatus(...args),
+  fetchSandboxImageStatus: vi.fn().mockResolvedValue(null),
   fetchRecentProjects: (...args: unknown[]) => fetchRecentProjects(...args),
 }));
 
 function renderWizard(prefill?: WizardPrefill) {
-  return render(<SessionWizard servedProfile="default" onClose={() => {}} onCreated={() => {}} prefill={prefill} />);
+  return render(
+    <SessionWizard
+      onOpenSettingsTab={vi.fn()}
+      servedProfile="default"
+      onClose={() => {}}
+      onCreated={() => {}}
+      prefill={prefill}
+    />,
+  );
 }
 
 afterEach(() => {

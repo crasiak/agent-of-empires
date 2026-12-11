@@ -140,13 +140,14 @@ impl Instance {
         backend.identity_publisher()?;
         if !self.is_sandboxed() {
             if backend != SessionCaptureBackend::Pi
+                || self.command_defines_path()
                 || launch_command::environment_defines_path(
                     &self.resolved_host_environment_from(config.environment.clone()),
                 )
                 || (crate::session::tailored::document::account(self).is_none()
-                    && crate::session::ledger_pi::profile(&self.tool, self.get_tool_command())
+                    && crate::session::ledger_pi::profile(&self.tool, &self.get_tool_command())
                         .is_none()
-                    && !crate::agents::pi_supports_extension_flag())
+                    && !self.host_pi_supports_extension_flag(config))
             {
                 return None;
             }
@@ -608,10 +609,57 @@ impl Instance {
         FAIL_NEXT_PI_PATH_WRITE_CONSUMED.with(std::cell::Cell::get)
     }
 
+    /// Whether the host Pi this launch runs takes `--extension`. A declared Pi wrapper is asked
+    /// itself, under the wrapper probe's budget; any other launch asks `which pi`, as before.
+    fn host_pi_supports_extension_flag(&self, config: &crate::session::config::Config) -> bool {
+        match self.declared_pi_wrapper(config) {
+            Some(wrapper) => {
+                crate::agents::pi_wrapper_supports_extension_flag(&wrapper) == Some(true)
+            }
+            None => crate::agents::pi_supports_extension_flag(),
+        }
+    }
+
+    /// The program of a launch the profile declares as Pi when it is not `which pi`: the
+    /// identity gate's copy of `NativeExecution::pi_declared_wrapper` (execution.rs), which
+    /// cannot be used here because the gate's answer is an input to that execution.
+    ///
+    /// - The declaration itself is the shared `declares_pi_execution`, so the two cannot
+    ///   disagree on it.
+    /// - The caller has already checked the host and PATH half with its own existing checks
+    ///   (not sandboxed, no PATH in the command or the resolved host environment), the same
+    ///   ones the `which pi` probe relies on; `runs_on_host_path` also compares the pane
+    ///   environment, which the gate has not built yet.
+    /// - The program resolves through AoE's own PATH from the project directory. With no PATH
+    ///   override that is the lookup `NativeLaunchInputs::resolve_program` makes.
+    /// - Ledger and document runtimes never reach this: the caller admits them first.
+    pub(super) fn declared_pi_wrapper(
+        &self,
+        config: &crate::session::config::Config,
+    ) -> Option<std::path::PathBuf> {
+        if !self.declares_pi_execution(&config.session) {
+            return None;
+        }
+        let parsed = launch_command::parse_launch_command(&self.get_tool_command())?;
+        let program = which::which_in(
+            parsed.words.first()?,
+            std::env::var_os("PATH"),
+            &self.project_path,
+        )
+        .ok()?;
+        (which::which("pi").ok().as_deref() != Some(program.as_path())).then_some(program)
+    }
+
+    fn command_defines_path(&self) -> bool {
+        launch_command::parse_launch_command(&self.get_tool_command())
+            .is_some_and(|parsed| parsed.assignments.iter().any(|(key, _)| key == "PATH"))
+    }
+
     /// A host Pi launch that can carry selectors may pin `--session-id`.
     pub(super) fn pi_session_id_pinnable(&self) -> bool {
         self.is_pi()
             && !self.is_sandboxed()
+            && !self.command_defines_path()
             && !launch_command::environment_defines_path(&self.resolved_host_environment())
             && crate::agents::pi_supports_session_id_flag()
     }

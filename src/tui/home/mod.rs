@@ -1,6 +1,10 @@
 //! Home view - main session list and navigation
 
 pub(crate) mod bindings;
+mod breakout;
+mod bulk;
+mod bulk_restart;
+mod bulk_send;
 mod config_refresh;
 mod creation;
 mod dialogs;
@@ -15,6 +19,7 @@ mod layout;
 mod lifecycle;
 mod live_send;
 mod live_send_prep;
+mod marks;
 mod operations;
 mod overlays;
 pub(in crate::tui) mod panes;
@@ -35,6 +40,7 @@ mod store_move;
 mod tailored;
 #[cfg(test)]
 mod tests;
+pub(crate) mod update_bar;
 mod user_action;
 mod watchers;
 mod work_arc;
@@ -55,8 +61,8 @@ use crate::tmux::AvailableTools;
 use super::dialogs::ServeView;
 use super::dialogs::{
     AttachProjectDialog, ChangelogDialog, CommandPaletteDialog, ConfirmDialog, ContextMenuDialog,
-    GroupDeleteOptionsDialog, GroupPickerDialog, HooksInstallDialog, InfoDialog, IntroDialog,
-    NewSessionData, NewSessionDialog, NoAgentsDialog, ProfilePickerDialog,
+    CreateHookFailedDialog, GroupDeleteOptionsDialog, GroupPickerDialog, HooksInstallDialog,
+    InfoDialog, IntroDialog, NewSessionData, NewSessionDialog, NoAgentsDialog, ProfilePickerDialog,
     ProjectSessionPickerDialog, ProjectsDialog, RenameDialog, RepoTrustDialog, RestartDialog,
     SnoozeDurationDialog, SortPickerDialog, UnifiedDeleteDialog, UpdateConfirmDialog,
     WorktreeNameDialog,
@@ -65,9 +71,9 @@ use super::diff::DiffView;
 use super::settings::SettingsView;
 
 use self::icons::{
-    ICON_ARCHIVED_SECTION, ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED,
-    ICON_FAVORITE, ICON_IDLE, ICON_PINNED, ICON_STOPPED, ICON_TERMINAL, ICON_TRASH_SECTION,
-    ICON_UNKNOWN, ICON_UNREAD, UNREAD_DWELL,
+    ICON_ARCHIVED_SECTION, ICON_BREAKOUT, ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR,
+    ICON_EXPANDED, ICON_FAVORITE, ICON_IDLE, ICON_MARK, ICON_PINNED, ICON_STOPPED, ICON_TERMINAL,
+    ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD, UNREAD_DWELL,
 };
 use self::preview::{PreviewCache, PreviewSelection, PreviewTextView, PreviewTimings};
 use self::rows::project_group_key;
@@ -96,6 +102,13 @@ pub(super) struct SessionDialogTarget {
     lifecycle_generation: u64,
 }
 
+pub(super) struct TrashDialogTarget {
+    session_id: String,
+    source_profile: String,
+    lifecycle_generation: u64,
+    epoch: String,
+}
+
 pub(super) struct SessionDeleteDialog {
     dialog: UnifiedDeleteDialog,
     target: SessionDialogTarget,
@@ -104,6 +117,10 @@ pub(super) struct SessionDeleteDialog {
 
 pub(super) enum PermissionResponseTarget {
     Terminal(String),
+    Declared {
+        session_id: String,
+        agent: crate::plugin::agent_integration::DeclaredAgent,
+    },
     Structured {
         session_id: String,
         nonce: String,
@@ -189,8 +206,19 @@ pub(super) enum CreationConfirmation {
     Canonical(crate::daemon::SessionResponse),
 }
 
+/// What the wizard submitted, kept so a creation refused by its `on_create` hook can be sent
+/// again without re-filling the form.
+#[derive(Clone)]
+pub(super) struct CreationRequest {
+    pub(super) data: NewSessionData,
+    pub(super) trust_hooks: Option<bool>,
+    pub(super) trust_review: Option<crate::daemon::CreationTrustFingerprint>,
+    pub(super) skip_on_create: bool,
+}
+
 /// A display-only creation placeholder and its retained completion proof.
 pub(super) struct PendingCreation {
+    pub(super) request: CreationRequest,
     /// The daemon's session id, known once a reservation or progress entry
     /// names this creation.
     pub(super) daemon_id: Option<String>,
@@ -210,6 +238,55 @@ pub(super) struct PassiveSynced {
     pub(super) rows: u16,
     pub(super) window_rows: u16,
     pub(super) adopted_at: std::time::Instant,
+}
+
+/// Keys typed while a row's mount connects, kept in submit order. Each Enter
+/// freezes the segment before it, so editing can only reach the draft after the
+/// last one.
+#[derive(Default)]
+pub(super) struct PendingStructuredInput {
+    completed: Vec<String>,
+    draft: String,
+}
+
+impl PendingStructuredInput {
+    pub(super) fn push_str(&mut self, text: &str) {
+        self.draft.push_str(text);
+    }
+
+    pub(super) fn backspace(&mut self) {
+        self.draft.pop();
+    }
+
+    /// An empty Enter submits nothing, matching the composer it replays into,
+    /// which trims the text before it decides.
+    pub(super) fn submit(&mut self) {
+        if !self.draft.trim().is_empty() {
+            self.completed.push(std::mem::take(&mut self.draft));
+        }
+    }
+
+    pub(super) fn into_parts(self) -> (Vec<String>, String) {
+        (self.completed, self.draft)
+    }
+
+    pub(super) fn from_parts(completed: Vec<String>, draft: String) -> Self {
+        Self { completed, draft }
+    }
+
+    /// Every buffered prompt, one per line, the way the replay types them into
+    /// the composer.
+    #[cfg(test)]
+    pub(super) fn text(&self) -> String {
+        let mut text = self.completed.join("\n");
+        if !self.draft.is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&self.draft);
+        }
+        text
+    }
 }
 
 pub(in crate::tui) struct ReadyNativeAttachment {
@@ -234,6 +311,14 @@ pub struct HomeView {
     pending_created_attach: Option<(String, String, String, u64, String)>,
     retained_reveal: Option<NamespaceIntent>,
     runtime_diagnostics: Vec<crate::daemon::OwnerLoadDiagnostic>,
+    /// The last launch identity the daemon published for each session, with the
+    /// lifecycle generation it labels. Renders the sidebar badge while the daemon
+    /// briefly republishes a known launch without its identity.
+    pub(super) badge_identities:
+        HashMap<String, (u64, crate::session::launch_identity::LaunchIdentity)>,
+    /// Times the daemon dropped a known identity from a live launch at the same
+    /// lifecycle generation; each one is also logged on the `tui.badge` target.
+    pub(super) launch_identity_gaps: u64,
     pub(super) group_trees: HashMap<String, GroupTree>,
     pub(super) legacy_duplicate_reports: Vec<crate::session::DuplicateIdReport>,
     pub(super) flat_items: Vec<Item>,
@@ -260,6 +345,7 @@ pub struct HomeView {
     /// session context menu. Cached from `session.show_session_colors`.
     pub(super) show_session_colors: bool,
     pub(super) show_activity_age: bool,
+    pub(super) show_structured_badge: bool,
     /// Forward captured OSC 52 writes unless `[tmux] clipboard` is disabled.
     /// Tmux's own clipboard options cannot govern this in-process path.
     pub(super) agent_clipboard_forward: bool,
@@ -270,6 +356,7 @@ pub struct HomeView {
     pub(super) unified_group_collapsed: HashMap<String, bool>,
     pub(super) project_group_collapsed: HashMap<String, bool>,
     pub(super) org_group_collapsed: HashMap<String, bool>,
+    pub(super) status_group_collapsed: HashMap<String, bool>,
     pub(super) remote_owner_cache: std::cell::RefCell<HashMap<String, Option<(String, String)>>>,
     pub(super) registered_projects: Vec<crate::session::Project>,
 
@@ -280,6 +367,8 @@ pub struct HomeView {
     pub(super) retained_tailored_windows: Vec<tailored::TailoredWindow>,
     pub(super) tailored_account: crate::session::tailored::CaptureAccount,
     pub(super) confirm_dialog: Option<ConfirmDialog>,
+    /// Prompt membership, cleared on confirmation or cancellation.
+    pub(super) pending_archive_group_ids: Option<Vec<String>>,
     pub(super) unified_delete_dialog: Option<SessionDeleteDialog>,
     pub(super) group_delete_options_dialog: Option<GroupDeleteOptionsDialog>,
     pub(super) rename_dialog: Option<RenameDialog>,
@@ -292,10 +381,17 @@ pub struct HomeView {
     pub(super) group_rename_context: Option<GroupRenameContext>,
     pub(super) session_dialog_target: Option<SessionDialogTarget>,
     pub(super) repo_trust_dialog: Option<RepoTrustDialog>,
+    /// A creation refused by its `on_create` hook, and the request its choices resubmit.
+    pub(super) create_hook_failed: Option<(CreateHookFailedDialog, CreationRequest)>,
     pub(super) pending_repo_trust_data: Option<NewSessionData>,
     /// Canonical daemon-reviewed configuration fingerprint for the pending
     /// approval. Approval is never persisted locally before daemon validation.
     pub(super) pending_repo_trust_fingerprint: Option<crate::daemon::CreationTrustFingerprint>,
+    /// Create without setup, carried through the trust prompt a resubmit reopened.
+    pub(super) pending_repo_trust_skip_on_create: bool,
+    /// The setup-failed dialog whose resubmit reopened the trust prompt, so an answer the
+    /// daemon link refuses returns to it instead of losing the request.
+    pub(super) pending_repo_trust_recovery: Option<CreateHookFailedDialog>,
     pub(super) hooks_install_dialog: Option<HooksInstallDialog>,
     pub(super) pending_hooks_install_data: Option<NewSessionData>,
     pub(super) volume_ignores_glob_dialog: Option<ConfirmDialog>,
@@ -328,9 +424,12 @@ pub struct HomeView {
     pub(super) command_palette: Option<CommandPaletteDialog>,
     pub(super) session_search: Option<super::dialogs::SessionSearchDialog>,
     pub(super) serve_view: Option<ServeView>,
+    pub(super) serve_jobs: super::dialogs::ServeJobs,
     pub(super) connections_view: Option<super::dialogs::ConnectionsView>,
     pub(super) pending_dashboard_launch: Option<super::dialogs::ServeLaunchRequest>,
+    pub(super) pending_dashboard_stop: Option<super::app::DashboardStopRequest>,
     pub(super) dashboard_launch: Option<super::dialogs::DashboardLaunch>,
+    pub(super) dashboard_stop: Option<super::dialogs::DashboardStop>,
     pub(super) update_confirm_dialog: Option<UpdateConfirmDialog>,
     pub(super) telemetry_consent_dialog: Option<super::dialogs::TelemetryConsentDialog>,
     pub(super) tips_dialog: Option<super::dialogs::TipsDialog>,
@@ -344,6 +443,10 @@ pub struct HomeView {
     pub(super) pending_permission_response: Option<PermissionResponseTarget>,
     pub(super) pending_send_session: Option<String>,
     pub(super) pending_send_target: live_send::LiveSendTarget,
+    /// Targets of the open bulk send dialog. Set instead of `pending_send_session`.
+    pending_bulk_send: Option<Vec<bulk_send::BulkSendTarget>>,
+    /// The bulk send being delivered, if any. Dropped when its result arrives.
+    bulk_send_worker: Option<bulk_send::BulkSendWorker>,
     pub(super) pending_live_send_target: live_send::LiveSendTarget,
     pending_native_attachment: Option<panes::PendingNativeAttachment>,
     pub(super) live_send: Option<live_send::LiveSendState>,
@@ -356,10 +459,18 @@ pub struct HomeView {
     pub(super) live_send_resize_retry_at: Option<std::time::Instant>,
     pub(super) live_send_pending_leader: bool,
     pub(super) hover_cell: Option<(u16, u16)>,
-    pub(super) status_flash: Option<(String, std::time::Instant)>,
+    pub(super) status_flash: Option<overlays::StatusFlash>,
     pub(super) live_send_ctrl_c_flash_until: Option<std::time::Instant>,
+    /// Whether the last frame drew the update bar; a takeover view hides it.
+    pub(super) update_bar_drawn: bool,
+    /// Session whose live control another window took, until the selection moves or live
+    /// mode starts again.
+    pub(super) live_takeover: Option<live_send::TakenLive>,
     pub(super) sidebar_collapsed: bool,
     pub(super) sidebar_position: crate::session::config::SidebarPosition,
+
+    pub(super) narrow_layout: crate::session::config::NarrowLayout,
+    pub(super) narrow_breakpoint: u16,
     pub(super) passive_pane_synced: std::collections::HashMap<String, PassiveSynced>,
     pub(super) passive_pane_declined:
         std::collections::HashMap<String, ((u16, u16), std::time::Instant)>,
@@ -368,7 +479,8 @@ pub struct HomeView {
     /// Resize only when geometry repeats on two refreshes, so a one-frame toast can't resize the agent twice.
     pub(super) preview_pane_pending: Option<(String, u16, u16)>,
     pub(super) pending_paste: Option<String>,
-    pub(super) pending_paste_for_structured_view: HashMap<String, String>,
+    /// Input for a row whose mount is still connecting, split at each Enter.
+    pub(super) pending_paste_for_structured_view: HashMap<String, PendingStructuredInput>,
     pub(super) pending_attach_after_warning: Option<String>,
     pub(super) pending_stop_session: Option<String>,
     /// Target captured when the auxiliary stop confirmation opens.
@@ -391,9 +503,32 @@ pub struct HomeView {
     pub(super) structured_transcript_painted: bool,
     /// Exact canonical purge owner captured when Force Remove confirmation opens.
     pub(super) pending_force_remove_session: Option<(String, std::num::NonZeroU64)>,
-    pub(super) pending_trash_session: Option<SessionDialogTarget>,
+    pub(super) pending_trash_session: Option<TrashDialogTarget>,
     /// Sessions and the color a confirmed bulk highlight change sets on them.
     pub(super) pending_highlight_bulk: Option<(Vec<String>, Option<&'static str>)>,
+    /// A bulk-restart confirm is open. Eligibility is recomputed when it is confirmed.
+    pending_bulk_restart: bool,
+    /// A Breakout confirm (more than six Sessions) is open.
+    pending_breakout: bool,
+    /// Existing desktop windows queried once at startup.
+    breakout_discovery_job: Option<std::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
+    /// Sessions closed before the startup inventory arrives.
+    breakout_discovery_closes: Vec<String>,
+    /// The Breakout being opened off the event loop.
+    breakout_job:
+        Option<std::sync::mpsc::Receiver<Result<crate::breakout::BreakoutOutcome, String>>>,
+    /// "Close breakout windows" sweeping every Breakout window off the event loop.
+    breakout_close_job: Option<std::sync::mpsc::Receiver<Result<usize, String>>>,
+    /// The close of windows whose Sessions were stopped, trashed or deleted.
+    breakout_session_close_job: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    /// Window titles waiting to close with their Sessions while another job runs.
+    breakout_close_queue: Vec<String>,
+    /// Titles the running open job will give its windows.
+    breakout_opening_titles: Vec<String>,
+    /// Titles of opened or rediscovered Breakout windows.
+    breakout_titles: Vec<String>,
+    /// The bulk restart in progress, if any.
+    bulk_restart: Option<bulk_restart::BulkRestartRun>,
     pub(super) pending_dialog_click_action: Option<crate::tui::app::Action>,
     pub(super) search_active: bool,
     pub(super) search_query: Input,
@@ -426,6 +561,10 @@ pub struct HomeView {
     pub(super) system_health_scroll: usize,
     pub(super) diagnostics_area: Rect,
     pub(super) diagnostics_hovered: bool,
+    /// The selected session and the arc line under the pointer, for its tooltip.
+    pub(super) arc_hover: Option<(String, usize)>,
+    /// The popup's record and windows, independent of later selection changes.
+    pub(super) steno_windows: Option<work_arc::StenoWindows>,
     pub(super) system_health_tip_high_samples: u8,
     pub(super) system_health_tip_earned: bool,
     pub(super) system_health_discovered: bool,
@@ -434,12 +573,12 @@ pub struct HomeView {
     pub(super) sidebar_source: super::session_feed::SidebarSource,
     /// Why the Daemon couldn't be reached, shown on the offline takeover.
     runtime_failure_reason: Option<String>,
+    /// What the offline takeover says and offers while disconnected.
+    pub(super) offline_attention: super::dialogs::DaemonAttention,
     pub(super) session_feed: super::session_feed::SessionFeed,
     pending_namespace_intent: Option<NamespaceIntent>,
     namespace_unknown_message: Option<String>,
     runtime_outcome_messages: Vec<String>,
-    /// Independent project-registry policy remembers runtime attachment, not row-write authority.
-    project_registry_authoritative: bool,
     pub(super) structured_pending_approvals: HashMap<String, Vec<crate::daemon::PendingApproval>>,
     pub(super) structured_approval_poller: super::approval_poller::StructuredApprovalPoller,
 
@@ -447,6 +586,8 @@ pub struct HomeView {
     // snapshot drives the row; see `apply_restart_results`.
     /// Sessions awaiting a daemon start snapshot (see `apply_restart_results`).
     pub(super) restart_in_flight: std::collections::HashSet<String>,
+    /// Sessions carrying a Mark. Local to this TUI; never persisted.
+    pub(super) marked: std::collections::HashSet<String>,
 
     /// The creation this view submitted to the daemon and still displays. The
     /// daemon owns provisioning, hooks, and the committed row.

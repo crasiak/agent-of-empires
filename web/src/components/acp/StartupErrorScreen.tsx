@@ -1,19 +1,23 @@
 import { useEffect, useId, useState } from "react";
+import { createPortal } from "react-dom";
 
 import type { IncompatibleAgentDetail } from "../../lib/acpTypes";
-import { fetchAgentInstallInfo, type AgentInstallInfo } from "../../lib/api";
+import { fetchAgentInstallInfo, type AgentInstallInfo, type InstallAgentResponse } from "../../lib/api";
 import { useRespawnSession } from "../../hooks/useRespawnSession";
 import { splitInstallHint, useAdapterInstall } from "./adapterRecovery";
 import { CommandBlock, RecoveryActionRow, type RecoveryAction } from "./RecoveryActionRow";
+import { RecreateContainerDialog } from "../sidebar/RecreateContainerDialog";
 
 interface Props {
   detail: IncompatibleAgentDetail;
   sessionId: string;
   /** Used until install-info answers. */
   isSandboxed?: boolean;
+  /** The Session's title when the dashboard may recreate its container; omitted otherwise. */
+  recreateContainerTitle?: string;
 }
 
-const SETTING_PATH = 'TUI › Settings › Global › Acp › Advanced › "Allow agent install from web"';
+const SETTING_PATH = 'TUI › Settings › Global › Acp › Advanced › "Let the Web dashboard install Agents"';
 
 function Code({ children }: { children: React.ReactNode }) {
   return <code className="rounded bg-surface-950 px-1 font-mono text-[12px]">{children}</code>;
@@ -51,12 +55,13 @@ function useInstallInfo(sessionId: string, detail: IncompatibleAgentDetail): Age
 
 /** Replaces the chat when the adapter compatibility check refuses the Session:
  *  the steps that fix it from here, or the command to run by hand. */
-export function StartupErrorScreen({ detail, sessionId, isSandboxed = false }: Props) {
+export function StartupErrorScreen({ detail, sessionId, isSandboxed = false, recreateContainerTitle }: Props) {
   const info = useInstallInfo(sessionId, detail);
   const sandboxed = info?.sandboxed ?? isSandboxed;
   const name = info?.display_name ?? null;
   const stepOneId = useId();
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [recreating, setRecreating] = useState(false);
 
   const { state: respawnState, error: respawnError, respawn } = useRespawnSession(sessionId);
   // A version failure that arrives after a successful install is a new detail.
@@ -84,9 +89,14 @@ export function StartupErrorScreen({ detail, sessionId, isSandboxed = false }: P
       (containerDownFor === detail && install.errorCode === "container_not_running"));
   // A manual step can't run in a stopped container; Check again respawns the worker, which starts it.
   const manualWaitsOnContainer = !webInstall && info?.install_blocked === "container_not_running";
-  const busy = respawnState === "retrying" || install.state === "installing";
+  const updating = install.state === "installing";
+  const busy = respawnState === "retrying" || updating;
+  // A stopped container, even one reported after the failure, has its own screen; every other failed update gets this card.
+  const updateFailed =
+    webInstall && !containerDown && install.state === "failed" && install.errorCode !== "container_not_running";
+  const agent = name ?? "the Agent";
+  const agentStart = name ?? "The Agent";
 
-  const updateLabel = sandboxed ? "Update in Sandbox & restart" : "Update & restart";
   const checkAgain: RecoveryAction = {
     label: respawnState === "retrying" ? "Checking…" : "Check again",
     onClick: () => void respawn(),
@@ -94,7 +104,7 @@ export function StartupErrorScreen({ detail, sessionId, isSandboxed = false }: P
     disabled: busy,
   };
   const update: RecoveryAction = {
-    label: install.state === "installing" ? "Updating…" : updateLabel,
+    label: updating ? "Updating…" : updateFailed ? "Try again" : "Update & restart",
     onClick: () =>
       void install.install().then((code) => {
         if (code === "container_not_running") setContainerDownFor(detail);
@@ -110,21 +120,38 @@ export function StartupErrorScreen({ detail, sessionId, isSandboxed = false }: P
     disabled: busy,
   };
   const primary = containerDown ? startContainer : webInstall ? update : checkAgain;
+  const allowStep = (
+    <Step n={1} id={stepOneId} title="Allow installs from the Web dashboard">
+      Turn on {SETTING_PATH}. The install runs <Code>npm install</Code> as the Daemon's user.
+    </Step>
+  );
+  const fallback = manualCommand && (
+    <div className="mt-2" data-testid="startup-error-fallback">
+      <p className="text-xs text-text-subtle">
+        {updateFailed ? "Try again, or run" : "Or run"} this where the Daemon runs, then Check again:
+      </p>
+      <CommandBlock {...splitInstallHint(manualCommand)} testId="startup-error-install-command" />
+    </div>
+  );
 
   const manualTitle = containerHint ? "Run this inside this Session's container" : "Run this where the Daemon runs";
   const manualStep =
     manualCommand || containerHint ? (
-      <CommandBlock
-        {...splitInstallHint((manualCommand ?? containerHint)!)}
-        testId="startup-error-install-command"
-        scroll
-      />
+      <CommandBlock {...splitInstallHint((manualCommand ?? containerHint)!)} testId="startup-error-install-command" />
     ) : (
       <>
         Run <Code>aoe acp doctor --fix</Code>.
       </>
     );
-  const secondary = containerDown ? [] : webInstall ? [checkAgain] : [];
+  const recreate: RecoveryAction = {
+    label: "Recreate container",
+    onClick: () => setRecreating(true),
+    testId: "startup-error-recreate-container",
+    disabled: busy,
+  };
+  // Waits for install-info, which also names the read-only and CityHall dashboards the server would refuse.
+  const canRecreate = info?.sandboxed === true && !observer && recreateContainerTitle !== undefined;
+  const secondary = [...(webInstall && !containerDown ? [checkAgain] : []), ...(canRecreate ? [recreate] : [])];
 
   return (
     <div
@@ -135,89 +162,124 @@ export function StartupErrorScreen({ detail, sessionId, isSandboxed = false }: P
     >
       <div className="w-full max-w-xl rounded-lg border border-status-error/60 bg-surface-850 p-4 text-text-primary shadow-lg sm:p-6">
         <div className="text-[11px] font-semibold uppercase tracking-wide text-status-error-text">
-          {detail.kind === "unsupported_protocol_version" ? "Adapter not supported" : "Adapter out of date"}
+          {updateFailed
+            ? "Update failed"
+            : detail.kind === "unsupported_protocol_version"
+              ? "Adapter not supported"
+              : detail.kind === "invalid_proxy_hello"
+                ? "Agent proxy rejected"
+                : "Adapter out of date"}
         </div>
-        <h2 className="mt-2 text-lg font-semibold text-text-primary">{headlineFor(detail, name)}</h2>
+        <h2 className="mt-2 text-lg font-semibold text-text-primary">
+          {updateFailed
+            ? `${agentStart} couldn't be updated${sandboxed ? " in this sandbox" : ""}`
+            : headlineFor(detail, agentStart, sandboxed)}
+        </h2>
         <p data-testid="startup-error-version" className="mt-1 break-words font-mono text-[12px] text-text-subtle">
-          {versionLineFor(detail)}
+          {updateFailed ? failureLine(install.result, install.error) : versionLineFor(detail)}
         </p>
 
-        {failsAgain && (
-          <p data-testid="startup-error-fails-again" className="mt-3 text-sm text-status-error-text">
-            The update finished, but the adapter still fails the check, so the install didn't change the version it
-            reports. Run the command below by hand, then Check again.
-          </p>
-        )}
-        {containerDown && (
-          <p data-testid="startup-error-container-down" className="mt-3 text-sm text-status-error-text">
-            This Session's container isn't running, so the update has nowhere to run. Start the container, then update
-            the adapter.
-          </p>
-        )}
+        {updateFailed ? (
+          <>
+            {/* Installs turned off since the failure: Try again is disabled until the setting is back on. */}
+            {!allowed && (
+              <ol className="mt-4 text-sm" data-testid="startup-error-steps">
+                {allowStep}
+              </ol>
+            )}
+            {fallback}
+          </>
+        ) : (
+          <>
+            {failsAgain && (
+              <p data-testid="startup-error-fails-again" className="mt-3 text-sm text-status-error-text">
+                The update finished, but the adapter still fails the check, so the install didn't change the version it
+                reports. Run the command below by hand, then Check again.
+              </p>
+            )}
+            {containerDown && (
+              <p data-testid="startup-error-container-down" className="mt-3 text-sm text-status-error-text">
+                This Session's container isn't running, so the update has nowhere to run. Start the container, then
+                update the adapter.
+              </p>
+            )}
 
-        <ol className="mt-4 space-y-3 text-sm" data-testid="startup-error-steps">
-          {detail.kind === "unsupported_protocol_version" ? (
-            <>
-              <Step n={1} title={`Install an adapter that speaks ACP protocol ${detail.expected}`}>
-                This aoe build negotiates protocol {detail.expected}; the adapter speaks {detail.received}. Install an
-                adapter version for protocol {detail.expected}, or update aoe.
-              </Step>
-              {!observer && <Step n={2} title="Click Check again" />}
-            </>
-          ) : containerDown ? (
-            <>
-              <Step n={1} title="Click Start the container" />
-              <Step n={2} title="Then update the adapter">
-                The update comes back here once the container is running.
-              </Step>
-            </>
-          ) : webInstall ? (
-            <>
-              <Step n={1} id={stepOneId} done={allowed} title="Allow installs from the Web dashboard">
-                Turn on {SETTING_PATH}. The install runs <Code>npm install</Code> as the Daemon's user.
-              </Step>
-              <Step n={2} title={`Click ${updateLabel}`}>
-                It updates the adapter {sandboxed ? "in this Session's container" : "where the Daemon runs"} and
-                restarts the agent.
-                {manualCommand && (
-                  <div className="mt-2" data-testid="startup-error-fallback">
-                    <p className="text-xs text-text-subtle">Or run this where the Daemon runs, then Check again:</p>
-                    <CommandBlock {...splitInstallHint(manualCommand)} testId="startup-error-install-command" scroll />
-                  </div>
-                )}
-              </Step>
-            </>
-          ) : manualWaitsOnContainer ? (
-            <>
-              <Step n={1} title="Click Check again to start the container" />
-              <Step n={2} title={manualTitle}>
-                Once it's running, run this, then Check again:
-                <div className="mt-2">{manualStep}</div>
-              </Step>
-            </>
-          ) : (
-            <>
-              <Step n={1} title={manualTitle}>
-                {manualStep}
-              </Step>
-              <Step n={2} title={observer ? "Restart the agent from the TUI" : "Click Check again"}>
-                {observer &&
-                  (info?.install_blocked === "cityhall"
-                    ? "A CityHall dashboard can't restart the agent."
-                    : "This dashboard is read-only, so it can't restart the agent.")}
-              </Step>
-            </>
-          )}
-        </ol>
+            <ol className="mt-4 space-y-3 text-sm" data-testid="startup-error-steps">
+              {detail.kind === "invalid_proxy_hello" ? (
+                <>
+                  <Step n={1} title="Update the agent plugin or aoe">
+                    The agent's proxy sent a hello this aoe build rejects: {detail.reason}.
+                  </Step>
+                  {!observer && <Step n={2} title="Click Check again" />}
+                </>
+              ) : detail.kind === "unsupported_protocol_version" ? (
+                <>
+                  <Step n={1} title={`Install an adapter that speaks ACP protocol ${detail.expected}`}>
+                    This aoe build negotiates protocol {detail.expected}; the adapter speaks {detail.received}. Install
+                    an adapter version for protocol {detail.expected}, or update aoe.
+                  </Step>
+                  {!observer && <Step n={2} title="Click Check again" />}
+                </>
+              ) : containerDown ? (
+                <>
+                  <Step n={1} title="Click Start the container" />
+                  <Step n={2} title="Then update the adapter">
+                    The update comes back here once the container is running.
+                  </Step>
+                </>
+              ) : webInstall ? (
+                <>
+                  {allowed ? (
+                    <Step n={1} id={stepOneId} done title="Installs from the Web dashboard are allowed" />
+                  ) : (
+                    allowStep
+                  )}
+                  {updating ? (
+                    <Step n={2} title={sandboxed ? "Updating inside the container" : `Updating ${agent}`}>
+                      {agentStart} restarts when it's done.
+                    </Step>
+                  ) : (
+                    <Step n={2} title={`Update ${agent}${sandboxed ? " in this sandbox" : ""}`}>
+                      AoE installs it {sandboxed ? "in this Session's container" : "where the Daemon runs"}, then
+                      restarts the Agent.
+                      {fallback}
+                    </Step>
+                  )}
+                </>
+              ) : manualWaitsOnContainer ? (
+                <>
+                  <Step n={1} title="Click Check again to start the container" />
+                  <Step n={2} title={manualTitle}>
+                    Once it's running, run this, then Check again:
+                    <div className="mt-2">{manualStep}</div>
+                  </Step>
+                </>
+              ) : (
+                <>
+                  <Step n={1} title={manualTitle}>
+                    {manualStep}
+                  </Step>
+                  <Step n={2} title={observer ? "Restart the agent from the TUI" : "Click Check again"}>
+                    {observer &&
+                      (info?.install_blocked === "cityhall"
+                        ? "A CityHall dashboard can't restart the agent."
+                        : "This dashboard is read-only, so it can't restart the agent.")}
+                  </Step>
+                </>
+              )}
+            </ol>
+          </>
+        )}
 
         {!observer && (
           <RecoveryActionRow
             primary={primary}
             secondary={secondary}
             install={{
-              // Its own message replaces this, and stays gone once the container is running.
-              error: install.errorCode === "container_not_running" ? null : install.error,
-              output: install.output,
+              // The failed card and the stopped-container steps say this themselves.
+              error:
+                updateFailed || containerDown || install.errorCode === "container_not_running" ? null : install.error,
+              output: updateFailed || containerDown ? null : install.output,
             }}
           />
         )}
@@ -233,7 +295,7 @@ export function StartupErrorScreen({ detail, sessionId, isSandboxed = false }: P
           <div className="mt-2 text-xs text-status-error-text">Check again failed: {respawnError}</div>
         )}
 
-        <div className="mt-4 border-t border-status-error/30 pt-2">
+        <div className="mt-4 border-t border-surface-700 pt-2">
           <button
             type="button"
             data-testid="startup-error-details"
@@ -245,12 +307,22 @@ export function StartupErrorScreen({ detail, sessionId, isSandboxed = false }: P
           </button>
           {detailsOpen && (
             <div data-testid="startup-error-details-body" className="mt-2 space-y-2 text-xs text-text-subtle">
+              {updateFailed && install.output && (
+                <pre
+                  data-testid="startup-error-install-output"
+                  className="max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-md border border-surface-700 bg-surface-950 p-2 font-mono text-[11px] text-text-subtle"
+                >
+                  {install.output}
+                </pre>
+              )}
               <p>{rationaleFor(detail)}</p>
               {sandboxed && (
                 <p>
                   Refreshing the Sandbox image fixes new Sessions only: this Session's container keeps the image it
                   started with. When a newer image is published and update checks are on, the dashboard's "Sandbox image
                   update available" banner offers Update now to pull it, or shows the command to run.
+                  {canRecreate &&
+                    " Recreate container restarts this Session on the current image; files outside the Working directory and mounted folders are lost."}
                 </p>
               )}
               <p>
@@ -262,6 +334,16 @@ export function StartupErrorScreen({ detail, sessionId, isSandboxed = false }: P
           )}
         </div>
       </div>
+      {recreating &&
+        recreateContainerTitle !== undefined &&
+        createPortal(
+          <RecreateContainerDialog
+            sessionId={sessionId}
+            sessionTitle={recreateContainerTitle}
+            onClose={() => setRecreating(false)}
+          />,
+          document.body,
+        )}
     </div>
   );
 }
@@ -290,36 +372,37 @@ function Step({
         {done ? "✓" : n}
       </span>
       <div className="min-w-0 flex-1">
-        <div className="font-medium text-text-primary">
-          {title}
-          {done && <span className="ml-2 text-xs font-normal text-text-subtle">Done</span>}
-        </div>
+        <div className="font-medium text-text-primary">{title}</div>
         {children && <div className="mt-0.5 text-xs text-text-subtle">{children}</div>}
       </div>
     </li>
   );
 }
 
-function headlineFor(detail: IncompatibleAgentDetail, name: string | null): string {
-  const adapter = name ? `The ${name} ACP adapter` : "The ACP adapter";
+/** `agent` is the Agent's name, or "The Agent" until install-info names it. */
+function headlineFor(detail: IncompatibleAgentDetail, agent: string, sandboxed: boolean): string {
   switch (detail.kind) {
     case "incompatible_agent_version":
-      return `${adapter} needs an update`;
+      return `${agent} needs an update${sandboxed ? " in this sandbox" : ""}`;
     case "missing_agent_info":
-      return `${adapter} didn't report its version`;
+      return `${agent} didn't report its version`;
     case "mismatched_agent_name":
-      return `${adapter} isn't the package aoe expects`;
+      // The adapter itself is the wrong package, so it keeps the word.
+      return `${agent}'s adapter isn't the package AoE expects`;
     case "unparseable_agent_version":
-      return `${adapter} reported a version aoe can't read`;
+      return `${agent} reported a version AoE can't read`;
     case "unsupported_protocol_version":
-      return `${adapter} speaks an ACP protocol aoe doesn't support`;
+      return `${agent} uses a protocol this AoE doesn't support`;
+    case "invalid_proxy_hello":
+      return `${agent}'s plugin isn't compatible with this AoE`;
   }
 }
 
 function versionLineFor(detail: IncompatibleAgentDetail): string {
   switch (detail.kind) {
     case "incompatible_agent_version":
-      return `${detail.package_name} ${detail.installed} installed · needs ${detail.required} or newer`;
+      // The scoped name is in Details; the short one keeps this line from wrapping.
+      return `${detail.package_name.replace(/^@[^/]+\//, "")} ${detail.installed} · needs ${detail.required} or newer`;
     case "missing_agent_info":
       return `${detail.expected_package} · no version reported`;
     case "mismatched_agent_name":
@@ -328,7 +411,16 @@ function versionLineFor(detail: IncompatibleAgentDetail): string {
       return `${detail.package_name} "${detail.raw_version}" · needs ${detail.required} or newer`;
     case "unsupported_protocol_version":
       return `protocol ${detail.received} · needs ${detail.expected}`;
+    case "invalid_proxy_hello":
+      return detail.reason;
   }
+}
+
+/** npm's exit code; without one, why there's none. */
+function failureLine(result: InstallAgentResponse | null, error: string | null): string {
+  if (result?.exit_code != null) return `npm exited with code ${result.exit_code}`;
+  if (result) return "npm stopped before it exited";
+  return error ?? "The update didn't run";
 }
 
 function rationaleFor(detail: IncompatibleAgentDetail): string {
@@ -343,6 +435,8 @@ function rationaleFor(detail: IncompatibleAgentDetail): string {
       return `The adapter reported "${detail.raw_version}", which isn't a semver version. Reinstalling the official build fixes it.`;
     case "unsupported_protocol_version":
       return `The adapter is from an older or newer generation than this aoe build supports.`;
+    case "invalid_proxy_hello":
+      return `The plugin's proxy hello was rejected; the reason above says why.`;
   }
 }
 
@@ -371,6 +465,9 @@ function DetailRows({ detail, sandboxed }: { detail: IncompatibleAgentDetail; sa
       break;
     case "unsupported_protocol_version":
       rows.push(["Expected protocol", detail.expected], ["Received protocol", detail.received]);
+      break;
+    case "invalid_proxy_hello":
+      rows.push(["Reason", detail.reason]);
       break;
   }
   rows.push(["Where", sandboxed ? "This Session's container" : "Host, where the Daemon runs"]);

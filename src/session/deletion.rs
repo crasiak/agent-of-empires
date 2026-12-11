@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::time::Timestamp;
 use anyhow::{Context, Result};
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::containers::DockerContainer;
@@ -124,7 +124,7 @@ impl DeletionResult {
 }
 
 pub(crate) struct TrashPurgeConsent {
-    pub trashed_at: chrono::DateTime<Utc>,
+    pub trashed_at: crate::time::Timestamp,
     pub trash_lifecycle_id: String,
     pub lifecycle_generation: u64,
     pub force_failed: bool,
@@ -157,7 +157,7 @@ pub(crate) fn drop_failed_purge(
             crate::session::LifecycleReservationError::Superseded
         );
         anyhow::ensure!(
-            !row.has_fresh_lifecycle_reservation(Utc::now()),
+            !row.has_fresh_lifecycle_reservation(Timestamp::now()),
             crate::session::LifecycleReservationError::Superseded
         );
         if row.failed_purge_forced() != Some(true) {
@@ -325,7 +325,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
             .storage()
             .acquire_instance_lifecycle_lock(&id)
             .context("failed to acquire instance purge lock")?;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut reserved = None;
         let mut rejected = None;
         let mut busy_holder = None;
@@ -519,7 +519,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
         let instance = &self.request().instance;
         let config = self.store().configuration(Some(&instance.source_profile))?;
         let mut config = match repo_config::load_repo_config(
-            &repo_config::repo_config_source_path(Path::new(&instance.project_path)),
+            &repo_config::repo_config_source_path(instance.repo_config_path()),
         )? {
             Some(repo) => repo_config::merge_repo_config(config, &repo),
             None => config,
@@ -574,7 +574,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
                     generation,
                     super::Status::Error,
                 ) {
-                    stored.last_error = Some(errors.join("; "));
+                    stored.last_error.set(errors.join("; "));
                     if !errors.is_empty() && stored.same_trash_lifecycle(&self.request().instance) {
                         stored.record_failed_purge(forced);
                     }
@@ -694,6 +694,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
                         .take()
                         .expect("reserved purge has captured ownership"),
                 )?);
+                crate::session::forget_before_start_resolution(&instances[index].id);
                 commit = Some((CompletionGate::Proceed, Some(instances.remove(index))));
             } else {
                 commit = Some((gate, Some(instances[index].clone())));
@@ -861,6 +862,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
                 self.store().storage().profile(),
             );
             if matches!(gate, CompletionGate::Proceed) {
+                crate::session::forget_before_start_resolution(&instances[index].id);
                 instances.remove(index);
                 commit = Some((CompletionGate::Proceed, None));
             } else {
@@ -2494,9 +2496,9 @@ fn run_before_destroy_hooks(instance: &Instance, detach: bool, commands: &[Strin
 
 /// Hooks are best-effort; unapproved repository hooks never override host hooks.
 fn run_on_destroy_hooks(instance: &Instance, detach: bool, configured_hooks: &[String]) {
-    let project_path = Path::new(&instance.project_path);
     let mut resolved_on_destroy = std::borrow::Cow::Borrowed(configured_hooks);
-    match repo_config::check_repo_trust(project_path) {
+    let mut from_repo = false;
+    match repo_config::check_repo_trust(instance.repo_config_path()) {
         Ok(trust) if trust.hooks.needs_trust() => {
             tracing::warn!(target: "session.delete",
                 "Repo hooks changed since last trust approval; skipping repo on_destroy hooks"
@@ -2506,6 +2508,7 @@ fn run_on_destroy_hooks(instance: &Instance, detach: bool, configured_hooks: &[S
             if let Some(hooks) = trust.hooks.trusted() {
                 if !hooks.on_destroy.is_empty() {
                     resolved_on_destroy = std::borrow::Cow::Owned(hooks.on_destroy);
+                    from_repo = true;
                 }
             }
         }
@@ -2529,7 +2532,7 @@ fn run_on_destroy_hooks(instance: &Instance, detach: bool, configured_hooks: &[S
     // (see issue); CLI passes detach=false so interactive prompts work.
     let errors = if is_sandboxed {
         if let Some(ref sandbox) = instance.sandbox_info {
-            let workdir = instance.container_workdir();
+            let workdir = instance.hook_container_workdir(from_repo);
             repo_config::execute_hooks_in_container_best_effort(
                 &resolved_on_destroy,
                 &sandbox.container_name,
@@ -2543,7 +2546,7 @@ fn run_on_destroy_hooks(instance: &Instance, detach: bool, configured_hooks: &[S
     } else {
         repo_config::execute_hooks_best_effort(
             &resolved_on_destroy,
-            project_path,
+            instance.hook_workdir(from_repo),
             detach,
             &hook_env,
         )
@@ -2625,7 +2628,7 @@ mod tests {
             branch: branch.to_string(),
             main_repo_path: main_repo.to_string_lossy().into_owned(),
             managed_by_aoe: true,
-            created_at: chrono::Utc::now(),
+            created_at: crate::time::Timestamp::now(),
             base_branch: None,
         }
     }
@@ -2648,6 +2651,53 @@ mod tests {
         let mut instance = Instance::new("Test", worktree.to_str().unwrap());
         instance.worktree_info = Some(test_worktree_info(branch, &main_repo));
         (temp, main_repo, worktree, instance)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn cleanup_defaults_read_a_workspace_launch_repo_config() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("default").unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let checkout = workspace.path().join("repo");
+        std::fs::create_dir_all(checkout.join(".agent-of-empires")).unwrap();
+        std::fs::write(
+            checkout.join(".agent-of-empires/config.toml"),
+            "[worktree]\nauto_cleanup = false\n",
+        )
+        .unwrap();
+        let mut row = Instance::new("ws", workspace.path().to_str().unwrap());
+        let checkout = checkout.to_string_lossy().into_owned();
+        row.workspace_info = Some(crate::session::WorkspaceInfo {
+            branch: "feat".into(),
+            workspace_dir: row.project_path.clone(),
+            repos: vec![crate::session::WorkspaceRepo {
+                name: "repo".into(),
+                source_path: checkout.clone(),
+                branch: "feat".into(),
+                worktree_path: checkout.clone(),
+                main_repo_path: checkout,
+                managed_by_aoe: true,
+                branch_preexisting: false,
+                base_branch: None,
+                base_branch_override: None,
+            }],
+            created_at: crate::time::Timestamp::now(),
+            cleanup_on_delete: true,
+        });
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+
+        let transaction = PurgeTransaction::reserve(storage, test_request(row), None)
+            .unwrap()
+            .unwrap_or_else(|result| panic!("purge refused: {result:?}"))
+            .resolve_cleanup_defaults()
+            .unwrap();
+        assert!(!transaction.request().delete_worktree);
     }
 
     fn test_request(instance: Instance) -> DeletionRequest {
@@ -3389,7 +3439,7 @@ mod tests {
             assert_eq!(result.teardown_started, change == "group after teardown");
             let retained = storage.load().unwrap();
             assert_eq!(retained.len(), 1);
-            assert!(!retained[0].has_fresh_lifecycle_reservation(Utc::now()));
+            assert!(!retained[0].has_fresh_lifecycle_reservation(Timestamp::now()));
             if change.starts_with("group ") {
                 assert_eq!(retained[0].group_path, "peer-group");
             }
@@ -3451,7 +3501,7 @@ mod tests {
         assert_eq!(retained.len(), 1);
         assert!(retained[0].is_structured());
         assert_eq!(retained[0].status, crate::session::Status::Idle);
-        assert!(!retained[0].has_fresh_lifecycle_reservation(Utc::now()));
+        assert!(!retained[0].has_fresh_lifecycle_reservation(Timestamp::now()));
     }
 
     #[test]
@@ -3477,7 +3527,7 @@ mod tests {
                     .try_acquire_lifecycle_reservation(
                         LifecycleOperation::Restore,
                         Instance::LIFECYCLE_RESERVATION_TTL,
-                        Utc::now(),
+                        Timestamp::now(),
                     )
                     .unwrap())
             })
@@ -4000,7 +4050,7 @@ mod tests {
             branch: "retained-branch".into(),
             main_repo_path: alias.to_string_lossy().into_owned(),
             managed_by_aoe: false,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             base_branch: None,
         });
         storage
@@ -4182,7 +4232,7 @@ mod tests {
         stored.workspace_info = Some(crate::session::WorkspaceInfo {
             branch: "work".into(),
             workspace_dir: workspace.to_string_lossy().into_owned(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             cleanup_on_delete: false,
             repos: vec![crate::session::WorkspaceRepo {
                 source_path: repo.to_string_lossy().into_owned(),
@@ -4200,7 +4250,7 @@ mod tests {
             .try_acquire_lifecycle_reservation(
                 LifecycleOperation::Launch,
                 Instance::LIFECYCLE_RESERVATION_TTL,
-                Utc::now(),
+                Timestamp::now(),
             )
             .unwrap();
         storage
@@ -4258,7 +4308,7 @@ mod tests {
             .try_acquire_lifecycle_reservation(
                 LifecycleOperation::Launch,
                 Instance::LIFECYCLE_RESERVATION_TTL,
-                Utc::now(),
+                Timestamp::now(),
             )
             .unwrap();
         let marker = scratch.join("owned");
@@ -4333,7 +4383,7 @@ mod tests {
             .try_acquire_lifecycle_reservation(
                 LifecycleOperation::Launch,
                 Instance::LIFECYCLE_RESERVATION_TTL,
-                Utc::now(),
+                Timestamp::now(),
             )
             .unwrap();
         let marker = scratch.join("owned");
@@ -4398,7 +4448,7 @@ mod tests {
             .try_acquire_lifecycle_reservation(
                 LifecycleOperation::Launch,
                 Instance::LIFECYCLE_RESERVATION_TTL,
-                Utc::now(),
+                Timestamp::now(),
             )
             .unwrap();
         let marker = scratch.join("owned");
@@ -4409,7 +4459,7 @@ mod tests {
             .try_acquire_lifecycle_reservation(
                 LifecycleOperation::Stop,
                 Instance::LIFECYCLE_RESERVATION_TTL,
-                Utc::now(),
+                Timestamp::now(),
             )
             .unwrap();
         storage
@@ -4452,7 +4502,7 @@ mod tests {
         let _guard = crate::session::test_support::isolate_app_dir();
         super::super::purge_owners::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
         crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        let earlier = Utc::now() - chrono::Duration::minutes(5);
+        let earlier = Timestamp::now() - crate::time::Duration::minutes(5);
         for (profile, same_lifecycle, same_timestamp) in [
             ("purge-stale-force", false, false),
             ("purge-same-clock-force", false, true),
@@ -4462,7 +4512,7 @@ mod tests {
             let mut requested = create_test_instance();
             requested.source_profile = profile.to_string();
             requested.trash();
-            let trashed_at = Utc::now();
+            let trashed_at = Timestamp::now();
             requested.trashed_at = Some(if same_timestamp { trashed_at } else { earlier });
             storage
                 .update(|instances, _| {
@@ -4555,7 +4605,7 @@ mod tests {
         assert!(!result.teardown_started);
         let retained = storage.load().unwrap();
         assert_eq!(retained.len(), 1);
-        assert!(!retained[0].has_fresh_lifecycle_reservation(Utc::now()));
+        assert!(!retained[0].has_fresh_lifecycle_reservation(Timestamp::now()));
 
         let mut retry = retained.into_iter().next().unwrap();
         retry.source_profile = profile.to_string();
@@ -4636,7 +4686,7 @@ mod tests {
         assert!(!result.teardown_started);
         let retained = storage.load().unwrap().remove(0);
         assert!(!retained.same_trash_lifecycle(&selected));
-        assert!(!retained.has_fresh_lifecycle_reservation(Utc::now()));
+        assert!(!retained.has_fresh_lifecycle_reservation(Timestamp::now()));
         assert_eq!(retained.failed_purge_forced(), None);
     }
 
@@ -5182,7 +5232,7 @@ mod tests {
                     base_branch_override: None,
                 })
                 .collect(),
-            created_at: chrono::Utc::now(),
+            created_at: crate::time::Timestamp::now(),
             cleanup_on_delete: true,
         }
     }
@@ -5467,7 +5517,7 @@ mod tests {
                 branch: "feature/x".to_string(),
                 main_repo_path: temp.path().join("not-a-repo").display().to_string(),
                 managed_by_aoe: true,
-                created_at: chrono::Utc::now(),
+                created_at: crate::time::Timestamp::now(),
                 base_branch: None,
             });
             let store = temp
@@ -5785,7 +5835,7 @@ mod tests {
                 branch: "feature/delete-me".to_string(),
                 main_repo_path: main_repo.to_string_lossy().to_string(),
                 managed_by_aoe: true,
-                created_at: chrono::Utc::now(),
+                created_at: crate::time::Timestamp::now(),
                 base_branch: None,
             });
 
@@ -5880,7 +5930,7 @@ mod tests {
                 branch: "main".to_string(),
                 main_repo_path: bare.to_string_lossy().to_string(),
                 managed_by_aoe: true,
-                created_at: chrono::Utc::now(),
+                created_at: crate::time::Timestamp::now(),
                 base_branch: None,
             });
 
@@ -6003,7 +6053,7 @@ mod tests {
                     branch: "work".into(),
                     workspace_dir: workspace.to_string_lossy().into_owned(),
                     repos: repos.clone(),
-                    created_at: Utc::now(),
+                    created_at: Timestamp::now(),
                     cleanup_on_delete: true,
                 });
                 let mut peer = Instance::new(
@@ -6030,7 +6080,7 @@ mod tests {
                         branch: "work".into(),
                         main_repo_path: repos[0].main_repo_path.clone(),
                         managed_by_aoe: false,
-                        created_at: Utc::now(),
+                        created_at: Timestamp::now(),
                         base_branch: None,
                     });
                 }
@@ -6142,7 +6192,7 @@ mod tests {
                     base_branch: None,
                     base_branch_override: None,
                 }],
-                created_at: chrono::Utc::now(),
+                created_at: crate::time::Timestamp::now(),
                 cleanup_on_delete: true,
             });
 
@@ -6349,7 +6399,7 @@ mod tests {
                 branch: "feature/delete-me".to_string(),
                 main_repo_path: main_repo.to_string_lossy().to_string(),
                 managed_by_aoe: true,
-                created_at: chrono::Utc::now(),
+                created_at: crate::time::Timestamp::now(),
                 base_branch: None,
             });
             let request = DeletionRequest {
@@ -6422,7 +6472,7 @@ mod tests {
                 branch: "feature/keep-me".to_string(),
                 main_repo_path: main_repo.to_string_lossy().to_string(),
                 managed_by_aoe: true,
-                created_at: chrono::Utc::now(),
+                created_at: crate::time::Timestamp::now(),
                 base_branch: None,
             });
 
@@ -6528,7 +6578,7 @@ mod tests {
                 branch: "feature/race-repro".to_string(),
                 main_repo_path: main_repo.to_string_lossy().to_string(),
                 managed_by_aoe: true,
-                created_at: chrono::Utc::now(),
+                created_at: crate::time::Timestamp::now(),
                 base_branch: None,
             });
 
@@ -6623,7 +6673,7 @@ mod tests {
                 branch: branch.to_string(),
                 main_repo_path: main_repo.to_string_lossy().to_string(),
                 managed_by_aoe: true,
-                created_at: chrono::Utc::now(),
+                created_at: crate::time::Timestamp::now(),
                 base_branch: None,
             });
             instance.sandbox_info = Some(SandboxInfo {
@@ -6884,7 +6934,7 @@ mod tests {
                     base_branch: None,
                     base_branch_override: None,
                 }],
-                created_at: chrono::Utc::now(),
+                created_at: crate::time::Timestamp::now(),
                 cleanup_on_delete: true,
             });
             let request = DeletionRequest {
@@ -7100,7 +7150,7 @@ mod tests {
             ),
             (
                 7,
-                row.trashed_at.unwrap() - chrono::Duration::seconds(1),
+                row.trashed_at.unwrap() - crate::time::Duration::seconds(1),
                 row.trash_lifecycle_id.clone().unwrap(),
             ),
             (7, row.trashed_at.unwrap(), uuid::Uuid::new_v4().to_string()),

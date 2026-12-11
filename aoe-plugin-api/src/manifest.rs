@@ -65,6 +65,15 @@ pub struct PluginManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<RuntimeSpec>,
 
+    /// Read-only work suggestions and the criteria they come in; grants no
+    /// session execution authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestions: Option<crate::suggestions::SuggestionsSpec>,
+
+    /// Host hooks the worker serves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<HooksSpec>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aoe_version: Option<String>,
 }
@@ -577,6 +586,8 @@ pub enum UiSlot {
     ComposerAction,
     /// A badge in a session's detail view (per session).
     DetailBadge,
+    /// A read-only status chip beside a session's composer (per session, API v25).
+    ComposerStatus,
     HomePane,
     Notification,
     /// A full dashboard view rendered from a plugin HTML bundle (global, API v16).
@@ -592,6 +603,7 @@ impl UiSlot {
                 | UiSlot::Pane
                 | UiSlot::ComposerAction
                 | UiSlot::DetailBadge
+                | UiSlot::ComposerStatus
         )
     }
 
@@ -607,6 +619,7 @@ impl UiSlot {
             UiSlot::Pane => "pane",
             UiSlot::ComposerAction => "composer-action",
             UiSlot::DetailBadge => "detail-badge",
+            UiSlot::ComposerStatus => "composer-status",
             UiSlot::HomePane => "home-pane",
             UiSlot::Notification => "notification",
             UiSlot::Page => "page",
@@ -638,6 +651,41 @@ pub fn deep_link_value_ok(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+}
+
+pub const MCP_REWRITE_DEFAULT_TIMEOUT_MS: u64 = 5_000;
+pub const MCP_REWRITE_MAX_TIMEOUT_MS: u64 = 30_000;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HooksSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_rewrite: Option<McpRewriteHook>,
+}
+
+/// Rewrites the MCP servers AoE forwards to a session's agent (`api_version >= 24`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpRewriteHook {
+    #[serde(default)]
+    pub applies_to: McpRewriteScope,
+    #[serde(default = "default_mcp_rewrite_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Lower runs first; ties break by plugin id.
+    #[serde(default)]
+    pub order: i32,
+}
+
+fn default_mcp_rewrite_timeout_ms() -> u64 {
+    MCP_REWRITE_DEFAULT_TIMEOUT_MS
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpRewriteScope {
+    #[default]
+    Sandbox,
+    All,
 }
 
 /// How the plugin's worker is launched.
@@ -691,6 +739,287 @@ pub enum ManifestError {
     Invalid(Vec<String>),
 }
 
+fn declaration_character_ok(c: char) -> bool {
+    !c.is_control()
+        && unicode_general_category::get_general_category(c)
+            != unicode_general_category::GeneralCategory::Format
+}
+
+fn declaration_word_ok(value: &str) -> bool {
+    !value.is_empty()
+        && !value.chars().any(|c| {
+            c.is_whitespace()
+                || !declaration_character_ok(c)
+                || matches!(
+                    c,
+                    '{' | '}'
+                        | ';'
+                        | '|'
+                        | '&'
+                        | '$'
+                        | '`'
+                        | '\\'
+                        | '"'
+                        | '\''
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '*'
+                        | '?'
+                        | '['
+                        | ']'
+                        | '#'
+                        | '!'
+                        | '~'
+                )
+        })
+}
+
+fn declaration_flag_ok(value: &str) -> bool {
+    value.len() <= 128 && value.starts_with('-') && declaration_word_ok(value)
+}
+
+fn declaration_env_name_ok(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !matches!(name, "HOME" | "PATH" | "SHELL" | "USER" | "LOGNAME" | "PWD")
+        && !["AOE_", "LD_", "DYLD_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+fn declaration_value_ok(value: &str) -> bool {
+    value.len() <= 4096 && value.chars().all(declaration_character_ok)
+}
+
+/// A worker RPC method name: dotted identifier segments, nothing else.
+fn declaration_method_ok(method: &str) -> bool {
+    (1..=64).contains(&method.len())
+        && method.split('.').all(|segment| {
+            !segment.is_empty()
+                && !segment.starts_with(|c: char| c.is_ascii_digit())
+                && segment
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        })
+}
+
+fn validate_agent_declaration(
+    i: usize,
+    integration: &crate::agent_integration::AgentIntegrationContribution,
+    status_integration: bool,
+    worker_runtime: bool,
+    check: &mut impl FnMut(bool, String),
+) {
+    use crate::agent_integration::{
+        AgentCaptureBackend, AgentCaptureContext, AgentKeyDeclaration, AgentResumeDeclaration,
+        AgentYoloDeclaration, SESSION_ID_TIMEOUT_MS_MAX, SESSION_ID_TIMEOUT_MS_MIN,
+    };
+    if let Some(session_id) = &integration.session_id {
+        check(
+            declaration_method_ok(&session_id.method),
+            format!(
+                "agent_integrations[{i}].session_id.method must be a worker RPC method name like \
+                 \"omp.session_id\""
+            ),
+        );
+        if let Some(method) = &session_id.launch_method {
+            check(
+                declaration_method_ok(method),
+                format!(
+                    "agent_integrations[{i}].session_id.launch_method must be a worker RPC method \
+                     name like \"omp.session_id.launch\""
+                ),
+            );
+        }
+        check(
+            (SESSION_ID_TIMEOUT_MS_MIN..=SESSION_ID_TIMEOUT_MS_MAX).contains(&session_id.timeout_ms),
+            format!(
+                "agent_integrations[{i}].session_id.timeout_ms must be {SESSION_ID_TIMEOUT_MS_MIN}..={SESSION_ID_TIMEOUT_MS_MAX}"
+            ),
+        );
+        check(
+            worker_runtime,
+            format!("agent_integrations[{i}].session_id requires the plugin to declare a [runtime] worker"),
+        );
+    }
+    if integration.launch.is_none()
+        && integration.detection.is_none()
+        && integration.reply_fallback.is_none()
+        && integration.session_id.is_none()
+    {
+        return;
+    }
+    check(
+        integration
+            .command
+            .as_ref()
+            .is_some_and(|command| !command.trim().is_empty()),
+        format!("agent_integrations[{i}] declarations require a non-blank command"),
+    );
+    if let Some(launch) = &integration.launch {
+        for (j, alias) in launch.aliases.iter().enumerate() {
+            check(!alias.is_empty() && alias.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_') && alias != &integration.tool && !launch.aliases[..j].contains(alias), format!("agent_integrations[{i}].launch.aliases[{j}] must be a unique lowercase agent id"));
+        }
+        for (field, flag) in [
+            ("oneshot_flag", &launch.oneshot_flag),
+            ("model_flag", &launch.model_flag),
+        ] {
+            if let Some(flag) = flag {
+                check(
+                    declaration_flag_ok(flag),
+                    format!("agent_integrations[{i}].launch.{field} must be one shell-safe flag"),
+                );
+            }
+        }
+        if let Some(template) = &launch.instruction_flag {
+            let valid = template.len() <= 256
+                && template.starts_with('-')
+                && template.matches("{}").count() == 1
+                && template.split_once("{}").is_some_and(|(before, after)| {
+                    (before.ends_with(' ') || before.ends_with('='))
+                        && (after.is_empty() || after.starts_with(' '))
+                })
+                && template
+                    .replacen("{}", "x", 1)
+                    .split(' ')
+                    .all(declaration_word_ok);
+            check(valid, format!("agent_integrations[{i}].launch.instruction_flag must contain one whole shell-safe placeholder"));
+        }
+        if let Some(yolo) = &launch.yolo {
+            let valid = match yolo {
+                AgentYoloDeclaration::Flag { flag } => declaration_flag_ok(flag),
+                AgentYoloDeclaration::Always => true,
+                AgentYoloDeclaration::Env { key, value } => {
+                    declaration_env_name_ok(key) && declaration_value_ok(value)
+                }
+            };
+            check(
+                valid,
+                format!("agent_integrations[{i}].launch.yolo is invalid"),
+            );
+        }
+        for (key, value) in &launch.container_env {
+            check(
+                declaration_env_name_ok(key) && declaration_value_ok(value),
+                format!("agent_integrations[{i}].launch.container_env[{key:?}] is invalid"),
+            );
+        }
+        if let Some(hint) = &launch.install_hint {
+            check(
+                !hint.trim().is_empty()
+                    && hint.len() <= 512
+                    && hint.chars().all(declaration_character_ok),
+                format!("agent_integrations[{i}].launch.install_hint is invalid"),
+            );
+        }
+        if let Some(resume) = &launch.resume {
+            let valid = match resume {
+                AgentResumeDeclaration::Flag { flag } => declaration_flag_ok(flag),
+                AgentResumeDeclaration::FlagPair {
+                    existing,
+                    new_session,
+                } => declaration_flag_ok(existing) && declaration_flag_ok(new_session),
+                AgentResumeDeclaration::Subcommand { command } => {
+                    !command.is_empty()
+                        && command.len() <= 64
+                        && !command.starts_with('-')
+                        && command.bytes().all(|c| {
+                            c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_'
+                        })
+                }
+            };
+            check(
+                valid,
+                format!("agent_integrations[{i}].launch.resume is invalid"),
+            );
+            check(
+                launch.capture.as_ref().is_some_and(|capture| {
+                    capture.backend == AgentCaptureBackend::Omp
+                        && (capture.host == AgentCaptureContext::PaneScoped
+                            || capture.sandbox == AgentCaptureContext::PaneScoped)
+                }),
+                format!("agent_integrations[{i}].launch.resume requires OMP capture in a pane-scoped context"),
+            );
+        }
+        if let Some(capture) = &launch.capture {
+            check(
+                launch.resume.is_some(),
+                format!("agent_integrations[{i}].launch.capture requires resume"),
+            );
+            check(
+                capture.backend == AgentCaptureBackend::Omp
+                    && matches!(
+                        capture.host,
+                        AgentCaptureContext::PaneScoped | AgentCaptureContext::Unsupported
+                    )
+                    && matches!(
+                        capture.sandbox,
+                        AgentCaptureContext::PaneScoped | AgentCaptureContext::Unsupported
+                    ),
+                format!("agent_integrations[{i}].launch.capture combination is not supported"),
+            );
+        }
+    }
+    if integration.detection.is_some() {
+        check(
+            status_integration,
+            format!("agent_integrations[{i}].detection requires session.integration"),
+        );
+    }
+    if let Some(reply) = &integration.reply_fallback {
+        check(!integration.replies && !reply.allow.is_empty() && !reply.deny.is_empty() && reply.allow_always.as_ref().is_none_or(|keys| !keys.is_empty()), format!("agent_integrations[{i}].reply_fallback requires nonempty keys and native replies disabled"));
+        for key in reply
+            .allow
+            .iter()
+            .chain(&reply.deny)
+            .chain(reply.allow_always.iter().flatten())
+        {
+            let valid = match key {
+                AgentKeyDeclaration::Literal { value } => {
+                    !value.is_empty()
+                        && value.len() <= 32
+                        && value.chars().all(declaration_character_ok)
+                }
+                AgentKeyDeclaration::Named { value } => matches!(
+                    value.as_str(),
+                    "Enter"
+                        | "Tab"
+                        | "Escape"
+                        | "Space"
+                        | "Backspace"
+                        | "Up"
+                        | "Down"
+                        | "Left"
+                        | "Right"
+                        | "Home"
+                        | "End"
+                        | "PageUp"
+                        | "PageDown"
+                        | "F1"
+                        | "F2"
+                        | "F3"
+                        | "F4"
+                        | "F5"
+                        | "F6"
+                        | "F7"
+                        | "F8"
+                        | "F9"
+                        | "F10"
+                        | "F11"
+                        | "F12"
+                ),
+            };
+            check(
+                valid,
+                format!("agent_integrations[{i}].reply_fallback contains an invalid key"),
+            );
+        }
+    }
+}
+
 impl PluginManifest {
     /// Parse and validate an `aoe-plugin.toml` document.
     pub fn from_toml_str(input: &str) -> Result<Self, ManifestError> {
@@ -731,14 +1060,18 @@ impl PluginManifest {
         };
         let req = semver::VersionReq::parse(req)
             .map_err(|e| format!("aoe_version {req:?} is not a valid semver requirement: {e}"))?;
-        let host_version = semver::Version::parse(host)
+        let mut host_version = semver::Version::parse(host)
             .map_err(|e| format!("host aoe version {host:?} is not valid semver: {e}"))?;
+        // Nightly `X.Y.(Z+1)-nightly.*` is built on stable `X.Y.Z`: match as that release, since
+        // a plain requirement such as `>=1.20` never matches a prerelease.
+        if host_version.pre.as_str().starts_with("nightly.") && host_version.patch > 0 {
+            host_version.pre = semver::Prerelease::EMPTY;
+            host_version.patch -= 1;
+        }
         if req.matches(&host_version) {
             Ok(())
         } else {
-            Err(format!(
-                "plugin requires aoe {req}; this host is {host_version}"
-            ))
+            Err(format!("plugin requires aoe {req}; this host is {host}"))
         }
     }
 
@@ -994,7 +1327,45 @@ impl PluginManifest {
             .capabilities
             .iter()
             .any(|capability| capability.as_str() == "session.integration");
+        let worker_runtime = self.runtime.is_some();
         for (i, integration) in self.agent_integrations.iter().enumerate() {
+            validate_agent_declaration(
+                i,
+                integration,
+                status_integration,
+                worker_runtime,
+                &mut check,
+            );
+            check(
+                self.api_version >= 21
+                    || (integration.launch.is_none()
+                        && integration.detection.is_none()
+                        && integration.reply_fallback.is_none()
+                        && integration.session_id.is_none()),
+                format!("agent_integrations[{i}] declarations require api_version >= 21"),
+            );
+            check(
+                self.api_version >= 22 || integration.session_id.is_none(),
+                format!("agent_integrations[{i}].session_id requires api_version >= 22"),
+            );
+            if let Some(delay) = integration
+                .launch
+                .as_ref()
+                .and_then(|launch| launch.send_keys_enter_delay_ms)
+            {
+                check(
+                    self.api_version >= 22,
+                    format!(
+                        "agent_integrations[{i}].launch.send_keys_enter_delay_ms requires api_version >= 22"
+                    ),
+                );
+                check(
+                    delay <= 2_000,
+                    format!(
+                        "agent_integrations[{i}].launch.send_keys_enter_delay_ms must be at most 2000"
+                    ),
+                );
+            }
             check(
                 if status_integration {
                     !integration.provider_versions.is_empty()
@@ -1129,6 +1500,12 @@ impl PluginManifest {
                 "composer-action UI slots require api_version >= 8".into(),
             );
         }
+        if self.api_version < 25 {
+            check(
+                self.ui.iter().all(|u| u.slot != UiSlot::ComposerStatus),
+                "composer-status UI slots require api_version >= 25".into(),
+            );
+        }
         if self.api_version < 9 {
             check(
                 self.settings.iter().all(|s| {
@@ -1211,6 +1588,81 @@ impl PluginManifest {
             check(
                 self.ui.iter().all(|u| !u.deep_link),
                 "deep_link requires api_version >= 20".into(),
+            );
+        }
+        if let Some(suggestions) = &self.suggestions {
+            check(
+                self.api_version >= 23,
+                "suggestions require api_version >= 23".into(),
+            );
+            check(
+                !suggestions.sources.is_empty(),
+                "suggestions must declare at least one source".into(),
+            );
+            let mut criteria = std::collections::HashSet::new();
+            for source in &suggestions.sources {
+                let criterion = source.criterion.as_str();
+                check(
+                    !criterion.trim().is_empty()
+                        && criterion.len() <= crate::suggestions::MAX_KEY_BYTES,
+                    "suggestion source criterion must be non-empty and at most 256 bytes".into(),
+                );
+                check(
+                    criteria.insert(criterion),
+                    format!("duplicate suggestion source criterion {criterion:?}"),
+                );
+                check(
+                    !source.label.trim().is_empty(),
+                    format!("suggestion source {criterion:?} needs a label"),
+                );
+                check(
+                    source
+                        .variables
+                        .iter()
+                        .collect::<std::collections::HashSet<_>>()
+                        .len()
+                        == source.variables.len(),
+                    format!("suggestion source {criterion:?} has duplicate variables"),
+                );
+                check(
+                    source.variables.iter().all(|name| {
+                        !name.is_empty()
+                            && name
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                    }),
+                    format!("suggestion source {criterion:?} variables must match [a-z0-9_]+"),
+                );
+            }
+            check(
+                self.runtime.is_some(),
+                "suggestions require a runtime worker".into(),
+            );
+            check(
+                self.capabilities
+                    .iter()
+                    .any(|cap| cap.as_str() == "runtime.worker"),
+                "suggestions require the runtime.worker capability".into(),
+            );
+        }
+        if let Some(hook) = self.hooks.as_ref().and_then(|h| h.mcp_rewrite.as_ref()) {
+            check(
+                self.api_version >= 24,
+                "hooks.mcp_rewrite requires api_version >= 24".into(),
+            );
+            check(
+                self.capabilities
+                    .iter()
+                    .any(|c| c.as_str() == "mcp.rewrite"),
+                "hooks.mcp_rewrite requires the mcp.rewrite capability".into(),
+            );
+            check(
+                self.runtime.is_some(),
+                "hooks.mcp_rewrite requires a runtime worker".into(),
+            );
+            check(
+                (1..=MCP_REWRITE_MAX_TIMEOUT_MS).contains(&hook.timeout_ms),
+                format!("hooks.mcp_rewrite.timeout_ms must be 1..={MCP_REWRITE_MAX_TIMEOUT_MS}"),
             );
         }
         for key in self.setting_defaults.keys() {
@@ -1325,6 +1777,85 @@ mod tests {
              [[settings.fields]]\nkey = \"match\"\nlabel = \"URL patterns\"\ntype = \"string_list\"\nrequired = true\n\n\
              [[settings.fields]]\nkey = \"gate\"\nlabel = \"Gate check command\"\ntype = \"string\"\nrequired = true\n"
         )
+    }
+
+    fn mcp_rewrite_toml(api_version: u32, caps: &str, hook_body: &str) -> String {
+        format!(
+            "id = \"acme.gate\"\nname = \"Gate\"\nversion = \"1.0.0\"\napi_version = {api_version}\n\
+             capabilities = [{caps}]\n\n\
+             [runtime]\nkind = \"command\"\ncommand = [\"bin/worker\"]\n\n\
+             [hooks.mcp_rewrite]\n{hook_body}"
+        )
+    }
+
+    #[test]
+    fn mcp_rewrite_hook_parses_with_defaults() {
+        let m = PluginManifest::from_toml_str(&mcp_rewrite_toml(
+            24,
+            "\"runtime.worker\", \"mcp.rewrite\"",
+            "",
+        ))
+        .expect("v23 hook parses");
+        let hook = m.hooks.unwrap().mcp_rewrite.unwrap();
+        assert_eq!(hook.applies_to, McpRewriteScope::Sandbox);
+        assert_eq!(hook.timeout_ms, MCP_REWRITE_DEFAULT_TIMEOUT_MS);
+        assert_eq!(hook.order, 0);
+    }
+
+    #[test]
+    fn mcp_rewrite_hook_parses_explicit_values() {
+        let m = PluginManifest::from_toml_str(&mcp_rewrite_toml(
+            24,
+            "\"runtime.worker\", \"mcp.rewrite\"",
+            "applies_to = \"all\"\ntimeout_ms = 1200\norder = -5\n",
+        ))
+        .unwrap();
+        let hook = m.hooks.unwrap().mcp_rewrite.unwrap();
+        assert_eq!(hook.applies_to, McpRewriteScope::All);
+        assert_eq!(hook.timeout_ms, 1200);
+        assert_eq!(hook.order, -5);
+    }
+
+    #[test]
+    fn mcp_rewrite_hook_is_validated() {
+        let ok_caps = "\"runtime.worker\", \"mcp.rewrite\"";
+        let no_runtime =
+            "id = \"acme.gate\"\nname = \"Gate\"\nversion = \"1.0.0\"\napi_version = 24\n\
+             capabilities = [\"mcp.rewrite\"]\n\n[hooks.mcp_rewrite]\n"
+                .to_string();
+        rejects(&[
+            (
+                "below v23",
+                mcp_rewrite_toml(23, ok_caps, ""),
+                "api_version >= 24",
+            ),
+            (
+                "missing capability",
+                mcp_rewrite_toml(24, "\"runtime.worker\"", ""),
+                "mcp.rewrite capability",
+            ),
+            ("missing runtime", no_runtime, "runtime worker"),
+            (
+                "zero timeout",
+                mcp_rewrite_toml(24, ok_caps, "timeout_ms = 0\n"),
+                "timeout_ms",
+            ),
+            (
+                "huge timeout",
+                mcp_rewrite_toml(24, ok_caps, "timeout_ms = 30001\n"),
+                "timeout_ms",
+            ),
+            (
+                "bad scope",
+                mcp_rewrite_toml(24, ok_caps, "applies_to = \"never\"\n"),
+                "applies_to",
+            ),
+            (
+                "unknown hook key",
+                mcp_rewrite_toml(24, ok_caps, "bogus = 1\n"),
+                "bogus",
+            ),
+        ]);
     }
 
     fn rejects(cases: &[(&str, String, &str)]) {

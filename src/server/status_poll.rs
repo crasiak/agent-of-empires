@@ -54,8 +54,8 @@ pub(super) fn decide_passive_transition(
     // make the sampled row look Error/Stopped, but the poller has no authority
     // to overwrite either the pre-launch status or a row with a fresh durable
     // lifecycle reservation.
-    let lifecycle_owned =
-        inst.status == Status::Starting || inst.has_fresh_lifecycle_reservation(chrono::Utc::now());
+    let lifecycle_owned = inst.status == Status::Starting
+        || inst.has_fresh_lifecycle_reservation(crate::time::Timestamp::now());
     let patch = (!inst.is_structured() && !lifecycle_owned)
         .then(|| crate::session::PassiveStatusPatch::from_instance(inst));
     // Structured rows are excluded for the same reason as the patch: the poll
@@ -203,7 +203,7 @@ async fn sample_sandbox_health(
                     row.status,
                     Status::Starting | Status::Creating | Status::Deleting
                 )
-                && !row.has_fresh_lifecycle_reservation(chrono::Utc::now())
+                && !row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())
         })
         .filter_map(|row| {
             row.sandbox_info.as_ref().map(|sandbox| {
@@ -304,7 +304,7 @@ async fn refresh_sandbox_stores(state: &Arc<AppState>) {
                     row.status,
                     Status::Starting | Status::Creating | Status::Deleting
                 )
-                || row.has_fresh_lifecycle_reservation(chrono::Utc::now())
+                || row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())
                 || row.sandbox_store_generation < container_config::CURRENT_SANDBOX_STORE_GENERATION
             {
                 return Ok(());
@@ -312,7 +312,7 @@ async fn refresh_sandbox_stores(state: &Arc<AppState>) {
             let config = store.configuration(Some(store.storage().profile()))?;
             let container = crate::containers::DockerContainer::from_session_id(&id);
             let command = row.get_tool_command();
-            if row.predates_shared_credential(&container, command, &config.session)? {
+            if row.predates_shared_credential(&container, &command, &config.session)? {
                 return Ok(());
             }
             store.check_available()?;
@@ -323,7 +323,7 @@ async fn refresh_sandbox_stores(state: &Arc<AppState>) {
                 &config,
                 &id,
                 &row.tool,
-                Some(command),
+                Some(&command),
                 CredentialFold::SeedOnly,
                 auto_propagate,
             );
@@ -360,13 +360,21 @@ pub(super) async fn maintenance_loop(
     let mut acp_parked: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut acp_capacity_deferred: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    let mut acp_stop_notified = std::collections::HashSet::new();
     let mut last_container_check: Option<std::time::Instant> = None;
     let mut last_credential_refresh = std::time::Instant::now();
     let mut last_purge_recovery = std::time::Instant::now() - std::time::Duration::from_secs(30);
     loop {
+        let mut rate_limit_parked = false;
         tokio::select! {
             _ = state.shutdown.cancelled() => return,
             _ = interval.tick() => {}
+            _ = state.acp_supervisor.rate_limit_parked() => rate_limit_parked = true,
+        }
+        // A fresh park is registered by this pass's resume step, so the reaper acts on it from
+        // the next one; both run now instead of waiting out the reaper cadence.
+        if rate_limit_parked {
+            acp_reap_cadence.rate_limit = None;
         }
         {
             let rows = state.instances.read().await;
@@ -401,8 +409,12 @@ pub(super) async fn maintenance_loop(
             &mut acp_respawn_history,
             &mut acp_parked,
             &mut acp_capacity_deferred,
+            &mut acp_stop_notified,
         )
         .await;
+        if rate_limit_parked {
+            acp_reap_cadence.rate_limit = None;
+        }
         reap_idle_sessions(&state, &mut last_session_idle_reap).await;
         update_sleep_inhibit(
             &state,
@@ -419,7 +431,34 @@ pub(super) async fn status_poll_loop(
         Arc<std::collections::HashMap<String, super::reload::SandboxHealth>>,
     >,
 ) {
+    status_poll_loop_observed(
+        state,
+        health,
+        #[cfg(test)]
+        None,
+    )
+    .await;
+}
+
+pub(super) async fn status_poll_loop_observed(
+    state: Arc<AppState>,
+    health: tokio::sync::watch::Receiver<
+        Arc<std::collections::HashMap<String, super::reload::SandboxHealth>>,
+    >,
+    #[cfg(test)] completed: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+) {
+    #[cfg(test)]
+    struct TickCompleted(Option<tokio::sync::mpsc::UnboundedSender<()>>);
+    #[cfg(test)]
+    impl Drop for TickCompleted {
+        fn drop(&mut self) {
+            if let Some(sender) = &self.0 {
+                let _ = sender.send(());
+            }
+        }
+    }
     let mut first = true;
+    let mut sessions_cache = super::reload::ProfileSessionsCache::default();
     loop {
         if !first {
             let period = if state.runtime.has_subscribers() {
@@ -434,6 +473,8 @@ pub(super) async fn status_poll_loop(
             }
         }
         first = false;
+        #[cfg(test)]
+        let _completed = TickCompleted(completed.clone());
         let namespace = state.profile_namespace.read().await;
         let reload_lane = state.reload_lane.lock().await;
         let snapshot_guard = state.session_service.disk_reload_guard().await;
@@ -467,8 +508,7 @@ pub(super) async fn status_poll_loop(
         let file_watch_for_poll = state.file_watch.clone();
         let sandbox_health = health.borrow().clone();
         let updated = tokio::task::spawn_blocking(move || {
-            let (mut loaded, mut metadata) =
-                super::reload::load_profiles_for_reload(&file_watch_for_poll);
+            let (mut loaded, mut metadata) = sessions_cache.load(&file_watch_for_poll);
             drop(snapshot_guard);
             seed_tick_tracking(&mut loaded.instances, &prev_tracking);
             crate::tmux::refresh_session_cache();
@@ -531,7 +571,7 @@ pub(super) async fn status_poll_loop(
                 &supplementary_prev,
                 pane_metadata.as_ref().ok(),
             );
-            (loaded, metadata, live_structured_worker_records(), prev)
+            (loaded, metadata, live_structured_worker_records(), prev, sessions_cache)
         })
         .await;
 
@@ -545,11 +585,13 @@ pub(super) async fn status_poll_loop(
                         profiles: Vec::new(),
                     })
                     .await;
+                sessions_cache = super::reload::ProfileSessionsCache::default();
                 continue;
             }
         };
         {
-            let (mut loaded, metadata, live_worker_records, prev) = updated;
+            let (mut loaded, metadata, live_worker_records, prev, returned_cache) = updated;
+            sessions_cache = returned_cache;
             let instances = &mut loaded.instances;
             let unread_enabled = crate::session::unread_enabled();
             let mut bundles: std::collections::HashMap<String, PassiveTransitionWrites> =
@@ -581,9 +623,12 @@ pub(super) async fn status_poll_loop(
             .await;
             drop(reload_lane);
             drop(namespace);
-            if let Err(error) = state.runtime.publish(&state).await {
-                tracing::error!(target: "server.status", %error, "terminal snapshot publication failed");
-                continue;
+            // A status move must be published before the next tick so status hooks see every
+            // transition; idle ticks only request a publish.
+            if !changes.is_empty() {
+                if let Err(error) = state.runtime.publish(&state).await {
+                    tracing::error!(target: "server.status", %error, "terminal snapshot publication failed");
+                }
             }
             for change in changes {
                 if change.old == Status::Running && change.new == Status::Idle {
@@ -821,7 +866,7 @@ mod tests {
             .try_acquire_lifecycle_reservation(
                 crate::session::LifecycleOperation::Launch,
                 Instance::LIFECYCLE_RESERVATION_TTL,
-                chrono::Utc::now(),
+                crate::time::Timestamp::now(),
             )
             .unwrap();
         // Model the delayed pane-absent observation: the in-memory sample has
@@ -836,8 +881,8 @@ mod tests {
     fn decide_passive_transition_patches_plain_tmux_session() {
         let mut inst = Instance::new("tmux-session", "/tmp/test");
         inst.status = Status::Idle;
-        inst.idle_entered_at = Some(chrono::Utc::now());
-        inst.last_accessed_at = Some(chrono::Utc::now());
+        inst.idle_entered_at = Some(crate::time::Timestamp::now());
+        inst.last_accessed_at = Some(crate::time::Timestamp::now());
 
         let decision = decide_passive_transition(&inst, Status::Running, false);
 
@@ -959,8 +1004,8 @@ mod tests {
     async fn flush_passive_transition_routes_patches_per_profile() {
         let _app_dir = crate::session::test_support::isolate_app_dir();
 
-        let old = chrono::Utc::now() - chrono::Duration::minutes(1);
-        let new_ts = chrono::Utc::now();
+        let old = crate::time::Timestamp::now() - crate::time::Duration::minutes(1);
+        let new_ts = crate::time::Timestamp::now();
 
         let mut a1 = Instance::new("session-a", "/tmp/a");
         a1.source_profile = "flush-a".to_string();

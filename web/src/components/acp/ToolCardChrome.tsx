@@ -17,10 +17,10 @@ import { parseJsonObject } from "../../lib/acpArgs";
 import { useAcpPrefs } from "../../lib/acpPrefs";
 import type { ActivityRow, ToolCall } from "../../lib/acpTypes";
 import { hasAnsi, parseAnsi, type AnsiSegment, type AnsiStyle } from "../../lib/ansi";
-import { highlightSnippet } from "../../lib/snippetHighlighter";
+import { highlightSnippet, peekHighlight } from "../../lib/snippetHighlighter";
 import { useAcpFileRef } from "./AcpFileRefContext";
 import { useToolExpansionStore, useToolId, type ExpansionOverride } from "./ToolExpansion";
-import { useToolDisplayMode } from "./ToolDisplayMode";
+import { expansionBaseline, expansionMode, useToolDisplay } from "./ToolDisplayMode";
 import { CopyMarkdownButton } from "./CopyMarkdownButton";
 import { WrapBar, WrapLines, WrapToggle, useWrapState } from "./WrapToggle";
 
@@ -77,19 +77,19 @@ export function spanTimes(items: { tool: ToolCall; result?: ActivityRow }[]) {
   return { startedAt, endedAt };
 }
 
-/** Expand state. Failed cards open by default and compact density closes the
- *  rest; a user toggle overrides the baseline only for the density it was made in.
- *  Inside a `ToolIdProvider` the toggle lives in the shared store, so it outlives
- *  a remount. `seed` starts a local card at that state in the current density, as a
- *  group that absorbs its children's open state. */
+/** Expand state: `expansionBaseline`, overridden by a user toggle only under the
+ *  mode it was made in. Inside a `ToolIdProvider` the toggle lives in the shared
+ *  store, so it outlives a remount. `seed` starts a local card at that state in the
+ *  current mode, as a group that absorbs its children's open state. */
 export function useToolCardExpansion(status: Status, defaultOpen = false, seed?: boolean) {
-  const density = useToolDisplayMode();
-  const baseline = status === "err" ? true : density === "compact" ? false : defaultOpen;
+  const display = useToolDisplay();
+  const mode = expansionMode(display);
+  const baseline = expansionBaseline(display, status === "err", defaultOpen);
   const store = useToolExpansionStore();
   const id = useToolId();
   const shared = store !== null && id !== null;
   const [local, setLocal] = useState<ExpansionOverride | null>(() =>
-    seed === undefined ? null : { density, open: seed },
+    seed === undefined ? null : { mode, open: seed },
   );
   const stored = useSyncExternalStore(
     store?.subscribe ?? noopSubscribe,
@@ -97,18 +97,18 @@ export function useToolCardExpansion(status: Status, defaultOpen = false, seed?:
     () => null,
   );
   const override = shared ? stored : local;
-  const active = override && override.density === density ? override.open : null;
+  const active = override && override.mode === mode ? override.open : null;
   const open = active ?? baseline;
   const setOpen = useCallback(
     (action: SetStateAction<boolean>) => {
       const next = (prev: ExpansionOverride | null): ExpansionOverride => {
-        const current = prev && prev.density === density ? prev.open : baseline;
-        return { density, open: typeof action === "function" ? action(current) : action };
+        const current = prev && prev.mode === mode ? prev.open : baseline;
+        return { mode, open: typeof action === "function" ? action(current) : action };
       };
       if (shared) store.update(id, next);
       else setLocal(next);
     },
-    [density, baseline, shared, store, id],
+    [mode, baseline, shared, store, id],
   );
   return [open, setOpen] as const;
 }
@@ -326,7 +326,6 @@ export function HighlightedBlock({
   // a theme switch keeps the old palette until the re-highlight lands.
   // NUL-delimited (as the escape sequence: a raw NUL byte in source makes git
   // treat the file as binary) so field concatenations cannot collide.
-  const [result, setResult] = useState<{ key: string; html: string } | null>(null);
   const [showAll, setShowAll] = useState(false);
   const [wrapped, toggleWrap] = useWrapState();
   const shiki = useShikiTheme();
@@ -339,11 +338,24 @@ export function HighlightedBlock({
   const inputKey = `${effectiveLang ?? ""}\u0000${shown}`;
   // Shiki cannot highlight SGR escapes, so ANSI output renders styled spans instead.
   const ansi = hasAnsi(shown);
+  // A cache hit renders highlighted on first paint, so a remounted block never flashes plain text.
+  const cached = useMemo(
+    () =>
+      !ansi && effectiveLang
+        ? peekHighlight(shown, { langHint: effectiveLang, theme: shiki.theme, appearance: shiki.appearance })
+        : undefined,
+    [ansi, effectiveLang, shown, shiki.theme, shiki.appearance],
+  );
+  // Seeded from a mount-time cache hit so a later theme switch keeps that palette.
+  const [result, setResult] = useState<{ key: string; html: string } | null>(() =>
+    cached !== undefined ? { key: inputKey, html: cached } : null,
+  );
 
   useEffect(() => {
     if (ansi) return;
     let cancelled = false;
     if (!effectiveLang) return;
+    if (cached !== undefined) return;
     (async () => {
       try {
         const out = await highlightSnippet(shown, {
@@ -360,9 +372,9 @@ export function HighlightedBlock({
     return () => {
       cancelled = true;
     };
-  }, [effectiveLang, shown, inputKey, shiki.theme, shiki.appearance, ansi]);
+  }, [effectiveLang, shown, inputKey, shiki.theme, shiki.appearance, ansi, cached]);
 
-  const html = result && result.key === inputKey ? result.html : null;
+  const html = cached ?? (result && result.key === inputKey ? result.html : null);
 
   return (
     <div className="border-t border-surface-800 bg-surface-950">

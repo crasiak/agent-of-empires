@@ -27,19 +27,20 @@ fn group_membership<'a>(
     }
 }
 
+/// What a restart request did.
+pub(super) enum RestartSubmit {
+    /// Sent to the daemon; the Session is now in `restart_in_flight`.
+    Submitted,
+    /// Not sent: transient row, shelved, in flight already, or inside the key-repeat cooldown.
+    Skipped,
+    /// The runtime refused the request before it was sent.
+    Refused(String),
+}
+
 impl HomeView {
-    /// Why this process may not write `projects.json`, or `None` when it may.
-    ///
-    /// The runtime republishes the registry in every snapshot
-    /// (`global_projects`), so once it owns the rows a local write diverges
-    /// from the state it will send back next. No runtime route exists for a
-    /// client-side pin: the daemon's own project mutations map to
-    /// `POST /api/projects` / `PATCH /api/projects/{name}` /
-    /// Project registry has an independent local-write policy; sessions/groups never write locally.
+    /// Why this process may not write `projects.json`, or `None` when it may: only while a
+    /// writable Daemon is attached, since it republishes the registry in every snapshot.
     pub(super) fn project_write_block(&self) -> Option<&'static str> {
-        if !self.project_registry_authoritative {
-            return None;
-        }
         if self.session_feed.cityhall_mode() {
             return Some("The attached runtime serves a City Hall client, whose policy does not allow this process to write the project registry locally");
         }
@@ -214,11 +215,12 @@ impl HomeView {
         }
     }
 
-    pub(super) fn create_session(&mut self, data: NewSessionData) -> anyhow::Result<String> {
+    pub(super) fn create_session_with_reveal(
+        &mut self,
+        data: NewSessionData,
+        reveal: bool,
+    ) -> anyhow::Result<String> {
         let target_profile = data.profile.clone();
-
-        // In unified mode, all instances are loaded, so use them for title dedup.
-        // For the target profile, filter to that profile's instances.
         let existing_titles: Vec<&str> = self
             .instances()
             .filter(|i| i.source_profile == target_profile)
@@ -230,8 +232,6 @@ impl HomeView {
             .filter_map(|i| i.worktree_info.as_ref().map(|w| w.branch.as_str()))
             .collect();
 
-        // `structured` is applied post-build (mirrors the web create
-        // handler); read it off before the params conversion consumes data.
         let structured = data.structured;
         let params = InstanceParams::from(data);
 
@@ -241,7 +241,7 @@ impl HomeView {
             &existing_branches,
             &target_profile,
         )?;
-        self.accept_built_session(build_result, target_profile, structured)
+        self.accept_built_session_with_reveal(build_result, target_profile, structured, reveal)
     }
 
     pub(super) fn accept_built_session(
@@ -250,17 +250,33 @@ impl HomeView {
         target_profile: String,
         structured: bool,
     ) -> anyhow::Result<String> {
+        self.accept_built_session_with_reveal(build_result, target_profile, structured, true)
+    }
+
+    fn accept_built_session_with_reveal(
+        &mut self,
+        build_result: builder::BuildResult,
+        target_profile: String,
+        structured: bool,
+        reveal: bool,
+    ) -> anyhow::Result<String> {
         let mut instance = build_result.instance;
-        instance.source_profile = target_profile.clone();
+        instance.source_profile = target_profile;
         if structured {
             builder::structured::apply_structured_choice(&mut instance);
         }
-        self.insert_new_session(instance)
+        self.insert_new_session_with_reveal(instance, reveal)
     }
 
-    /// Persist a built instance the way `aoe session import` does; the daemon
-    /// publishes the row from storage, and the display mirror shows it until then.
     pub(super) fn insert_new_session(&mut self, instance: Instance) -> anyhow::Result<String> {
+        self.insert_new_session_with_reveal(instance, true)
+    }
+
+    fn insert_new_session_with_reveal(
+        &mut self,
+        instance: Instance,
+        reveal: bool,
+    ) -> anyhow::Result<String> {
         let session_id = instance.id.clone();
         // A new profile has no directory yet, so create rather than open it.
         Storage::new_unwatched(&instance.source_profile)?.update(|rows, groups| {
@@ -272,13 +288,14 @@ impl HomeView {
             }
             Ok(())
         })?;
-        crate::tui::app::record_session_create();
         crate::usage::record_lifecycle(&instance, crate::usage::UsageKind::InstanceCreated);
         crate::tips::record_session_creations(1);
         self.instances.insert(session_id.clone(), instance);
-        self.rebuild_group_trees();
-        self.rebuild_flat_items();
-        self.select_and_reveal_session(&session_id);
+        if reveal {
+            self.rebuild_group_trees();
+            self.rebuild_flat_items();
+            self.select_and_reveal_session(&session_id);
+        }
         Ok(session_id)
     }
 
@@ -409,28 +426,60 @@ impl HomeView {
         new_command_override: Option<&str>,
         for_update: bool,
     ) -> anyhow::Result<()> {
-        let id = match &self.selected_session {
-            Some(id) => id.clone(),
-            None => return Ok(()),
+        let Some(id) = self.selected_session.clone() else {
+            return Ok(());
         };
+        if let RestartSubmit::Refused(error) = self.restart_session_by_id(
+            &id,
+            new_profile,
+            new_tool,
+            new_extra_args,
+            new_command_override,
+            for_update,
+        ) {
+            self.info_dialog = Some(InfoDialog::new(
+                "Restart failed",
+                &format!("{error}\nReconnect the runtime and try again."),
+            ));
+        }
+        Ok(())
+    }
 
+    /// Whether `id` was restarted too recently for another restart to be accepted.
+    pub(super) fn restart_cooling_down(&self, id: &str) -> bool {
+        self.restart_cooldown_at
+            .get(id)
+            .is_some_and(|prev| prev.elapsed() < std::time::Duration::from_millis(1500))
+    }
+
+    /// Submit a restart for one Session, whatever the cursor is on. Launch edits travel
+    /// with the command; `None` keeps what the Session already runs.
+    pub(super) fn restart_session_by_id(
+        &mut self,
+        id: &str,
+        new_profile: Option<&str>,
+        new_tool: Option<&str>,
+        new_extra_args: Option<&str>,
+        new_command_override: Option<&str>,
+        for_update: bool,
+    ) -> RestartSubmit {
         // A daemon start for this row is already in flight. The start runs
         // off the event loop now, so the 1.5s keyboard-repeat debounce below
         // does not cover a deliberate second press during a multi-second
         // start. Without this guard a duplicate submit would churn the
         // still-booting agent a second time.
-        if self.restart_in_flight.contains(&id) {
-            return Ok(());
+        if self.restart_in_flight.contains(id) {
+            return RestartSubmit::Skipped;
         }
 
-        if self.refuse_start_if_shelved(&id) {
-            return Ok(());
+        if self.refuse_start_if_shelved(id) {
+            return RestartSubmit::Skipped;
         }
 
         // Skip transient rows. Snoozed rows only skip when the user is
         // in Attention sort; see method doc.
         let in_attention = self.sort_order == crate::session::config::SortOrder::Attention;
-        let (skip, wake_snooze) = match self.get_instance(&id) {
+        let (skip, wake_snooze) = match self.get_instance(id) {
             Some(inst) => {
                 let snoozed = inst.is_snoozed();
                 let skip = matches!(inst.status, Status::Creating | Status::Deleting)
@@ -438,20 +487,18 @@ impl HomeView {
                 let wake_snooze = snoozed && !in_attention;
                 (skip, wake_snooze)
             }
-            None => return Ok(()),
+            None => return RestartSubmit::Skipped,
         };
         if skip {
-            return Ok(());
+            return RestartSubmit::Skipped;
         }
 
         // Spam-debounce. Holding `e` or pressing it twice fast otherwise
         // races overlapping restart_with_size calls.
-        let now = std::time::Instant::now();
-        if let Some(prev) = self.restart_cooldown_at.get(&id) {
-            if now.duration_since(*prev) < std::time::Duration::from_millis(1500) {
-                return Ok(());
-            }
+        if self.restart_cooling_down(id) {
+            return RestartSubmit::Skipped;
         }
+        let now = std::time::Instant::now();
         let body = crate::daemon::RestartSessionBody {
             size: crate::terminal::get_size().and_then(|(cols, rows)| {
                 Some(crate::daemon::TerminalSize {
@@ -470,17 +517,13 @@ impl HomeView {
         };
         if let Err(error) = self
             .session_feed
-            .submit(id.clone(), crate::daemon::SessionMutation::Restart(body))
+            .submit(id.to_owned(), crate::daemon::SessionMutation::Restart(body))
         {
-            self.info_dialog = Some(InfoDialog::new(
-                "Restart failed",
-                &format!("{error}\nReconnect the runtime and try again."),
-            ));
-            return Ok(());
+            return RestartSubmit::Refused(error.to_string());
         }
-        self.restart_cooldown_at.insert(id.clone(), now);
-        self.restart_in_flight.insert(id);
-        Ok(())
+        self.restart_cooldown_at.insert(id.to_owned(), now);
+        self.restart_in_flight.insert(id.to_owned());
+        RestartSubmit::Submitted
     }
 
     pub(super) fn submit_session_delete(&mut self, options: &DeleteOptions) -> anyhow::Result<()> {
@@ -505,8 +548,12 @@ impl HomeView {
         body.delete_sandbox = options.delete_sandbox;
         body.force_delete = options.force_delete;
         body.keep_scratch = options.keep_scratch;
-        self.session_feed
-            .submit_request(id, crate::tui::session_feed::SessionRequest::Purge(body))
+        self.session_feed.submit_request(
+            id.clone(),
+            crate::tui::session_feed::SessionRequest::Purge(body),
+        )?;
+        self.close_breakout_of(&id);
+        Ok(())
     }
 
     pub(super) fn delete_selected_group(
@@ -566,6 +613,13 @@ impl HomeView {
         };
         anyhow::ensure!(!has_creating, "A session in this group is still being created. Wait for it to finish before deleting the group.");
         anyhow::ensure!(!has_restarting, "A session in this group is still restarting. Wait for it to finish before deleting the group.");
+        let members: Vec<String> = {
+            let is_member = group_membership(&path, &prefix, Some(&group.profile));
+            self.instances()
+                .filter(|row| is_member(row))
+                .map(|row| row.id.clone())
+                .collect()
+        };
         self.submit_namespace_intent(
             crate::daemon::NamespaceMutation::DeleteGroup(crate::daemon::DeleteGroupBody {
                 group,
@@ -580,7 +634,11 @@ impl HomeView {
                 },
             }),
             super::NamespaceIntent::Plain,
-        )
+        )?;
+        for id in members {
+            self.close_breakout_of(&id);
+        }
+        Ok(())
     }
 
     /// Forget a stuck deletion record; finish runtime cleanup off the input thread.
@@ -918,13 +976,16 @@ impl HomeView {
         });
         Ok(())
     }
-    /// Move a session to the trash and set `trashed_at`. Durable artifacts are
-    /// kept so it can be restored. The Trash section's collapse state is left
-    /// untouched: like single-row archive, the section header's count is the
-    /// feedback, so a user who collapsed it stays collapsed (#2489).
-    ///
-    /// The daemon commits the trash reservation, teardown and relocation; UI follows its receipt fence.
+    /// Preserve the shelf's collapsed state; teardown and relocation remain daemon-owned.
     pub(super) fn trash_session_by_id(&mut self, id: &str) {
+        let Some(epoch) = self.session_feed.applied_epoch().map(str::to_owned) else {
+            self.flash_status("Runtime unavailable; reopen Trash controls");
+            return;
+        };
+        self.trash_session_by_id_at_epoch(id, epoch);
+    }
+
+    pub(super) fn trash_session_by_id_at_epoch(&mut self, id: &str, expected_epoch: String) {
         let Some(instance) = self
             .get_instance(id)
             .filter(|instance| !instance.is_trashed())
@@ -932,31 +993,70 @@ impl HomeView {
             return;
         };
         let generation = instance.lifecycle_generation;
+        let profile = instance.source_profile.clone();
         if let Err(error) = self.session_feed.submit_request(
             id.to_owned(),
-            crate::tui::session_feed::SessionRequest::Trash(crate::daemon::TrashSessionBody {
-                kill_pane: true,
-                expected_generation: Some(generation),
-            }),
+            crate::tui::session_feed::SessionRequest::Trash {
+                body: crate::daemon::TrashSessionBody {
+                    kill_pane: true,
+                    expected_generation: Some(generation),
+                    expected_profile: Some(profile),
+                },
+                expected_epoch,
+            },
         ) {
             self.info_dialog = Some(InfoDialog::new(
                 "Could Not Trash Session",
                 &error.to_string(),
             ));
+            return;
+        }
+        self.close_breakout_of(id);
+    }
+
+    pub(super) fn retry_selected_trash(&mut self) {
+        let Some(instance) = self
+            .selected_session
+            .as_deref()
+            .and_then(|id| self.get_instance(id))
+            .filter(|instance| instance.has_pending_trash())
+        else {
+            return;
+        };
+        let id = instance.id.clone();
+        let Some(expected_epoch) = self.session_feed.applied_epoch().map(str::to_owned) else {
+            self.flash_status("Runtime unavailable; reopen Trash controls");
+            return;
+        };
+        let body = crate::daemon::TrashSessionBody {
+            kill_pane: true,
+            expected_generation: Some(instance.lifecycle_generation),
+            expected_profile: Some(instance.source_profile.clone()),
+        };
+        if let Err(error) = self.session_feed.submit_request(
+            id,
+            crate::tui::session_feed::SessionRequest::Trash {
+                body,
+                expected_epoch,
+            },
+        ) {
+            self.info_dialog = Some(InfoDialog::new("Could Not Retry Trash", &error.to_string()));
         }
     }
 
     /// Restore the selected trashed session, clearing `trashed_at` so it
-    /// returns to its prior bucket. No-op when the selection is not trashed.
+    /// returns to its prior bucket. Flashes a hint when the selection is not trashed.
     /// The session stays stopped (trash killed its panes); the user restarts
     /// it with `e` like any stopped session. See #2489.
     pub(super) fn restore_selected_from_trash(&mut self) {
-        let Some(id) = self.selected_session.clone() else {
+        let Some(id) = self
+            .selected_session
+            .clone()
+            .filter(|id| self.instances.get(id).is_some_and(|row| row.is_trashed()))
+        else {
+            self.flash_status("Select a session under Trash to restore it");
             return;
         };
-        if !self.instances.get(&id).is_some_and(|row| row.is_trashed()) {
-            return;
-        }
         if let Err(error) = self
             .session_feed
             .submit_request(id, crate::tui::session_feed::SessionRequest::Restore)
@@ -1048,8 +1148,7 @@ impl HomeView {
             let Some(stamp) = row
                 .trashed_at
                 .as_ref()
-                .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).ok())
-                .map(|stamp| stamp.with_timezone(&chrono::Utc))
+                .and_then(|stamp| crate::time::Timestamp::parse_rfc3339(stamp).ok())
             else {
                 continue;
             };
@@ -1069,8 +1168,13 @@ impl HomeView {
             ));
         }
         requests.sort_by(|a, b| a.0.cmp(&b.0));
+        let ids: Vec<String> = requests.iter().map(|(id, _)| id.clone()).collect();
         if let Err(error) = self.session_feed.submit_batch(requests) {
             self.info_dialog = Some(InfoDialog::new("Could Not Empty Trash", &error.to_string()));
+            return;
+        }
+        for id in ids {
+            self.close_breakout_of(&id);
         }
     }
 
@@ -1113,6 +1217,20 @@ impl HomeView {
                 .filter(|i| self.org_group_key(i) == group_path)
                 .map(|i| i.id.clone())
                 .collect(),
+            // Status headers key on the status's API spelling, the same key
+            // `build_flat_items_by_status` rewrites `group_path` to.
+            crate::session::config::GroupByMode::Status => self
+                .instances
+                .values()
+                .filter(|i| !i.is_archived() && !i.is_trashed())
+                .filter(|i| {
+                    self.active_profile
+                        .as_ref()
+                        .is_none_or(|p| &i.source_profile == p)
+                })
+                .filter(|i| super::rows::status_group_key(i) == group_path)
+                .map(|i| i.id.clone())
+                .collect(),
             // Manual groups nest, so a session belongs when its path matches exactly or
             // sits beneath the group; scoped to the owning profile the same way
             // `delete_selected_group` does.
@@ -1130,13 +1248,21 @@ impl HomeView {
         }
     }
 
-    /// Queue the whole group's archive before submitting any row. The daemon
-    /// tears down each pane and publishes its committed state.
+    /// Queue the group's archive before submitting any row.
     pub(super) fn archive_selected_group(&mut self) -> anyhow::Result<()> {
         if self.require_manual_group_profile() {
             return Ok(());
         }
-        let ids = self.active_sessions_in_selected_group();
+        // Preserve the membership counted by the prompt.
+        let ids = match self.pending_archive_group_ids.take() {
+            Some(ids) => ids,
+            None => self.active_sessions_in_selected_group(),
+        };
+        // Removed and trashed sessions are no longer eligible.
+        let ids: Vec<String> = ids
+            .into_iter()
+            .filter(|id| self.instances.get(id).is_some_and(|i| !i.is_trashed()))
+            .collect();
         if ids.is_empty() {
             return Ok(());
         }
@@ -1196,7 +1322,7 @@ mod tests {
             branch: "old".into(),
             main_repo_path: repo_dir.path().to_string_lossy().into_owned(),
             managed_by_aoe: true,
-            created_at: chrono::Utc::now(),
+            created_at: crate::time::Timestamp::now(),
             base_branch: None,
         });
         if sandboxed {

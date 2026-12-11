@@ -3,8 +3,8 @@
 // memory, skills, workflows, and Claude's scheduling and harness tools.
 
 import { useMemo } from "react";
-import DOMPurify from "dompurify";
-import { marked } from "marked";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import {
   Activity,
   Brain,
@@ -14,6 +14,7 @@ import {
   Clock,
   Plug,
   Search,
+  Send,
   Sparkles,
   Square,
   Workflow,
@@ -162,7 +163,15 @@ export function SkillToolCard({ tool, result, skillName }: ToolCardProps & { ski
 
 export function classifyWorkflow(tool: ToolCall, profile: AgentProfile): boolean {
   if (tool.kind !== "other") return false;
-  const title = (pickStr(parseJsonObject(tool.args_preview), "_aoe_title") ?? tool.name ?? "").trim();
+  const args = parseJsonObject(tool.args_preview);
+  // A permission start can retitle the call; the wire name survives.
+  const title = (
+    pickStr(args, "_aoe_raw_tool_name") ??
+    tool.raw_name ??
+    pickStr(args, "_aoe_title") ??
+    tool.name ??
+    ""
+  ).trim();
   return profile.specialTitles.workflowNames.includes(title);
 }
 
@@ -193,7 +202,7 @@ export function WorkflowToolCard({ tool, result }: ToolCardProps) {
       endedAt={live ? undefined : (run?.endedAt ?? lastEnd(agents) ?? result?.at)}
       icon={<Workflow className={ICON} />}
       label="workflow"
-      primary={run?.name ?? agents[0]?.workflow?.name ?? "Workflow"}
+      primary={run?.name ?? agents[0]?.workflow?.name ?? (result ? "Workflow" : "Preparing workflow script")}
       meta={
         agents.length > 0 && (
           <span className={TABULAR_META}>
@@ -223,8 +232,8 @@ export function WorkflowToolCard({ tool, result }: ToolCardProps) {
                 );
               })}
               {openPane && (
-                <button type="button" onClick={openPane} className="mt-1.5 text-accent-500 hover:underline">
-                  Open Sub agents
+                <button type="button" onClick={() => openPane()} className="mt-1.5 text-accent-500 hover:underline">
+                  Open Background
                 </button>
               )}
             </div>
@@ -329,9 +338,6 @@ export function MemoryRecallCard({ tool, result }: ToolCardProps) {
   const paths = recall.paths ?? [];
   const synthesized = cleanRecalledMemory(recall.synthesized_text ?? "");
   const isSynthesize = recall.mode === "synthesize";
-  // `marked`, not <Markdown>, which needs the assistant-ui runtime. The text is
-  // agent-surfaced and marked does not sanitize, so DOMPurify is mandatory.
-  const synthesizedHtml = isSynthesize ? DOMPurify.sanitize(marked.parse(synthesized, { async: false }) as string) : "";
   const hasBody = isSynthesize ? synthesized.length > 0 : paths.length > 0;
 
   return (
@@ -363,8 +369,11 @@ export function MemoryRecallCard({ tool, result }: ToolCardProps) {
                 <div
                   data-testid="memory-recall-synthesized"
                   className="acp-markdown break-words text-[11px] text-text-secondary"
-                  dangerouslySetInnerHTML={{ __html: synthesizedHtml }}
-                />
+                >
+                  <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml>
+                    {synthesized}
+                  </ReactMarkdown>
+                </div>
               ) : (
                 <ul data-testid="memory-recall-paths" className="space-y-0.5 text-[11px] text-text-secondary">
                   {paths.map((p) => (
@@ -469,12 +478,17 @@ const SPECIAL_TOOLS = {
     label: "task stop",
     primary: mono(pickStr(args, "task_id", "shell_id"), "stop task"),
   }),
+  SendMessage: (_tool: ToolCall, args: Args): SpecialHeader => ({
+    icon: <Send className={ICON} />,
+    label: "send message",
+    primary: withReason(mono(pickStr(args, "to"), "agent"), pickStr(args, "summary")),
+  }),
 };
 
 export type SpecialToolName = keyof typeof SPECIAL_TOOLS;
 
 export const SCHEDULE_TOOLS: readonly SpecialToolName[] = ["ScheduleWakeup", "CronCreate", "CronList", "CronDelete"];
-export const HARNESS_TOOLS: readonly SpecialToolName[] = ["ToolSearch", "Monitor", "TaskStop"];
+export const HARNESS_TOOLS: readonly SpecialToolName[] = ["ToolSearch", "Monitor", "TaskStop", "SendMessage"];
 
 /** The `family` tool this call is, when its title is also in the profile's `allowed` list. */
 export function classifySpecialTool(

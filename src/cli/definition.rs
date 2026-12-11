@@ -5,6 +5,7 @@ use clap_complete::Shell;
 
 use super::acp::AcpCommands;
 use super::add::AddArgs;
+use super::breakout_agent::BreakoutAgentArgs;
 use super::cityhall::CityHallCommands;
 use super::extract_session_id::ExtractSessionIdArgs;
 use super::group::GroupCommands;
@@ -68,7 +69,7 @@ pub struct Cli {
     /// `AOE_DAEMON_PASSPHRASE`. An unauthenticated daemon needs neither.
     /// See the HTTP API reference for transport and authentication rules.
     // Keep the explicit flag separate from the optional environment endpoint.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, value_parser = parse_daemon_url)]
     pub daemon_url: Option<String>,
 
     /// Fail instead of starting a local daemon when none is running
@@ -85,6 +86,13 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Option<Commands>,
+}
+
+fn parse_daemon_url(value: &str) -> Result<String, &'static str> {
+    if value.trim().is_empty() {
+        return Err("invalid_endpoint: daemon endpoint must not be empty");
+    }
+    Ok(value.to_owned())
 }
 
 #[derive(Subcommand)]
@@ -175,7 +183,7 @@ pub enum Commands {
         command: ProjectCommands,
     },
 
-    /// Inspect and reclaim per-session sandbox agent stores
+    /// Clean up sandbox agent stores and log in sandboxed agents
     Sandbox {
         #[command(subcommand)]
         command: SandboxCommands,
@@ -255,6 +263,9 @@ pub enum Commands {
 
     /// Print the URL of a running `aoe serve` daemon
     Url(UrlArgs),
+
+    /// Open Breakout windows on this machine for aoe running on another host
+    BreakoutAgent(BreakoutAgentArgs),
 
     /// Manage the ACP structured-view workers (doctor, ps, logs, prompt, approve, ...).
     Acp {
@@ -375,6 +386,7 @@ pub const CLI_COMMAND_NAMES: &[&str] = &[
     "hooks",
     "serve",
     "url",
+    "breakout_agent",
     "acp",
     "uninstall",
     "update",
@@ -416,6 +428,7 @@ pub fn command_name(command: &Commands) -> Option<&'static str> {
         Commands::Hooks { .. } => "hooks",
         Commands::Serve(_) => "serve",
         Commands::Url(_) => "url",
+        Commands::BreakoutAgent(_) => "breakout_agent",
         Commands::Acp { .. } => "acp",
         Commands::AcpRunner(_) | Commands::PrimeRunner(_) => return None,
         Commands::ExtractSessionId(_) | Commands::HookAttention(_) => return None,
@@ -431,6 +444,23 @@ pub fn command_name(command: &Commands) -> Option<&'static str> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn explicit_daemon_endpoint_rejects_empty_overrides() {
+        for value in ["", " \t"] {
+            let error = Cli::try_parse_from([
+                "aoe",
+                "--daemon-url",
+                value,
+                "plugin",
+                "uninstall",
+                "acme.example",
+            ])
+            .err()
+            .expect("empty explicit endpoint must not select the local Daemon");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        }
+    }
 
     #[test]
     fn daemon_verbs_resolve_to_the_serve_lifecycle_flags() {

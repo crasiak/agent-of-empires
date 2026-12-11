@@ -8,6 +8,7 @@ import {
   type ThreadMessageLike,
 } from "@assistant-ui/react";
 
+import { requestComposerPrefill } from "../../lib/composerPrefill";
 import type { PluginUiEntry } from "../../lib/api";
 import type { PromptAttachmentInput, QueuedPrompt } from "../../lib/acpTypes";
 import { buildSkillIndex, type SkillIndex } from "../../lib/skillProvenance";
@@ -126,6 +127,16 @@ describe("toolbar and send", () => {
     expect(send.disabled).toBe(true);
   });
 
+  it("sends nothing while blocked, even text a restored draft put there, and says why", () => {
+    const enqueuePrompt = vi.fn();
+    const { textarea } = mount({ blockedReason: "Recreate the container to send messages.", enqueuePrompt });
+    fireEvent.change(textarea(), { target: { value: "restored draft" } });
+    expect([textarea().disabled, textarea().placeholder]).toEqual([true, "Recreate the container to send messages."]);
+    expect((screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(enqueuePrompt).not.toHaveBeenCalled();
+  });
+
   it.each([
     [{ amount: 0.42, currency: "USD" }, 120_000, "60%"],
     [null, 50_000, "25%"],
@@ -140,6 +151,30 @@ describe("toolbar and send", () => {
     expect(tip).toContain(used.toLocaleString());
     expect(tip).toContain(pct);
     expect(tip.includes(spend)).toBe(cost !== null);
+  });
+
+  it("renders plugin composer-status beside the usage hint for this session only", () => {
+    const status = (id: string, session_id: string): PluginUiEntry => ({
+      plugin_id: "acme.kit",
+      slot: "composer-status",
+      id,
+      session_id,
+      payload: { text: `status ${id}` },
+    });
+    entriesRef.current = [status("mine", "sess"), status("theirs", "other")];
+    mount({ sessionUsage: { used: 50_000, size: 200_000, cost: null } });
+    const slot = screen.getByTestId("plugin-composer-status");
+    expect(slot.textContent).toBe("status mine");
+    const trailing = screen.getByTestId("composer-trailing");
+    expect(trailing.contains(slot)).toBe(true);
+    expect(trailing.contains(screen.getByTestId("composer-usage"))).toBe(true);
+  });
+
+  it("leaves the trailing cluster empty, so it hides, with no status and no usage", () => {
+    mount();
+    const trailing = screen.getByTestId("composer-trailing");
+    expect(trailing.childNodes.length).toBe(0);
+    expect(trailing.className).toContain("empty:hidden");
   });
 
   it("stages pasted image files and leaves text paste alone", async () => {
@@ -259,6 +294,44 @@ describe("slash command popover", () => {
     expect(textarea().value).toBe("/address-pr-comments ");
     expect(selectionChanges, "jsdom now resyncs the caret; this test no longer reproduces #3418").toBe(0);
     expect(option(/address-pr-comments/)).toHaveLength(0);
+  });
+
+  it("shows the advertised argument hint without changing the inserted command", async () => {
+    const { textarea } = mount({
+      availableCommands: [
+        { name: "mcp", description: "MCP servers", accepts_input: true, input_hint: "[reconnect|enable|disable]" },
+        COMMANDS[1]!,
+      ],
+    });
+    fireEvent.change(textarea(), { target: { value: "/mc" } });
+    await waitFor(() => expect(option(/\/mcp/)).toHaveLength(1));
+    expect(option(/\/mcp/)[0]!.textContent).toContain("[reconnect|enable|disable]");
+    await pick(/\/mcp/);
+    expect(textarea().value).toBe("/mcp ");
+  });
+
+  // assistant-ui marks the highlighted item with a bare `data-highlighted=""`, which a
+  // `data-[highlighted=true]:` variant (`[data-highlighted="true"]`) never matches.
+  it("styles the highlighted item through a variant that matches assistant-ui's attribute", async () => {
+    const highlightSelectors = (el: Element) =>
+      [...el.classList].flatMap((cls) => {
+        const m = /^data-(?:\[([\w-]+)(?:=([^\]]+))?\]|([\w-]+)):bg-/.exec(cls);
+        if (!m || (m[1] ?? m[3]) !== "highlighted") return [];
+        return [m[2] === undefined ? "[data-highlighted]" : `[data-highlighted="${m[2]}"]`];
+      });
+    const { textarea } = mount({ availableCommands: COMMANDS });
+    await typeAt(textarea(), "/", 1);
+    const [first, second] = [option(/address-pr-comments/)[0]!, option(/\/help/)[0]!];
+    fireEvent.mouseMove(second);
+    await flush();
+
+    expect(second.hasAttribute("data-highlighted")).toBe(true);
+    const selectors = highlightSelectors(second);
+    expect(selectors.length).toBeGreaterThan(0);
+    for (const sel of selectors) {
+      expect(second.matches(sel), `${sel} must match the highlighted item`).toBe(true);
+      expect(first.matches(sel), `${sel} must not match an unhighlighted item`).toBe(false);
+    }
   });
 
   it("badges a skill-backed command and leaves a plain one unbadged", async () => {
@@ -405,5 +478,23 @@ describe("draft persistence", () => {
     fireEvent.change(textarea(), { target: { value: "typed then switched" } });
     unmount();
     expect(stored("sess-a")).toBe("typed then switched");
+  });
+});
+
+describe("file-edit notification", () => {
+  it("appends an explicitly requested notice to a mounted composer without sending", async () => {
+    const enqueuePrompt = vi.fn();
+    const { textarea } = mount({ enqueuePrompt });
+    fireEvent.change(textarea(), { target: { value: "existing draft" } });
+    act(() => requestComposerPrefill("sess", "I edited notes.txt."));
+    await waitFor(() => expect(textarea().value).toBe("existing draft\n\nI edited notes.txt."));
+    expect(enqueuePrompt).not.toHaveBeenCalled();
+  });
+  it("keeps a saved draft when a notification waits for the composer to mount", async () => {
+    localStorage.setItem("acp:draft:sess", "saved draft");
+    requestComposerPrefill("other", "other session");
+    requestComposerPrefill("sess", "I edited notes.txt.");
+    const { textarea } = mount();
+    await waitFor(() => expect(textarea().value).toBe("saved draft\n\nI edited notes.txt."));
   });
 });

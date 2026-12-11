@@ -114,6 +114,7 @@ async function openSessionAndFile(page: Page) {
   await page.goto("/");
   await expect(page.locator("header")).toBeVisible();
   await clickSidebarSession(page, "diff-comments-test");
+  await page.getByTestId("pane-toggle-diff").click();
   await expect(page.getByText("example.ts").first()).toBeVisible({
     timeout: 10000,
   });
@@ -209,6 +210,7 @@ test.describe("Diff comments (#928)", () => {
       .first()
       .click();
     await expect(page.getByText("Send diff comments")).toBeVisible();
+    await expect(page.getByPlaceholder(/Anything you want to say/)).toBeFocused();
     await page.getByPlaceholder(/Anything you want to say/).fill("Hey:");
     // The dialog's Send button is the last in the DOM.
     await page

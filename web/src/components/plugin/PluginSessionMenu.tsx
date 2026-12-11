@@ -30,7 +30,13 @@ export interface SessionMenuRequest {
   onClose: (picked: string | null) => void;
 }
 
-type TriageHandlers = "onPinToggle" | "onArchiveToggle" | "onSnooze" | "onUnreadToggle";
+type TriageHandlers =
+  | "onPinToggle"
+  | "onArchiveToggle"
+  | "onSnooze"
+  | "onUnreadToggle"
+  | "onIgnoreToggle"
+  | "onReclaimOwnership";
 
 interface Props extends Omit<RowObservation, "onSessionMutation"> {
   request: SessionMenuRequest;
@@ -64,7 +70,7 @@ function ScopedMenu({ request, workspaces, readOnly, handlers, observedById, run
       key={request.key}
       request={request}
       workspace={workspace}
-      optimistic={triage.optimisticFor(workspace.id)}
+      optimistic={triage.optimisticFor(workspace)}
       readOnly={readOnly}
       observedById={observedById}
       runtimeEpoch={runtimeEpoch}
@@ -74,6 +80,8 @@ function ScopedMenu({ request, workspaces, readOnly, handlers, observedById, run
         onArchiveToggle: triage.archiveToggle,
         onSnooze: triage.snooze,
         onUnreadToggle: triage.unreadToggle,
+        onIgnoreToggle: triage.ignoreToggle,
+        onReclaimOwnership: triage.reclaimOwnership,
       }}
     />
   );

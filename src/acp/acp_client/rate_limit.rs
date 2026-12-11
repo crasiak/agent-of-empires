@@ -3,24 +3,45 @@
 use crate::acp::state::RateLimitInfo;
 use std::collections::HashMap;
 
+/// The rejected window that clears last, which is the one the park waits for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CapturedReset {
+    /// `rateLimitType`, or empty when the report named none.
+    pub(crate) window: String,
+    pub(crate) resets_at: crate::time::Timestamp,
+}
+
+impl CapturedReset {
+    /// The window names the limit, so reports for different windows of one account stay apart.
+    fn kind(&self) -> String {
+        if self.window.is_empty() {
+            "rate_limit".to_string()
+        } else {
+            self.window.clone()
+        }
+    }
+}
+
 /// Reset time comes only from a captured rejected-window epoch; the localized
 /// message is displayed verbatim, never parsed.
 pub(crate) fn classify_rate_limit_error(
     err: &agent_client_protocol::Error,
-    captured_resets_at: Option<chrono::DateTime<chrono::Utc>>,
+    captured: Option<CapturedReset>,
 ) -> Option<RateLimitInfo> {
     let kind = err.data.as_ref()?.get("errorKind")?.as_str()?;
     (kind == "rate_limit").then(|| RateLimitInfo {
         status: err.message.clone(),
-        resets_at: captured_resets_at,
-        kind: kind.to_string(),
+        resets_at: captured.as_ref().map(|c| c.resets_at),
+        kind: captured
+            .as_ref()
+            .map_or_else(|| kind.to_string(), |c| c.kind()),
     })
 }
 
 /// Fallback for an outer error that kept only the serialized `errorKind`.
 pub(crate) fn classify_rate_limit_from_message(
     message: &str,
-    captured_resets_at: Option<chrono::DateTime<chrono::Utc>>,
+    captured: Option<CapturedReset>,
 ) -> Option<RateLimitInfo> {
     let matched = [
         "\"errorKind\":\"rate_limit\"",
@@ -30,8 +51,10 @@ pub(crate) fn classify_rate_limit_from_message(
     .any(|fingerprint| message.contains(fingerprint));
     matched.then(|| RateLimitInfo {
         status: message.to_string(),
-        resets_at: captured_resets_at,
-        kind: "rate_limit".to_string(),
+        resets_at: captured.as_ref().map(|c| c.resets_at),
+        kind: captured
+            .as_ref()
+            .map_or_else(|| "rate_limit".to_string(), |c| c.kind()),
     })
 }
 
@@ -131,18 +154,39 @@ pub(super) fn record_rate_limit_report(
     false
 }
 
-/// The latest future reset, since every rejected window must clear.
-pub(super) fn captured_rate_limit_resets_at(
-    captures: &std::sync::Mutex<HashMap<String, i64>>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Option<chrono::DateTime<chrono::Utc>> {
+/// The window with the latest future reset, since every rejected window must clear.
+fn latest_future_reset<'a>(
+    captures: impl Iterator<Item = (&'a String, &'a i64)>,
+    now: crate::time::Timestamp,
+) -> Option<CapturedReset> {
     captures
-        .lock()
-        .expect("rate-limit capture mutex poisoned")
-        .values()
-        .filter_map(|secs| chrono::DateTime::from_timestamp(*secs, 0))
-        .filter(|dt| *dt > now)
-        .max()
+        .filter_map(|(window, &secs)| {
+            let resets_at =
+                crate::time::Timestamp::from_millis_saturating(secs.saturating_mul(1000))?;
+            Some((
+                secs,
+                CapturedReset {
+                    window: window.clone(),
+                    resets_at,
+                },
+            ))
+        })
+        .filter(|(_, captured)| captured.resets_at > now)
+        .max_by_key(|(secs, _)| *secs)
+        .map(|(_, captured)| captured)
+}
+
+pub(super) fn captured_rate_limit_reset(
+    captures: &std::sync::Mutex<HashMap<String, i64>>,
+    now: crate::time::Timestamp,
+) -> Option<CapturedReset> {
+    latest_future_reset(
+        captures
+            .lock()
+            .expect("rate-limit capture mutex poisoned")
+            .iter(),
+        now,
+    )
 }
 
 /// A turn nobody prompted ends without an error, so a still-future rejected
@@ -150,19 +194,14 @@ pub(super) fn captured_rate_limit_resets_at(
 /// one lock so a window recorded meanwhile is never cleared unobserved.
 pub(super) fn take_rate_limit_from_captured_rejection(
     captures: &std::sync::Mutex<HashMap<String, i64>>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: crate::time::Timestamp,
 ) -> Option<RateLimitInfo> {
     let drained = std::mem::take(&mut *captures.lock().expect("rate-limit capture mutex poisoned"));
-    drained
-        .values()
-        .filter_map(|secs| chrono::DateTime::from_timestamp(*secs, 0))
-        .filter(|dt| *dt > now)
-        .max()
-        .map(|resets_at| RateLimitInfo {
-            status: "usage limit reached".to_string(),
-            resets_at: Some(resets_at),
-            kind: "rate_limit".to_string(),
-        })
+    latest_future_reset(drained.iter(), now).map(|captured| RateLimitInfo {
+        status: "usage limit reached".to_string(),
+        resets_at: Some(captured.resets_at),
+        kind: captured.kind(),
+    })
 }
 
 /// Captures belong to the turn that observed them, so each turn boundary drops them.
@@ -188,7 +227,11 @@ mod tests {
     #[test]
     fn classify_rate_limit_error_cases() {
         let limit = json!({ "errorKind": "rate_limit" });
-        let captured = chrono::Utc::now() + chrono::Duration::minutes(10);
+        let resets_at = crate::time::Timestamp::now() + crate::time::Duration::minutes(10);
+        let captured = CapturedReset {
+            window: "seven_day".into(),
+            resets_at,
+        };
 
         // #3152: no captured epoch means an unknown reset, never a guess.
         let info =
@@ -199,7 +242,8 @@ mod tests {
         assert_eq!(info.resets_at, None);
 
         let info = classify_rate_limit_error(&err("limit", Some(limit)), Some(captured)).unwrap();
-        assert_eq!(info.resets_at, Some(captured));
+        assert_eq!(info.resets_at, Some(resets_at));
+        assert_eq!(info.kind, "seven_day", "the window names the limit");
 
         let with_reset = json!({ "errorKind": "rate_limit", "resets_at": "2099-01-01T00:00:00Z" });
         let info = classify_rate_limit_error(&err("x", Some(with_reset)), None).unwrap();
@@ -211,14 +255,20 @@ mod tests {
         assert!(classify_rate_limit_error(&invalid, None).is_none());
 
         // The same fingerprint inside a flattened error message.
-        let captured = chrono::Utc::now() + chrono::Duration::minutes(20);
+        let resets_at = crate::time::Timestamp::now() + crate::time::Duration::minutes(20);
         for msg in [
             "ACP connection failed: Internal error: limit: {\n  \"errorKind\":\"rate_limit\"\n}",
             "{\n  \"errorKind\": \"rate_limit\"\n}",
         ] {
-            let info = classify_rate_limit_from_message(msg, Some(captured)).unwrap();
-            assert_eq!(info.kind, "rate_limit");
-            assert_eq!(info.resets_at, Some(captured));
+            for (window, kind) in [("", "rate_limit"), ("five_hour", "five_hour")] {
+                let captured = CapturedReset {
+                    window: window.into(),
+                    resets_at,
+                };
+                let info = classify_rate_limit_from_message(msg, Some(captured)).unwrap();
+                assert_eq!(info.kind, kind);
+                assert_eq!(info.resets_at, Some(resets_at));
+            }
         }
         assert!(classify_rate_limit_from_message("connection refused", None).is_none());
     }
@@ -326,28 +376,60 @@ mod tests {
         }
 
         {
-            let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
-            let five_hour = now + chrono::Duration::hours(2);
-            let seven_day = now + chrono::Duration::days(3);
-            let past = now - chrono::Duration::minutes(1);
+            let now = crate::time::Timestamp::from_unix_secs(1_800_000_000).unwrap();
+            let five_hour = now + crate::time::Duration::hours(2);
+            let seven_day = now + crate::time::Duration::days(3);
+            let past = now - crate::time::Duration::minutes(1);
             let cases = [
-                (vec![five_hour, seven_day], Some(seven_day)),
-                (vec![five_hour, past], Some(five_hour)),
+                (
+                    vec![("five_hour", five_hour), ("seven_day", seven_day)],
+                    Some(("seven_day", seven_day)),
+                ),
+                (
+                    vec![("five_hour", five_hour), ("seven_day", past)],
+                    Some(("five_hour", five_hour)),
+                ),
+                (vec![("", five_hour)], Some(("rate_limit", five_hour))),
                 (vec![], None),
-                (vec![past], None),
+                (vec![("five_hour", past)], None),
             ];
             for (resets, want) in cases {
                 let captures = std::sync::Mutex::new(
                     resets
                         .iter()
-                        .enumerate()
-                        .map(|(i, dt)| (i.to_string(), dt.timestamp()))
+                        .map(|(window, dt)| (window.to_string(), dt.as_unix_secs()))
                         .collect(),
                 );
-                assert_eq!(captured_rate_limit_resets_at(&captures, now), want);
-                let info = take_rate_limit_from_captured_rejection(&captures, now);
-                assert_eq!(info.as_ref().and_then(|i| i.resets_at), want);
-                assert!(info.is_none_or(|i| i.kind == "rate_limit"));
+                let captured =
+                    captured_rate_limit_reset(&captures, now).map(|c| (c.kind(), c.resets_at));
+                let want = want.map(|(kind, dt)| (kind.to_string(), dt));
+                assert_eq!(captured, want);
+                let info = take_rate_limit_from_captured_rejection(&captures, now)
+                    .map(|i| (i.kind, i.resets_at.unwrap()));
+                assert_eq!(info, want);
+                assert!(take_rate_limit_from_captured_rejection(&captures, now).is_none());
+            }
+
+            // A reset past year 9999 still reports the limit.
+            let captures = std::sync::Mutex::new(HashMap::from([(
+                "seven_day".to_string(),
+                253_402_300_800 + 86_400,
+            )]));
+            let info = take_rate_limit_from_captured_rejection(&captures, now).unwrap();
+            assert_eq!(info.resets_at, Some(crate::time::Timestamp::MAX));
+
+            // Of two resets both past year 9999, the later raw reset wins in either order.
+            let five_hour = ("five_hour".to_string(), 253_402_300_800 + 86_400);
+            let seven_day = ("seven_day".to_string(), 253_402_300_800 + 2 * 86_400);
+            for order in [[&five_hour, &seven_day], [&seven_day, &five_hour]] {
+                let captured = latest_future_reset(order.into_iter().map(|(w, s)| (w, s)), now);
+                assert_eq!(captured.unwrap().kind(), "seven_day");
+            }
+
+            // One chrono could not represent is dropped, as chrono did.
+            for secs in [8_210_266_876_800, i64::MAX, -1_000_000_000_000] {
+                let captures =
+                    std::sync::Mutex::new(HashMap::from([("seven_day".to_string(), secs)]));
                 assert!(take_rate_limit_from_captured_rejection(&captures, now).is_none());
             }
         }

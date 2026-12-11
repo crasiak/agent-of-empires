@@ -1,13 +1,23 @@
 import { useCallback, useState } from "react";
 
-import { setSessionArchive, setSessionPin, setSessionSnooze, setSessionUnread } from "../lib/api";
+import {
+  reclaimSessionOwnership,
+  setSessionArchive,
+  setSessionIgnored,
+  setSessionPin,
+  setSessionSnooze,
+  setSessionUnread,
+} from "../lib/api";
+import { reportFeatureUse, type FeatureUse } from "../lib/featureUse";
 import { reportError } from "../lib/toastBus";
 import {
-  EMPTY_OPTIMISTIC,
   makeOptimisticSnoozedUntil,
+  optimisticForRow,
+  optimisticKey,
   reconcileOptimistic,
   withOverride,
   type OptimisticTriage,
+  type RowOptimistic,
 } from "../lib/sidebarOptimistic";
 import type { Workspace } from "../lib/types";
 
@@ -29,21 +39,24 @@ export function useSidebarTriage(workspaces: readonly Workspace[]) {
     setOverlay((prev) => reconcileOptimistic(prev, workspaces));
   }
 
-  const setOverride = useCallback((workspaceId: string, patch: Partial<OptimisticTriage>) => {
+  // One entry per target session: two rows of one workspace can have actions pending at once.
+  const setOverride = useCallback((workspaceId: string, sessionId: string, patch: Partial<OptimisticTriage>) => {
     setOverlay((prev) => {
+      const key = optimisticKey(workspaceId, sessionId);
       const next = new Map(prev);
-      next.set(workspaceId, withOverride(prev.get(workspaceId), patch));
+      next.set(key, withOverride(prev.get(key), { ...patch, sessionId }));
       return next;
     });
   }, []);
 
   const optimisticFor = useCallback(
-    (workspaceId: string): OptimisticTriage => overlay.get(workspaceId) ?? EMPTY_OPTIMISTIC,
+    (workspace: Workspace): RowOptimistic => optimisticForRow(overlay, workspace),
     [overlay],
   );
 
   const triage = useCallback(
     async (
+      feature: FeatureUse,
       ws: Workspace,
       optimistic: Partial<OptimisticTriage>,
       revert: Partial<OptimisticTriage>,
@@ -51,33 +64,31 @@ export function useSidebarTriage(workspaces: readonly Workspace[]) {
     ): Promise<TriageResult> => {
       const sessionId = ws.sessions[0]?.id;
       if (!sessionId) return { workspaceId: ws.id, ok: false, skipped: true };
-      setOverride(ws.id, optimistic);
+      reportFeatureUse(feature);
+      setOverride(ws.id, sessionId, optimistic);
       if (await call(sessionId)) return { workspaceId: ws.id, ok: true };
-      setOverride(ws.id, revert);
+      setOverride(ws.id, sessionId, revert);
       return { workspaceId: ws.id, ok: false };
     },
     [setOverride],
   );
 
   const pin = useCallback(
-    (ws: Workspace, pinned: boolean) => triage(ws, { pinned }, { pinned: null }, (id) => setSessionPin(id, pinned)),
+    (ws: Workspace, pinned: boolean) =>
+      triage("pin_toggle", ws, { pinned }, { pinned: null }, (id) => setSessionPin(id, pinned)),
     [triage],
   );
 
   const archive = useCallback(
     (ws: Workspace, archived: boolean) =>
-      triage(
-        ws,
-        { archived, archivedSessionId: ws.sessions[0]?.id ?? null },
-        { archived: null, archivedSessionId: null },
-        (id) => setSessionArchive(id, archived),
-      ),
+      triage("archive_toggle", ws, { archived }, { archived: null }, (id) => setSessionArchive(id, archived)),
     [triage],
   );
 
   const snooze = useCallback(
     (ws: Workspace, minutes: number | null) =>
       triage(
+        "snooze_toggle",
         ws,
         { snoozedUntil: minutes == null ? null : makeOptimisticSnoozedUntil(minutes) },
         { snoozedUntil: undefined },
@@ -88,9 +99,21 @@ export function useSidebarTriage(workspaces: readonly Workspace[]) {
 
   const unread = useCallback(
     (ws: Workspace, markUnread: boolean) =>
-      triage(ws, { unread: markUnread }, { unread: null }, (id) => setSessionUnread(id, markUnread)),
+      triage("unread_toggle", ws, { unread: markUnread }, { unread: null }, (id) => setSessionUnread(id, markUnread)),
     [triage],
   );
+
+  const ignoreToggle = useCallback((sessionId: string, ignored: boolean) => {
+    void setSessionIgnored(sessionId, ignored).then((row) => {
+      if (row == null) reportError(ignored ? "Failed to ignore session" : "Failed to unignore session");
+    });
+  }, []);
+
+  const reclaimOwnership = useCallback((sessionId: string) => {
+    void reclaimSessionOwnership(sessionId).then((row) => {
+      if (row == null) reportError("Failed to take ownership");
+    });
+  }, []);
 
   const pinToggle = useCallback(
     (ws: Workspace, pinned: boolean) => {
@@ -152,6 +175,8 @@ export function useSidebarTriage(workspaces: readonly Workspace[]) {
     archiveToggle,
     snooze: snoozeOne,
     unreadToggle,
+    ignoreToggle,
+    reclaimOwnership,
     bulkPin,
     bulkArchive,
     bulkSnooze,
