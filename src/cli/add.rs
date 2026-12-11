@@ -297,7 +297,7 @@ fn creation_inputs(args: &AddArgs) -> Result<CreationInputs> {
     if args.interactive && !std::io::stdin().is_terminal() {
         bail!("--interactive requires a terminal; pass --title for non-interactive naming");
     }
-    let initial_prompt = resolve_initial_prompt(&args)?;
+    let initial_prompt = resolve_initial_prompt(args)?;
     if initial_prompt.is_some() && !(args.structured_view || args.agent.is_some()) {
         bail!(PROMPT_NEEDS_STRUCTURED);
     }
