@@ -147,7 +147,7 @@ impl Instance {
                 || (crate::session::tailored::document::account(self).is_none()
                     && crate::session::ledger_pi::profile(&self.tool, &self.get_tool_command())
                         .is_none()
-                    && !crate::agents::pi_supports_extension_flag())
+                    && !self.host_pi_supports_extension_flag(config))
             {
                 return None;
             }
@@ -607,6 +607,48 @@ impl Instance {
     #[cfg(test)]
     pub(crate) fn fail_next_pi_path_write_consumed_for_test() -> bool {
         FAIL_NEXT_PI_PATH_WRITE_CONSUMED.with(std::cell::Cell::get)
+    }
+
+    /// Whether the host Pi this launch runs takes `--extension`. A declared Pi wrapper is asked
+    /// itself, under the wrapper probe's budget; any other launch asks `which pi`, as before.
+    fn host_pi_supports_extension_flag(&self, config: &crate::session::config::Config) -> bool {
+        match self.declared_pi_wrapper(config) {
+            Some(wrapper) => {
+                crate::agents::pi_wrapper_supports_extension_flag(&wrapper) == Some(true)
+            }
+            None => crate::agents::pi_supports_extension_flag(),
+        }
+    }
+
+    /// The program of a launch the profile declares as Pi (`agent_execution_as.<tool> = "pi"`
+    /// plus an `agent_config_dir`) when it is not `which pi`. The caller has already checked the
+    /// rest of `NativeExecution::pi_declared_wrapper`: a host launch, no PATH override, and no
+    /// Ledger or document runtime.
+    fn declared_pi_wrapper(
+        &self,
+        config: &crate::session::config::Config,
+    ) -> Option<std::path::PathBuf> {
+        if config
+            .session
+            .agent_execution_as
+            .get(&self.tool)
+            .map(String::as_str)
+            != Some("pi")
+        {
+            return None;
+        }
+        // Only whether a directory is declared matters here, not where `~` points.
+        config
+            .session
+            .agent_config_dir_for(&self.tool, &dirs::home_dir().unwrap_or_default())?;
+        let parsed = launch_command::parse_launch_command(&self.get_tool_command())?;
+        let program = which::which_in(
+            parsed.words.first()?,
+            std::env::var_os("PATH"),
+            &self.project_path,
+        )
+        .ok()?;
+        (which::which("pi").ok().as_deref() != Some(program.as_path())).then_some(program)
     }
 
     fn command_defines_path(&self) -> bool {
@@ -1520,5 +1562,115 @@ pi = "~/.pi-personal"
             Some(Status::Running),
             "the host base is cleanup_hook_status_dir's"
         );
+    }
+
+    /// A declared Pi wrapper is asked itself whether it takes `--extension`, under the wrapper
+    /// probe's 30 s budget, so a cold launcher slower than the 5 s `which pi` budget still gets
+    /// the identity extension. Any other launch keeps asking `which pi`.
+    #[test]
+    #[serial_test::serial]
+    fn a_declared_pi_wrapper_decides_its_own_identity_extension() {
+        const PROFILE: &str = "pi-declared-wrapper-identity";
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _env = EnvGuard::unset(&["PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"]);
+        // `which pi` does not take `--extension`, so a wrapper that gets it was asked itself.
+        let _pi = crate::session::test_support::install_login_shell_path_command(
+            home.path(),
+            "pi",
+            "#!/bin/sh\nprintf '%s\\n' '--session-id --session'\n",
+        );
+        let project = home.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let write_wrapper = |name: &str, script: &str| {
+            let wrapper = home.path().join("wrappers").join(name);
+            std::fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
+            std::fs::write(&wrapper, script).unwrap();
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            wrapper
+        };
+        let instance = |command: &str| {
+            let mut inst = tool_instance("pi", project.to_str().unwrap());
+            inst.source_profile = PROFILE.into();
+            inst.command = command.into();
+            inst
+        };
+        declare_execution_aliases(PROFILE, &[("pi", "pi")], home.path());
+
+        // Slower than the 5 s first budget `which pi` gets, well inside the wrapper's 30 s.
+        crate::agents::forget_agent_help_for_test();
+        let slow = write_wrapper(
+            "pi-slow",
+            "#!/bin/sh\nsleep 7\nprintf '%s\\n' '--extension --session-id --fork'\n",
+        );
+        let mut inst = instance(slow.to_str().unwrap());
+        let started = std::time::Instant::now();
+        let (flag, env) = inst
+            .identity_extension_launch()
+            .unwrap()
+            .expect("a slow declared wrapper that lists --extension gets the extension");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(7),
+            "the wrapper itself was probed"
+        );
+        assert!(flag.contains("pi-aoe-session-id.js"), "{flag}");
+        assert!(env.contains("AOE_SESSION_ID_FILE="), "{env}");
+        // The launch line carries it, so the row is eligible for a session-id poller.
+        let command = inst
+            .build_host_command(
+                crate::agents::get_agent("pi"),
+                None,
+                &mut inst.conversation_state(),
+            )
+            .unwrap()
+            .command
+            .unwrap();
+        assert!(command.contains("pi-aoe-session-id.js"), "{command}");
+        assert!(inst.pi_extension_launched);
+
+        // A wrapper whose help lacks the flag gets none, though nothing else changed.
+        crate::agents::forget_agent_help_for_test();
+        let old = write_wrapper("pi-old", "#!/bin/sh\nprintf '%s\\n' '--session-id'\n");
+        assert!(instance(old.to_str().unwrap())
+            .identity_extension_launch()
+            .unwrap()
+            .is_none());
+
+        // A wrapper whose `--help` fails is treated as not answering: no extension.
+        crate::agents::forget_agent_help_for_test();
+        let broken = write_wrapper("pi-broken", "#!/bin/sh\nexit 3\n");
+        assert!(instance(broken.to_str().unwrap())
+            .identity_extension_launch()
+            .unwrap()
+            .is_none());
+
+        // Without `agent_config_dir` the wrapper is not declared, so `which pi` still decides,
+        // and it does not list --extension.
+        crate::agents::forget_agent_help_for_test();
+        let path =
+            crate::session::config::profile_config::get_profile_config_path(PROFILE).unwrap();
+        std::fs::write(&path, "[session.agent_execution_as]\npi = \"pi\"\n").unwrap();
+        let fast = write_wrapper(
+            "pi-fast",
+            "#!/bin/sh\nprintf '%s\\n' '--extension --session-id'\n",
+        );
+        assert!(instance(fast.to_str().unwrap())
+            .identity_extension_launch()
+            .unwrap()
+            .is_none());
+
+        // A plain `pi` session keeps asking `which pi`, here one that lists --extension.
+        crate::agents::forget_agent_help_for_test();
+        std::fs::write(&path, "").unwrap();
+        std::fs::write(
+            home.path().join("bin/pi"),
+            "#!/bin/sh\nprintf '%s\\n' '--session-id --session --extension'\n",
+        )
+        .unwrap();
+        assert!(instance("pi")
+            .identity_extension_launch()
+            .unwrap()
+            .is_some());
+        crate::agents::forget_agent_help_for_test();
     }
 }

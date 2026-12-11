@@ -295,19 +295,40 @@ pub(super) async fn resolve_canonical_fork_seed(
                 .into_response());
         }
         if source.effective_profile() != body.profile.as_deref().unwrap_or(&state.served_profile())
-            || !same_project
         {
-            return Err(StatusCode::CONFLICT.into_response());
+            return Err(fork_refused(
+                StatusCode::CONFLICT,
+                &source.id,
+                "the request names another profile than the parent's",
+            ));
+        }
+        if !same_project {
+            return Err(fork_refused(
+                StatusCode::CONFLICT,
+                &source.id,
+                "the request names another project path than the parent's",
+            ));
         }
         if body.view != crate::session::View::Terminal {
-            return Err(StatusCode::BAD_REQUEST.into_response());
+            return Err(fork_refused(
+                StatusCode::BAD_REQUEST,
+                &source.id,
+                "a terminal parent forks only into a terminal view",
+            ));
         }
+        let Ok(parent) = source.fork_parent_ref() else {
+            return Err(fork_refused(
+                StatusCode::BAD_REQUEST,
+                &source.id,
+                "the parent's launch does not support a native fork",
+            ));
+        };
         return crate::session::fork::terminal_fork_seed(
-            source.fork_parent_ref().ok().flatten(),
+            parent,
             crate::session::capture::generate_session_uuid(),
             source.is_sandboxed(),
         )
-        .map_err(|_| StatusCode::BAD_REQUEST.into_response());
+        .map_err(|denied| fork_refused(StatusCode::BAD_REQUEST, &source.id, denied.reason()));
     }
     // Judged for the request's agent, which the checks below hold to the source's.
     let profile = body
@@ -334,11 +355,19 @@ pub(super) async fn resolve_canonical_fork_seed(
             && acp_agent_key(&source.tool, source.agent_name.as_deref())
                 != acp_agent_key(&body.tool, body.agent_name.as_deref()))
     {
-        return Err(StatusCode::BAD_REQUEST.into_response());
+        return Err(fork_refused(
+            StatusCode::BAD_REQUEST,
+            source_id,
+            "the request names another tool, view or agent than the parent's",
+        ));
     }
     let parent_id = if source.is_structured() {
         if !structured_fork_capable {
-            return Err(StatusCode::BAD_REQUEST.into_response());
+            return Err(fork_refused(
+                StatusCode::BAD_REQUEST,
+                source_id,
+                "the requested agent cannot fork a structured session",
+            ));
         }
         if !crate::session::fork::structured_fork_profile_compatible(
             &source.tool,
@@ -346,20 +375,38 @@ pub(super) async fn resolve_canonical_fork_seed(
             &source.source_profile,
             &profile,
         ) {
-            return Err(StatusCode::CONFLICT.into_response());
+            return Err(fork_refused(
+                StatusCode::CONFLICT,
+                source_id,
+                "the parent's structured agent cannot fork into the requested profile",
+            ));
         }
         source.acp_session_id.as_deref()
     } else {
         source.agent_session_id.as_deref()
     }
     .filter(|id| crate::session::capture::is_valid_session_id(id))
-    .ok_or_else(|| StatusCode::BAD_REQUEST.into_response())?;
+    .ok_or_else(|| {
+        fork_refused(
+            StatusCode::BAD_REQUEST,
+            source_id,
+            crate::session::ForkDenied::NoParentSession.reason(),
+        )
+    })?;
     resolve_create_fork_seed(
         parent_id,
         source.is_structured(),
         std::slice::from_ref(source),
     )
-    .map_err(|_| StatusCode::BAD_REQUEST.into_response())
+    .map_err(|(denied, _)| fork_refused(StatusCode::BAD_REQUEST, source_id, denied.reason()))
+}
+
+/// Refuses a create request whose fork parent cannot seed it. The body carries a short reason
+/// under the `fork_refused` code, which a local owner's client prints, and the daemon logs one
+/// line with the reason and the parent's row id. Neither names a prompt or pane content.
+fn fork_refused(status: StatusCode, parent: &str, reason: &str) -> axum::response::Response {
+    tracing::warn!(target: "http.api.sessions", parent, reason, "Fork refused");
+    api_error(status, "fork_refused", format!("Fork refused: {reason}"))
 }
 
 /// The ACP registry key a create request resolves to: an explicit `agent_name`

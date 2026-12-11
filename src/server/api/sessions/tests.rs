@@ -13924,6 +13924,49 @@ async fn creation_boundary_cli_fork_reads_the_pinned_binding_across_agent_accoun
         .await
         .unwrap_err();
     assert_eq!(refusal.status(), StatusCode::BAD_REQUEST);
+    let refusal = axum::body::to_bytes(refusal.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let refusal: serde_json::Value = serde_json::from_slice(&refusal).unwrap();
+    assert_eq!(refusal["error"], "fork_refused", "{refusal}");
+
+    // A parent with no agent session id at all is refused with that reason in the body and
+    // one log line naming the reason and the parent.
+    Storage::open_unwatched("test")
+        .unwrap()
+        .update(|rows, _| {
+            rows[0].agent_session_id = None;
+            rows[0].agent_session_binding = None;
+            Ok(())
+        })
+        .unwrap();
+    let output = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_env_filter("warn")
+        .with_writer(output.reopen().unwrap())
+        .finish();
+    let logging = tracing::subscriber::set_default(subscriber);
+    let refusal = create::resolve_canonical_fork_seed(&state, &body, &source.id)
+        .await
+        .unwrap_err();
+    drop(logging);
+    assert_eq!(refusal.status(), StatusCode::BAD_REQUEST);
+    let reason = crate::session::ForkDenied::NoParentSession.reason();
+    let refusal = axum::body::to_bytes(refusal.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let refusal: serde_json::Value = serde_json::from_slice(&refusal).unwrap();
+    assert_eq!(refusal["error"], "fork_refused");
+    assert_eq!(refusal["message"], format!("Fork refused: {reason}"));
+    let logs = std::fs::read_to_string(output.path()).unwrap();
+    let refused: Vec<_> = logs
+        .lines()
+        .filter(|line| line.contains("Fork refused"))
+        .collect();
+    assert_eq!(refused.len(), 1, "{logs}");
+    assert!(refused[0].contains(reason), "{logs}");
+    assert!(refused[0].contains(&source.id), "{logs}");
 
     let profile = "fork-after-profile-create";
     let created = crate::server::api::system::create_profile(
