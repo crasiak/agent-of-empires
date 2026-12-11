@@ -1851,6 +1851,25 @@ impl Instance {
     }
 }
 impl Instance {
+    /// Whether the profile declares this session's tool as Pi with its own store
+    /// (`agent_execution_as.<tool> = "pi"` plus an `agent_config_dir`): the declaration half
+    /// of a declared Pi wrapper, shared by `NativeExecution::pi_declared_wrapper` and the
+    /// identity gate's `declared_pi_wrapper`.
+    pub(super) fn declares_pi_execution(
+        &self,
+        session: &crate::session::config::SessionConfig,
+    ) -> bool {
+        session
+            .agent_execution_as
+            .get(&self.tool)
+            .map(String::as_str)
+            == Some("pi")
+            // Whether a store is declared does not depend on where `~` points.
+            && session
+                .agent_config_dir_for(&self.tool, std::path::Path::new("/"))
+                .is_some()
+    }
+
     /// The conversation an explicit fork would carry, with the evidence for it:
     /// `Bound` when a binding qualifies the recorded id, `Unattributed` when a
     /// migration left the binding without an execution, `Recorded` when the id
@@ -2791,15 +2810,11 @@ impl Instance {
             || (agent.name == "pi"
                 && inputs.runs_host_path_binary("pi", &program)
                 && crate::agents::pi_supports_session_id_flag());
+        // The identity gate keeps a copy of this for a launch not yet resolved:
+        // `declared_pi_wrapper` in identity_sidecar.rs, which lists where the two differ.
         let pi_declared_wrapper = agent.name == "pi"
             && pi_runtime.is_none()
-            && config
-                .session
-                .agent_execution_as
-                .get(&self.tool)
-                .map(String::as_str)
-                == Some("pi")
-            && declared_store.is_some()
+            && self.declares_pi_execution(&config.session)
             && inputs.runs_on_host_path()
             && !inputs.runs_host_path_binary("pi", &program);
         let opencode_preassign = agent.name == "opencode"

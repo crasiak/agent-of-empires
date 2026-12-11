@@ -94,8 +94,9 @@ fn validate_lock(bytes: &[u8], profile: &str, harness: &str, model_only: bool) -
     }
     if model_only
         && (lock.binding.launcher != "direct"
-            || lock.resources.is_empty()
-            || lock.resources.iter().any(|r| !r.key.starts_with("models/")))
+            || !crate::session::tailored_surface::is_model_only(
+                lock.resources.iter().map(|r| r.key.as_str()),
+            ))
     {
         bail!("Research prompt developer requires a direct, model-only dedicated Pi profile");
     }
@@ -200,6 +201,16 @@ mod tests {
             true
         )
         .is_ok());
+        lock["resources"] =
+            serde_json::json!([{"key":"pi-package/house-writing-style"}, {"key":"models/work"}]);
+        assert!(validate_lock(
+            &serde_json::to_vec(&lock).unwrap(),
+            "aoe-research-work",
+            "pi",
+            true
+        )
+        .is_ok());
+        lock["resources"] = serde_json::json!([{"key":"models/work"}]);
         for resource in ["skill/capture-idea", "pi-package/anything", "extension/foo"] {
             lock["resources"][0]["key"] = resource.into();
             assert!(validate_lock(
