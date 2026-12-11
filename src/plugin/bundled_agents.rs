@@ -173,6 +173,8 @@ mod tests {
                     None,
                     &["AskUserQuestion"]
                 ),
+                // Fork: the attention writer rides the AskUserQuestion matcher.
+                row("PreToolUse", Some("AskUserQuestion"), None, None, &[]),
                 row(
                     "PostToolUse",
                     Some("AskUserQuestion"),
@@ -203,7 +205,11 @@ mod tests {
                     None,
                     &[]
                 ),
+                row("PermissionRequest", None, Some(Waiting), None, &[]),
                 row("ElicitationResult", None, Some(Running), None, &[]),
+                // Fork: usage-only entries.
+                row("PostCompact", None, None, None, &[]),
+                row("SessionEnd", None, None, None, &[]),
             ]
         );
 

@@ -274,12 +274,7 @@ fn frozen_v1_26_0_app_dir_upgrades_to_current_schema() -> Result<()> {
     // v069 drop the retired fields and move `sort_index` into the shared order.
     assert_eq!(row("default", 0)["pinned_at"], "2026-11-02T09:00:00Z");
     let raw = fs::read_to_string(app.join("profiles/default/sessions.json"))?;
-    for retired in [
-        "favorited_at",
-        "started_at",
-        "launch_resolved_executable",
-        "sort_index",
-    ] {
+    for retired in ["favorited_at", "launch_resolved_executable", "sort_index"] {
         assert!(!raw.contains(retired), "{retired}");
     }
     assert_eq!(

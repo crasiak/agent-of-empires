@@ -758,13 +758,23 @@ mod tests {
 
         for _ in 0..2 {
             run_migrations().unwrap();
-            assert_eq!(get_current_version(), 77);
+            assert_eq!(get_current_version(), CURRENT_VERSION);
             let migrated: serde_json::Value =
                 serde_json::from_slice(&fs::read(&sessions).unwrap()).unwrap();
             let mut expected = row.clone();
             expected["terminal_handoff"]["outcome"] = serde_json::to_value(intent.outcome).unwrap();
+            expected["default_instructions_sent"] = serde_json::json!(true);
             assert_eq!(migrated, serde_json::json!([expected]));
-            assert_eq!(fs::read(app.join("state.toml")).unwrap(), state);
+            // Upstream's v082 adds the shared grouping; the fork's repo appearances stay.
+            let migrated_state: toml::Table = fs::read_to_string(app.join("state.toml"))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let original_state: toml::Table = std::str::from_utf8(state).unwrap().parse().unwrap();
+            assert_eq!(
+                migrated_state["repo_appearances"],
+                original_state["repo_appearances"]
+            );
             assert_eq!(
                 fs::read(app.join("afk-retained")).unwrap(),
                 b"retained authority"
@@ -1210,9 +1220,16 @@ mod tests {
         assert_eq!(row[0]["pi_session_path"], transcript);
         run_migrations().unwrap();
         assert_eq!(get_current_version(), CURRENT_VERSION);
-        assert_eq!(fs::read(storage.sessions_path()).unwrap(), before);
+        // Upstream's v086 marks the row's default instructions as sent; nothing else changes.
+        let mut expected = row.clone();
+        expected[0]["default_instructions_sent"] = serde_json::json!(true);
+        let migrated = fs::read(storage.sessions_path()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&migrated).unwrap(),
+            expected
+        );
         run_migrations().unwrap();
-        assert_eq!(fs::read(storage.sessions_path()).unwrap(), before);
+        assert_eq!(fs::read(storage.sessions_path()).unwrap(), migrated);
         // Mirror the schema-51 startup fence against the newly published cursor.
         let cursor = afk_schema::read_cursor(&app).unwrap();
         assert!(ensure_supported_version(cursor, 51)

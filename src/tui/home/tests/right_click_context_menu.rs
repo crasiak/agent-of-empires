@@ -164,6 +164,7 @@ fn right_click_unarchive_action_restores_session() {
             "Rename",
             "Move to group",
             "Unarchive",
+            "Snooze",
             "Mark unread",
             "Add project",
             "Highlight ›",

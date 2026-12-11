@@ -88,11 +88,13 @@ fn migrations_on_hostile_layouts() -> Result<()> {
             ],
         ),
         (
+            // Fork: the schema cursor must be an owned regular file, so a linked marker is
+            // refused before any migration runs and the outside file stays untouched.
             ".schema_version links outside",
             |app, _, out| move_out(&app.join(".schema_version"), &out.join("schema_version")),
-            true,
-            Some(current),
-            &[("schema_version", ".schema_version")],
+            false,
+            Some(29),
+            &[],
         ),
         (
             // An unreadable marker reads as 0, so v001 runs and stamping it fails.

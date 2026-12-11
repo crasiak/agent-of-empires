@@ -201,45 +201,12 @@ mod tests {
     use super::*;
 
     /// Mirrors the built-in Claude table in `src/agents.rs`.
-    const CLAUDE_SHAPED_HOOKS: &str = r#"
-[agent_integrations.hooks]
-settings_rel_path = ".claude/settings.json"
-config_dir_env_var = "CLAUDE_CONFIG_DIR"
-format = "json_settings"
-
-[[agent_integrations.hooks.events]]
-event = "SessionStart"
-identity_field = "session_id"
-[[agent_integrations.hooks.events]]
-event = "PreToolUse"
-status = "running"
-waiting_tools = ["AskUserQuestion"]
-[[agent_integrations.hooks.events]]
-event = "PostToolUse"
-matcher = "AskUserQuestion"
-status = "running"
-[[agent_integrations.hooks.events]]
-event = "UserPromptSubmit"
-status = "running"
-identity_field = "session_id"
-[[agent_integrations.hooks.events]]
-event = "Stop"
-status = "idle"
-[[agent_integrations.hooks.events]]
-event = "StopFailure"
-status = "idle"
-[[agent_integrations.hooks.events]]
-event = "Notification"
-matcher = "permission_prompt|elicitation_dialog|agent_needs_input"
-status = "waiting"
-[[agent_integrations.hooks.events]]
-event = "Notification"
-matcher = "idle_prompt|agent_completed"
-status = "idle"
-[[agent_integrations.hooks.events]]
-event = "ElicitationResult"
-status = "running"
-"#;
+    /// Fork: the bundled Claude declaration's hook table, usage and attention entries included.
+    fn claude_shaped_hooks() -> String {
+        let bundled = include_str!("../../assets/agents/claude.toml");
+        let at = bundled.find("[agent_integrations.hooks]").unwrap();
+        format!("\n{}", &bundled[at..])
+    }
 
     #[test]
     #[serial_test::serial]
@@ -251,7 +218,8 @@ status = "running"
              api_version = 28\n[[agent_integrations]]\ntool = \"example-helper\"\n\
              command = \"claude\"\n\
              [agent_integrations.launch.container_env]\nCLAUDE_CONFIG_DIR = \"/root/.claude\"\n\
-             {CLAUDE_SHAPED_HOOKS}"
+             {hooks}",
+            hooks = claude_shaped_hooks()
         ))
         .unwrap();
         let entry = &manifest.agent_integrations[0];
@@ -286,6 +254,8 @@ status = "running"
                 {"matcher": "permission_prompt|elicitation_dialog|agent_needs_input", "hooks": [["waiting"]]},
                 {"matcher": "idle_prompt|agent_completed", "hooks": [["idle"]]}
             ],
+            // Fork: Claude's permission dialog writes waiting too.
+            "PermissionRequest": [{"matcher": null, "hooks": [["waiting"]]}],
             "ElicitationResult": [{"matcher": null, "hooks": [["running"]]}],
         });
         assert_eq!(hook_summary(&from_declared), golden);
@@ -326,11 +296,18 @@ status = "running"
                             }
                             tags
                         })
+                        // Fork: usage and attention hooks carry none of these tags.
+                        .filter(|tags: &Vec<String>| !tags.is_empty())
                         .collect();
-                    serde_json::json!({ "matcher": group.get("matcher"), "hooks": hooks })
+                    (!hooks.is_empty()).then(
+                        || serde_json::json!({ "matcher": group.get("matcher"), "hooks": hooks }),
+                    )
                 })
+                .flatten()
                 .collect();
-            summary.insert(event.clone(), groups.into());
+            if !groups.is_empty() {
+                summary.insert(event.clone(), groups.into());
+            }
         }
         summary.into()
     }

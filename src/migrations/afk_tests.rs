@@ -243,6 +243,24 @@ fn work_arc_upgrade_from_review_preserves_authority_and_registry() {
     ] {
         after.remove(&app.join(name));
     }
+    // Upstream's v086 marks every existing row's default instructions as sent, and its
+    // config migrations keep a pre-migration copy of state.toml.
+    after.retain(|path, _| {
+        !path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("state.toml.pre-migration-"))
+    });
+    let sessions = profile.join("sessions.json");
+    let (migrated, ..) = after.remove(&sessions).unwrap();
+    let (original, ..) = before.get(&sessions).cloned().unwrap();
+    let mut expected: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    expected[0]["default_instructions_sent"] = serde_json::json!(true);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&migrated).unwrap(),
+        expected
+    );
+    before.remove(&sessions);
     assert_eq!(
         after, before,
         "consent upgrade leaves AFK and legacy rows intact"

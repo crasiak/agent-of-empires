@@ -2323,6 +2323,8 @@ mod tests {
             apply_published(&mut view, &state).await;
             view.sort_order = SortOrder::Name;
             view.group_by = GroupByMode::Group;
+            // Fork: the empty ccc header is one of the siblings, so show empty headers.
+            view.hide_empty_groups = false;
             view.flat_items = view.build_flat_items();
             let body = if carry {
                 view.select_session_by_id(&id);

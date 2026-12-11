@@ -625,9 +625,6 @@ pub(super) fn action_by_name(name: &str) -> Option<ActionId> {
 }
 
 pub(super) fn format_chord(c: &Chord) -> String {
-    if c.code == KeyCode::Char(' ') && !c.ctrl && !c.alt {
-        return "Space".to_string();
-    }
     let key = match c.code {
         KeyCode::Char(' ') => "Space".to_string(),
         KeyCode::Char(ch) => ch.to_ascii_uppercase().to_string(),
