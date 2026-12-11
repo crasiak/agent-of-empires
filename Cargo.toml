@@ -48,7 +48,7 @@ aoe-settings-derive = { path = "aoe-settings-derive" }
 
 # Plugin manifest and capability types (#268)
 aoe-plugin-api = { path = "aoe-plugin-api" }
-aoe-daemon-client = { path = "aoe-daemon-client" }
+aoe-daemon-client = { path = "aoe-daemon-client", features = ["clap"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive", "rc"] }

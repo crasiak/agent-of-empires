@@ -7,7 +7,14 @@ publish = false
 license = "MIT AND Apache-2.0"
 description = "Wire types and HTTP client for the Agent of Empires Daemon"
 
+[features]
+clap = ["dep:clap"]
+
 [dependencies]
+# Fork: `Timestamp` converts to chrono for the fork's usage and Steno readers.
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+# Fork: launch identity enums double as CLI values when the root crate asks.
+clap = { version = "4.6", features = ["derive"], optional = true }
 percent-encoding = "2"
 reqwest = { version = "0.13", features = ["json", "query", "stream"], default-features = false }
 schemars = "1"

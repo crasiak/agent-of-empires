@@ -313,8 +313,9 @@ pub struct CreateSessionBody {
     #[serde(default)]
     pub fork_session_id: Option<String>,
     /// Fork tailored launch (Document, research, workshop); refuses incompatible fields.
+    /// Opaque here: the Daemon parses it as `session::tailored::TailoredRequest`.
     #[serde(default)]
-    pub tailored: Option<crate::session::tailored::TailoredRequest>,
+    pub tailored: Option<serde_json::Value>,
     /// Completion callback; private and loopback destinations are refused.
     #[serde(default)]
     pub callback_url: Option<String>,
@@ -1746,7 +1747,7 @@ pub struct SessionResponse {
     pub acp_agent: Option<String>,
     /// Launcher-reported identity, scoped to the live tmux pane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub launch_identity: Option<crate::session::launch_identity::LaunchIdentity>,
+    pub launch_identity: Option<crate::launch_identity::LaunchIdentity>,
     /// LLM backend the session is pinned to; absent means the host decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_provider: Option<String>,

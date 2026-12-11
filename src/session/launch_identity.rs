@@ -3,38 +3,7 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum, schemars::JsonSchema,
-)]
-#[serde(rename_all = "kebab-case")]
-pub enum LaunchAccount {
-    Personal,
-    #[serde(alias = "company")]
-    #[value(alias = "company")]
-    Work,
-    Unknown,
-}
-
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum, schemars::JsonSchema,
-)]
-#[serde(rename_all = "kebab-case")]
-pub enum Launcher {
-    Direct,
-    Headroom,
-    Ledger,
-    LedgerHeadroom,
-    Unknown,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct LaunchIdentity {
-    pub agent: String,
-    pub account: LaunchAccount,
-    pub launcher: Launcher,
-    pub profile: String,
-}
+pub use aoe_daemon_client::launch_identity::{LaunchAccount, LaunchIdentity, Launcher};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,66 +13,22 @@ pub struct LaunchReport {
     pub identity: LaunchIdentity,
 }
 
-impl LaunchIdentity {
-    pub fn codes(&self) -> (&str, &str) {
-        let account = match self.account {
-            LaunchAccount::Personal => "p",
-            LaunchAccount::Work => "w",
-            LaunchAccount::Unknown => "?",
-        };
-        let launcher = match self.launcher {
-            Launcher::Direct => "d",
-            Launcher::Headroom => "h",
-            Launcher::Ledger => "l",
-            Launcher::LedgerHeadroom => "lh",
-            Launcher::Unknown => "?",
-        };
-        (account, launcher)
-    }
-
-    pub fn profile_suffix(&self) -> &'static str {
-        if self.agent == "pi" && self.profile.split(['-', '_']).any(|part| part == "oss") {
-            ":oss"
-        } else {
-            ""
-        }
-    }
-
-    pub fn description(&self) -> String {
-        let account = match self.account {
-            LaunchAccount::Personal => "personal",
-            LaunchAccount::Work => "work",
-            LaunchAccount::Unknown => "unknown account",
-        };
-        let launcher = match self.launcher {
-            Launcher::Direct => "direct",
-            Launcher::Headroom => "Headroom",
-            Launcher::Ledger => "Ledger",
-            Launcher::LedgerHeadroom => "Ledger + Headroom",
-            Launcher::Unknown => "unknown launcher",
-        };
-        format!(
-            "{} / {account} / {launcher} (profile: {})",
-            self.agent, self.profile
-        )
-    }
-
-    pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            matches!(self.agent.as_str(), "claude" | "codex" | "pi"),
-            "agent must be claude, codex or pi"
-        );
-        anyhow::ensure!(
-            self.profile.len() <= 128 && !self.profile.chars().any(char::is_control),
-            "profile must be at most 128 bytes without control characters"
-        );
-        Ok(())
-    }
+/// The identity checks a report must pass before it is published.
+pub fn validate_identity(identity: &LaunchIdentity) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        matches!(identity.agent.as_str(), "claude" | "codex" | "pi"),
+        "agent must be claude, codex or pi"
+    );
+    anyhow::ensure!(
+        identity.profile.len() <= 128 && !identity.profile.chars().any(char::is_control),
+        "profile must be at most 128 bytes without control characters"
+    );
+    Ok(())
 }
 
 impl LaunchReport {
     pub fn encode(&self) -> anyhow::Result<String> {
-        self.identity.validate()?;
+        validate_identity(&self.identity)?;
         crate::session::validate_instance_id(&self.instance_id)?;
         anyhow::ensure!(valid_pane_id(&self.pane_id), "invalid tmux pane ID");
         Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(self)?))

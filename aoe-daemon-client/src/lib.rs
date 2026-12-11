@@ -2,6 +2,7 @@
 
 mod endpoint;
 mod error;
+pub mod launch_identity;
 mod runtime;
 mod scope;
 mod selector;

@@ -40,6 +40,14 @@ impl CreateHookFailed {
     }
 }
 
+/// The fork's tailored launch request, opaque on the wire and parsed only here.
+fn tailored_request(
+    value: serde_json::Value,
+) -> anyhow::Result<crate::session::tailored::TailoredRequest> {
+    serde_json::from_value(value)
+        .map_err(|error| anyhow::anyhow!("Invalid tailored request: {error}"))
+}
+
 fn tailored_launch(
     body: &CreateSessionBody,
     request: &crate::session::tailored::TailoredRequest,
@@ -80,9 +88,9 @@ mod tailored_tests {
         let value = serde_json::json!({ "path": "", "tool": "pi", "scratch": true,
             "tailored": { "preset": "capture-idea", "account": "work", "idea": "Capture this" } });
         let body: CreateSessionBody = serde_json::from_value(value.clone()).unwrap();
-        let request = body.tailored.as_ref().unwrap();
-        assert!(tailored_launch(&body, request, false).is_ok());
-        assert!(tailored_launch(&body, request, true).is_err());
+        let request = tailored_request(body.tailored.clone().unwrap()).unwrap();
+        assert!(tailored_launch(&body, &request, false).is_ok());
+        assert!(tailored_launch(&body, &request, true).is_err());
         for (key, extra) in [
             ("tool", serde_json::json!("claude")),
             ("scratch", serde_json::json!(false)),
@@ -102,10 +110,7 @@ mod tailored_tests {
             let mut changed = value.clone();
             changed[key] = extra;
             let body: CreateSessionBody = serde_json::from_value(changed).unwrap();
-            assert!(
-                tailored_launch(&body, body.tailored.as_ref().unwrap(), false).is_err(),
-                "{key}"
-            );
+            assert!(tailored_launch(&body, &request, false).is_err(), "{key}");
         }
     }
 }
@@ -1980,9 +1985,13 @@ pub(crate) async fn create_session_with(
     }
 
     let mut document = None;
-    if let Some(request) = body.tailored.take() {
-        let launch = match tailored_launch(&body, &request, state.cityhall_mode) {
-            Ok(launch) => launch,
+    if let Some(value) = body.tailored.take() {
+        let checked = tailored_request(value).and_then(|request| {
+            let launch = tailored_launch(&body, &request, state.cityhall_mode)?;
+            Ok((launch, request))
+        });
+        let (launch, request) = match checked {
+            Ok(checked) => checked,
             Err(error) => {
                 return api_error(
                     StatusCode::BAD_REQUEST,
