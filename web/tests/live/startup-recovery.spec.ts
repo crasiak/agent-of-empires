@@ -1,9 +1,10 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, expect } from "../helpers/liveTest";
 import { appDirFor, listSessions, resolveAoeBinary, seedSessionViaAoeAdd } from "../helpers/aoeServe";
 
+const defaultMessage = "wake up: pick up what you were doing";
 const nativeId = "11111111-2222-4333-8444-555555555555";
 interface AgentEvent {
   event: string;
@@ -12,13 +13,44 @@ interface AgentEvent {
 }
 
 for (const scenario of [
-  { name: "idle", status: "idle" },
-  { name: "waiting", status: "waiting" },
-  { name: "running", status: "running" },
-  { name: "profile", status: "idle", otherProfile: true },
-  { name: "failed-resume", status: "running", fail: true },
+  { name: "omitted", status: "idle", config: "", prompts: [] },
+  { name: "false", status: "waiting", config: "startup_recovery_wake = false", prompts: [] },
+  { name: "enabled", status: "running", config: "startup_recovery_wake = true", prompts: [defaultMessage] },
+  {
+    name: "custom",
+    status: "idle",
+    config: 'startup_recovery_wake = true\nrestart_wake_message = "continue exactly here"',
+    prompts: ["continue exactly here"],
+  },
+  {
+    name: "empty",
+    status: "waiting",
+    config: 'startup_recovery_wake = true\nrestart_wake_message = ""',
+    prompts: [],
+  },
+  {
+    name: "profile-on",
+    status: "idle",
+    config: "startup_recovery_wake = false",
+    profileConfig: 'startup_recovery_wake = true\nrestart_wake_message = "profile wake"',
+    prompts: ["profile wake"],
+  },
+  {
+    name: "profile-off",
+    status: "waiting",
+    config: "startup_recovery_wake = true",
+    profileConfig: "startup_recovery_wake = false",
+    prompts: [],
+  },
+  {
+    name: "failed-resume",
+    status: "running",
+    config: "startup_recovery_wake = true",
+    fail: true,
+    prompts: [],
+  },
 ]) {
-  test(`startup recovery ${scenario.name} resumes without typing into the agent`, async ({ spawnServe }) => {
+  test(`startup recovery ${scenario.name} respects launch and wake policy`, async ({ spawnServe }) => {
     const title = `recovery-${scenario.name}`;
     let sessionFile = "";
     const serve = await spawnServe({
@@ -55,7 +87,7 @@ while True:
 `,
           { mode: 0o755 },
         );
-        if (scenario.otherProfile) {
+        if (scenario.profileConfig) {
           const created = spawnSync(resolveAoeBinary(), ["profile", "create", "recovery-other"], {
             env: seed.env,
             encoding: "utf8",
@@ -76,6 +108,7 @@ while True:
         );
         mkdirSync(transcriptDir, { recursive: true });
         writeFileSync(join(transcriptDir, `${nativeId}.jsonl`), "{}\n");
+        appendFileSync(join(appDir, "config.toml"), `\n[session]\n${scenario.config}\n`);
         const profilesDir = join(appDir, "profiles");
         let seeded = false;
         for (const profile of readdirSync(profilesDir)) {
@@ -88,6 +121,9 @@ while True:
           row.agent_session_id = nativeId;
           writeFileSync(path, JSON.stringify(data));
           sessionFile = path;
+          if (scenario.profileConfig) {
+            writeFileSync(join(profilesDir, profile, "config.toml"), `[session]\n${scenario.profileConfig}\n`);
+          }
           seeded = true;
         }
         expect(seeded, "a persisted native-resume candidate must exist before boot").toBe(true);
@@ -141,13 +177,17 @@ while True:
       events()
         .filter((event) => event.event === "prompt")
         .map((event) => event.text),
-    ).toEqual([]);
+    ).toEqual(scenario.prompts);
 
-    if (scenario.name === "idle") {
-      // Neither restart path types anything into the relaunched agent.
-      for (const source of ["api", "cli"]) {
+    if (scenario.name === "omitted") {
+      for (const request of [
+        { source: "api", body: {}, prompts: [defaultMessage] },
+        { source: "api", body: { wake_message: "explicit custom wake" }, prompts: ["explicit custom wake"] },
+        { source: "api", body: { wake_message: "" }, prompts: [] },
+        { source: "cli", body: {}, prompts: [defaultMessage] },
+      ]) {
         const offset = events().length;
-        if (source === "cli") {
+        if (request.source === "cli") {
           const restart = spawnSync(resolveAoeBinary(), ["session", "restart", session!.id], {
             env: serve.env,
             timeout: 20_000,
@@ -158,7 +198,7 @@ while True:
           const response = await fetch(`${serve.baseUrl}/api/sessions/${session!.id}/restart`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: "{}",
+            body: JSON.stringify(request.body),
           });
           expect(response.status, await response.text()).toBe(200);
         }
@@ -183,7 +223,7 @@ while True:
             .slice(offset)
             .filter((event) => event.event === "prompt")
             .map((event) => event.text),
-        ).toEqual([]);
+        ).toEqual(request.prompts);
       }
     }
   });

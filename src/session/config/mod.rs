@@ -2423,6 +2423,8 @@ impl Default for SessionConfig {
             auto_stop_idle_secs: default_auto_stop_idle_secs(),
             prevent_sleep_when_active: false,
             prevent_sleep_idle_grace_minutes: default_prevent_sleep_idle_grace_minutes(),
+            restart_wake_message: default_restart_wake_message(),
+            startup_recovery_wake: false,
             row_tag: RowTagMode::default(),
             show_activity_age: true,
             show_structured_badge: true,
@@ -2471,6 +2473,10 @@ fn default_session_id_poller_max_threads() -> u32 {
 
 fn default_trash_retention_minutes() -> u32 {
     30 * 24 * 60
+}
+
+fn default_restart_wake_message() -> String {
+    "wake up: pick up what you were doing".to_string()
 }
 
 fn default_live_send_exit_chord() -> String {

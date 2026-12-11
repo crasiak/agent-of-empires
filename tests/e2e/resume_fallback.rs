@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
@@ -132,6 +133,7 @@ impl Drop for StopSessionOnDrop<'_> {
 fn migrated_unknown_restart_resumes_the_stored_conversation() {
     require_tmux!();
     let mut h = TuiTestHarness::new_in_tmp("resume_unknown_restart");
+    disable_restart_wake_message(&h);
     let log = install_fake_agent(&mut h, false);
     let project = h.project_path();
     let add = h.run_cli(&[

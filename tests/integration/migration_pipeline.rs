@@ -299,9 +299,11 @@ fn frozen_v1_26_0_app_dir_upgrades_to_current_schema() -> Result<()> {
     assert_eq!(config["sound"]["enabled"], true);
     assert_eq!(upgraded["work_config"]["session"]["default_tool"], "claude");
     let raw = fs::read_to_string(app.join("config.toml"))?;
-    for retired in ["favorites_first", "restart_wake_message", "on_start"] {
+    for retired in ["favorites_first", "on_start"] {
         assert!(!raw.contains(retired), "{retired}");
     }
+    // Fork: the restart wake is kept, so v081 leaves its setting in place.
+    assert!(raw.contains("restart_wake_message"));
 
     let events: Vec<(u64, &str)> = upgraded["events"]
         .as_array()

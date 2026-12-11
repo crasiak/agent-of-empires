@@ -16660,6 +16660,7 @@ async fn an_account_swap_out_of_a_rate_limit_park_continues_the_interrupted_prom
     let mut rows = Vec::new();
     for id in [
         "parked",
+        "explicit",
         "superseded",
         "nothing-to-replay",
         "pending-only",
@@ -16696,7 +16697,7 @@ async fn an_account_swap_out_of_a_rate_limit_park_continues_the_interrupted_prom
     let stopped = || Event::Stopped {
         reason: "rate_limited".into(),
     };
-    for id in ["parked", "superseded"] {
+    for id in ["parked", "explicit", "superseded"] {
         for (seq, event) in [prompt(), limit(), stopped()].iter().enumerate() {
             state
                 .acp_event_store
@@ -16722,8 +16723,14 @@ async fn an_account_swap_out_of_a_rate_limit_park_continues_the_interrupted_prom
         )
         .await;
     state.acp_supervisor.hydrate_seqs(
-        ["parked", "superseded", "nothing-to-replay", "pending-only"]
-            .map(|id| (id.to_string(), state.acp_event_store.highest_seq(id))),
+        [
+            "parked",
+            "explicit",
+            "superseded",
+            "nothing-to-replay",
+            "pending-only",
+        ]
+        .map(|id| (id.to_string(), state.acp_event_store.highest_seq(id))),
     );
 
     let probe = |id: &'static str| {
@@ -16734,7 +16741,7 @@ async fn an_account_swap_out_of_a_rate_limit_park_continues_the_interrupted_prom
     assert_eq!(
         probe("unparked").await,
         None,
-        "not parked: nothing to continue"
+        "not parked: the wake message stays"
     );
 
     let generations: std::collections::HashMap<String, u64> = state
@@ -16766,12 +16773,38 @@ async fn an_account_swap_out_of_a_rate_limit_park_continues_the_interrupted_prom
     };
 
     let g = generation("parked");
-    lifecycle::continue_interrupted_prompt(&state, "parked", g, resets_at).await;
+    assert!(
+        lifecycle::continue_interrupted_prompt(&state, "parked", g, resets_at, false).await,
+        "the interrupted prompt is the next turn, so no wake message"
+    );
     assert_eq!(pending("parked").as_deref(), Some("finish the migration"));
     assert_eq!(breadcrumbs("parked"), 1);
 
+    state
+        .session_service
+        .set_pending_initial_turn(
+            "explicit",
+            "newer continuation".into(),
+            Vec::new(),
+            crate::daemon::PromptOrigin::Unknown,
+        )
+        .await;
+    let g = generation("explicit");
+    assert!(
+        !lifecycle::continue_interrupted_prompt(&state, "explicit", g, resets_at, true).await,
+        "an explicit wake message is sent by the restart itself"
+    );
+    assert_eq!(
+        pending("explicit").as_deref(),
+        Some("newer continuation"),
+        "work installed after the launch finalized is not the restart's to clear"
+    );
+    assert_eq!(breadcrumbs("explicit"), 1, "the budget is still disarmed");
+
     let g = generation("superseded") + 1;
-    lifecycle::continue_interrupted_prompt(&state, "superseded", g, resets_at).await;
+    assert!(
+        !lifecycle::continue_interrupted_prompt(&state, "superseded", g, resets_at, false).await
+    );
     assert_eq!(
         pending("superseded"),
         None,
@@ -16780,16 +16813,105 @@ async fn an_account_swap_out_of_a_rate_limit_park_continues_the_interrupted_prom
     assert_eq!(breadcrumbs("superseded"), 0);
 
     let g = generation("nothing-to-replay");
-    lifecycle::continue_interrupted_prompt(&state, "nothing-to-replay", g, resets_at).await;
-    assert_eq!(pending("nothing-to-replay"), None);
+    assert!(
+        !lifecycle::continue_interrupted_prompt(&state, "nothing-to-replay", g, resets_at, false)
+            .await,
+        "no turn to deliver: the default wake message must still go out"
+    );
     assert_eq!(breadcrumbs("nothing-to-replay"), 1);
 
     let g = generation("pending-only");
-    lifecycle::continue_interrupted_prompt(&state, "pending-only", g, resets_at).await;
+    assert!(
+        lifecycle::continue_interrupted_prompt(&state, "pending-only", g, resets_at, false).await,
+        "a continuation already pending is work, so the default wake message must not go out"
+    );
     assert_eq!(
         pending("pending-only").as_deref(),
         Some("earlier continuation")
     );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn the_selected_work_verdict_survives_a_concurrent_pending_turn_drain() {
+    use crate::acp::Event;
+
+    let _home = crate::session::test_support::isolate_app_dir();
+    let project = tempfile::tempdir().unwrap();
+    let mut row = Instance::new("drained", project.path().to_str().unwrap());
+    row.id = "drained".into();
+    row.source_profile = "default".into();
+    row.view = crate::session::View::Structured;
+    row.tool = "claude".into();
+    row.agent_name = Some("claude".into());
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let generation = row.lifecycle_generation;
+    let state = crate::server::test_support::build_test_app_state(vec![row]);
+    let resets_at = crate::time::Timestamp::now() + crate::time::Duration::hours(1);
+    for (seq, event) in [
+        Event::UserPromptSent {
+            text: "finish the migration".into(),
+            attachments: Vec::new(),
+            merged_prompt_ids: Vec::new(),
+            prompt_id: None,
+            synthesized: false,
+            origin_plugin: None,
+            origin: crate::daemon::PromptOrigin::Unknown,
+        },
+        Event::RateLimit {
+            info: crate::acp::state::RateLimitInfo {
+                status: "limited".into(),
+                resets_at: Some(resets_at),
+                kind: "usage".into(),
+            },
+        },
+        Event::Stopped {
+            reason: "rate_limited".into(),
+        },
+    ]
+    .iter()
+    .enumerate()
+    {
+        state
+            .acp_event_store
+            .record("drained", u64::try_from(seq).unwrap() + 1, event)
+            .unwrap();
+    }
+    state.acp_supervisor.hydrate_seqs([(
+        "drained".to_string(),
+        state.acp_event_store.highest_seq("drained"),
+    )]);
+    // The live drain delivers and clears the continuation the moment the producer releases the
+    // submission authority; the verdict must already be decided by then.
+    let mut barrier = state.session_service.arm_install_barrier();
+    let helper = {
+        let state = state.clone();
+        tokio::spawn(async move {
+            lifecycle::continue_interrupted_prompt(&state, "drained", generation, resets_at, false)
+                .await
+        })
+    };
+    let (_, release) = tokio::time::timeout(std::time::Duration::from_secs(10), barrier.recv())
+        .await
+        .expect("the install reaches its barrier")
+        .expect("barrier open");
+    let drain = {
+        let state = state.clone();
+        tokio::spawn(async move {
+            // Contends for the same authority, so it runs right after the install releases it.
+            let _submission = state.session_service.prompt_submission("drained").await;
+            state
+                .session_service
+                .clear_pending_initial_turn("drained")
+                .await;
+        })
+    };
+    release.send(()).unwrap();
+    assert!(
+        helper.await.unwrap(),
+        "a continuation drained right after the install still counts as selected work"
+    );
+    drain.await.unwrap();
 }
 
 /// A Claude row on account `a` with a recorded conversation, swappable to account `b`. `b` has

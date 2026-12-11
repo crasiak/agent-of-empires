@@ -3647,7 +3647,7 @@ mod target_filter_tests {
 /// #4116: CLI start and restart refuse an archived or trashed session.
 #[cfg(test)]
 mod start_blocked_tests {
-    use super::{restart_session, start_session, SessionIdArgs};
+    use super::{restart_session, send_restart_wake, start_session, SessionIdArgs};
     use crate::session::{Instance, Storage};
     use serial_test::serial;
 
