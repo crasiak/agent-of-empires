@@ -6,12 +6,13 @@ use std::time::Duration;
 
 use tokio::time::timeout;
 
-use super::{is_resumable, query_store, AppState, ResumeOutcome};
+use super::{is_resumable, query_flushed, AppState, ResumeOutcome};
 use crate::acp::supervisor::{
     command_override_for_spawn, BroadcastSink, ResumeKind, ResumeReservationOutcome, SpawnRequest,
     Supervisor, SupervisorError,
 };
 use crate::process::worker_registry;
+use crate::server::sandbox_login::LaunchOrigin;
 use crate::server::session_service::SessionService;
 use crate::session::Instance;
 
@@ -28,6 +29,10 @@ pub(super) struct ResumeTarget {
     stored_acp_session_id: Option<String>,
     pub(super) source_profile: String,
     pub(super) in_flight_turn: bool,
+    /// A turn the agent started itself, which attach must not treat as a prompt in flight.
+    pub(super) agent_turn_open: bool,
+    /// In-flight work, or a background finish the agent has not yet answered.
+    pub(super) holds_live_work: bool,
     yolo_mode: bool,
     /// The resolved launch command, honored like tmux does (#1766).
     command: String,
@@ -44,6 +49,8 @@ impl ResumeTarget {
             stored_acp_session_id: inst.acp_session_id.clone(),
             source_profile: inst.source_profile.clone(),
             in_flight_turn: false,
+            agent_turn_open: false,
+            holds_live_work: false,
             yolo_mode: inst.yolo_mode,
             command: inst.command.clone(),
         }
@@ -80,9 +87,9 @@ fn adopt_decision(
     live: bool,
     build_current: bool,
     runner_current: bool,
-    in_flight_turn: bool,
+    holds_live_work: bool,
 ) -> AdoptDecision {
-    match (live, runner_current, build_current, in_flight_turn) {
+    match (live, runner_current, build_current, holds_live_work) {
         (false, ..) => AdoptDecision::FreshSpawn,
         (true, false, ..) => AdoptDecision::ReplaceIncompatibleRunner,
         (true, true, true, _) => AdoptDecision::Attach,
@@ -125,7 +132,12 @@ pub(super) async fn requeue_interrupted_monitor(state: &AppState, session_id: &s
     }
     state
         .session_service
-        .set_pending_initial_turn(session_id, MONITOR_RESTART_REMINDER.to_string(), vec![])
+        .set_pending_initial_turn(
+            session_id,
+            MONITOR_RESTART_REMINDER.to_string(),
+            vec![],
+            crate::daemon::PromptOrigin::Aoe,
+        )
         .await;
     tracing::debug!(target: "acp.supervisor", session = %session_id, "queued monitor re-arm reminder");
 }
@@ -149,6 +161,26 @@ async fn admit(
     }
 }
 
+/// Record why admission did not produce a spawn, and whether reconciliation
+/// should re-arm the session and keep or refund the attempt's budget charge.
+fn refused_admission(id: &str, what: &str, error: SupervisorError) -> ResumeOutcome {
+    match &error {
+        SupervisorError::SpawnCancelled(_)
+        | SupervisorError::PurgeInProgress(_)
+        | SupervisorError::TeardownPending(_) => {
+            tracing::debug!(target: "acp.supervisor", session = %id, "{what} not admitted: {error}");
+        }
+        _ => {
+            tracing::warn!(target: "acp.supervisor", session = %id, "{what} not admitted: {error}");
+        }
+    }
+    match error {
+        SupervisorError::PurgeInProgress(_) => ResumeOutcome::AdmissionDeferred,
+        SupervisorError::TeardownPending(_) => ResumeOutcome::Retry,
+        _ => ResumeOutcome::SpawnFinished,
+    }
+}
+
 pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> ResumeOutcome {
     let id = target.id.clone();
     let in_flight_turn = target.in_flight_turn;
@@ -163,7 +195,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
             worker_registry::is_record_live(r),
             worker_registry::is_build_current(r),
             worker_registry::is_runner_current(r),
-            in_flight_turn,
+            target.holds_live_work,
         )
     });
     let kind = match decision {
@@ -180,14 +212,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                 lifecycle_generation: target.lifecycle_generation,
             }
         }
-        Err(error) => {
-            tracing::debug!(target: "acp.supervisor", session = %id, "resume not admitted: {error}");
-            // A durable stop fence is terminal; only a pending teardown clears.
-            return match error {
-                SupervisorError::TeardownPending(_) => ResumeOutcome::Retry,
-                _ => ResumeOutcome::SpawnFinished,
-            };
-        }
+        Err(error) => return refused_admission(&id, "resume", error),
     };
     reservation.expected_lifecycle_generation = Some(target.lifecycle_generation);
     // The snapshot may predate an archive, snooze, trash or stop.
@@ -217,10 +242,10 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                 }
                 let sandbox = {
                     let instances = state.instances.read().await;
-                    instances
-                        .iter()
-                        .find(|i| i.id == id)
-                        .and_then(|i| i.sandbox_info.clone())
+                    instances.iter().find(|i| i.id == id).and_then(|i| {
+                        let config_path = i.repo_config_path().to_path_buf();
+                        i.sandbox_info.clone().map(|info| (info, config_path))
+                    })
                 };
                 let attach = state.acp_supervisor.attach_inner(
                     id.clone(),
@@ -281,10 +306,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                             lifecycle_generation: target.lifecycle_generation,
                         }
                     }
-                    Err(error) => {
-                        tracing::debug!(target: "acp.supervisor", session = %id, "fallback spawn not admitted: {error}");
-                        return ResumeOutcome::SpawnFinished;
-                    }
+                    Err(error) => return refused_admission(&id, "fallback spawn", error),
                 };
                 reservation.expected_lifecycle_generation = Some(target.lifecycle_generation);
             }
@@ -330,9 +352,16 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
         }
     }
 
-    publish_orphaned_turn_stop(&state.acp_supervisor, &id, decision, in_flight_turn);
+    publish_orphaned_turn_stop(
+        &state.acp_supervisor,
+        &id,
+        decision,
+        in_flight_turn || target.agent_turn_open,
+    );
     requeue_interrupted_monitor(&state, &id).await;
-    let req = match build_spawn_request(&state.session_service, &target).await {
+    let req = match build_spawn_request(&state.session_service, &target, LaunchOrigin::Unattended)
+        .await
+    {
         Ok(req) => req,
         Err(PrepFailure::Reported) => return ResumeOutcome::SpawnFinished,
         Err(PrepFailure::Raced) => return ResumeOutcome::Retry,
@@ -346,6 +375,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                 lifecycle_generation: target.lifecycle_generation,
             }
         }
+        Err(SupervisorError::TeardownPending(_)) => return ResumeOutcome::Retry,
         // The supervisor already parked the session; a startup error would bury it.
         Err(SupervisorError::Acp(crate::acp::acp_client::AcpError::RateLimited(_))) | Ok(()) => {}
         Err(e) => report_spawn_failure(&state.session_service, &target, &agent, &e).await,
@@ -404,9 +434,11 @@ enum PrepFailure {
 }
 
 /// Builds a fresh-spawn request; on sandbox failure publishes a startup error and returns `Err`.
+/// A launch refused for the sandbox login also holds the session under `origin`.
 async fn build_spawn_request(
     service: &Arc<SessionService>,
     target: &ResumeTarget,
+    origin: LaunchOrigin,
 ) -> Result<SpawnRequest, PrepFailure> {
     let state = service.native_state().map_err(|_| PrepFailure::Raced)?;
     let exclusion = crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &target.id, false)
@@ -425,11 +457,13 @@ async fn build_spawn_request(
         fork_from,
         acp_mode_id,
         acp_effort,
+        acp_model_config,
         agent_model,
         agent_provider,
         claude_store_pin,
         instance,
         prior_conversation,
+        workspace_info,
     ) = {
         let instances = service.instances.read().await;
         let Some(inst) = instances.iter().find(|i| i.id == target.id) else {
@@ -448,20 +482,23 @@ async fn build_spawn_request(
             inst.fork_pending.clone(),
             inst.acp_mode_id.clone(),
             inst.acp_effort.clone(),
+            inst.acp_model_config.clone(),
             inst.agent_model.clone(),
             inst.agent_provider.clone(),
             inst.selected_claude_store_pin(),
             inst.clone(),
             target.stored_acp_session_id.is_none()
                 && (inst.agent_session_id.is_some() || inst.pi_session_path.is_some()),
+            inst.workspace_info.clone(),
         )
     };
+    let config_path = instance.repo_config_path().to_path_buf();
     let agent = supervisor
         .pick_agent_for_tool(
             &target.tool,
             target.agent_override.as_deref(),
             &target.source_profile,
-            &cwd,
+            &config_path,
         )
         .await;
     let (native, exclusion) = crate::server::session_store::NativeSessionStore::open_for_launch(
@@ -480,6 +517,12 @@ async fn build_spawn_request(
     {
         Ok(info) => info,
         Err(e) => {
+            if let Some(blocked) = e.downcast_ref::<crate::session::SandboxLoginRequired>() {
+                tracing::warn!(target: "acp.supervisor", session = %target.id, "resume launch held: {blocked}");
+                service.sandbox_login.hold(&target.id, origin, blocked);
+                supervisor.publish_startup_error(&target.id, blocked.to_string());
+                return Err(PrepFailure::Reported);
+            }
             let message = format!("sandbox container ensure failed: {e}");
             tracing::warn!(target: "acp.supervisor", session = %target.id, "reconciler container ensure failed: {message}");
             let published = crate::server::api::publish_startup_error_if_current(
@@ -509,6 +552,7 @@ async fn build_spawn_request(
         agent,
         tool: target.tool.clone(),
         cwd,
+        config_path,
         additional_dirs: vec![],
         provider_env: vec![],
         provider: agent_provider,
@@ -516,10 +560,12 @@ async fn build_spawn_request(
         // `acp_effort` only holds a user-set effort, so presence is its provenance.
         effort_explicit: acp_effort.is_some(),
         effort: acp_effort,
+        model_config: acp_model_config,
         stored_acp_session_id: target.stored_acp_session_id.clone(),
         fork_from,
         sandbox_continuation: crate::acp::supervisor::SandboxContinuation::Persisted,
         sandbox_info,
+        workspace_info,
         source_profile: Some(target.source_profile.clone()),
         yolo_mode: target.yolo_mode,
         acp_mode_id,
@@ -554,6 +600,19 @@ pub(crate) async fn trigger_resume_background(
     service: &Arc<SessionService>,
     id: &str,
     authority: crate::process::worker_registry::ResumeAuthority,
+    origin: LaunchOrigin,
+) -> Result<ResumeTrigger, SupervisorError> {
+    trigger_resume_observing(service, id, authority, origin, None).await
+}
+
+/// [`trigger_resume_background`] admitting against a stop intent the caller already
+/// observed (`Some`), so a newer stop is refused instead of cleared.
+pub(crate) async fn trigger_resume_observing(
+    service: &Arc<SessionService>,
+    id: &str,
+    authority: crate::process::worker_registry::ResumeAuthority,
+    origin: LaunchOrigin,
+    observed_stop: Option<Option<crate::process::worker_registry::StopIntent>>,
 ) -> Result<ResumeTrigger, SupervisorError> {
     if service
         .instances
@@ -564,6 +623,19 @@ pub(crate) async fn trigger_resume_background(
     {
         return Ok(ResumeTrigger::NotFound);
     }
+    // Unknown turn state defers the wake: replacing the worker without closing an
+    // orphaned turn would leave the session Running.
+    let Some(orphaned_turn) = query_flushed(
+        &service.acp_supervisor,
+        &service.acp_event_store,
+        id,
+        "open turn",
+        |s, id| s.has_open_turn(id),
+    )
+    .await
+    .flatten() else {
+        return Err(SupervisorError::EventStoreUnavailable(id.to_string()));
+    };
     let has_stored_id = service
         .instances
         .read()
@@ -572,7 +644,7 @@ pub(crate) async fn trigger_resume_background(
         .any(|i| i.id == id && i.acp_session_id.is_some());
     let reservation = match service
         .acp_supervisor
-        .begin_resume(id, spawn_kind(has_stored_id), authority)
+        .begin_resume_observing(id, spawn_kind(has_stored_id), authority, observed_stop)
         .await?
     {
         ResumeReservationOutcome::Reserved(r) => r,
@@ -587,20 +659,12 @@ pub(crate) async fn trigger_resume_background(
         crate::task_util::PanicPolicy::Log,
         async move {
             // Close a turn a dead worker left open before a new prompt lands (#3686).
-            let in_flight = query_store(
-                &service.acp_event_store,
-                &target.id,
-                "in-flight turn",
-                |s, id| s.has_in_flight_turn(id),
-            )
-            .await
-            .unwrap_or(false);
-            if in_flight {
+            if orphaned_turn {
                 service
                     .acp_supervisor
                     .synthesize_stopped_for_orphan(&target.id, "orphaned_at_restart");
             }
-            let Ok(req) = build_spawn_request(&service, &target).await else {
+            let Ok(req) = build_spawn_request(&service, &target, origin).await else {
                 return;
             };
             let agent = req.agent.clone();
@@ -631,15 +695,17 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
             continue;
         }
         // A failed probe counts as busy so a live turn is never killed.
-        let in_flight = query_store(
+        let busy = query_flushed(
+            &state.acp_supervisor,
             &state.acp_event_store,
             &id,
-            "draining stale worker in-flight",
-            |s, id| s.has_in_flight_turn(id),
+            "draining stale worker live work",
+            |s, id| s.holds_live_work(id),
         )
         .await
+        .flatten()
         .unwrap_or(true);
-        if in_flight {
+        if busy {
             continue;
         }
         tracing::info!(target: "acp.supervisor", session = %id, reason = "build_stale", "stale structured view worker drained; respawning");
@@ -695,7 +761,7 @@ mod tests {
         // The snapshot predates a worktree rename (#2260).
         let mut target = ResumeTarget::from_instance(&moved);
         target.project_path = "/tmp/aoe-2260-before-rename".to_string();
-        let req = build_spawn_request(&state.session_service, &target)
+        let req = build_spawn_request(&state.session_service, &target, LaunchOrigin::Unattended)
             .await
             .unwrap();
         assert_eq!(req.cwd, PathBuf::from("/tmp/aoe-2260-after-rename"));
@@ -704,6 +770,7 @@ mod tests {
         let req = build_spawn_request(
             &state.session_service,
             &ResumeTarget::from_instance(&unpinned),
+            LaunchOrigin::Unattended,
         )
         .await
         .unwrap();
@@ -721,10 +788,37 @@ mod tests {
             .find(|i| i.id == "sess-moved")
             .expect("fixture")
             .agent_model = Some("claude-opus-5".to_string());
-        let req = build_spawn_request(&state.session_service, &target)
+        let req = build_spawn_request(&state.session_service, &target, LaunchOrigin::Unattended)
             .await
             .unwrap();
         assert_eq!(req.model.as_deref(), Some("claude-opus-5"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn build_spawn_request_carries_the_workspace_layout() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut ws = crate::server::test_support::workspace_instance(
+            "ws-resume",
+            std::path::Path::new("/tmp/aoe-ws-resume"),
+        );
+        ws.id = "sess-ws-resume".to_string();
+        ws.source_profile = "default".into();
+        ws.view = crate::session::View::Structured;
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![ws.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![ws.clone()]);
+
+        // The target snapshot carries no workspace; the request must read the live row.
+        let mut target = ResumeTarget::from_instance(&ws);
+        target.project_path = "/tmp/aoe-ws-resume-stale".to_string();
+        let req = build_spawn_request(&state.session_service, &target, LaunchOrigin::Unattended)
+            .await
+            .unwrap();
+        crate::server::test_support::assert_carries_workspace(
+            req.workspace_info.as_ref(),
+            &ws,
+            "build_spawn_request",
+        );
     }
 
     /// #4127: a request is not an observation. Building one derives the route
@@ -770,9 +864,10 @@ mod tests {
             let instances = state.instances.read().await;
             ResumeTarget::from_instance(&instances[0])
         };
-        let request = build_spawn_request(&state.session_service, &target)
-            .await
-            .unwrap();
+        let request =
+            build_spawn_request(&state.session_service, &target, LaunchOrigin::Unattended)
+                .await
+                .unwrap();
 
         assert_eq!(
             request
@@ -816,11 +911,11 @@ mod tests {
             ((true, false, false, false), ReplaceIncompatibleRunner),
             ((true, false, false, true), ReplaceIncompatibleRunner),
         ];
-        for ((live, build, runner, in_flight), expected) in cases {
+        for ((live, build, runner, holds_live_work), expected) in cases {
             assert_eq!(
-                adopt_decision(live, build, runner, in_flight),
+                adopt_decision(live, build, runner, holds_live_work),
                 expected,
-                "live={live} build={build} runner={runner} in_flight={in_flight}"
+                "live={live} build={build} runner={runner} holds_live_work={holds_live_work}"
             );
         }
     }
@@ -879,34 +974,102 @@ mod tests {
     #[serial_test::serial]
     async fn prompt_wake_closes_an_orphaned_turn_before_resuming() {
         let id = "sess-3686-orphan";
-        let (_home, state, _project) = test_state(id);
-        let prompt = crate::acp::Event::UserPromptSent {
-            text: "keep going".into(),
-            attachments: Vec::new(),
-            prompt_id: None,
-            synthesized: false,
-            origin_plugin: None,
-        };
-        state.acp_event_store.record(id, 1, &prompt).unwrap();
-        state.acp_supervisor.hydrate_seqs([(id.to_string(), 1)]);
+        // An agent-initiated turn opens with no `UserPromptSent` (a Monitor woke the agent).
+        let opening_events = [
+            crate::acp::Event::UserPromptSent {
+                text: "keep going".into(),
+                attachments: Vec::new(),
+                prompt_id: None,
+                merged_prompt_ids: Vec::new(),
+                synthesized: false,
+                origin_plugin: None,
+                origin: crate::daemon::PromptOrigin::Unknown,
+            },
+            crate::acp::Event::AgentMessageChunk {
+                text: "woken".into(),
+                message_id: None,
+            },
+        ];
+        for opening in opening_events {
+            let (_home, state, _project) = test_state(id);
+            state.acp_event_store.record(id, 1, &opening).unwrap();
+            state.acp_supervisor.hydrate_seqs([(id.to_string(), 1)]);
 
+            let trigger = trigger_resume_background(
+                &state.session_service,
+                id,
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+                LaunchOrigin::Interactive,
+            )
+            .await
+            .expect("resume is admitted");
+            assert!(matches!(trigger, ResumeTrigger::Started));
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !state.acp_event_store.replay_from(id, 0).into_iter().any(
+                |(_, e)| matches!(e, crate::acp::Event::Stopped { reason } if reason == "orphaned_at_restart"),
+            ) {
+                assert!(tokio::time::Instant::now() < deadline, "orphaned turn was not closed: {opening:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                state.acp_event_store.has_open_turn(id),
+                Some(false),
+                "{opening:?}"
+            );
+        }
+    }
+
+    /// A wake that cannot read the event log defers instead of spawning past an
+    /// orphaned turn; the retry after recovery closes it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn prompt_wake_defers_while_the_open_turn_is_unknown() {
+        let id = "sess-wake-unknown";
+        let (_home, state, _project) = test_state(id);
+        let chunk = crate::acp::Event::AgentMessageChunk {
+            text: "woken".into(),
+            message_id: None,
+        };
+        state.acp_event_store.record(id, 1, &chunk).unwrap();
+        state.acp_supervisor.hydrate_seqs([(id.to_string(), 1)]);
+        let authority = crate::process::worker_registry::ResumeAuthority::Explicit;
+
+        state.acp_event_store.test_set_unavailable(true);
+        let deferred = trigger_resume_background(
+            &state.session_service,
+            id,
+            authority,
+            LaunchOrigin::Interactive,
+        )
+        .await;
+        assert!(matches!(
+            deferred,
+            Err(SupervisorError::EventStoreUnavailable(_))
+        ));
+        assert!(
+            !state.acp_supervisor.is_running(id).await,
+            "nothing spawned"
+        );
+
+        state.acp_event_store.test_set_unavailable(false);
         let trigger = trigger_resume_background(
             &state.session_service,
             id,
-            crate::process::worker_registry::ResumeAuthority::Explicit,
+            authority,
+            LaunchOrigin::Interactive,
         )
         .await
-        .expect("resume is admitted");
+        .expect("the retry is admitted");
         assert!(matches!(trigger, ResumeTrigger::Started));
-
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while !state.acp_event_store.replay_from(id, 0).into_iter().any(
-            |(_, e)| matches!(e, crate::acp::Event::Stopped { reason } if reason == "orphaned_at_restart"),
-        ) {
-            assert!(tokio::time::Instant::now() < deadline, "orphaned turn was not closed");
+        while state.acp_event_store.has_open_turn(id) != Some(false) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the orphaned turn was lost"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(!state.acp_event_store.has_in_flight_turn(id));
     }
 
     /// A session that left the live set after the snapshot is never spawned.
@@ -928,6 +1091,19 @@ mod tests {
             crate::daemon::AcpWorkerState::Absent
         );
         assert!(state.acp_event_store.replay_from(id, 0).is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn pending_retirement_after_snapshot_retries_without_refunding() {
+        let id = "sess-pending-retirement";
+        let (_home, state, _project) = test_state(id);
+        let target = ResumeTarget::from_instance(&state.instances.read().await[0]);
+        let stopping = state.acp_supervisor.test_hold_stopping(id).unwrap();
+
+        let outcome = resume_one(Arc::clone(&state), target).await;
+        assert!(matches!(outcome, ResumeOutcome::Retry));
+        state.acp_supervisor.test_settle_stopping(&stopping);
     }
 
     #[tokio::test]
@@ -986,11 +1162,13 @@ mod tests {
                 id,
                 1,
                 &Event::UserPromptSent {
+                    merged_prompt_ids: Vec::new(),
                     text: "original turn remains busy".into(),
                     attachments: vec![],
                     prompt_id: None,
                     synthesized: false,
                     origin_plugin: None,
+                    origin: crate::daemon::PromptOrigin::Unknown,
                 },
             )
             .unwrap();
@@ -1041,7 +1219,11 @@ mod tests {
         );
         runner.complete_turn();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while state.acp_event_store.has_in_flight_turn(id) {
+            while state.acp_event_store.has_in_flight_turn(id)
+                || !state.acp_event_store.replay_from(id, 0).iter().any(|(_, event)| {
+                    matches!(event, Event::AgentMessageChunk { text, .. } if text == "original producer completed")
+                })
+            {
                 rx.recv().await.unwrap();
             }
         })
@@ -1060,6 +1242,120 @@ mod tests {
             event,
             Event::AgentMessageChunk { text, .. } if text == "original producer completed"
         )));
+        state.acp_supervisor.detach_all().await;
+    }
+
+    /// The runner replays the completion of its last user prompt on every attach. Across the
+    /// reconciler's real classification and attach, that replay must neither publish a
+    /// `Stopped` for an open agent-initiated turn nor release its live-work hold; only the
+    /// turn's own terminal does.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_retained_prompt_completion_does_not_close_an_agent_turn_on_reattach() {
+        use super::super::test_fixtures::Tick;
+        use crate::acp::supervisor::test_support::{HeldAttachRunner, ObservedProcessControl};
+        use crate::acp::Event;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let id = "reconciler-agent-turn-reattach";
+        let row = structured_instance(id, project.path().to_str().unwrap());
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let control = Arc::new(ObservedProcessControl::default());
+        let state = crate::server::test_support::build_test_app_state_impl(
+            vec![row],
+            vec![],
+            vec![],
+            None,
+            false,
+            |_| {},
+            |supervisor| supervisor.with_process_control(control.clone()),
+        );
+        let mut runner =
+            HeldAttachRunner::new(id, project.path(), 17, Some("default")).with_trailing_chunk();
+        // A finished user prompt, then an agent-initiated turn that has not stopped.
+        let seeded = [
+            Event::UserPromptSent {
+                text: "go".into(),
+                attachments: vec![],
+                prompt_id: None,
+                merged_prompt_ids: Vec::new(),
+                synthesized: false,
+                origin_plugin: None,
+                origin: crate::daemon::PromptOrigin::Unknown,
+            },
+            Event::Stopped {
+                reason: "prompt_complete".into(),
+            },
+            Event::AgentMessageChunk {
+                text: "woken".into(),
+                message_id: None,
+            },
+        ];
+        for (i, event) in seeded.iter().enumerate() {
+            state
+                .acp_event_store
+                .record(id, i as u64 + 1, event)
+                .unwrap();
+        }
+        state.acp_supervisor.hydrate_seqs([(id.into(), 3)]);
+        let mut rx = state.acp_events_tx.subscribe();
+        let first = tokio::spawn({
+            let state = state.clone();
+            async move {
+                let mut tick = Tick::default();
+                tick.run(&state).await;
+                tick
+            }
+        });
+        runner.entered().await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        tokio::time::resume();
+        let mut tick = first.await.unwrap();
+        runner.disconnected().await;
+
+        tick.run(&state).await;
+        assert_eq!(
+            state.acp_supervisor.running_identity(id),
+            Some(runner.identity)
+        );
+        runner.complete_turn();
+        let store = &state.acp_event_store;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !store.replay_from(id, 0).iter().any(|(_, e)| {
+                matches!(e, Event::AgentMessageChunk { text, .. } if text == "after the retained completion")
+            }) {
+                rx.recv().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        // The completion precedes that chunk on the same stream, so it has been handled.
+        let stops = |store: &crate::acp::event_store::EventStore| {
+            store
+                .replay_from(id, 0)
+                .iter()
+                .filter(|(_, e)| matches!(e, Event::Stopped { .. }))
+                .count()
+        };
+        assert_eq!(
+            stops(store),
+            1,
+            "the retained completion published a Stopped"
+        );
+        assert_eq!(store.holds_live_work(id), Some(true));
+
+        store
+            .record(
+                id,
+                1000,
+                &Event::Stopped {
+                    reason: "agent_idle".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(store.holds_live_work(id), Some(false));
         state.acp_supervisor.detach_all().await;
     }
 }

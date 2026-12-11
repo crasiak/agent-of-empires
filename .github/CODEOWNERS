@@ -83,11 +83,17 @@ Cargo.lock                              @agent-of-empires/protected
 /CLAUDE.md                              @agent-of-empires/protected
 /DESIGN.md                              @agent-of-empires/protected
 /MAINTAINERS.md                         @agent-of-empires/protected
+/tessl.json                             @agent-of-empires/protected
+/.tessl/                                @agent-of-empires/protected
+/.tessl-code-review.yml                 @agent-of-empires/protected
+/tessl-plugins/                         @agent-of-empires/protected
+/.mcp.json                              @agent-of-empires/protected
+/.codex/config.toml                     @agent-of-empires/protected
 
 # Releases
 /.github/workflows/release.yml          @agent-of-empires/release
-/.github/workflows/prepare-release.yml  @agent-of-empires/release
-/.github/workflows/open-release-pr.yml  @agent-of-empires/release
-/.github/workflows/tag-release-pr.yml   @agent-of-empires/release
-/cliff.toml                             @agent-of-empires/release
+/.github/workflows/release-plz.yml      @agent-of-empires/release
+/.github/workflows/build-binaries.yml   @agent-of-empires/release
+/.github/workflows/nightly.yml          @agent-of-empires/release
+/release-plz.toml                       @agent-of-empires/release
 /docs/development/releases.md           @agent-of-empires/release

@@ -1,5 +1,4 @@
-//! Small popup menu anchored at a screen position, used for right-click
-//! context actions on the sidebar list (Rename / Delete).
+//! Context actions anchored to a sidebar row.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::prelude::*;
@@ -73,6 +72,7 @@ pub enum ContextMenuAction {
     ToggleSectionCollapse,
     /// Restore a trashed session.
     Restore,
+    RetryTrash,
     /// Send one message to the Marked set.
     BulkSend,
     /// Restart the Marked set after a confirm.
@@ -100,6 +100,31 @@ impl ContextMenuAction {
                 | Self::ClearMarks
         )
     }
+}
+
+impl ContextMenuAction {
+    /// Same vocabulary as `ActionId::feature_use`, so a menu click and its hotkey count alike.
+    pub fn feature_use(self) -> Option<crate::telemetry::feature_use::FeatureUse> {
+        use crate::telemetry::feature_use::FeatureUse as F;
+        Some(match self {
+            ContextMenuAction::ToggleArchive => F::ArchiveToggle,
+            ContextMenuAction::ToggleSnooze => F::SnoozeToggle,
+            ContextMenuAction::ToggleUnread => F::UnreadToggle,
+            ContextMenuAction::NewFromSelection => F::NewFromSelection,
+            ContextMenuAction::Fork => F::Fork,
+            ContextMenuAction::TogglePin => F::ProjectPinToggle,
+            ContextMenuAction::EmptyTrash => F::TrashEmpty,
+            ContextMenuAction::Restore => F::TrashRestore,
+            _ => return None,
+        })
+    }
+}
+
+pub struct SessionMenuTarget {
+    pub id: String,
+    pub profile: String,
+    pub generation: u64,
+    pub epoch: Option<String>,
 }
 
 /// A menu that opens in place of its parent, with a "‹ Back" row on top.
@@ -280,7 +305,7 @@ pub struct ContextMenuDialog {
     /// Last rendered rect, so click-outside needs no layout math.
     last_area: Rect,
     scroll_offset: usize,
-    session_target: Option<(String, String, u64)>,
+    session_target: Option<SessionMenuTarget>,
 }
 
 /// The menu item at `(col, row)`, or `None` on any border, past the last item,
@@ -304,16 +329,19 @@ fn row_to_item_idx(area: Rect, items_len: usize, col: u16, row: u16) -> Option<u
 }
 
 impl ContextMenuDialog {
-    pub(crate) fn with_work_arc(mut self, enabled: Option<bool>) -> Self {
-        if let Some(enabled) = enabled {
-            self.items.push((
-                ContextMenuAction::ToggleWorkArc,
-                if enabled {
-                    "Pause work arc"
-                } else {
-                    "Enable work arc…"
-                },
-            ));
+    /// `(enabled, can_toggle)`: the toggle row is offered only when the switch can change.
+    pub(crate) fn with_work_arc(mut self, state: Option<(bool, bool)>) -> Self {
+        if let Some((enabled, can_toggle)) = state {
+            if can_toggle {
+                self.items.push((
+                    ContextMenuAction::ToggleWorkArc,
+                    if enabled {
+                        "Pause work arc"
+                    } else {
+                        "Enable work arc…"
+                    },
+                ));
+            }
             self.items
                 .push((ContextMenuAction::ExpandWorkArc, "Expand work arc"));
         }
@@ -435,23 +463,37 @@ impl ContextMenuDialog {
         self
     }
 
-    /// A trashed row can only come back out or be deleted for good.
-    pub fn for_trashed_session(anchor: (u16, u16)) -> Self {
+    pub fn for_trashed_session(anchor: (u16, u16), unfinished: bool) -> Self {
         Self::new(
             anchor,
-            vec![
-                (ContextMenuAction::Restore, "Restore"),
-                (ContextMenuAction::Delete, "Delete"),
-            ],
+            if unfinished {
+                vec![(ContextMenuAction::RetryTrash, "Retry Trash")]
+            } else {
+                vec![
+                    (ContextMenuAction::Restore, "Restore"),
+                    (ContextMenuAction::Delete, "Delete"),
+                ]
+            },
         )
     }
 
-    pub fn with_session_target(mut self, id: &str, profile: &str, generation: u64) -> Self {
-        self.session_target = Some((id.to_owned(), profile.to_owned(), generation));
+    pub fn with_session_target(
+        mut self,
+        id: &str,
+        profile: &str,
+        generation: u64,
+        epoch: Option<&str>,
+    ) -> Self {
+        self.session_target = Some(SessionMenuTarget {
+            id: id.to_owned(),
+            profile: profile.to_owned(),
+            generation,
+            epoch: epoch.map(str::to_owned),
+        });
         self
     }
 
-    pub fn session_target(&self) -> Option<&(String, String, u64)> {
+    pub fn session_target(&self) -> Option<&SessionMenuTarget> {
         self.session_target.as_ref()
     }
 
@@ -461,6 +503,7 @@ impl ContextMenuDialog {
                 action,
                 ContextMenuAction::Restore
                     | ContextMenuAction::Delete
+                    | ContextMenuAction::RetryTrash
                     | ContextMenuAction::NewSession
                     | ContextMenuAction::OpenSortPicker
                     | ContextMenuAction::OpenGroupPicker
@@ -888,6 +931,23 @@ mod tests {
     use super::*;
     use crate::tui::dialogs::test_keys::key;
     use ContextMenuAction as A;
+
+    #[test]
+    fn work_arc_toggle_row_is_offered_only_when_the_switch_can_change() {
+        let has = |state| {
+            ContextMenuDialog::for_session((1, 1), false, None, None, false, None)
+                .with_work_arc(state)
+                .items
+                .iter()
+                .map(|(action, _)| *action)
+                .collect::<Vec<_>>()
+        };
+        assert!(!has(Some((false, false))).contains(&A::ToggleWorkArc));
+        assert!(has(Some((false, false))).contains(&A::ExpandWorkArc));
+        assert!(has(Some((false, true))).contains(&A::ToggleWorkArc));
+        assert!(has(Some((true, true))).contains(&A::ToggleWorkArc));
+        assert!(!has(None).contains(&A::ExpandWorkArc));
+    }
 
     #[test]
     fn project_highlight_menu_scrolls_focus_and_never_hits_clipped_border() {

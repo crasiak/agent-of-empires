@@ -6,6 +6,7 @@ pub mod agent_compat;
 pub mod agent_policy;
 pub mod agent_profiles;
 pub mod agent_registry;
+pub mod aoe_meta;
 pub mod approvals;
 pub mod background_agent;
 pub mod capability_probe;
@@ -19,6 +20,7 @@ pub mod event_store;
 pub mod fs_handler;
 pub mod install_hints;
 pub mod mcp_config;
+pub mod mcp_rewrite;
 pub mod node;
 /// Recall cache of per-agent ACP config options, consumed by the dashboard's
 /// defaults page.

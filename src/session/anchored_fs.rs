@@ -6,12 +6,14 @@ use nix::errno::Errno;
 use nix::fcntl::{open, openat, renameat, AtFlags, OFlag};
 use nix::sys::stat::{fstat, fstatat, mkdirat, FileStat, Mode};
 use nix::unistd::{linkat, unlinkat, UnlinkatFlags};
-use std::ffi::OsString;
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 // Preserve the unsigned encoding of native device IDs on signed and unsigned platforms.
@@ -19,6 +21,8 @@ pub(crate) fn device_number(device: libc::dev_t) -> u64 {
     i128::from(device) as u64
 }
 const CONFLICT_NAME_ATTEMPTS: u32 = 100;
+static FILE_EXCHANGE_DEVICES: LazyLock<parking_lot::Mutex<HashSet<libc::dev_t>>> =
+    LazyLock::new(parking_lot::Mutex::default);
 
 #[derive(Debug)]
 pub(crate) struct AnchoredDir {
@@ -31,11 +35,120 @@ pub(crate) struct FilePublication<'a> {
     pub(crate) validate: &'a dyn Fn() -> Result<()>,
 }
 
+pub(crate) struct FileExchange<'a> {
+    pub(crate) validate: &'a dyn Fn() -> Result<()>,
+    pub(crate) version: &'a dyn Fn(&mut File) -> Result<Option<String>>,
+    pub(crate) expected: &'a str,
+}
+
+#[derive(Debug)]
+pub(crate) enum FileExchangeResult {
+    Saved,
+    Conflict { preserved: Option<PathBuf> },
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0:#}")]
+pub(crate) struct FileExchangeUncertain(anyhow::Error);
+
+struct FileStage<'a> {
+    directory: &'a OwnedFd,
+    name: OsString,
+    file: File,
+    cleanup: bool,
+}
+
+impl<'a> FileStage<'a> {
+    fn new(directory: &'a OwnedFd, reader: &mut impl Read) -> Result<Self> {
+        let name = OsString::from(format!(".aoe-copy-{}", uuid::Uuid::new_v4()));
+        let fd = openat(
+            directory,
+            name.as_os_str(),
+            OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
+            Mode::S_IRUSR | Mode::S_IWUSR,
+        )
+        .context("creating anchored file stage")?;
+        let mut stage = Self {
+            directory,
+            name,
+            file: File::from(fd),
+            cleanup: true,
+        };
+        std::io::copy(reader, &mut stage.file).context("copying anchored file stage")?;
+        stage.file.sync_all()?;
+        Ok(stage)
+    }
+}
+
+impl Drop for FileStage<'_> {
+    fn drop(&mut self) {
+        if self.cleanup {
+            if let (Ok(held), Ok(entry)) = (
+                fstat(&self.file),
+                fstatat(
+                    self.directory,
+                    self.name.as_os_str(),
+                    AtFlags::AT_SYMLINK_NOFOLLOW,
+                ),
+            ) {
+                if same_inode(&held, &entry) {
+                    let _ = unlinkat(
+                        self.directory,
+                        self.name.as_os_str(),
+                        UnlinkatFlags::NoRemoveDir,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn same_inode(left: &FileStat, right: &FileStat) -> bool {
+    left.st_dev == right.st_dev && left.st_ino == right.st_ino
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileExchangePhase {
+    Staged,
+    BeforeExchange,
+    AfterExchange,
+    BeforeUndo,
+    UndoExchange,
+    Probe,
+}
+
+#[cfg(test)]
+type FileExchangeHook = Box<dyn Fn(FileExchangePhase, &Path, &Path)>;
+
+#[cfg(test)]
+fn file_exchange_hook(phase: FileExchangePhase, target: &Path, staged: &Path) {
+    FILE_EXCHANGE_HOOK.with(|hook| {
+        if let Some(hook) = hook.borrow().as_ref() {
+            hook(phase, target, staged);
+        }
+    });
+}
+
 #[cfg(test)]
 thread_local! {
+    pub(crate) static FILE_EXCHANGE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static FILE_EXCHANGE_HOOK: std::cell::RefCell<Option<FileExchangeHook>> = const { std::cell::RefCell::new(None) };
     /// Runs between the replace and its post-check in `publish_staged`.
     static AFTER_REPLACE: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
     pub(crate) static FAIL_SYNC_ONCE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct ResetExchangeHooks;
+
+#[cfg(test)]
+impl Drop for ResetExchangeHooks {
+    fn drop(&mut self) {
+        FILE_EXCHANGE_HOOK.set(None);
+        FAIL_SYNC_ONCE.set(None);
+        crate::process::EXCHANGE_ERROR.set(None);
+    }
 }
 
 #[cfg(test)]
@@ -60,6 +173,16 @@ pub(crate) struct ResolvedDataFile {
     parent: AnchoredDir,
     leaf: OsString,
     _source: Option<AnchoredDir>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DataFileStamp {
+    device: libc::dev_t,
+    inode: libc::ino_t,
+    size: libc::off_t,
+    mode: libc::mode_t,
+    modified: (i64, i64),
+    changed: (i64, i64),
 }
 
 impl ResolvedDataFile {
@@ -169,7 +292,34 @@ impl ResolvedDataFile {
         self.parent.sync()?;
         Ok(self.parent.root.join(name))
     }
-    pub(crate) fn read(&self) -> Result<Option<String>> {
+    pub(crate) fn stamp(&self) -> Result<Option<DataFileStamp>> {
+        // Opening revalidates network filesystem attributes before considering a hit.
+        let fd = match openat(
+            &self.parent.fd,
+            self.leaf.as_os_str(),
+            OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::ENOENT) => return Ok(None),
+            Err(error) => return Err(error).context("opening resolved data file for stamp"),
+        };
+        let stat = fstat(&fd).context("inspecting opened data file")?;
+        if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+            bail!("resolved data file is not a regular file");
+        }
+        Ok(Some(DataFileStamp {
+            device: stat.st_dev,
+            inode: stat.st_ino,
+            size: stat.st_size,
+            mode: stat.st_mode,
+            modified: (stat.st_mtime, stat.st_mtime_nsec),
+            changed: (stat.st_ctime, stat.st_ctime_nsec),
+        }))
+    }
+
+    /// Regular descriptor and length captured before reading.
+    pub(crate) fn open_read_snapshot(&self) -> Result<Option<(File, u64)>> {
         let fd = match openat(
             &self.parent.fd,
             self.leaf.as_os_str(),
@@ -180,11 +330,20 @@ impl ResolvedDataFile {
             Err(Errno::ENOENT) => return Ok(None),
             Err(error) => return Err(error).context("opening resolved data file"),
         };
-        if fstat(&fd)?.st_mode & nix::libc::S_IFMT != nix::libc::S_IFREG {
+        let stat = fstat(&fd)?;
+        if stat.st_mode & nix::libc::S_IFMT != nix::libc::S_IFREG {
             bail!("resolved data file is not a regular file");
         }
+        let length = u64::try_from(stat.st_size).context("invalid regular-file length")?;
+        Ok(Some((File::from(fd), length)))
+    }
+
+    pub(crate) fn read(&self) -> Result<Option<String>> {
+        let Some((mut file, _)) = self.open_read_snapshot()? else {
+            return Ok(None);
+        };
         let mut content = String::new();
-        File::from(fd).read_to_string(&mut content)?;
+        file.read_to_string(&mut content)?;
         Ok(Some(content))
     }
 
@@ -324,15 +483,21 @@ impl AnchoredDir {
     /// exception: when it is the user's own symlink (CRA-1131) its leaf is resolved once, and
     /// `path()` keeps reporting the app-dir path callers use.
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        Self::open_with_root_links(path, false)
+        Self::open_with_root_links(path, false, false)
+    }
+
+    /// Like `open`, but on Linux a search-only root or parent yields an
+    /// `O_PATH` descriptor, which cannot be fsynced.
+    pub(crate) fn open_traversal(path: &Path) -> Result<Self> {
+        Self::open_with_root_links(path, false, true)
     }
 
     /// Follow a user-managed profile reference, retaining its pathname for revalidation.
     pub(crate) fn open_reference(path: &Path) -> Result<Self> {
-        Self::open_with_root_links(path, true)
+        Self::open_with_root_links(path, true, false)
     }
 
-    fn open_with_root_links(path: &Path, follow_root: bool) -> Result<Self> {
+    fn open_with_root_links(path: &Path, follow_root: bool, traversal: bool) -> Result<Self> {
         let root = path.to_path_buf();
         // Validate the path callers named before any exception, so the app-dir
         // symlink below never admits a non-normal component.
@@ -348,13 +513,20 @@ impl AnchoredDir {
             }
         }
         if let Some(resolved) = crate::session::symlinked_app_dir_target(path) {
-            let fd = Self::open(&resolved)?.fd;
+            let fd = Self::open_with_root_links(&resolved, false, traversal)?.fd;
             return Ok(Self { root, fd });
         }
-        let resolving = OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_RDONLY;
+        let resolving = OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+        let acquire = |flags: OFlag, open_fd: &dyn Fn(OFlag) -> nix::Result<OwnedFd>| {
+            if traversal {
+                open_dir_or_path(flags, open_fd)
+            } else {
+                open_fd(flags | OFlag::O_RDONLY)
+            }
+        };
         let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
             // A bare root such as `/` or `.` has no leaf to guard.
-            let fd = open(path, resolving, Mode::empty())
+            let fd = acquire(resolving, &|flags| open(path, flags, Mode::empty()))
                 .with_context(|| format!("opening anchored root {}", root.display()))?;
             return Ok(Self { root, fd });
         };
@@ -363,18 +535,16 @@ impl AnchoredDir {
         } else {
             parent
         };
-        let parent_fd = open(parent, resolving, Mode::empty())
+        let parent_fd = acquire(resolving, &|flags| open(parent, flags, Mode::empty()))
             .with_context(|| format!("opening anchored root parent {}", parent.display()))?;
-        let fd = openat(
-            &parent_fd,
-            leaf,
-            if follow_root {
-                resolving
-            } else {
-                resolving | OFlag::O_NOFOLLOW
-            },
-            Mode::empty(),
-        )
+        let leaf_flags = if follow_root {
+            resolving
+        } else {
+            resolving | OFlag::O_NOFOLLOW
+        };
+        let fd = acquire(leaf_flags, &|flags| {
+            openat(&parent_fd, leaf, flags, Mode::empty())
+        })
         .with_context(|| format!("opening anchored root {}", root.display()))?;
         Ok(Self { root, fd })
     }
@@ -440,6 +610,27 @@ impl AnchoredDir {
                 bail!("legacy creation seal unsupported for this identity/filesystem; new authority refused")
             }
         }
+    }
+
+    pub(crate) fn created(&self) -> Option<std::time::SystemTime> {
+        File::from(self.fd.try_clone().ok()?)
+            .metadata()
+            .ok()?
+            .created()
+            .ok()
+    }
+
+    pub(crate) fn descriptor(&self) -> std::os::fd::BorrowedFd<'_> {
+        std::os::fd::AsFd::as_fd(&self.fd)
+    }
+
+    pub(crate) fn require_owned_directory(&self) -> Result<()> {
+        let stat = fstat(&self.fd)?;
+        anyhow::ensure!(
+            stat.st_uid == nix::unistd::geteuid().as_raw() && stat.st_mode & 0o022 == 0,
+            "anchored directory is not owned or permits shared writes"
+        );
+        Ok(())
     }
 
     pub(crate) fn sync(&self) -> Result<()> {
@@ -572,6 +763,37 @@ impl AnchoredDir {
             bail!("anchored append target is not a private regular file");
         }
         Ok(File::from(fd))
+    }
+
+    /// Open the regular file `relative` with `O_NOFOLLOW` on every component.
+    /// A write creates missing parents and the file, then truncates it after
+    /// the type check, so a special file is never truncated.
+    pub(crate) fn open_file(&self, relative: &Path, write: bool) -> Result<File> {
+        let (parent, leaf) = if write {
+            self.open_parent_creating(relative)?
+        } else {
+            self.open_parent(relative)?
+        };
+        let access = if write {
+            OFlag::O_WRONLY | OFlag::O_CREAT
+        } else {
+            OFlag::O_RDONLY
+        };
+        let fd = openat(
+            &parent,
+            leaf.as_os_str(),
+            access | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
+            Mode::from_bits_truncate(0o666),
+        )
+        .context("opening anchored file")?;
+        if fstat(&fd)?.st_mode & nix::libc::S_IFMT != nix::libc::S_IFREG {
+            bail!("anchored path is not a regular file");
+        }
+        let file = File::from(fd);
+        if write {
+            file.set_len(0).context("truncating anchored file")?;
+        }
+        Ok(file)
     }
 
     pub(crate) fn read_dir(&self, relative: &Path, max_entries: usize) -> Result<Vec<OsString>> {
@@ -759,31 +981,8 @@ impl AnchoredDir {
                 self.remove_file(&prev)?;
                 return Ok(true);
             }
-            let mut preserved = None;
-            for attempt in 0..CONFLICT_NAME_ATTEMPTS {
-                let mut conflict = to_leaf.clone();
-                conflict.push(match attempt {
-                    0 => ".aoe-conflict".to_string(),
-                    n => format!(".aoe-conflict.{n}"),
-                });
-                match linkat(
-                    &to_parent,
-                    to_leaf.as_os_str(),
-                    &to_parent,
-                    conflict.as_os_str(),
-                    AtFlags::empty(),
-                ) {
-                    Ok(()) => {
-                        preserved = Some(conflict);
-                        break;
-                    }
-                    Err(Errno::EEXIST) => {}
-                    Err(error) => return Err(error).context("preserving the carried file"),
-                }
-            }
-            let Some(conflict) = preserved else {
-                bail!("no free name to preserve the carried file under");
-            };
+            let conflict =
+                Self::preserve_conflict(&to_parent, to_leaf.as_os_str(), to_leaf.as_os_str())?;
             renameat(
                 &prev_parent,
                 prev_leaf.as_os_str(),
@@ -828,12 +1027,49 @@ impl AnchoredDir {
         }
     }
 
+    pub(crate) fn rename_child_exclusive(
+        &self,
+        from: &Path,
+        destination: &Self,
+        to: &Path,
+    ) -> Result<()> {
+        let (source, from) = self.open_parent(from)?;
+        let (destination, to) = destination.open_parent(to)?;
+        crate::process::rename_exclusive(&source, &from, &destination, &to)
+            .context("renaming anchored entry without replacement")
+    }
+
+    pub(crate) fn remove_empty_dir(&self, relative: &Path) -> Result<()> {
+        let (parent, leaf) = self.open_parent(relative)?;
+        unlinkat(&parent, leaf.as_os_str(), UnlinkatFlags::RemoveDir)
+            .context("removing empty anchored directory")
+    }
+
     pub(crate) fn remove_file(&self, relative: &Path) -> Result<()> {
         let (parent, leaf) = self.open_parent(relative)?;
         match unlinkat(&parent, leaf.as_os_str(), UnlinkatFlags::NoRemoveDir) {
             Ok(()) | Err(Errno::ENOENT) => Ok(()),
             Err(error) => Err(error).context("removing anchored file"),
         }
+    }
+
+    pub(crate) fn require_current_child(&self, leaf: &Path, child: &Self) -> Result<()> {
+        let (device, inode) = child.identity()?;
+        let entry = self
+            .entry_stat(leaf)?
+            .context("anchored directory disappeared")?;
+        anyhow::ensure!(
+            (entry.st_dev, entry.st_ino) == (device, inode)
+                && entry.st_mode & libc::S_IFMT == libc::S_IFDIR,
+            "anchored directory changed before removal"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn remove_empty_child(&self, leaf: &Path, child: &Self) -> Result<()> {
+        self.require_current_child(leaf, child)?;
+        unlinkat(&self.fd, leaf, UnlinkatFlags::RemoveDir)
+            .context("removing empty anchored directory")
     }
 
     /// Publish a complete regular file. A seed never replaces any existing
@@ -851,50 +1087,216 @@ impl AnchoredDir {
         let staging = publication
             .as_ref()
             .map_or(&parent, |publication| &publication.staging.fd);
-        let temporary = format!(".aoe-copy-{}", uuid::Uuid::new_v4());
-        let fd = openat(
-            staging,
-            temporary.as_str(),
-            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
-            Mode::S_IRUSR | Mode::S_IWUSR,
-        )
-        .context("creating anchored file stage")?;
-        let mut file = File::from(fd);
-        let result = (|| -> Result<bool> {
-            std::io::copy(reader, &mut file).context("copying anchored file stage")?;
-            file.set_permissions(permissions)?;
-            file.sync_all()?;
-            if let Some(publication) = &publication {
-                (publication.validate)()?;
+        let stage = FileStage::new(staging, reader)?;
+        if let Some(publication) = &publication {
+            (publication.validate)()?;
+        }
+        stage.file.set_permissions(permissions)?;
+        stage.file.sync_all()?;
+        if replace {
+            nix::fcntl::renameat(staging, stage.name.as_os_str(), &parent, leaf.as_os_str())?;
+        } else {
+            match crate::process::rename_exclusive(
+                staging,
+                stage.name.as_os_str(),
+                &parent,
+                leaf.as_os_str(),
+            ) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Ok(false)
+                }
+                Err(error) => return Err(error).context("publishing anchored file seed"),
             }
-            if replace {
-                nix::fcntl::renameat(staging, temporary.as_str(), &parent, leaf.as_os_str())?;
-            } else {
-                match crate::process::rename_exclusive(
-                    staging,
-                    temporary.as_ref(),
-                    &parent,
-                    leaf.as_os_str(),
-                ) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+        }
+        if publication.is_some() {
+            nix::unistd::fsync(staging)?;
+        }
+        #[cfg(test)]
+        check_sync_fault(self.root.join(relative).parent().expect("validated leaf"))?;
+        nix::unistd::fsync(&parent)?;
+        Ok(true)
+    }
+
+    fn preserve_conflict(parent: &OwnedFd, source: &OsStr, leaf: &OsStr) -> Result<OsString> {
+        for attempt in 0..CONFLICT_NAME_ATTEMPTS {
+            let mut conflict = leaf.to_os_string();
+            conflict.push(match attempt {
+                0 => ".aoe-conflict".to_string(),
+                n => format!(".aoe-conflict.{n}"),
+            });
+            match linkat(
+                parent,
+                source,
+                parent,
+                conflict.as_os_str(),
+                AtFlags::empty(),
+            ) {
+                Ok(()) => return Ok(conflict),
+                Err(Errno::EEXIST) => {}
+                Err(error) => return Err(error).context("preserving a conflicting file"),
+            }
+        }
+        bail!("no free name to preserve a conflicting file")
+    }
+
+    /// Cache supported devices; probe only scratch entries on a cache miss.
+    pub(crate) fn supports_file_exchange(&self) -> Result<bool> {
+        #[cfg(test)]
+        FILE_EXCHANGE_CHECKS.set(FILE_EXCHANGE_CHECKS.get() + 1);
+        self.supports_file_exchange_cached(&FILE_EXCHANGE_DEVICES)
+    }
+
+    /// Lock only for lookup and insert: a slow mount's probe must not block other editing requests.
+    fn supports_file_exchange_cached(
+        &self,
+        supported: &parking_lot::Mutex<HashSet<libc::dev_t>>,
+    ) -> Result<bool> {
+        let device = self.identity()?.0;
+        if supported.lock().contains(&device) {
+            return Ok(true);
+        }
+        let mut first = FileStage::new(&self.fd, &mut std::io::empty())?;
+        let mut second = FileStage::new(&self.fd, &mut std::io::empty())?;
+        #[cfg(test)]
+        file_exchange_hook(
+            FileExchangePhase::Probe,
+            &self.root,
+            &self.root.join(&first.name),
+        );
+        match crate::process::rename_exchange(&self.fd, &first.name, &self.fd, &second.name) {
+            Ok(()) => {
+                std::mem::swap(&mut first.name, &mut second.name);
+                supported.lock().insert(device);
+                Ok(true)
+            }
+            Err(error) if crate::process::exchange_unsupported(&error) => Ok(false),
+            Err(error) => Err(error).context("probing atomic file exchange"),
+        }
+    }
+
+    /// Exchange first, verify the displaced version, and undo only our own publication.
+    /// Unverified entries remain reachable, including when a writer races the undo.
+    pub(crate) fn exchange_file(
+        &self,
+        relative: &Path,
+        reader: &mut impl Read,
+        permissions: std::fs::Permissions,
+        check: FileExchange<'_>,
+    ) -> Result<FileExchangeResult> {
+        let parent = self.child(relative.parent().unwrap_or(Path::new("")))?;
+        let leaf = Path::new(relative.file_name().context("file exchange needs a leaf")?);
+        #[cfg(test)]
+        let target_path = parent.path().join(leaf);
+        let mut stage = FileStage::new(&parent.fd, reader)?;
+        let staged_path = parent.path().join(&stage.name);
+        #[cfg(test)]
+        file_exchange_hook(FileExchangePhase::Staged, &target_path, &staged_path);
+        (check.validate)()?;
+        stage.file.set_permissions(permissions)?;
+        stage.file.sync_all()?;
+        let staged_stat = fstat(&stage.file)?;
+        let staged_version =
+            (check.version)(&mut stage.file)?.context("cannot verify staged file")?;
+        #[cfg(test)]
+        file_exchange_hook(
+            FileExchangePhase::BeforeExchange,
+            &target_path,
+            &staged_path,
+        );
+        stage.cleanup = false;
+        if let Err(error) =
+            crate::process::rename_exchange(&parent.fd, &stage.name, &parent.fd, leaf.as_os_str())
+        {
+            stage.cleanup = parent
+                .entry_matches(Path::new(&stage.name), &staged_stat)
+                .unwrap_or(false)
+                && (check.version)(&mut stage.file).ok().flatten().as_deref()
+                    == Some(staged_version.as_str());
+            return Err(error).context("exchanging project file");
+        }
+        let finish = || -> Result<FileExchangeResult> {
+            #[cfg(test)]
+            file_exchange_hook(FileExchangePhase::AfterExchange, &target_path, &staged_path);
+            let displaced_stat = parent.entry_stat(Path::new(&stage.name))?;
+            let read_version = |name: &Path| -> Result<Option<String>> {
+                match parent.open_regular(name, usize::MAX)? {
+                    Some(mut file) => (check.version)(&mut file),
+                    None => Ok(None),
+                }
+            };
+            let displaced_matches = read_version(Path::new(&stage.name))
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some(check.expected);
+            let target_is_ours = parent.entry_matches(leaf, &staged_stat)?;
+            let displaced_is_observed = displaced_stat.as_ref().is_some_and(|stat| {
+                parent
+                    .entry_matches(Path::new(&stage.name), stat)
+                    .unwrap_or(false)
+            });
+            if displaced_matches && target_is_ours && displaced_is_observed {
+                parent.remove_file(Path::new(&stage.name))?;
+                parent
+                    .sync()
+                    .context("file was saved, but directory sync failed")?;
+                return Ok(FileExchangeResult::Saved);
+            }
+            if target_is_ours && displaced_is_observed {
+                #[cfg(test)]
+                file_exchange_hook(FileExchangePhase::BeforeUndo, &target_path, &staged_path);
+                let undo = || -> Result<bool> {
+                    if !parent.entry_matches(leaf, &staged_stat)? {
                         return Ok(false);
                     }
-                    Err(error) => return Err(error).context("publishing anchored file seed"),
+                    #[cfg(test)]
+                    file_exchange_hook(FileExchangePhase::UndoExchange, &target_path, &staged_path);
+                    Ok(crate::process::rename_exchange(
+                        &parent.fd,
+                        &stage.name,
+                        &parent.fd,
+                        leaf.as_os_str(),
+                    )
+                    .is_ok()
+                        && parent.entry_matches(Path::new(&stage.name), &staged_stat)?
+                        && read_version(Path::new(&stage.name))
+                            .ok()
+                            .flatten()
+                            .as_deref()
+                            == Some(staged_version.as_str())
+                        && parent.entry_matches(Path::new(&stage.name), &staged_stat)?)
+                };
+                if undo()? {
+                    parent.remove_file(Path::new(&stage.name))?;
+                    parent
+                        .sync()
+                        .context("file was restored, but directory sync failed")?;
+                    return Ok(FileExchangeResult::Conflict { preserved: None });
                 }
             }
-            if publication.is_some() {
-                nix::unistd::fsync(staging)?;
-            }
-            #[cfg(test)]
-            check_sync_fault(self.root.join(relative).parent().expect("validated leaf"))?;
-            nix::unistd::fsync(&parent)?;
-            Ok(true)
-        })();
-        if !matches!(result, Ok(true)) {
-            let _ = unlinkat(staging, temporary.as_str(), UnlinkatFlags::NoRemoveDir);
-        }
-        result
+            let preserved =
+                Self::preserve_conflict(&parent.fd, stage.name.as_os_str(), leaf.as_os_str())
+                    .with_context(|| {
+                        format!("displaced file remains at {}", staged_path.display())
+                    })?;
+            parent.sync().with_context(|| {
+                format!(
+                    "conflicting file remains at {}",
+                    parent.path().join(&preserved).display()
+                )
+            })?;
+            Ok(FileExchangeResult::Conflict {
+                preserved: Some(parent.path().join(preserved)),
+            })
+        };
+        finish().map_err(|error| FileExchangeUncertain(error).into())
+    }
+
+    fn entry_matches(&self, leaf: &Path, expected: &FileStat) -> Result<bool> {
+        Ok(self
+            .entry_stat(leaf)?
+            .is_some_and(|actual| same_inode(&actual, expected)))
     }
 
     /// The fully built stage remains available when another writer wins.
@@ -1000,14 +1402,22 @@ impl AnchoredDir {
         let mut current = openat(
             &self.fd,
             ".",
-            OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_RDONLY,
+            OFlag::O_DIRECTORY
+                | OFlag::O_NOFOLLOW
+                | OFlag::O_CLOEXEC
+                | OFlag::O_RDONLY
+                | OFlag::O_NONBLOCK,
             Mode::empty(),
         )?;
         for component in normal_components(relative)? {
             current = openat(
                 &current,
                 component.as_os_str(),
-                OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_RDONLY,
+                OFlag::O_DIRECTORY
+                    | OFlag::O_NOFOLLOW
+                    | OFlag::O_CLOEXEC
+                    | OFlag::O_RDONLY
+                    | OFlag::O_NONBLOCK,
                 Mode::empty(),
             )
             .context("opening anchored directory component")?;
@@ -1015,27 +1425,53 @@ impl AnchoredDir {
         Ok(current)
     }
 
+    fn open_parent_creating(&self, relative: &Path) -> Result<(OwnedFd, std::ffi::OsString)> {
+        let mut components = normal_components(relative)?;
+        let Some(leaf) = components.pop() else {
+            bail!("anchored file path has no leaf");
+        };
+        let mut current = openat_dir(&self.fd, ".")?;
+        for component in components {
+            match mkdirat(&current, component.as_os_str(), Mode::S_IRWXU) {
+                Ok(()) | Err(Errno::EEXIST) => {}
+                Err(error) => return Err(error).context("creating anchored directory"),
+            }
+            current = openat_dir(&current, component.as_os_str())
+                .context("opening anchored parent component")?;
+        }
+        Ok((current, leaf))
+    }
+
     fn open_parent(&self, relative: &Path) -> Result<(OwnedFd, std::ffi::OsString)> {
         let mut components = normal_components(relative)?;
         let Some(leaf) = components.pop() else {
             bail!("anchored file path has no leaf");
         };
-        let mut current = openat(
-            &self.fd,
-            ".",
-            OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_RDONLY,
-            Mode::empty(),
-        )?;
+        let mut current = openat_dir(&self.fd, ".")?;
         for component in components {
-            current = openat(
-                &current,
-                component.as_os_str(),
-                OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_RDONLY,
-                Mode::empty(),
-            )
-            .context("opening anchored parent component")?;
+            current = openat_dir(&current, component.as_os_str())
+                .context("opening anchored parent component")?;
         }
         Ok((current, leaf))
+    }
+}
+
+/// Open a directory without following a symlink. On Linux a search-only
+/// directory (mode 0o100) rejects `O_RDONLY`, so fall back to `O_PATH`, which
+/// still works as a dirfd for `openat` and `mkdirat`.
+fn openat_dir<P: ?Sized + nix::NixPath>(dir: &OwnedFd, name: &P) -> nix::Result<OwnedFd> {
+    let flags = OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    open_dir_or_path(flags, &|flags| openat(dir, name, flags, Mode::empty()))
+}
+
+fn open_dir_or_path(
+    flags: OFlag,
+    open_fd: &dyn Fn(OFlag) -> nix::Result<OwnedFd>,
+) -> nix::Result<OwnedFd> {
+    match open_fd(flags | OFlag::O_RDONLY) {
+        #[cfg(target_os = "linux")]
+        Err(Errno::EACCES) => open_fd(flags | OFlag::O_PATH),
+        result => result,
     }
 }
 
@@ -1065,6 +1501,161 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_file_descends_through_a_search_only_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            return; // Root bypasses the permissions exercised below.
+        }
+        let temporary = tempfile::tempdir().unwrap();
+        let dir = temporary.path().join("a");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("f.txt"), b"hello").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o100)).unwrap();
+        let root = AnchoredDir::open(temporary.path()).unwrap();
+        let result = root.open_file(Path::new("a/f.txt"), false);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut contents = String::new();
+        result.unwrap().read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "hello");
+    }
+
+    #[test]
+    fn data_file_stamp_requires_a_fresh_readable_open() {
+        if nix::unistd::geteuid().is_root() {
+            return; // Root bypasses the permissions exercised below.
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("sessions.json");
+        std::fs::write(&path, b"not parsed by a stamp").unwrap();
+        let resolved = ResolvedDataFile::open(&path).unwrap();
+        assert!(resolved.stamp().unwrap().is_some());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o0)).unwrap();
+        let result = resolved.stamp();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            result.is_err(),
+            "a stat-only lookup bypasses close-to-open revalidation"
+        );
+        assert!(resolved.stamp().unwrap().is_some());
+    }
+
+    #[test]
+    fn file_exchange_support_caches_only_successes_across_directories_on_a_device() {
+        let _hooks = ResetExchangeHooks;
+        let temporary = tempfile::tempdir().unwrap();
+        let root = AnchoredDir::open(temporary.path()).unwrap();
+        std::fs::create_dir(temporary.path().join("other")).unwrap();
+        let other = root.child(Path::new("other")).unwrap();
+        for errno in [libc::EINVAL, libc::EOPNOTSUPP, libc::ENOSYS, libc::EIO] {
+            let supported = parking_lot::Mutex::default();
+            crate::process::EXCHANGE_ERROR.set(Some(errno));
+            let result = root.supports_file_exchange_cached(&supported);
+            if errno == libc::EIO {
+                assert!(result.is_err());
+            } else {
+                assert!(!result.unwrap());
+            }
+            crate::process::EXCHANGE_ERROR.set(Some(libc::EIO));
+            assert!(root.supports_file_exchange_cached(&supported).is_err());
+            crate::process::EXCHANGE_ERROR.set(None);
+            assert!(root.supports_file_exchange_cached(&supported).unwrap());
+            crate::process::EXCHANGE_ERROR.set(Some(libc::EIO));
+            assert!(other.supports_file_exchange_cached(&supported).unwrap());
+            assert_eq!(std::fs::read_dir(temporary.path()).unwrap().count(), 1);
+            assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn file_exchange_probe_runs_without_holding_the_cache_lock() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let _hooks = ResetExchangeHooks;
+        let temporary = tempfile::tempdir().unwrap();
+        let root = AnchoredDir::open(temporary.path()).unwrap();
+        let supported = Rc::new(parking_lot::Mutex::default());
+        let probes = Rc::new(Cell::new(0));
+        let (observed_lock, observed_probes) = (supported.clone(), probes.clone());
+        FILE_EXCHANGE_HOOK.set(Some(Box::new(move |phase, _, _| {
+            assert_eq!(phase, FileExchangePhase::Probe);
+            assert!(observed_lock.try_lock().is_some());
+            observed_probes.set(observed_probes.get() + 1);
+        })));
+        assert!(root.supports_file_exchange_cached(&supported).unwrap());
+        assert_eq!(probes.get(), 1);
+    }
+
+    #[test]
+    fn failed_exchange_retains_its_error_when_cleanup_cannot_be_verified() {
+        use std::cell::Cell;
+        use std::os::unix::fs::PermissionsExt;
+
+        for fail_stat in [true, false] {
+            let _hooks = ResetExchangeHooks;
+            let temporary = tempfile::tempdir().unwrap();
+            let root = AnchoredDir::open(temporary.path()).unwrap();
+            std::fs::write(temporary.path().join("file"), b"original").unwrap();
+            let permissions = std::fs::metadata(temporary.path()).unwrap().permissions();
+            FILE_EXCHANGE_HOOK.set(Some(Box::new(move |phase, target, _| {
+                if fail_stat && phase == FileExchangePhase::BeforeExchange {
+                    std::fs::set_permissions(
+                        target.parent().unwrap(),
+                        std::fs::Permissions::from_mode(0o000),
+                    )
+                    .unwrap();
+                }
+            })));
+            let calls = Cell::new(0);
+            let version = |_: &mut File| {
+                calls.set(calls.get() + 1);
+                if !fail_stat && calls.get() == 2 {
+                    bail!("cannot read staged version");
+                }
+                Ok(Some("draft".into()))
+            };
+            crate::process::EXCHANGE_ERROR.set(Some(libc::EBUSY));
+            let result = root.exchange_file(
+                Path::new("file"),
+                &mut &b"draft"[..],
+                std::fs::Permissions::from_mode(0o600),
+                FileExchange {
+                    validate: &|| Ok(()),
+                    version: &version,
+                    expected: "original",
+                },
+            );
+            std::fs::set_permissions(temporary.path(), permissions).unwrap();
+            let error = result.unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .unwrap()
+                    .raw_os_error(),
+                Some(libc::EBUSY),
+                "{error:#}"
+            );
+            assert_eq!(calls.get(), if fail_stat { 1 } else { 2 });
+            assert_eq!(
+                std::fs::read(temporary.path().join("file")).unwrap(),
+                b"original"
+            );
+            let entries: Vec<_> = std::fs::read_dir(temporary.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            assert_eq!(entries.len(), 2);
+            let stage = entries
+                .iter()
+                .find(|entry| entry.file_name().unwrap() != "file")
+                .unwrap();
+            assert_eq!(std::fs::read(stage).unwrap(), b"draft");
+        }
+    }
 
     #[test]
     fn nested_directory_sync_failure_is_retryable() {

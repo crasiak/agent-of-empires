@@ -1,6 +1,7 @@
 //! CLI command implementations
 
 pub mod acp;
+pub mod acp_history;
 pub mod add;
 pub mod afk;
 pub mod agents;
@@ -47,6 +48,11 @@ pub mod usage_event;
 pub mod worktree;
 
 pub use definition::{command_name, Cli, Commands, DaemonCommands, CLI_COMMAND_NAMES};
+
+/// Ends the process with this status; the command already printed its output.
+#[derive(Debug, thiserror::Error)]
+#[error("exit status {0}")]
+pub struct Exit(pub i32);
 
 pub(crate) fn color_enabled() -> bool {
     use std::io::IsTerminal;

@@ -29,8 +29,9 @@
 
 use crate::acp::elicitations::ElicitationQuestion;
 use crate::acp::state::{
-    AcpState, AuthStatus, AvailableCommand, DiffPreview, ModeInfo, PlanStepStatus, SessionNotice,
-    SessionUsage,
+    AcpState, AuthStatus, AvailableCommand, ConfigOptionDescriptor, ConfigOptionSwitchFailure,
+    DiffPreview, ModeInfo, PlanStepStatus, SessionNotice, SessionUsage, SubagentRecord,
+    SubagentState,
 };
 use crate::acp::transcript::{
     patch_transcript_row, upsert_transcript_row, TranscriptDelta, TranscriptRow, TranscriptRowKind,
@@ -47,8 +48,13 @@ pub struct AcpTranscript {
     /// The daemon-owned ordered transcript, reconciled by row id from the WS
     /// `transcript_snapshot` / `transcript_delta` channel and the
     /// `?view=rows` replay. `render.rs` projects these to text; nothing here
-    /// builds them. See the module docs.
-    pub server_rows: Vec<TranscriptRow>,
+    /// builds them. See the module docs. Private so every change bumps
+    /// `projection_revision`, which the render cache keys on.
+    server_rows: Vec<TranscriptRow>,
+    /// Bumped on every change to what `render.rs` projects from this struct:
+    /// the rows, and the subagent roster their cards read. A change that skips
+    /// it leaves the cached transcript stale.
+    projection_revision: u64,
     pub pending_approvals: Vec<PendingApproval>,
     /// Pending `AskUserQuestion` elicitations. The native TUI does not
     /// render the answer form (that is web-only); it surfaces a notice and
@@ -67,6 +73,12 @@ pub struct AcpTranscript {
     /// Permission modes the agent advertised (`ModesAvailable`). Drives
     /// the `m` mode picker; empty when the agent never announced any.
     pub available_modes: Vec<ModeInfo>,
+    /// Agent-advertised config options; the `model_config` on/off ones (Fast
+    /// mode, Ultracode) drive the `t` toggle picker and the status line.
+    pub config_options: Vec<ConfigOptionDescriptor>,
+    /// The adapter's latest rejection of a config-option pick, until a
+    /// snapshot confirms the value.
+    pub config_option_switch_failed: Option<ConfigOptionSwitchFailure>,
     /// Auth identity the agent reported for itself. `None` when it never
     /// reported, which renders as nothing rather than as logged out.
     pub auth_status: Option<AuthStatus>,
@@ -84,6 +96,10 @@ pub struct AcpTranscript {
     /// with `turn_active` for the busy spinner, never for send-vs-park or Esc.
     pub background_agent_active: bool,
     background_subagent_active: bool,
+    /// ACP subagents roster; titles and badges the parent tool cards. Private
+    /// for the same reason as the rows: a write that skips the revision leaves
+    /// the cached transcript showing a child's old state.
+    subagents: Vec<SubagentRecord>,
     /// Whether the agent accepts `_session/steering`. When true the composer
     /// sends a mid-turn prompt straight through instead of parking it: the
     /// daemon injects it into the running turn. Re-derived as `false` on a
@@ -202,18 +218,28 @@ pub enum NoteKind {
 }
 
 impl AcpTranscript {
+    /// The advertised Fast mode / Ultracode style on/off options.
+    pub fn toggles(&self) -> impl Iterator<Item = &ConfigOptionDescriptor> {
+        self.config_options
+            .iter()
+            .filter(|o| o.is_model_config_toggle())
+    }
+
     pub fn new(session_id: impl Into<String>) -> Self {
         Self {
             session_id: session_id.into(),
             session_title: None,
             agent_name: None,
             server_rows: Vec::new(),
+            projection_revision: 0,
             pending_approvals: Vec::new(),
             pending_elicitations: Vec::new(),
             status_text: None,
             session_notices: Vec::new(),
             current_mode: None,
             available_modes: Vec::new(),
+            config_options: Vec::new(),
+            config_option_switch_failed: None,
             auth_status: None,
             available_commands: Vec::new(),
             locally_resolved: Vec::new(),
@@ -223,6 +249,7 @@ impl AcpTranscript {
             turn_active: false,
             background_agent_active: false,
             background_subagent_active: false,
+            subagents: Vec::new(),
             usage: None,
             current_plan: Vec::new(),
             lagged: false,
@@ -238,6 +265,40 @@ impl AcpTranscript {
         for row in rows {
             upsert_transcript_row(&mut self.server_rows, row);
         }
+        self.projection_revision += 1;
+    }
+
+    /// The ordered transcript rows, as the daemon folded them.
+    pub fn rows(&self) -> &[TranscriptRow] {
+        &self.server_rows
+    }
+
+    /// Replace the whole row buffer (a replay reseed, or a fold this view
+    /// built itself in the retained reader).
+    pub fn set_rows(&mut self, rows: Vec<TranscriptRow>) {
+        self.server_rows = rows;
+        self.projection_revision += 1;
+    }
+
+    /// Identifies the projected content for render caching: it changes with
+    /// every row write and roster change, so an unchanged value means an
+    /// unchanged projection.
+    pub fn projection_revision(&self) -> u64 {
+        self.projection_revision
+    }
+
+    /// The subagent roster, as the daemon last folded it.
+    pub fn subagents(&self) -> &[SubagentRecord] {
+        &self.subagents
+    }
+
+    /// Replace the subagent roster. A child's state closes or reopens its
+    /// parent's card without a row delta, so this bumps the revision too.
+    pub fn set_subagents(&mut self, subagents: Vec<SubagentRecord>) {
+        if self.subagents != subagents {
+            self.subagents = subagents;
+            self.projection_revision += 1;
+        }
     }
 
     /// Apply one incremental transcript row change (a WS `transcript_delta`):
@@ -250,6 +311,7 @@ impl AcpTranscript {
             TranscriptDelta::Patch { row, .. } => patch_transcript_row(&mut self.server_rows, row),
             TranscriptDelta::Remove(id) => self.server_rows.retain(|r| r.id != id),
         }
+        self.projection_revision += 1;
     }
 
     /// Drop the transcript rows ahead of a `?view=rows` rebuild, used when the
@@ -259,6 +321,7 @@ impl AcpTranscript {
     /// pushes a corrected `reduced_state`, so the next frame is authoritative.
     pub fn drop_rows(&mut self) {
         self.server_rows.clear();
+        self.projection_revision += 1;
     }
 
     /// Optimistically clear an approval card by nonce after the resolve
@@ -283,6 +346,17 @@ impl AcpTranscript {
     /// which reseeds `server_rows` via `?view=rows`.
     pub fn set_lagged(&mut self) {
         self.lagged = true;
+    }
+
+    /// The newest running subagent that accepts `session/cancel`.
+    pub fn stoppable_subagent(&self) -> Option<&SubagentRecord> {
+        self.subagents.iter().rev().find(|record| {
+            record.cancel_capable
+                && matches!(
+                    record.state,
+                    SubagentState::Running | SubagentState::RequiresAction
+                )
+        })
     }
 
     /// Adopt the daemon's folded control state, carried by a WS
@@ -318,6 +392,7 @@ impl AcpTranscript {
         }
         self.background_agent_active =
             self.background_subagent_active || !state.background_tasks.is_empty();
+        self.set_subagents(state.subagents);
         self.agent_name = Some(state.agent.0);
         self.turn_active = state.turn_active;
         self.steering = state.steering;
@@ -330,6 +405,10 @@ impl AcpTranscript {
         if !holds("available_modes") {
             self.available_modes = state.available_modes;
         }
+        if !holds("config_options") {
+            self.config_options = state.config_options;
+        }
+        self.config_option_switch_failed = state.config_option_switch_failed;
         self.session_notices = state.session_notices;
         self.current_mode = state.current_mode_id;
         self.auth_status = state.auth_status;
@@ -440,15 +519,16 @@ mod tests {
         AcpSessionId, AgentName, AuthStatusKind, Event, Plan, PlanStep, ThinkingSignal, ToolCall,
     };
     use crate::acp::transcript::{TranscriptModel, TranscriptRowKind};
-    use chrono::Utc;
+    use crate::time::Timestamp;
 
     fn tool(id: &str, name: &str) -> ToolCall {
         ToolCall {
+            prompt: None,
             id: id.into(),
             name: name.into(),
             kind: "execute".into(),
             args_preview: "ls".into(),
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             parent_tool_call_id: None,
             memory_recall: None,
             diffs: Vec::new(),
@@ -520,7 +600,7 @@ mod tests {
             options: Vec::new(),
             choice: false,
             plan: None,
-            requested_at: Utc::now(),
+            requested_at: Timestamp::now(),
             resolved: None,
         }
     }
@@ -533,11 +613,13 @@ mod tests {
         let mut t = AcpTranscript::new("s-1");
         let mut s = reduced(&[
             Event::UserPromptSent {
+                merged_prompt_ids: Vec::new(),
                 prompt_id: None,
                 text: "go".into(),
                 attachments: vec![],
                 synthesized: false,
                 origin_plugin: None,
+                origin: crate::daemon::PromptOrigin::Unknown,
             },
             Event::PromptCapabilities {
                 steering: true,
@@ -547,7 +629,7 @@ mod tests {
                 load_session: None,
             },
             Event::CancelRequested {
-                escalates_at: Utc::now(),
+                escalates_at: Timestamp::now(),
             },
             Event::ModesAvailable {
                 current_mode_id: "plan".into(),
@@ -562,6 +644,7 @@ mod tests {
                     name: "review".into(),
                     description: "Review".into(),
                     accepts_input: true,
+                    input_hint: None,
                 }],
             },
             Event::PlanUpdated {
@@ -592,7 +675,7 @@ mod tests {
             description: None,
             tool_call_id: None,
             questions: Vec::new(),
-            requested_at: Utc::now(),
+            requested_at: Timestamp::now(),
             resolved: None,
         }];
 
@@ -630,7 +713,7 @@ mod tests {
             (
                 "thinking",
                 Some(ThinkingSignal {
-                    started_at: Utc::now(),
+                    started_at: Timestamp::now(),
                 }),
                 false,
                 Some("thinking…"),
@@ -639,7 +722,7 @@ mod tests {
             (
                 "compacting outranks thinking",
                 Some(ThinkingSignal {
-                    started_at: Utc::now(),
+                    started_at: Timestamp::now(),
                 }),
                 true,
                 Some("compacting…"),
@@ -668,6 +751,7 @@ mod tests {
                     name: "review".into(),
                     description: "Review".into(),
                     accepts_input: false,
+                    input_hint: None,
                 }],
             },
             Event::ModesAvailable {
@@ -682,6 +766,14 @@ mod tests {
         t.apply_reduced_state(1, full, &[]);
         assert_eq!(t.available_commands.len(), 1);
         assert_eq!(t.available_modes.len(), 1);
+        t.config_options = vec![crate::acp::state::ConfigOptionDescriptor {
+            id: "fast".into(),
+            name: "Fast mode".into(),
+            description: None,
+            category: crate::acp::state::ConfigOptionCategory::Other("model_config".into()),
+            current_value: "on".into(),
+            options: vec![],
+        }];
 
         // The next frame omits both, naming them as unchanged.
         t.apply_reduced_state(
@@ -690,8 +782,10 @@ mod tests {
             &[
                 "available_commands".to_string(),
                 "available_modes".to_string(),
+                "config_options".to_string(),
             ],
         );
+        assert_eq!(t.config_options.len(), 1, "config options survived");
         assert_eq!(t.available_commands.len(), 1, "commands survived");
         assert_eq!(t.available_modes.len(), 1, "modes survived");
 
@@ -714,7 +808,7 @@ mod tests {
             prompt: "do the thing".into(),
             model: "claude-opus-4-8".into(),
             output_file: "/tmp/a1.output".into(),
-            started_at: chrono::Utc::now(),
+            started_at: crate::time::Timestamp::now(),
             workflow: None,
         }]);
         assert!(!state.turn_active, "fixture invariant: no main turn opened");
@@ -736,7 +830,7 @@ mod tests {
             prompt: "do the thing".into(),
             model: "claude-opus-4-8".into(),
             output_file: "/tmp/a1.output".into(),
-            started_at: chrono::Utc::now(),
+            started_at: crate::time::Timestamp::now(),
             workflow: None,
         }]);
         t.apply_reduced_state(1, launched, &[]);
@@ -767,6 +861,52 @@ mod tests {
         transcript.apply_reduced_state(4, busy, &[]);
         transcript.apply_reduced_state(5, reduced(&[]), &["background_agents".into()]);
         assert!(!transcript.background_agent_active);
+    }
+
+    #[test]
+    fn stoppable_subagent_is_the_newest_running_cancel_capable() {
+        use crate::acp::state::{SubagentRecord, SubagentState::*};
+        let record = |id: &str, state, cancel_capable| SubagentRecord {
+            session_id: id.into(),
+            parent_session_id: "s-1".into(),
+            parent_tool_call_id: None,
+            title: None,
+            description: None,
+            state,
+            stop_reason: None,
+            error: None,
+            cancel_capable,
+            model: None,
+            background: false,
+        };
+        let cases = [
+            (vec![], None),
+            (
+                vec![record("a", Idle, true), record("b", Unknown, true)],
+                None,
+            ),
+            (vec![record("a", Running, false)], None),
+            (
+                vec![record("a", Running, true), record("b", Idle, true)],
+                Some("a"),
+            ),
+            (
+                vec![
+                    record("a", Running, true),
+                    record("b", RequiresAction, true),
+                ],
+                Some("b"),
+            ),
+            (
+                vec![record("a", Running, true), record("b", Running, false)],
+                Some("a"),
+            ),
+        ];
+        for (roster, want) in cases {
+            let mut t = AcpTranscript::new("s-1");
+            t.set_subagents(roster);
+            assert_eq!(t.stoppable_subagent().map(|r| r.session_id.as_str()), want);
+        }
     }
 
     /// A snapshot that races live deltas must not rewind the view.
@@ -824,11 +964,13 @@ mod tests {
     #[test]
     fn context_primer_pending_tracks_the_newest_reset_or_prompt() {
         let prompt = || Event::UserPromptSent {
+            merged_prompt_ids: Vec::new(),
             prompt_id: None,
             text: "go".into(),
             attachments: vec![],
             synthesized: false,
             origin_plugin: None,
+            origin: crate::daemon::PromptOrigin::Unknown,
         };
         let reset = || Event::SessionContextReset {
             reason: "worker restarted".into(),
@@ -936,11 +1078,13 @@ mod tests {
         let mut t = AcpTranscript::new("s-1");
         let rows = server_rows(&[
             Event::UserPromptSent {
+                merged_prompt_ids: Vec::new(),
                 prompt_id: None,
                 text: "hi".into(),
                 attachments: Vec::new(),
                 synthesized: false,
                 origin_plugin: None,
+                origin: crate::daemon::PromptOrigin::Unknown,
             },
             Event::AgentMessageChunk {
                 text: "one".into(),

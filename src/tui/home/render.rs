@@ -1,6 +1,6 @@
 //! Rendering for HomeView
 
-use chrono::{DateTime, Utc};
+use crate::time::Timestamp;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 use rattles::presets::prelude as spinners;
 
 use super::bindings::ActionId;
+use super::update_bar::UpdateBar;
 use super::{
     get_indent, live_send, DragKind, HomeView, TerminalMode, ViewMode, ICON_ARCHIVED_SECTION,
     ICON_BREAKOUT, ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED,
     ICON_FAVORITE, ICON_IDLE, ICON_MARK, ICON_PINNED, ICON_STOPPED, ICON_TERMINAL,
     ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD,
 };
-use crate::containers::image_update::ImageUpdate;
-use crate::session::config::{GroupByMode, RowTagMode, SidebarPosition, SortOrder};
+use crate::session::config::{GroupByMode, NarrowLayout, RowTagMode, SidebarPosition, SortOrder};
 use crate::session::{Item, Status};
 use crate::tui::components::preview::{self, CachedPreview};
 use crate::tui::components::{
@@ -25,12 +25,11 @@ use crate::tui::components::{
 };
 use crate::tui::responsive;
 use crate::tui::styles::{has_min_contrast, Theme};
-use crate::update::UpdateInfo;
 
 /// Derive a frame offset from a session's creation timestamp so that
 /// sessions started at different times show visually distinct spinner positions.
-fn session_offset(created_at: &DateTime<Utc>) -> usize {
-    created_at.timestamp_millis() as usize
+fn session_offset(created_at: &Timestamp) -> usize {
+    created_at.as_millis() as usize
 }
 
 /// Build the list-pane title. `prefix` is the leading label ("aoe", "Terminals",
@@ -47,6 +46,7 @@ fn compose_list_title(
     match group_by {
         GroupByMode::Project => suffix.push_str(" · project"),
         GroupByMode::Org => suffix.push_str(" · org"),
+        GroupByMode::Status => suffix.push_str(" · status"),
         GroupByMode::Manual => {}
     }
     if sort_order != SortOrder::default() {
@@ -65,12 +65,15 @@ fn compose_list_title(
 enum ListLayout {
     Horizontal(SidebarPosition),
     Stacked,
+    /// The list owns the whole content area, so it closes every border.
+    Full,
 }
 
 impl ListLayout {
     /// The preview owns the shared separator; omit the adjacent list border.
     fn list_borders(self) -> Borders {
         match self {
+            Self::Full => Borders::ALL,
             Self::Stacked => Borders::TOP | Borders::LEFT | Borders::RIGHT,
             Self::Horizontal(SidebarPosition::Left) => {
                 Borders::TOP | Borders::LEFT | Borders::BOTTOM
@@ -404,21 +407,21 @@ fn clamp_scroll_to_capture(
     scroll_offset.min(real_max)
 }
 
-fn spinner_running(created_at: &DateTime<Utc>) -> &'static str {
+fn spinner_running(created_at: &Timestamp) -> &'static str {
     spinners::dots()
         .set_interval(Duration::from_millis(220))
         .offset(session_offset(created_at))
         .current_frame()
 }
 
-fn spinner_waiting(created_at: &DateTime<Utc>) -> &'static str {
+fn spinner_waiting(created_at: &Timestamp) -> &'static str {
     spinners::orbit()
         .set_interval(Duration::from_millis(400))
         .offset(session_offset(created_at))
         .current_frame()
 }
 
-fn spinner_starting(created_at: &DateTime<Utc>) -> &'static str {
+fn spinner_starting(created_at: &Timestamp) -> &'static str {
     spinners::breathe()
         .set_interval(Duration::from_millis(180))
         .offset(session_offset(created_at))
@@ -428,10 +431,7 @@ fn spinner_starting(created_at: &DateTime<Utc>) -> &'static str {
 /// Slow `breathe` rattle for a freshly-stopped Idle session, the same animation as
 /// Starting but slower and colored `theme.fresh_idle`, so it reads as a gentle reminder.
 /// The phase offset uses `idle_entered_at` so sessions don't all sync to one frame.
-fn spinner_idle_fresh(
-    created_at: &DateTime<Utc>,
-    idle_entered_at: Option<DateTime<Utc>>,
-) -> &'static str {
+fn spinner_idle_fresh(created_at: &Timestamp, idle_entered_at: Option<Timestamp>) -> &'static str {
     let offset_ts = idle_entered_at.unwrap_or(*created_at);
     spinners::breathe()
         .set_interval(Duration::from_millis(280))
@@ -439,8 +439,8 @@ fn spinner_idle_fresh(
         .current_frame()
 }
 
-/// Structured view row icon for a session. Centralizes the archive/snooze override that
-/// kills the live spinner for sunk rows so the list reads as parked. Crate-visible so
+/// Structured view row icon for a session. Centralizes the archive/snooze/ignore override
+/// that kills the live spinner for sunk rows so the list reads as parked. Crate-visible so
 /// tests can pin the override without the full render pipeline.
 pub(crate) fn agent_row_icon(inst: &crate::session::Instance) -> &'static str {
     // A dormant (idle-reaped, resumable) structured worker gets its own glyph, taking
@@ -464,7 +464,7 @@ pub(crate) fn agent_row_icon(inst: &crate::session::Instance) -> &'static str {
     if matches!(inst.status, Status::Error | Status::Deleting) {
         return icon;
     }
-    if inst.is_archived() || inst.is_snoozed() || inst.is_trashed() {
+    if inst.is_archived() || inst.is_snoozed() || inst.is_ignored() || inst.is_trashed() {
         ICON_STOPPED
     } else {
         icon
@@ -518,9 +518,9 @@ fn decorate_row(
         // is the textual cue, so this is a dim color with no italic modifier.
         icon = sunk_icon;
         style = Style::default().fg(theme.dimmed);
-    } else if in_attention && inst.is_snoozed() {
-        // Snooze decoration is Attention-only; elsewhere the row paints its real state
-        // and the timer keeps running.
+    } else if in_attention && (inst.is_snoozed() || inst.is_ignored()) {
+        // Snooze and ignore decoration is Attention-only; elsewhere the row paints its
+        // real state. Ignored rows stay present and live, unlike archive and trash.
         icon = sunk_icon;
         style = Style::default()
             .fg(theme.dimmed)
@@ -535,12 +535,15 @@ fn decorate_row(
             .add_modifier(Modifier::RAPID_BLINK);
     }
 
-    // Prefix priority: archive (none) > snooze (`z `) > urgent (`! `). Both are
-    // Attention-only so other sorts show no decoration for state the user did not opt into.
+    // Prefix priority: archive (none) > snooze (`z `) > ignore (`i `) > urgent (`! `).
+    // Snooze, ignore and urgent are Attention-only so other sorts show no decoration
+    // for state the user did not opt into.
     let title_text = if inst.is_archived() || inst.is_trashed() {
         Cow::Owned(inst.title.clone())
     } else if in_attention && inst.is_snoozed() {
         Cow::Owned(format!("z {}", inst.title))
+    } else if in_attention && inst.is_ignored() {
+        Cow::Owned(format!("i {}", inst.title))
     } else if in_attention && inst.is_urgent() {
         Cow::Owned(format!("! {}", inst.title))
     } else {
@@ -755,21 +758,32 @@ fn known_agent_code(agent: &str) -> Option<&'static str> {
         })
 }
 
+/// A single-repo branch tag that only repeats the session title is dropped.
 fn branch_row_tag(inst: &crate::session::Instance) -> Option<RowTag> {
     if let Some(ws) = &inst.workspace_info {
+        if ws.repos.len() <= 1 && ws.branch == inst.title {
+            return None;
+        }
         workspace_branch_row_tag(&ws.branch, ws.repos.len())
     } else {
         inst.worktree_info
             .as_ref()
-            .and_then(|w| branch_tag_content(&w.branch, BRANCH_TAG_WIDTH))
-            .map(|content| RowTag {
-                content,
-                max_width: BRANCH_TAG_WIDTH,
-            })
+            .filter(|w| w.branch != inst.title)
+            .and_then(|w| plain_branch_row_tag(&w.branch))
     }
 }
 
+fn plain_branch_row_tag(branch: &str) -> Option<RowTag> {
+    branch_tag_content(branch, BRANCH_TAG_WIDTH).map(|content| RowTag {
+        content,
+        max_width: BRANCH_TAG_WIDTH,
+    })
+}
+
 fn workspace_branch_row_tag(branch: &str, repo_count: usize) -> Option<RowTag> {
+    if repo_count <= 1 {
+        return plain_branch_row_tag(branch);
+    }
     let suffix = format!("+{repo_count}");
     let suffix_width = rendered_width(&suffix);
     if suffix_width >= BRANCH_TAG_WIDTH {
@@ -837,12 +851,12 @@ pub(crate) fn profile_short_code(profile: &str) -> String {
 
 /// Format a timestamp as a compact relative age (`3m`, `2h`, `4d`, `2mo`), empty for
 /// `None` so callers can substitute unconditionally.
-fn format_relative_age(ts: Option<DateTime<Utc>>) -> String {
+fn format_relative_age(ts: Option<Timestamp>) -> String {
     let Some(ts) = ts else {
         return String::new();
     };
-    let now = Utc::now();
-    let secs = (now - ts).num_seconds();
+    let now = Timestamp::now();
+    let secs = (now - ts).whole_seconds();
     if secs <= 0 {
         return "<1m".to_string();
     }
@@ -868,8 +882,8 @@ fn format_relative_age(ts: Option<DateTime<Utc>>) -> String {
 /// Format a remaining snooze as a compact countdown that fits `LAST_ACTIVITY_SLOT` (`23m`,
 /// `1h`, `5d`), falling back to `<1m` so a sub-minute remainder reads as "about to wake".
 /// The validator caps at 30 days, which the day branch covers.
-fn format_snooze_remaining(delta: chrono::Duration) -> String {
-    let secs = delta.num_seconds();
+fn format_snooze_remaining(delta: crate::time::Duration) -> String {
+    let secs = delta.whole_seconds();
     if secs < 60 {
         return "<1m".to_string();
     }
@@ -1170,13 +1184,12 @@ impl HomeView {
         frame: &mut Frame,
         area: Rect,
         theme: &Theme,
-        update_info: Option<&UpdateInfo>,
-        update_status: Option<&str>,
-        image_update: Option<&ImageUpdate>,
+        update_bar: Option<UpdateBar<'_>>,
     ) {
         // Hidden bars and takeover views must not retain clickable regions.
         self.footer_buttons.clear();
         self.tips_badge_rect = None;
+        self.update_bar_drawn = false;
         if !self.show_shortcut_bar {
             self.footer_hover = None;
             self.tips_badge_hovered = false;
@@ -1218,6 +1231,7 @@ impl HomeView {
             if self.sidebar_source == crate::tui::session_feed::SidebarSource::Disconnected {
                 frame.render_widget(Clear, area);
                 crate::tui::dialogs::ConnectionsView::offline(
+                    self.offline_attention,
                     self.runtime_failure_reason.as_deref(),
                     matches!(
                         self.dashboard_launch,
@@ -1227,8 +1241,9 @@ impl HomeView {
                 .render(frame, area, theme);
                 return;
             }
-            // A dashboard start hidden with Esc is still running behind this screen.
-            let message = if self.dashboard_launch.is_some() {
+            let message = if self.dashboard_stop.is_some() {
+                "Connecting to runtime…\n\nEnter: back to the Web dashboard stop   q: Quit"
+            } else if self.dashboard_launch.is_some() {
                 "Connecting to runtime…\n\nEnter: back to the Web dashboard start   q: Quit"
             } else {
                 "Connecting to runtime…\n\nq: Quit"
@@ -1295,8 +1310,7 @@ impl HomeView {
         let has_status_bar = self.show_shortcut_bar
             || self.status_flash_text().is_some()
             || (self.live_send.is_some() && self.live_send_pending_leader);
-        let has_update_bar =
-            update_info.is_some() || update_status.is_some() || image_update.is_some();
+        let has_update_bar = update_bar.is_some();
         let mut constraints = vec![Constraint::Min(0)];
         if last_prompt.is_some() {
             constraints.push(Constraint::Length(1)); // last-prompt footer
@@ -1331,8 +1345,13 @@ impl HomeView {
         let available_width = content_area.width;
         self.main_area_width = available_width;
         self.main_area_height = content_area.height;
+        // `one_pane` already gives the narrow screen to a single pane, so a collapsed
+        // sidebar there would only shrink it to a three-column strip plus preview.
+        let narrow_layout = self.narrow_layout;
+        let narrow = responsive::is_narrow(available_width, self.narrow_breakpoint);
+        let single_pane_narrow = narrow && matches!(narrow_layout, NarrowLayout::OnePane);
         // A collapsed strip leaves enough preview space even on narrow terminals.
-        if self.sidebar_collapsed {
+        if self.sidebar_collapsed && !single_pane_narrow {
             self.divider_col = None;
             let strip_width = responsive::COLLAPSED_STRIP_WIDTH.min(available_width);
             let (strip_area, preview_area) =
@@ -1347,27 +1366,44 @@ impl HomeView {
             self.render_collapsed_strip(frame, strip_col, theme);
             self.render_preview(frame, preview_area, theme);
             self.render_session_info(frame, theme);
-        } else if available_width < responsive::STACKED_BREAKPOINT {
-            let main_height = content_area.height;
-            let list_height = responsive::stacked_list_height(main_height, self.list_height);
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(list_height),
-                    Constraint::Min(responsive::STACKED_PREVIEW_MIN),
-                ])
-                .split(content_area);
-
+        } else if narrow {
             self.divider_col = None;
-            self.divider_row =
-                (chunks[0].height > 0 && chunks[1].height > 0 && content_area.width > 0)
-                    .then_some(chunks[1].y);
+            match responsive::narrow_arrangement(
+                narrow_layout,
+                content_area.height,
+                self.list_height,
+                self.preview_pane_active(),
+            ) {
+                responsive::NarrowArrangement::ListOnly => {
+                    self.hide_preview();
+                    // The list owns the screen, so the strip docks under the full area.
+                    let list_rect = self.diagnostics_dock(frame, content_area, theme);
+                    self.render_list(frame, list_rect, theme, ListLayout::Full);
+                }
+                responsive::NarrowArrangement::PreviewOnly => {
+                    self.hide_list();
+                    self.render_preview(frame, content_area, theme);
+                }
+                responsive::NarrowArrangement::Split(list_height) => {
+                    let chunks = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([
+                            Constraint::Length(list_height),
+                            Constraint::Min(responsive::STACKED_PREVIEW_MIN),
+                        ])
+                        .split(content_area);
 
-            // Stacked: the list sits above the preview, so there is no column to dock
-            // under; the strip spans the list's width.
-            let list_rect = self.diagnostics_dock(frame, chunks[0], theme);
-            self.render_list(frame, list_rect, theme, ListLayout::Stacked);
-            self.render_preview(frame, chunks[1], theme);
+                    self.divider_row =
+                        (chunks[0].height > 0 && chunks[1].height > 0 && content_area.width > 0)
+                            .then_some(chunks[1].y);
+
+                    // Stacked: the list sits above the preview, so there is no column to
+                    // dock under; the strip spans the list's width.
+                    let list_rect = self.diagnostics_dock(frame, chunks[0], theme);
+                    self.render_list(frame, list_rect, theme, ListLayout::Stacked);
+                    self.render_preview(frame, chunks[1], theme);
+                }
+            }
             self.render_session_info(frame, theme);
         } else {
             // Side-by-side: cap list width so the preview pane keeps its
@@ -1418,15 +1454,11 @@ impl HomeView {
             self.render_status_bar(frame, row, theme);
         }
 
-        if let Some(idx) = update_bar_idx {
-            self.render_update_bar(
-                frame,
-                main_chunks[idx],
-                theme,
-                update_info,
-                update_status,
-                image_update,
-            );
+        if let (Some(idx), Some(bar)) = (update_bar_idx, update_bar) {
+            let row = main_chunks[idx];
+            self.render_update_bar(frame, row, theme, bar);
+            // A terminal too small for every footer row can leave this one empty.
+            self.update_bar_drawn = !row.is_empty();
         }
 
         // Render dialogs on top
@@ -1488,6 +1520,10 @@ impl HomeView {
             }
         }
         render_dialogs!(connections_view);
+        // Under the info dialog: a refused resubmit reopens it beneath the refusal.
+        if let Some((dialog, _)) = &mut self.create_hook_failed {
+            dialog.render(frame, area, theme);
+        }
         if self.snooze_duration_dialog.is_none() {
             render_dialogs!(info_dialog);
         }
@@ -1519,6 +1555,26 @@ impl HomeView {
         if let Some(window) = &mut self.tailored_window {
             window.render(frame, area, theme);
         }
+    }
+
+    /// Clear the preview's rects and stop its capture, for a layout that draws only the
+    /// list. A stale rect would keep resolving clicks and wheel scrolls at a pane that is
+    /// no longer painted.
+    fn hide_preview(&mut self) {
+        self.preview_area = Rect::default();
+        self.preview_pane_area = Rect::default();
+        self.preview_outer_area = Rect::default();
+        self.sync_preview_capture_worker(None);
+        self.sync_split_capture_worker(None);
+    }
+
+    /// Clear the list's rects and diagnostics strip for a layout that draws only the
+    /// preview.
+    fn hide_list(&mut self) {
+        self.list_area = Rect::default();
+        self.list_inner_area = Rect::default();
+        self.shelf_inner_area = Rect::default();
+        self.diagnostics_area = Rect::default();
     }
 
     /// Dock the diagnostics strip under the session-list column: carve
@@ -1693,7 +1749,11 @@ impl HomeView {
         // Columns kept clear for the title that shares this top border row, so
         // the collapse affordance only draws when it won't collide with it.
         const COLLAPSE_LABEL_TITLE_RESERVE: u16 = 6;
-        if area.width > COLLAPSE_LABEL_WIDTH + COLLAPSE_LABEL_TITLE_RESERVE {
+        // The full-width narrow layout already shows one pane, so it has nothing to
+        // collapse to and draws no affordance.
+        if layout != ListLayout::Full
+            && area.width > COLLAPSE_LABEL_WIDTH + COLLAPSE_LABEL_TITLE_RESERVE
+        {
             let btn_rect = Rect {
                 x: area.right()
                     - COLLAPSE_LABEL_WIDTH
@@ -1957,6 +2017,7 @@ impl HomeView {
             || self.rename_dialog.is_some()
             || self.worktree_name_dialog.is_some()
             || self.repo_trust_dialog.is_some()
+            || self.create_hook_failed.is_some()
             || self.hooks_install_dialog.is_some()
             || self.volume_ignores_glob_dialog.is_some()
             || self.intro_dialog.is_some()
@@ -2123,6 +2184,7 @@ impl HomeView {
                             let unread_resting = crate::session::unread_enabled()
                                 && inst.is_unread()
                                 && !inst.is_archived()
+                                && !inst.is_ignored()
                                 && !inst.is_snoozed()
                                 && matches!(inst.status, Status::Idle | Status::Unknown);
                             let color = if is_shown_dormant && !unread_resting {
@@ -2334,15 +2396,14 @@ impl HomeView {
                 )
             });
 
+        let show_structured = inst.is_structured() && self.show_structured_badge;
         let badge_text: Option<&'static str> =
-            if inst.is_structured() && self.view_mode != ViewMode::Terminal {
-                Some(" [structured]")
-            } else if self.view_mode == ViewMode::Terminal && inst.is_sandboxed() {
+            if self.view_mode == ViewMode::Terminal && inst.is_sandboxed() {
                 Some(match self.get_terminal_mode(id) {
                     TerminalMode::Container => " [container]",
                     TerminalMode::Host => " [host]",
                 })
-            } else if inst.is_structured() {
+            } else if show_structured {
                 Some(" [structured]")
             } else {
                 None
@@ -2355,9 +2416,12 @@ impl HomeView {
         let update_badge = (!inst.is_structured()
             && crate::session::update_restart::binary_updated(inst))
         .then_some(" [update]");
+        // Its on_create hooks were skipped at creation, so their setup never ran.
+        let setup_badge = inst.created_without_setup.then_some(" [no setup]");
         let badge_width = badge_text.map_or(0, |s| s.len())
             + terminal_badge.as_ref().map_or(0, |s| s.len())
-            + update_badge.map_or(0, |s| s.len());
+            + update_badge.map_or(0, |s| s.len())
+            + setup_badge.map_or(0, |s| s.len());
         let age = if self.show_activity_age {
             row_age(inst, in_attention)
         } else {
@@ -2428,6 +2492,17 @@ impl HomeView {
         }
         if let Some(badge) = update_badge {
             let badge_style = Style::default().fg(theme.waiting);
+            line_spans.push(Span::styled(
+                badge,
+                if is_selected {
+                    selected_row_style(badge_style, theme)
+                } else {
+                    badge_style
+                },
+            ));
+        }
+        if let Some(badge) = setup_badge {
+            let badge_style = Style::default().fg(theme.dimmed);
             line_spans.push(Span::styled(
                 badge,
                 if is_selected {
@@ -2876,6 +2951,18 @@ impl HomeView {
         self.preview_worker_pulse = observation;
         stalled
     }
+    /// Whether the preview of `target` may read through the VT pipe. Shell terminals and
+    /// a pane another surface took over use capture-pane; the latter lets the new owner
+    /// arm the pipe, which this process's lease would otherwise hold.
+    pub(super) fn preview_vt_enabled(&self, target: Option<&str>) -> bool {
+        self.vt_live_enabled
+            && !matches!(self.view_mode, ViewMode::Terminal)
+            && self
+                .live_takeover
+                .as_ref()
+                .is_none_or(|taken| Some(taken.tmux_name.as_str()) != target)
+    }
+
     /// Point the capture worker at `desired` (the displayed pane's tmux session) and
     /// retune its cadence for live-send vs idle. One long-lived worker is spawned lazily
     /// and retargeted in place; an empty target idles it. Idempotent and cheap when the
@@ -2899,9 +2986,7 @@ impl HomeView {
             // Shell terminals use capture-pane's authoritative snapshot: their prompt
             // repaint can expose a PROMPT_EOL_MARK to a pipe-pane seed, producing a false
             // frame before the grid reconciles. Slower, but no seed handoff.
-            worker.set_vt_enabled(
-                self.vt_live_enabled && !matches!(self.view_mode, ViewMode::Terminal),
-            );
+            worker.set_vt_enabled(self.preview_vt_enabled(desired.as_deref()));
             worker.set_clipboard_capture_enabled(self.agent_clipboard_forward);
             self.preview_capture_worker = Some(worker);
         }
@@ -2959,7 +3044,7 @@ impl HomeView {
         if let Some(worker) = self.preview_capture_worker.as_ref() {
             worker.set_live(live);
             worker.set_forward_empty(forward_empty);
-            worker.set_vt_enabled(self.vt_live_enabled && !forward_empty);
+            worker.set_vt_enabled(self.preview_vt_enabled(self.preview_capture_target.as_deref()));
             worker.set_clipboard_capture_enabled(self.agent_clipboard_forward);
         }
     }
@@ -3454,22 +3539,9 @@ impl HomeView {
         let Some(instance) = self.get_instance(selected) else {
             return;
         };
-        let metadata_height = match self.view_mode {
-            ViewMode::Structured => preview::agent_info_height(instance),
-            _ => preview::terminal_info_height(instance),
-        };
-        let layout = preview::PreviewLayout::compute(
-            self.preview_area,
-            self.preview_outer_area.width < responsive::STACKED_BREAKPOINT,
-            self.show_preview_info,
-            metadata_height,
-        );
-        let Some(info) = layout.info else { return };
-        // Placeholder and health views do not render an info header.
-        if layout.output != self.preview_pane_area {
+        let Some(areas) = self.info_areas(instance) else {
             return;
-        }
-        let areas = preview::InfoAreas::compute(info, metadata_height);
+        };
         self.resource_history
             .render(frame, areas.resources, instance, theme);
         let now = chrono::Utc::now();
@@ -3479,7 +3551,7 @@ impl HomeView {
                 if id == selected && summary.tracked {
                     sections.push(usage_overlay::usage_rows(
                         summary,
-                        instance.created_at,
+                        instance.created_at.into(),
                         now,
                         theme,
                     ));
@@ -3497,6 +3569,76 @@ impl HomeView {
             }
         }
         usage_overlay::render_info_sections(frame, areas.badges, &sections);
+        self.render_arc_tooltip(frame, areas.arc, instance, theme);
+    }
+
+    /// The selected session's info header as the preview lays it out; None when no
+    /// header is drawn (hidden, compact, placeholder and health views).
+    pub(super) fn info_areas(
+        &self,
+        instance: &crate::session::Instance,
+    ) -> Option<preview::InfoAreas> {
+        let (metadata, arc) = match self.view_mode {
+            ViewMode::Structured => preview::agent_info_rows(instance),
+            _ => (preview::terminal_info_height(instance), 0),
+        };
+        let layout = preview::PreviewLayout::compute(
+            self.preview_area,
+            responsive::is_narrow(self.preview_outer_area.width, self.narrow_breakpoint),
+            self.show_preview_info,
+            metadata + arc,
+        );
+        let info = layout.info?;
+        (layout.output == self.preview_pane_area)
+            .then(|| preview::InfoAreas::compute(info, metadata, arc))
+    }
+
+    /// The hovered arc line's full text in a box under it, or above it near the bottom.
+    fn render_arc_tooltip(
+        &self,
+        frame: &mut Frame,
+        band: Rect,
+        instance: &crate::session::Instance,
+        theme: &Theme,
+    ) {
+        let Some((id, index)) = self.arc_hover.as_ref() else {
+            return;
+        };
+        let (_, Some(lines)) = preview::arc_view(instance) else {
+            return;
+        };
+        if *id != instance.id || band.height == 0 {
+            return;
+        }
+        let (label, text) = lines[*index];
+        let screen = frame.area();
+        let width = band.width.min(100);
+        let wrapped = preview::wrap_rows(text, width.saturating_sub(4), 12);
+        let height = (wrapped.len() as u16 + 2).min(screen.height);
+        let row = band.y + 1 + 2 * (*index as u16);
+        let y = if row + 2 + height <= screen.bottom() {
+            row + 2
+        } else {
+            row.saturating_sub(height)
+        };
+        let area = Rect::new(band.x, y, width, height).intersection(screen);
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Paragraph::new(
+                wrapped
+                    .into_iter()
+                    .map(|line| Line::styled(line, Style::default().fg(theme.text)))
+                    .collect::<Vec<_>>(),
+            )
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(theme.accent))
+                    .title(format!(" {label} "))
+                    .padding(Padding::horizontal(1)),
+            ),
+            area,
+        );
     }
 
     /// Paint the preview and refresh geometry used by selection and live-send.
@@ -3517,7 +3659,7 @@ impl HomeView {
             );
             return;
         }
-        let compact = area.width < responsive::STACKED_BREAKPOINT;
+        let compact = responsive::is_narrow(area.width, self.narrow_breakpoint);
         let (border_color, title_color) = match self.view_mode {
             ViewMode::Structured => (theme.border, theme.title),
             ViewMode::Terminal | ViewMode::Tool(_) => {
@@ -4149,13 +4291,14 @@ impl HomeView {
                 .unwrap_or_else(|e| e.into_inner()),
         );
         for row_offset in 0..pane.height {
-            let Some(line) = text.lines.get(view.first_line + row_offset as usize) else {
+            let index = view.first_line + row_offset as usize;
+            let Some(line) = text.lines.get(index) else {
                 break;
             };
             for span in crate::tui::links::link_spans_for_line(
                 line,
                 pane.width,
-                &cache.links,
+                cache.links_on(index),
                 &self.preview_link_prefixes,
             ) {
                 for col in span.start..span.end {
@@ -4562,6 +4705,8 @@ impl HomeView {
     }
 
     fn render_status_bar(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        // The bar is on screen from here, so a queued flash can start counting.
+        self.arm_status_flash();
         // Action feedback takes precedence over a hovered link target.
         let hovered = (!self.live_send_pending_leader)
             .then(|| self.hovered_link())
@@ -4847,12 +4992,40 @@ impl HomeView {
                 }
                 None => (None, None),
             };
+            // After another window took live control: its status, then the key that takes
+            // control back. Only live entry claims the size lock; a full-screen attach doesn't.
+            let takeover = self
+                .live_takeover
+                .as_ref()
+                .filter(|taken| self.selected_session.as_deref() == Some(taken.session_id.as_str()))
+                .map(|taken| taken.taker);
+            let live_key = takeover.and_then(|taker| {
+                groups.push((
+                    0,
+                    None,
+                    vec![Span::styled(
+                        taker.label(),
+                        Style::default().fg(theme.text).bold(),
+                    )],
+                ));
+                // No key hint where neither key enters live mode; the row's hints stay.
+                let (click, key) = match self.live_key(self.selected_session.as_deref()?)? {
+                    live_send::LiveKey::Tab => (ktab, "Tab"),
+                    live_send::LiveKey::Enter => (kenter, "↵"),
+                };
+                groups.push((0, click, mk(key, "take control")));
+                Some(click)
+            });
             if let Some(enter_action_text) = enter_action_text {
                 // U+21B5 keeps Enter to one display cell without shortening its action label.
-                groups.push((0, kenter, mk("↵", enter_action_text)));
+                if live_key != Some(kenter) {
+                    groups.push((0, kenter, mk("↵", enter_action_text)));
+                }
             }
             if let Some(tab_action_text) = tab_action_text {
-                groups.push((2, ktab, mk("⇥ ", tab_action_text)));
+                if live_key != Some(ktab) {
+                    groups.push((2, ktab, mk("⇥ ", tab_action_text)));
+                }
             }
 
             let (click, key) = bound(ActionId::ToggleView);
@@ -5128,37 +5301,26 @@ impl HomeView {
         }
     }
 
-    fn render_update_bar(
-        &self,
-        frame: &mut Frame,
-        area: Rect,
-        theme: &Theme,
-        info: Option<&UpdateInfo>,
-        status: Option<&str>,
-        image_update: Option<&ImageUpdate>,
-    ) {
+    fn render_update_bar(&self, frame: &mut Frame, area: Rect, theme: &Theme, bar: UpdateBar<'_>) {
         let update_style = Style::default().fg(theme.waiting).bold();
         // Pull the keys from the binding registry so these hints can't drift from the
         // dispatcher.
         let update_key = super::bindings::label(ActionId::Update, self.strict_hotkeys);
         let dismiss_key =
             super::bindings::label(ActionId::DismissUpdateBanner, self.strict_hotkeys);
-        // Precedence: transient status, app update, then sandbox-image update. Only one
-        // banner shows at a time so its keys are unambiguous; a lower-priority banner
-        // surfaces once the ones above clear.
-        let text = if let Some(s) = status {
-            format!(" {s}  [{dismiss_key}] dismiss")
-        } else if let Some(info) = info {
+        let text = match bar {
+            UpdateBar::Status(s) => format!(" {s}  [{dismiss_key}] dismiss"),
+            UpdateBar::Live(s) => format!(" {s}"),
             // Reassure users (#2220) that updating never tears down running sessions.
             // Kept after the keys so the action hints stay visible on narrow terminals.
-            format!(
+            UpdateBar::AppUpdate(info) => format!(
                 " update available {} → {}  [{update_key}] update  [{dismiss_key}] dismiss  ·  running sessions stay safe",
                 info.current_version, info.latest_version
-            )
-        } else if image_update.is_some() {
-            format!(" sandbox image update available  [u] pull  [{dismiss_key}] dismiss")
-        } else {
-            return;
+            ),
+            // The pull key is the Update binding: this line only shows with no AoE update pending.
+            UpdateBar::ImageUpdate(_) => {
+                format!(" sandbox image update available  [{update_key}] pull  [{dismiss_key}] dismiss")
+            }
         };
         let bar = Paragraph::new(Line::from(Span::styled(text, update_style)))
             .style(Style::default().bg(theme.selection));
@@ -5706,15 +5868,15 @@ mod tests {
 
     #[test]
     fn format_relative_age_buckets() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let cases = [
             (None, ""),
-            (Some(now + chrono::Duration::hours(1)), "<1m"),
-            (Some(now - chrono::Duration::seconds(30)), "<1m"),
-            (Some(now - chrono::Duration::minutes(5)), "5m"),
-            (Some(now - chrono::Duration::hours(3)), "3h"),
-            (Some(now - chrono::Duration::days(7)), "7d"),
-            (Some(now - chrono::Duration::days(60)), "2mo"),
+            (Some(now + crate::time::Duration::hours(1)), "<1m"),
+            (Some(now - crate::time::Duration::seconds(30)), "<1m"),
+            (Some(now - crate::time::Duration::minutes(5)), "5m"),
+            (Some(now - crate::time::Duration::hours(3)), "3h"),
+            (Some(now - crate::time::Duration::days(7)), "7d"),
+            (Some(now - crate::time::Duration::days(60)), "2mo"),
         ];
         for (ts, expected) in cases {
             assert_eq!(format_relative_age(ts), expected, "{ts:?}");
@@ -5979,7 +6141,7 @@ mod tests {
 
     #[test]
     fn row_age_only_on_resting_or_snoozed_rows() {
-        let five_min_ago = Some(Utc::now() - chrono::Duration::minutes(5));
+        let five_min_ago = Some(Timestamp::now() - crate::time::Duration::minutes(5));
         let mut inst = crate::session::Instance::new("a", "/tmp/a");
         inst.idle_entered_at = five_min_ago;
         inst.last_accessed_at = five_min_ago;
@@ -6048,10 +6210,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn branch_row_tag_is_dropped_when_it_repeats_the_title() {
+        let mut inst = crate::session::Instance::new("feat/x", "/tmp/a");
+        inst.worktree_info = Some(crate::session::WorktreeInfo {
+            branch: "feat/x".into(),
+            main_repo_path: "/tmp".into(),
+            managed_by_aoe: true,
+            created_at: crate::time::Timestamp::now(),
+            base_branch: None,
+        });
+        assert!(branch_row_tag(&inst).is_none());
+        inst.title = "Teutons".into();
+        assert_eq!(
+            branch_row_tag(&inst).map(|tag| tag.content),
+            Some("x".into())
+        );
+    }
+
     /// The repository count is what the workspace tag exists to carry, so the branch is
     /// cut in cells to leave room rather than filling the cap and pushing it off.
     #[test]
-    fn workspace_branch_row_tag_keeps_the_repository_count() {
+    fn workspace_branch_row_tag_counts_only_multiple_repositories() {
+        let one = workspace_branch_row_tag("feat/solo", 1)
+            .expect("branch tag")
+            .rendered();
+        assert!(one.starts_with("[solo") && !one.contains('+'), "{one:?}");
         let rendered = workspace_branch_row_tag(&"界".repeat(10), 2)
             .expect("a wide branch still yields a tag")
             .rendered();

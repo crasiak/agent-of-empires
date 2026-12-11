@@ -17,11 +17,14 @@ mod tool_session;
 pub(crate) mod utils;
 #[cfg(unix)]
 pub(crate) mod vt;
+pub(crate) mod wraps;
 
 pub use composite::PaneGeom;
 pub use detect::{HookObservation, Observation, ObservationKey};
 pub(crate) use session::{peel_trailing_semicolons, submit_text, SubmitText};
-pub use session::{PaneCursor, PaneEnvMutation, Session, SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL};
+pub use session::{
+    PaneCursor, PaneEnvMutation, Session, SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL, VT_OWNER_TTL,
+};
 pub use status_bar::{get_session_info_for_current, get_status_for_current_session};
 pub use status_detection::{detect_status_from_content_in, DetectionPlan};
 pub use terminal_session::{ContainerTerminalSession, TerminalSession};
@@ -30,36 +33,6 @@ pub(crate) use tool_session::{LegacyToolScope, LegacyToolUnavailable};
 pub use utils::{attach_return_hint, first_pane_id, tmux_prefix_display};
 
 pub(crate) use session_kind::{append_session_kind_args, SessionKind};
-
-/// OSC 8 hyperlinks the live VT channel for `session` has seen, oldest first.
-/// Always empty off unix, where there is no channel and the capture fallback
-/// carries the sequences in the frame text.
-/// How many times `session`'s advertised links have changed. Zero off unix and
-/// whenever no channel is armed, which is stable, so a consumer comparing it
-/// against its own copy simply never re-collects on those transports.
-pub(crate) fn pane_links_generation(session: &str) -> u64 {
-    #[cfg(unix)]
-    {
-        vt::pane_links_generation(session)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = session;
-        0
-    }
-}
-
-pub(crate) fn pane_links(session: &str) -> Vec<osc8::PaneLink> {
-    #[cfg(unix)]
-    {
-        vt::pane_links(session)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = session;
-        Vec::new()
-    }
-}
 
 #[cfg(any(test, debug_assertions))]
 #[doc(hidden)]
@@ -228,10 +201,11 @@ pub(crate) fn tmux_command() -> Command {
 /// non-`ECONNREFUSED` connect failure, and glibc localizes `strerror` by
 /// `LC_MESSAGES`, so on a non-English host the `(No such file or directory)`
 /// ENOENT marker for an absent socket (#3337) would not match. `LC_ALL` is
-/// removed so it cannot override that. Global `-u` forces UTF-8 session names
-/// even when the caller has `LC_CTYPE=C` or when `LC_ALL` was the only UTF-8
-/// locale source. Used by the status-query callers (which classify via
-/// [`tmux_no_server_running`]) and by `kill_session_if_present`. NOT folded into
+/// removed so it cannot override that. Global `-u` keeps format output intact
+/// (separators, session names, pane titles) even when the caller has
+/// `LC_CTYPE=C` or when `LC_ALL` was the only UTF-8 locale source, since tmux
+/// prints anything outside printable ASCII as `_` to a non-UTF-8 client. Used
+/// for every query whose output aoe parses, and by `kill_session_if_present`. NOT folded into
 /// [`tmux_command`]: the interactive attach/switch-client/capture-pane paths must
 /// keep the user's locale for UTF-8 and status-bar rendering, and `-u` would
 /// assert UTF-8 to a terminal that may not be.
@@ -330,6 +304,9 @@ pub struct PaneMetadata {
     pub pane_current_command: Option<String>,
     pub pane_start_command_is_protected: bool,
     pub pane_pid: Option<u32>,
+    /// Whether this is pane 0 of the session's first window, the pane
+    /// `process::get_pane_pid` reads. False when a later window supplied it.
+    pub first_window: bool,
     /// OSC 0/2 title: None is unavailable; Some("") is observed empty.
     pub pane_title: Option<String>,
     /// tmux's last-output timestamp for the pane's window, used to skip a
@@ -483,12 +460,65 @@ thread_local! {
     static TMUX_COMMAND_EXECUTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// Sessions whose exact-target commands time out, one entry per live [`TmuxTimeoutGuard`].
+#[cfg(test)]
+static TIMED_OUT_SESSIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Test-only: every deadline-bounded tmux command aimed at the exact session `=name` (or one of
+/// its windows or panes) times out until the guard drops, as when the server is too slow to
+/// answer. Keyed by name, so a parallel test's commands run normally.
+#[cfg(test)]
+pub(crate) struct TmuxTimeoutGuard(String);
+
+#[cfg(test)]
+impl TmuxTimeoutGuard {
+    pub(crate) fn arm(session_name: &str) -> Self {
+        TIMED_OUT_SESSIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(session_name.to_owned());
+        Self(session_name.to_owned())
+    }
+
+    fn times_out(cmd: &Command) -> bool {
+        let sessions = TIMED_OUT_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        cmd.get_args().any(|arg| {
+            let arg = arg.to_string_lossy();
+            arg.strip_prefix('=').is_some_and(|target| {
+                sessions.iter().any(|name| {
+                    target == name
+                        || target
+                            .strip_prefix(name.as_str())
+                            .is_some_and(|rest| rest.starts_with(':'))
+                })
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+impl Drop for TmuxTimeoutGuard {
+    fn drop(&mut self) {
+        let mut sessions = TIMED_OUT_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = sessions.iter().position(|name| *name == self.0) {
+            sessions.remove(at);
+        }
+    }
+}
+
 fn run_tmux_command_with_timeout_inner(
     cmd: &mut Command,
     timeout: Duration,
 ) -> std::io::Result<Output> {
     #[cfg(test)]
     TMUX_COMMAND_EXECUTIONS.with(|count| count.set(count.get() + 1));
+    #[cfg(test)]
+    if TmuxTimeoutGuard::times_out(cmd) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "tmux command timed out (test)",
+        ));
+    }
     cmd.stdin(Stdio::null());
     match crate::process::run_with_timeout(cmd, timeout)? {
         Some(output) => Ok(output),
@@ -588,11 +618,52 @@ fn publish_session_cache(
 /// `None` when the tmux server could not be reached, which is not evidence
 /// that anything is absent.
 pub(crate) fn probe_live_sessions() -> Option<HashMap<String, LiveSession>> {
-    let output = run_tmux_command_with_timeout(&mut session_scan_command()).ok()?;
-    output
-        .status
-        .success()
-        .then(|| parse_session_scan(&String::from_utf8_lossy(&output.stdout)))
+    match scan_live_sessions() {
+        LiveScan::Sessions(sessions) => Some(sessions),
+        LiveScan::NoServer | LiveScan::Unknown => None,
+    }
+}
+
+/// [`probe_live_sessions`] keeping "no tmux server" (nothing is live) apart
+/// from a failed scan (unknown).
+pub(crate) enum LiveScan {
+    Sessions(HashMap<String, LiveSession>),
+    NoServer,
+    Unknown,
+}
+
+pub(crate) fn scan_live_sessions() -> LiveScan {
+    let Ok(output) = run_tmux_command_with_timeout(&mut session_scan_command()) else {
+        return LiveScan::Unknown;
+    };
+    if output.status.success() {
+        LiveScan::Sessions(parse_session_scan(&String::from_utf8_lossy(&output.stdout)))
+    } else if tmux_no_server_running(&output.stderr) {
+        LiveScan::NoServer
+    } else {
+        LiveScan::Unknown
+    }
+}
+
+/// Whether any live pane belongs to `session_id`: the agent, paired and
+/// container terminals including `_t<N>` extras, and tool sub-sessions.
+/// Matches on the `_<id8>` tail alone so an unverifiable tool still counts.
+pub(crate) fn any_owned_live_pane<'a>(
+    live: impl IntoIterator<Item = &'a str>,
+    session_id: &str,
+    pane_dead: impl Fn(&str) -> bool,
+) -> bool {
+    let suffix = id_suffix(session_id);
+    live.into_iter().any(|name| {
+        name.starts_with(SESSION_PREFIX)
+            && name.rsplit_once(&suffix).is_some_and(|(_, tail)| {
+                tail.is_empty()
+                    || tail.strip_prefix("_t").is_some_and(|index| {
+                        !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+            })
+            && !pane_dead(name)
+    })
 }
 
 /// Every live session as `(name, kind marker)` pairs, the shape the id
@@ -1394,7 +1465,7 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
     // Fields that may contain `|` ride `TAIL_SEP` after `pane_pid`.
     let format = concat!(
         "#{pane_id}|#{@aoe_launch_identity}|",
-        "#{session_name}|#{session_id}|#{pane_id}|#{@aoe_kind}|#{pane_index}|#{pane_dead}|#{window_width}|#{window_height}",
+        "#{session_name}|#{session_id}|#{pane_id}|#{@aoe_kind}|#{pane_index}|#{window_index}|#{pane_dead}|#{window_width}|#{window_height}",
         "|#{pane_current_command}",
         "|#{pane_start_command}|#{pane_pid}\x1f#{window_activity}\x1f#{@aoe_tool_owner}\x1f#{pane_title}"
     );
@@ -1588,6 +1659,9 @@ fn split_pane_metadata_tail(line: &str) -> (&str, Option<&str>, Option<&str>, Op
 /// lowest window's lowest pane whatever `pane-base-index` is.
 fn parse_pane_metadata(output: &str) -> HashMap<String, PaneMetadata> {
     let mut map = HashMap::new();
+    // Lowest window index per session, and the window each kept pane came from.
+    let mut lowest_window: HashMap<String, u32> = HashMap::new();
+    let mut kept_window: HashMap<String, Option<u32>> = HashMap::new();
 
     for line in output.lines() {
         let (line, launch_report) = if line.starts_with('%') {
@@ -1614,19 +1688,21 @@ fn parse_pane_metadata(output: &str) -> HashMap<String, PaneMetadata> {
             },
         };
         let window_activity = activity.and_then(|a| a.trim().parse::<i64>().ok());
-        let mut parts = line.splitn(10, FIELD_SEP);
+        let mut parts = line.splitn(11, FIELD_SEP);
         let (
             Some(session_name),
             Some(session_id),
             Some(pane_id),
             Some(session_kind),
             Some(_pane_index),
+            Some(window_index),
             Some(pane_dead),
             Some(window_width),
             Some(window_height),
             Some(pane_current_command),
             Some(rest),
         ) = (
+            parts.next(),
             parts.next(),
             parts.next(),
             parts.next(),
@@ -1663,10 +1739,19 @@ fn parse_pane_metadata(output: &str) -> HashMap<String, PaneMetadata> {
             continue;
         }
 
+        let window_index = window_index.parse::<u32>().ok();
+        if let Some(window) = window_index {
+            let lowest = lowest_window
+                .entry(session_name.to_string())
+                .or_insert(window);
+            *lowest = (*lowest).min(window);
+        }
+
         if map.contains_key(session_name) {
             continue;
         }
 
+        kept_window.insert(session_name.to_string(), window_index);
         map.insert(
             session_name.to_string(),
             PaneMetadata {
@@ -1678,6 +1763,7 @@ fn parse_pane_metadata(output: &str) -> HashMap<String, PaneMetadata> {
                 tool_owner,
                 pane_dead: pane_dead == "1",
                 pane_pid,
+                first_window: false,
                 pane_current_command: if pane_current_command.is_empty() {
                     None
                 } else {
@@ -1692,6 +1778,12 @@ fn parse_pane_metadata(output: &str) -> HashMap<String, PaneMetadata> {
         );
     }
 
+    for (name, pane) in &mut map {
+        pane.first_window = matches!(
+            (kept_window.get(name), lowest_window.get(name)),
+            (Some(Some(kept)), Some(lowest)) if kept == lowest
+        );
+    }
     map
 }
 
@@ -1755,6 +1847,7 @@ pub fn test_inject_pane_window_size_at(name: &str, size: (u16, u16), taken_at: I
                 pane_current_command: None,
                 pane_start_command_is_protected: false,
                 pane_pid: None,
+                first_window: true,
                 pane_title: None,
                 window_activity: None,
                 window_size: Some(size),
@@ -2854,7 +2947,7 @@ fn plugin_command_parts(command: &str) -> Option<(Vec<String>, usize)> {
     Some((words.into_iter().map(str::to_owned).collect(), assignments))
 }
 
-fn plugin_command_on_path(command: &str) -> bool {
+pub(crate) fn plugin_command_on_path(command: &str) -> bool {
     let Some((words, assignments)) = plugin_command_parts(command) else {
         return false;
     };
@@ -3119,7 +3212,7 @@ fn plugin_command_available(
 }
 
 fn agent_available_direct(
-    agent: &crate::agents::AgentDef,
+    agent: &crate::agents::AgentDef<'_>,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Option<bool> {
     use crate::agents::DetectionMethod;
@@ -3156,7 +3249,7 @@ fn agent_available_direct(
 /// regardless of earlier results. Each hit prints a `AOE_AGENT_OK <name>`
 /// marker line that [`parse_login_shell_probe`] picks out of whatever else
 /// the user's login shell prints (motd, nvm chatter, ...).
-fn login_shell_probe_script(agents: &[&crate::agents::AgentDef]) -> String {
+fn login_shell_probe_script(agents: &[&crate::agents::AgentDef<'_>]) -> String {
     use crate::agents::DetectionMethod;
     agents
         .iter()
@@ -3193,7 +3286,7 @@ fn parse_login_shell_probe(stdout: &str) -> std::collections::HashSet<String> {
 
 /// One login shell for all agents, since profile startup is slow.
 fn login_shell_probe(
-    agents: &[&crate::agents::AgentDef],
+    agents: &[&crate::agents::AgentDef<'_>],
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> std::collections::HashSet<String> {
     if agents.is_empty() {
@@ -3251,8 +3344,8 @@ pub(crate) fn invalidate_agent_availability() {
 /// Names from `agents` that the memo already answers, plus the ones it does
 /// not know about yet. Split under a single read lock.
 fn partition_cached_agents<'a>(
-    agents: &[&'a crate::agents::AgentDef],
-) -> (HashSet<String>, Vec<&'a crate::agents::AgentDef>) {
+    agents: &[&'a crate::agents::AgentDef<'a>],
+) -> (HashSet<String>, Vec<&'a crate::agents::AgentDef<'a>>) {
     let mut found = HashSet::new();
     let mut uncached = Vec::new();
     let cache = AGENT_AVAILABILITY.read().ok();
@@ -3275,13 +3368,13 @@ fn partition_cached_agents<'a>(
 /// uncached set costs at most ONE login shell. Returns the subset of names
 /// that resolved.
 pub(crate) fn probe_agents_available(
-    agents: &[&crate::agents::AgentDef],
+    agents: &[&crate::agents::AgentDef<'_>],
 ) -> std::collections::HashSet<String> {
     probe_agents_available_inner(agents, None, false)
 }
 
 fn probe_agents_available_inner(
-    agents: &[&crate::agents::AgentDef],
+    agents: &[&crate::agents::AgentDef<'_>],
     cancel: Option<&tokio_util::sync::CancellationToken>,
     force: bool,
 ) -> std::collections::HashSet<String> {
@@ -3331,7 +3424,7 @@ fn probe_agents_available_inner(
     // Pass 1 is cheap per agent (`which` / a version run on the inherited
     // PATH); only the inconclusive rest goes to the batched login-shell probe.
     let mut results: Vec<(&str, bool)> = Vec::new();
-    let mut needs_shell: Vec<&crate::agents::AgentDef> = Vec::new();
+    let mut needs_shell: Vec<&crate::agents::AgentDef<'_>> = Vec::new();
     for agent in uncached {
         if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
             return found;
@@ -3364,12 +3457,14 @@ fn probe_agents_available_inner(
     found
 }
 
-pub(crate) fn is_agent_available(agent: &crate::agents::AgentDef) -> bool {
+pub(crate) fn is_agent_available(agent: &crate::agents::AgentDef<'_>) -> bool {
     probe_agents_available(&[agent]).contains(agent.name)
 }
 
 /// A nonblocking UI snapshot: cached answers, with local PATH lookups for misses.
-pub(crate) fn agent_availability_snapshot(agents: &[&crate::agents::AgentDef]) -> HashSet<String> {
+pub(crate) fn agent_availability_snapshot(
+    agents: &[&crate::agents::AgentDef<'_>],
+) -> HashSet<String> {
     let (mut found, uncached) = partition_cached_agents(agents);
     // Retain login-shell discoveries until an explicit recheck.
     if let Ok(cache) = AGENT_AVAILABILITY.read() {
@@ -3404,7 +3499,10 @@ pub struct AvailableTools {
 impl AvailableTools {
     /// Startup's local snapshot. Login shells and executable probes run later.
     pub(crate) fn detect_on_path() -> Self {
-        let refs: Vec<_> = crate::agents::AGENTS.iter().collect();
+        let refs: Vec<_> = crate::agents::AGENTS
+            .iter()
+            .chain(crate::plugin::bundled_agents::available())
+            .collect();
         let session = crate::session::config::Config::load()
             .ok()
             .map(load_session);
@@ -3418,8 +3516,10 @@ impl AvailableTools {
     }
 
     pub fn detect() -> Self {
-        let agents = crate::agents::AGENTS;
-        let refs: Vec<&crate::agents::AgentDef> = agents.iter().collect();
+        let refs: Vec<_> = crate::agents::AGENTS
+            .iter()
+            .chain(crate::plugin::bundled_agents::available())
+            .collect();
         let found = probe_agents_available(&refs);
         let session = crate::session::config::Config::load()
             .ok()
@@ -3431,7 +3531,10 @@ impl AvailableTools {
         session: &crate::session::config::SessionConfig,
     ) -> Self {
         session.warn_custom_agent_issues();
-        let refs: Vec<_> = crate::agents::AGENTS.iter().collect();
+        let refs: Vec<_> = crate::agents::AGENTS
+            .iter()
+            .chain(crate::plugin::bundled_agents::available())
+            .collect();
         let found = probe_agents_available(&refs);
         Self::from_detected(found, true, None, false, Some(session))
     }
@@ -3440,7 +3543,10 @@ impl AvailableTools {
         cancel: &tokio_util::sync::CancellationToken,
         force: bool,
     ) -> Self {
-        let refs: Vec<_> = crate::agents::AGENTS.iter().collect();
+        let refs: Vec<_> = crate::agents::AGENTS
+            .iter()
+            .chain(crate::plugin::bundled_agents::available())
+            .collect();
         let found = probe_agents_available_inner(&refs, Some(cancel), force);
         let session = crate::session::config::Config::load()
             .ok()
@@ -3458,6 +3564,7 @@ impl AvailableTools {
         let agents = crate::agents::AGENTS;
         let mut available: Vec<String> = agents
             .iter()
+            .chain(crate::plugin::bundled_agents::available())
             .filter(|agent| found.contains(agent.name))
             .map(|agent| agent.name.to_string())
             .collect();
@@ -3566,9 +3673,9 @@ mod tests {
         );
     }
 
-    // Unrelated tests can launch tools without holding EnvGuard's process-wide lock.
+    // Isolate process-wide probe and socket state from unrelated tests.
     #[cfg(unix)]
-    fn run_probe_test_in_subprocess() -> bool {
+    pub(super) fn run_probe_test_in_subprocess() -> bool {
         const CHILD_ENV: &str = "AOE_AGENT_PROBE_TEST_CHILD";
         let thread = std::thread::current();
         let test = thread.name().expect("named test thread");
@@ -3673,6 +3780,67 @@ mod tests {
 
     use super::test_helpers::{tmux_available, TmuxTestSession};
     use super::*;
+
+    #[test]
+    fn any_owned_live_pane_covers_every_kind_trash_stops() {
+        let id = "abcdef1234567890";
+        let suffix = id_suffix(id);
+        let agent = format!("{SESSION_PREFIX}title{suffix}");
+        let terminal = format!("{TERMINAL_PREFIX}title{suffix}");
+        let extra = format!("{TERMINAL_PREFIX}title{suffix}_t2");
+        let container_extra = format!("{CONTAINER_TERMINAL_PREFIX}title{suffix}_t1");
+        let tool = format!("{TOOL_PREFIX}lazygit{suffix}");
+        let foreign = format!("{TOOL_PREFIX}lazygit_zzzzzzzz");
+        let lookalike = format!("{TERMINAL_PREFIX}title{suffix}_tx");
+        let cases: [(&str, &[&str], &[&str], bool); 9] = [
+            ("agent", &[&agent], &[], true),
+            ("paired terminal", &[&terminal], &[], true),
+            ("indexed terminal sole survivor", &[&extra], &[], true),
+            ("indexed container terminal", &[&container_extra], &[], true),
+            ("tool sole survivor", &[&tool], &[], true),
+            ("dead tool", &[&tool], &[&tool], false),
+            ("other id's tool", &[&foreign], &[], false),
+            ("non-index tail", &[&lookalike], &[], false),
+            ("nothing", &[], &[], false),
+        ];
+        for (case, live, dead, expected) in cases {
+            assert_eq!(
+                any_owned_live_pane(live.iter().copied(), id, |name| dead.contains(&name)),
+                expected,
+                "{case}"
+            );
+        }
+    }
+
+    /// A failed scan is unknown, never "nothing live"; only the recognized
+    /// no-server answer is absence.
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn scan_live_sessions_tells_failure_from_no_server() {
+        if run_probe_test_in_subprocess() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let tmux = home.path().join("tmux");
+        let _env = crate::session::test_support::EnvGuard::set(&[("PATH", home.path())]);
+        for (stderr, expect_no_server) in [
+            ("no server running on /tmp/fixture", true),
+            (
+                "error connecting to /tmp/fixture (Permission denied)",
+                false,
+            ),
+        ] {
+            std::fs::write(&tmux, format!("#!/bin/sh\necho '{stderr}' >&2\nexit 1\n")).unwrap();
+            std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+            match scan_live_sessions() {
+                LiveScan::NoServer => assert!(expect_no_server, "{stderr}"),
+                LiveScan::Unknown => assert!(!expect_no_server, "{stderr}"),
+                LiveScan::Sessions(_) => panic!("{stderr}: failed scan reported sessions"),
+            }
+        }
+    }
 
     #[test]
     #[cfg(unix)]
@@ -4920,6 +5088,7 @@ mod tests {
                             pane_current_command: None,
                             pane_start_command_is_protected: false,
                             pane_pid: None,
+                            first_window: true,
                             pane_title: None,
                             window_activity: None,
                             window_size: None,
@@ -4993,6 +5162,7 @@ mod tests {
             pane_current_command: None,
             pane_start_command_is_protected: false,
             pane_pid: None,
+            first_window: true,
             pane_title: None,
             window_activity: None,
             window_size: None,
@@ -5492,7 +5662,7 @@ mod tests {
         ] {
             let name = format!("{SESSION_PREFIX}identity_12345678");
             let output = format!(
-                "{pane}|{value}|{name}|$42|{pane}||0|0|80|24|codex|codex|42\x1f123\x1f\x1ftitle"
+                "{pane}|{value}|{name}|$42|{pane}||0|0|0|80|24|codex|codex|42\x1f123\x1f\x1ftitle"
             );
             let map = parse_pane_metadata(&output);
             let metadata = map.get(&name).unwrap();
@@ -5504,7 +5674,7 @@ mod tests {
 
     #[test]
     fn test_parse_pane_metadata_basic() {
-        let output = format!("{P}my_proj_abc12345|$42|%42||0|0|190|52|claude|claude|4242\n");
+        let output = format!("{P}my_proj_abc12345|$42|%42||0|0|0|190|52|claude|claude|4242\n");
         let map = parse_pane_metadata(&output);
         assert_eq!(map.len(), 1);
         let meta = map.get(&format!("{P}my_proj_abc12345")).unwrap();
@@ -5521,7 +5691,7 @@ mod tests {
     #[test]
     fn test_parse_pane_metadata_reads_the_tail_fields() {
         let output = format!(
-            "{P}proj_abc12345|$42|%42||0|0|190|52|claude|claude|4242{TAIL_SEP}1770000000{TAIL_SEP}{TAIL_SEP}✶ Working\n"
+            "{P}proj_abc12345|$42|%42||0|0|0|190|52|claude|claude|4242{TAIL_SEP}1770000000{TAIL_SEP}{TAIL_SEP}✶ Working\n"
         );
         let meta = parse_pane_metadata(&output)
             .remove(&format!("{P}proj_abc12345"))
@@ -5532,7 +5702,7 @@ mod tests {
         // tmux 3.4 renders the control separators as unescaped octal tokens.
         // A doubled backslash belongs to the title and must not split it.
         let escaped_output = format!(
-            "{P}proj_escaped_abc12345|$42|%42||0|0|190|52|claude|claude literal{}{ESCAPED_TAIL_SEP}|4242{ESCAPED_TAIL_SEP}1770000001{ESCAPED_TAIL_SEP}{ESCAPED_TAIL_SEP}literal{}{ESCAPED_TAIL_SEP}title{}",
+            "{P}proj_escaped_abc12345|$42|%42||0|0|0|190|52|claude|claude literal{}{ESCAPED_TAIL_SEP}|4242{ESCAPED_TAIL_SEP}1770000001{ESCAPED_TAIL_SEP}{ESCAPED_TAIL_SEP}literal{}{ESCAPED_TAIL_SEP}title{}",
             char::from(92),
             char::from(92),
             char::from(10)
@@ -5548,7 +5718,7 @@ mod tests {
         );
 
         let odd = format!(
-            "{P}proj_def67890|$42|%42||0|0|||claude|claude|4242{TAIL_SEP}{TAIL_SEP}{TAIL_SEP}\n"
+            "{P}proj_def67890|$42|%42||0|0|0|||claude|claude|4242{TAIL_SEP}{TAIL_SEP}{TAIL_SEP}\n"
         );
         let meta = parse_pane_metadata(&odd)
             .remove(&format!("{P}proj_def67890"))
@@ -5559,7 +5729,7 @@ mod tests {
         let name = ToolSession::generate_name(id, "T", "git|log");
         let owner = serde_json::to_string(&(id, "git|log")).unwrap();
         for separator in ["\x1f", ESCAPED_TAIL_SEP] {
-            let output = format!("{name}|$42|%42|tool|0|0|80|24|sh|sh|4242{separator}1770000000{separator}{owner}{separator}title\n");
+            let output = format!("{name}|$42|%42|tool|0|0|0|80|24|sh|sh|4242{separator}1770000000{separator}{owner}{separator}title\n");
             let panes = parse_pane_metadata(&output);
             assert_eq!(
                 ToolSession::from_snapshot(id, "renamed", "git|log", &panes)
@@ -5586,7 +5756,7 @@ mod tests {
             (format!("{TAIL_SEP}1{TAIL_SEP}"), None, 1),
         ] {
             let metadata =
-                parse_pane_metadata(&format!("{name}|$42|%42||0|0|100|40|omp|omp|42{tail}\n"))
+                parse_pane_metadata(&format!("{name}|$42|%42||0|0|0|100|40|omp|omp|42{tail}\n"))
                     .remove(&name)
                     .unwrap();
             assert_eq!(metadata.pane_title.as_deref(), expected_title);
@@ -5616,8 +5786,8 @@ mod tests {
     #[test]
     fn test_parse_pane_metadata_protected_wrapper_shell_is_not_stale() {
         let output = format!(
-            "{P}protected_abc12345|$42|%42||0|0|190|52|sh|/bin/sh -c 'prepare | . /tmp/aoe-pane-env-123 | exec claude'|4242\n\
-             {P}interactive_def67890|$42|%42||0|0|190|52|sh|sh|4242\n"
+            "{P}protected_abc12345|$42|%42||0|0|0|190|52|sh|/bin/sh -c 'prepare | . /tmp/aoe-pane-env-123 | exec claude'|4242\n\
+             {P}interactive_def67890|$42|%42||0|0|0|190|52|sh|sh|4242\n"
         );
         let map = parse_pane_metadata(&output);
 
@@ -5645,45 +5815,45 @@ mod tests {
         let cases: &[(&str, String, Want<'_>)] = &[
             (
                 "dead pane",
-                format!("{P}proj_abc12345|$42|%42||0|1|190|52|bash|bash|4242\n"),
+                format!("{P}proj_abc12345|$42|%42||0|0|1|190|52|bash|bash|4242\n"),
                 &[("proj_abc12345", Some("bash"), true)],
             ),
             (
                 "non-aoe sessions filtered",
                 format!(
-                    "user_session|$42|%42||0|0|190|52|bash|bash|4242\n{P}proj_abc12345|$42|%42||0|0|190|52|claude|claude|4242\nmy_tmux|$42|%42||0|0|190|52|vim|vim|4242\n"
+                    "user_session|$42|%42||0|0|0|190|52|bash|bash|4242\n{P}proj_abc12345|$42|%42||0|0|0|190|52|claude|claude|4242\nmy_tmux|$42|%42||0|0|0|190|52|vim|vim|4242\n"
                 ),
                 &[("proj_abc12345", Some("claude"), false)],
             ),
             (
                 "later panes filtered",
                 format!(
-                    "{P}proj_abc12345|$42|%42||0|0|190|52|claude|claude|4242\n{P}proj_abc12345|$42|%42||1|0|190|52|bash|bash|4242\n"
+                    "{P}proj_abc12345|$42|%42||0|0|0|190|52|claude|claude|4242\n{P}proj_abc12345|$42|%42||1|0|0|190|52|bash|bash|4242\n"
                 ),
                 &[("proj_abc12345", Some("claude"), false)],
             ),
             (
                 "first window wins",
                 format!(
-                    "{P}proj_abc12345|$42|%42||0|0|190|52|claude|claude|4242\n{P}proj_abc12345|$42|%42||0|1|190|52|bash|bash|4242\n"
+                    "{P}proj_abc12345|$42|%42||0|0|0|190|52|claude|claude|4242\n{P}proj_abc12345|$42|%42||0|0|1|190|52|bash|bash|4242\n"
                 ),
                 &[("proj_abc12345", Some("claude"), false)],
             ),
             ("empty output", String::new(), &[]),
             (
                 "malformed and blank lines skipped",
-                format!("too|few|fields\n{P}proj_abc12345|$42|%42||0|0|190|52|claude|claude|4242\n\n"),
+                format!("too|few|fields\n{P}proj_abc12345|$42|%42||0|0|0|190|52|claude|claude|4242\n\n"),
                 &[("proj_abc12345", Some("claude"), false)],
             ),
             (
                 "empty command",
-                format!("{P}proj_abc12345|$42|%42||0|0|190|52||sh|4242\n"),
+                format!("{P}proj_abc12345|$42|%42||0|0|0|190|52||sh|4242\n"),
                 &[("proj_abc12345", None, false)],
             ),
             (
                 "several sessions",
                 format!(
-                    "{P}proj_a_abc12345|$42|%42||0|0|190|52|claude|claude|4242\n{P}proj_b_def67890|$42|%42||0|0|190|52|opencode|opencode|4242\n{P}proj_c_ghi11111|$42|%42||0|1|190|52|bash|bash|4242\n"
+                    "{P}proj_a_abc12345|$42|%42||0|0|0|190|52|claude|claude|4242\n{P}proj_b_def67890|$42|%42||0|0|0|190|52|opencode|opencode|4242\n{P}proj_c_ghi11111|$42|%42||0|0|1|190|52|bash|bash|4242\n"
                 ),
                 &[
                     ("proj_a_abc12345", Some("claude"), false),
@@ -5710,9 +5880,9 @@ mod tests {
     #[test]
     fn parse_pane_metadata_keeps_the_first_listed_pane_whatever_its_index() {
         let output = format!(
-            "{P}one_abc12345|$42|%42||1|0|190|52|claude|claude|101\n\
-             {P}two_def67890|$42|%42||1|1|190|52|bash|bash|201\n\
-             {P}two_def67890|$42|%42||2|0|190|52|claude|claude|202\n"
+            "{P}one_abc12345|$42|%42||1|0|0|190|52|claude|claude|101\n\
+             {P}two_def67890|$42|%42||1|0|1|190|52|bash|bash|201\n\
+             {P}two_def67890|$42|%42||2|0|0|190|52|claude|claude|202\n"
         );
         let map = parse_pane_metadata(&output);
         assert_eq!(map.len(), 2, "{map:?}");

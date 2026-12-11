@@ -25,6 +25,19 @@ impl CreateHookFailed {
             from_repo,
         }
     }
+
+    /// The error for a failed on_create run. A cancelled create stays a cancel, so it is
+    /// answered and kept out of the replay map as one.
+    pub(crate) fn wrap(
+        error: anyhow::Error,
+        origin_hint: Option<&str>,
+        from_repo: bool,
+    ) -> anyhow::Error {
+        if error.is::<crate::server::session_service::CreationCancelled>() {
+            return error;
+        }
+        Self::new(error, origin_hint, from_repo).into()
+    }
 }
 
 fn tailored_launch(
@@ -274,7 +287,7 @@ pub(super) async fn resolve_canonical_fork_seed(
                 super::lifecycle::lifecycle_rejection(state, &error)
                     .unwrap_or_else(|| StatusCode::SERVICE_UNAVAILABLE.into_response())
             })?;
-        if source.has_fresh_lifecycle_reservation(chrono::Utc::now()) {
+        if source.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) {
             return Err((
                 StatusCode::CONFLICT,
                 crate::daemon::ApiErrorCode::LifecycleLocked.header(),
@@ -296,12 +309,19 @@ pub(super) async fn resolve_canonical_fork_seed(
         )
         .map_err(|_| StatusCode::BAD_REQUEST.into_response());
     }
+    // Judged for the request's agent, which the checks below hold to the source's.
+    let profile = body
+        .profile
+        .clone()
+        .unwrap_or_else(|| state.served_profile().clone());
+    let structured_fork_capable = body.view == crate::session::View::Structured
+        && request_structured_fork_capable(&profile, body).await;
     let instances = state.instances.read().await;
     let source = instances
         .iter()
         .find(|row| row.id == source_id)
         .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
-    if source.has_fresh_lifecycle_reservation(chrono::Utc::now()) {
+    if source.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) {
         return Err((
             StatusCode::CONFLICT,
             crate::daemon::ApiErrorCode::LifecycleLocked.header(),
@@ -317,11 +337,16 @@ pub(super) async fn resolve_canonical_fork_seed(
         return Err(StatusCode::BAD_REQUEST.into_response());
     }
     let parent_id = if source.is_structured() {
-        if !crate::session::fork::structured_fork_capable(
+        if !structured_fork_capable {
+            return Err(StatusCode::BAD_REQUEST.into_response());
+        }
+        if !crate::session::fork::structured_fork_profile_compatible(
             &source.tool,
             source.agent_name.as_deref(),
+            &source.source_profile,
+            &profile,
         ) {
-            return Err(StatusCode::BAD_REQUEST.into_response());
+            return Err(StatusCode::CONFLICT.into_response());
         }
         source.acp_session_id.as_deref()
     } else {
@@ -343,6 +368,61 @@ pub(super) async fn resolve_canonical_fork_seed(
 fn acp_agent_key<'a>(tool: &'a str, agent_name: Option<&'a str>) -> &'a str {
     agent_name.filter(|s| !s.is_empty()).unwrap_or(tool)
 }
+
+/// The `agent_name` a structured fork of `parent_id` runs, held to the agent of
+/// the rows that recorded that conversation as `fork_session_id` holds it. A
+/// request naming no agent under the parent's tool inherits the parent's
+/// `agent_name`; a parent no row records leaves the request as it is. The error
+/// is the refusal's message.
+pub(super) fn structured_fork_agent_name(
+    rows: &[crate::session::Instance],
+    parent_id: &str,
+    profile: &str,
+    tool: &str,
+    agent_name: Option<&str>,
+) -> Result<Option<String>, &'static str> {
+    let parents: Vec<_> = rows
+        .iter()
+        .filter(|row| row.acp_session_id.as_deref() == Some(parent_id))
+        .collect();
+    let agent_name = agent_name.filter(|s| !s.is_empty());
+    let Some(parent) = parents.first() else {
+        return Ok(agent_name.map(str::to_string));
+    };
+    let parent_key = acp_agent_key(&parent.tool, parent.agent_name.as_deref());
+    if parents
+        .iter()
+        .any(|row| acp_agent_key(&row.tool, row.agent_name.as_deref()) != parent_key)
+    {
+        return Err(FORK_AGENT_MISMATCH);
+    }
+    // The rows agree on the agent, so any row under the requested tool names it.
+    let agent_name = match agent_name {
+        None => parents
+            .iter()
+            .find(|row| row.tool == tool)
+            .and_then(|row| row.agent_name.clone()),
+        named => named.map(str::to_string),
+    };
+    if acp_agent_key(tool, agent_name.as_deref()) != parent_key {
+        return Err(FORK_AGENT_MISMATCH);
+    }
+    if !parents.iter().all(|row| {
+        crate::session::fork::structured_fork_profile_compatible(
+            &row.tool,
+            row.agent_name.as_deref(),
+            &row.source_profile,
+            profile,
+        )
+    }) {
+        return Err(FORK_PROFILE_MISMATCH);
+    }
+    Ok(agent_name)
+}
+
+const FORK_AGENT_MISMATCH: &str = "A structured fork must run the agent of the session it forks";
+const FORK_PROFILE_MISMATCH: &str =
+    "A structured fork of a custom agent must stay in the profile of the session it forks";
 
 /// True iff the agent can run a structured (ACP) session in this project: a
 /// built-in ACP agent in the registry, or a custom tool with a valid
@@ -377,6 +457,25 @@ pub(crate) fn agent_is_acp_capable(
         // A custom agent inheriting a registry-backed base spawns through that
         // base adapter, so report it capable up front.
         || crate::acp::inherited_acp_base(resolved, &session.agent_detect_as).is_some()
+}
+
+/// [`crate::session::fork::structured_fork_capable_in`] for a create request's
+/// agent, off the async runtime because a custom agent reads config.
+async fn request_structured_fork_capable(profile: &str, body: &CreateSessionBody) -> bool {
+    let profile = profile.to_string();
+    let project_path = std::path::PathBuf::from(&body.path);
+    let tool = body.tool.clone();
+    let agent_name = body.agent_name.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::session::fork::structured_fork_capable_in(
+            &profile,
+            &project_path,
+            &tool,
+            agent_name.as_deref(),
+        )
+    })
+    .await
+    .unwrap_or(false)
 }
 
 pub(super) fn validate_session_tool_identity(
@@ -543,7 +642,12 @@ pub async fn review_creation_trust(
             anyhow::ensure!(!profile.is_empty(), "Missing profile");
             let profile = crate::session::resolve_existing_profile(&profile)?;
             let path = std::path::Path::new(&body.path);
-            anyhow::ensure!(body.scratch || path.is_dir(), "Project path does not exist");
+            if !body.scratch && !path.is_dir() {
+                return Err(crate::session::builder::BuildRefusal::WorkingDirMissing(
+                    body.path.clone(),
+                )
+                .into());
+            }
             let base = crate::session::resolve_config(&profile)?.hooks;
             let trust = read_creation_trust(path, body.scratch)?;
             let fingerprint = creation_trust_fingerprint(&base, &trust);
@@ -603,6 +707,15 @@ pub async fn review_creation_trust(
         Ok(Ok(review)) => Json(review).into_response(),
         Ok(Err(error)) => {
             tracing::warn!(target: "http.api.sessions", error = %error, "Creation trust review refused");
+            if matches!(
+                error.downcast_ref(),
+                Some(crate::session::builder::BuildRefusal::WorkingDirMissing(_))
+            ) {
+                return crate::server::api::text_error_with_code_header(
+                    crate::daemon::ApiErrorCode::WorkingDirMissing,
+                    error.to_string(),
+                );
+            }
             (StatusCode::BAD_REQUEST, error.to_string()).into_response()
         }
         Err(error) => {
@@ -625,10 +738,22 @@ pub(crate) struct CreateHookPlan {
     pub(crate) trust_write: Option<(Option<String>, Option<String>)>,
     /// Repo hooks replace global and profile ones per type, so this is per type too.
     pub(crate) on_create_from_repo: bool,
+    /// The caller chose to create without setup: no `on_create` hook runs.
+    skip_on_create: bool,
 }
 
 impl CreateHookPlan {
+    /// Applies the caller's skip choice; true when it skips `on_create` commands.
+    pub(crate) fn apply_skip_on_create(&mut self, skip: bool) -> bool {
+        let skipped = skip && !self.on_create().is_empty();
+        self.skip_on_create = skip;
+        skipped
+    }
+
     pub(crate) fn on_create(&self) -> &[String] {
+        if self.skip_on_create {
+            return &[];
+        }
         self.hooks
             .as_ref()
             .map_or(&[], |hooks| &hooks.hooks().on_create)
@@ -706,6 +831,7 @@ pub(crate) fn resolve_create_hook_plan(
         hooks,
         trust_write,
         on_create_from_repo,
+        skip_on_create: false,
     })
 }
 
@@ -717,6 +843,7 @@ pub(crate) fn run_create_hooks(
     instance: &mut Instance,
     plan: &CreateHookPlan,
     store: &dyn crate::session::SessionStore,
+    cancel: &tokio_util::sync::CancellationToken,
     progress: Option<&dyn Fn(crate::session::config::repo_config::HookProgress)>,
 ) -> anyhow::Result<()> {
     use crate::session::config::repo_config;
@@ -727,8 +854,13 @@ pub(crate) fn run_create_hooks(
 
     let hook_env = repo_config::lifecycle_env_vars(instance);
     if instance.sandbox_info.is_some() {
-        instance.ensure_container_in(store, None)?;
-        let workdir = instance.container_workdir();
+        // The create's cancel reaches a missing image's pull, which may be shared.
+        instance
+            .ensure_container_with_hook_in(store, cancel, None, Instance::mint_before_start_env)
+            .map_err(|error| {
+                crate::server::session_service::CreationCancelled::or_error(cancel, error)
+            })?;
+        let workdir = instance.hook_container_workdir(plan.on_create_from_repo);
         if let Some(sandbox) = instance.sandbox_info.as_ref() {
             repo_config::execute_hooks_in_container_streamed(
                 plan.on_create(),
@@ -741,7 +873,7 @@ pub(crate) fn run_create_hooks(
     } else {
         repo_config::execute_hooks_streamed(
             plan.on_create(),
-            std::path::Path::new(&instance.project_path),
+            instance.hook_workdir(plan.on_create_from_repo),
             progress,
             &hook_env,
         )?;
@@ -870,6 +1002,7 @@ pub async fn create_session(
     axum::extract::Query(query): axum::extract::Query<CreateSessionQuery>,
     local: Option<axum::Extension<crate::server::principal::Principal>>,
     request_id: Option<axum::Extension<crate::server::router::RequestId>>,
+    headers: axum::http::HeaderMap,
     body: Result<Json<CreateSessionBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     let local_owner = crate::server::principal::authorize(
@@ -886,20 +1019,33 @@ pub async fn create_session(
         Err(rej) => return rej.into_response(),
     };
     let wait_ready = query.wait.as_deref() == Some("ready");
-    create_session_with(state, local_owner, &reference, wait_ready, body, None).await
+    let origin = crate::server::api::prompt_origin(&headers);
+    create_session_with(
+        state,
+        local_owner,
+        &reference,
+        wait_ready,
+        body,
+        None,
+        origin,
+    )
+    .await
 }
 
 /// `POST /api/sessions` once the caller is authorized and the body parsed, for a surface
 /// that builds the body itself. `local_owner` sees hook failure detail, `reference` names
 /// the request in failure logs and responses, `wait_ready` is `?wait=ready`, and
-/// `initial_turn` is a structured session's first prompt, delivered once its worker runs.
+/// `initial_turn` is a structured session's first prompt and its origin, delivered once its
+/// worker runs. `body_prompt_origin` attributes the body's own `initial_prompt` when no
+/// `initial_turn` is given.
 pub(crate) async fn create_session_with(
     state: Arc<AppState>,
     local_owner: bool,
     reference: &str,
     wait_ready: bool,
     body: CreateSessionBody,
-    initial_turn: Option<String>,
+    initial_turn: Option<(String, crate::daemon::PromptOrigin)>,
+    body_prompt_origin: crate::daemon::PromptOrigin,
 ) -> axum::response::Response {
     if let Some(key) = body.idempotency_key.as_deref() {
         if key.is_empty() || key.len() > IDEMPOTENCY_KEY_MAX_LEN {
@@ -909,6 +1055,29 @@ pub(crate) async fn create_session_with(
                 format!("idempotency_key must be 1-{IDEMPOTENCY_KEY_MAX_LEN} characters"),
             );
         }
+    }
+
+    if body
+        .initial_prompt
+        .as_deref()
+        .is_some_and(|prompt| prompt.trim().is_empty())
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            "initial_prompt must not be blank",
+        );
+    }
+    if body
+        .initial_prompt
+        .as_deref()
+        .is_some_and(|prompt| prompt.len() > crate::session::MAX_INITIAL_PROMPT_BYTES)
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            "initial_prompt exceeds 64 KiB",
+        );
     }
 
     // Idempotency first: a known key is answered from its result, replayed failure or
@@ -982,6 +1151,17 @@ pub(crate) async fn create_session_with(
                 "Internal server error",
             );
         }
+        Err(error)
+            if matches!(
+                error.downcast_ref(),
+                Some(crate::session::builder::BuildRefusal::WorkingDirMissing(_))
+            ) =>
+        {
+            return crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::WorkingDirMissing,
+                error.to_string(),
+            );
+        }
         Err(error) => {
             let code = error
                 .downcast_ref::<super::cli_create::CliParentRefused>()
@@ -1024,13 +1204,16 @@ pub(crate) async fn create_session_with(
         body.base_branch = None;
         body.sandbox = false;
         body.sandbox_image = None;
-        // Hook approval remains operator-owned.
+        body.pull_latest_image = false;
+        // Hook approval and skipping setup remain operator-owned.
         body.trust_hooks = None;
         body.trust_review = None;
+        body.skip_on_create = false;
         // Registry order selects the primary project.
         let mut paths = projects.into_iter().map(|p| p.path);
         body.path = paths.next().unwrap();
         body.extra_repo_paths = paths.collect();
+        body.workspace = false;
         body.view = crate::session::View::Structured;
         // Fork and import resume an existing agent session and would bypass the
         // server-derived path and ACP gate, so they are not honored here.
@@ -1075,6 +1258,13 @@ pub(crate) async fn create_session_with(
             "Cannot combine scratch with extra_repo_paths",
         );
     }
+    if body.workspace && !create_body_uses_worktree(&body) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            "Workspace mode requires worktree mode",
+        );
+    }
     // The builder ignores `path` in scratch mode, but accepting both silently
     // can make repo-aware tool validation consult config from a repo the session
     // never uses. Fail loudly.
@@ -1093,31 +1283,30 @@ pub(crate) async fn create_session_with(
             "hook_env requires sandbox; host_hooks.before_start only runs for sandboxed sessions",
         );
     }
-
-    // Only the authenticated Unix owner may bypass the shell-metacharacter policy.
-    let mut shell_checks: Vec<(&str, &str)> = Vec::new();
-    if body.cli.is_some() {
-        let args = match shell_words::split(&body.extra_args) {
-            Ok(args) => args,
-            Err(error) => {
-                return api_error(
-                    StatusCode::BAD_REQUEST,
-                    "validation_failed",
-                    error.to_string(),
-                )
-            }
-        };
-        if !local_owner {
-            for arg in &args {
-                if let Err(msg) = super::validate_shell_fields(&[(arg.as_str(), "extra_args")]) {
-                    return api_error(StatusCode::BAD_REQUEST, "validation_failed", msg);
-                }
-            }
+    if body.pull_latest_image {
+        if !body.sandbox {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "validation_failed",
+                "pull_latest_image requires sandbox",
+            );
         }
-        body.extra_args = shell_words::join(args);
-    } else {
-        shell_checks.push((body.extra_args.as_str(), "extra_args"));
+        if let Some(refusal) = crate::server::api::create_pull_refusal(
+            &state,
+            body.sandbox_image.as_deref(),
+            body.profile.as_deref(),
+        )
+        .await
+        {
+            return refusal;
+        }
     }
+
+    match super::normalize_extra_args(&body.extra_args, local_owner) {
+        Ok(args) => body.extra_args = args,
+        Err(msg) => return api_error(StatusCode::BAD_REQUEST, "validation_failed", msg),
+    }
+    let mut shell_checks: Vec<(&str, &str)> = Vec::new();
     if !body.scratch && (!local_owner || body.cli.is_none()) {
         shell_checks.push((body.path.as_str(), "path"));
     }
@@ -1155,6 +1344,31 @@ pub(crate) async fn create_session_with(
             "validation_failed",
             format!("Unknown agent '{}'", body.tool),
         );
+    }
+
+    // A structured fork runs the agent that recorded the conversation, so the
+    // policy and capability checks below judge that agent.
+    if body.view == crate::session::View::Structured {
+        if let Some(parent_id) = body
+            .fork_from
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let instances = state.instances.read().await;
+            match structured_fork_agent_name(
+                &instances,
+                parent_id,
+                validation_profile,
+                &body.tool,
+                body.agent_name.as_deref(),
+            ) {
+                Ok(agent_name) => body.agent_name = agent_name,
+                Err(message) => {
+                    return api_error(StatusCode::BAD_REQUEST, "fork_unsupported", message);
+                }
+            }
+        }
     }
 
     // Operator agent allowlist (#3241), answered here rather than failing at
@@ -1200,7 +1414,8 @@ pub(crate) async fn create_session_with(
             || !body.extra_repo_paths.is_empty());
         let (tool, agent_name) = (body.tool.clone(), body.agent_name.clone());
         let (command_override, sandboxed) = (body.command_override.clone(), body.sandbox);
-        let (scratch, trust_hooks) = (body.scratch, body.trust_hooks);
+        let (scratch, trust_hooks, skip_on_create) =
+            (body.scratch, body.trust_hooks, body.skip_on_create);
         let missing = tokio::task::spawn_blocking(move || {
             use crate::session::builder::structured::{
                 preparation_hooks_apply, validate_structured_choice, StructuredChoice,
@@ -1224,6 +1439,7 @@ pub(crate) async fn create_session_with(
                         &project_path,
                         scratch,
                         trust_hooks,
+                        skip_on_create,
                     )
                 },
             };
@@ -1359,12 +1575,7 @@ pub(crate) async fn create_session_with(
             // A structured fork needs a live ACP connection. Reject it here, or
             // the post-build capability check silently downgrades it to a
             // non-forked terminal session, dropping the fork.
-            if structured
-                && !crate::session::fork::structured_fork_capable(
-                    &body.tool,
-                    body.agent_name.as_deref(),
-                )
-            {
+            if structured && !request_structured_fork_capable(validation_profile, &body).await {
                 return api_error(
                     StatusCode::BAD_REQUEST,
                     "fork_unsupported",
@@ -1469,6 +1680,10 @@ pub(crate) async fn create_session_with(
         );
     }
 
+    let initial_turn = initial_turn.or(body
+        .initial_prompt
+        .take()
+        .map(|text| (text, body_prompt_origin)));
     let profile = body.profile.unwrap_or(default_profile);
     // `body.profile` is the caller's authority when it names one; otherwise
     // the served profile resolved above, which is also what the validation
@@ -1503,12 +1718,14 @@ pub(crate) async fn create_session_with(
         base_branch: body.base_branch,
         sandbox: body.sandbox,
         sandbox_image: body.sandbox_image,
+        pull_latest_image: body.pull_latest_image,
         yolo_mode: body.yolo_mode,
         extra_env: body.extra_env,
         before_start_hook_env: body.hook_env,
         extra_args: body.extra_args,
         command_override: body.command_override,
         extra_repo_paths: body.extra_repo_paths,
+        workspace: body.workspace,
         repo_base_branches: body
             .repo_bases
             .into_iter()
@@ -1517,6 +1734,7 @@ pub(crate) async fn create_session_with(
         scratch: body.scratch,
         trust_hooks: body.trust_hooks,
         trust_review: body.trust_review,
+        skip_on_create: body.skip_on_create,
         custom_instruction: body.custom_instruction,
         callback_url: body.callback_url,
         idempotency_key: body.idempotency_key.clone(),
@@ -1557,7 +1775,14 @@ pub(crate) async fn create_session_with(
                 panic_hook::fire(key.as_deref()).await;
                 task_state
                     .session_service
-                    .create_structured_session(spec, None, None, initial_turn.as_deref())
+                    .create_structured_session(
+                        spec,
+                        None,
+                        None,
+                        initial_turn
+                            .as_ref()
+                            .map(|(text, origin)| (text.as_str(), *origin)),
+                    )
                     .await
             },
             &task_state.create_progress,
@@ -1639,19 +1864,23 @@ pub(crate) async fn create_session_with(
                 return response;
             }
             match failure {
-                Some(failure) => create_failure_response(failure),
+                Some(failure) => {
+                    create_failure_response(with_local_pull_detail(failure, &e, local_owner))
+                }
                 None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             }
         }
     }
 }
 
-fn create_failure_response(
+pub(super) fn create_failure_response(
     failure: crate::server::create_progress::CreateFailure,
 ) -> axum::response::Response {
     let code = [
         crate::daemon::ApiErrorCode::AgentHooksNotApproved,
         crate::daemon::ApiErrorCode::CreateOutcomeUnknown,
+        crate::daemon::ApiErrorCode::WorkingDirMissing,
+        crate::daemon::ApiErrorCode::BranchNotFound,
     ]
     .into_iter()
     .find(|code| failure.code == code.as_str());
@@ -1688,12 +1917,29 @@ pub(super) async fn run_create_task<T>(
         let stage = progress.stage();
         if let Some(failure) = create_failure(e, stage, reference) {
             log_create_failure(e, stage, reference);
-            if let Some(key) = key {
+            if let Some(key) = key.filter(|_| !lost_shared_pull(e)) {
                 failures.record_failure(key, failure);
             }
         }
     }
     result
+}
+
+/// A create whose image pull was cancelled for everyone provisioned nothing, so a same-key
+/// retry may run again once the image can be pulled.
+fn lost_shared_pull(e: &anyhow::Error) -> bool {
+    use crate::containers::error::DockerError;
+    create_cause(e).0.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::server::session_spawn::ImageUpdateFailed>()
+            .is_some_and(|failed| {
+                failed.failure == crate::server::session_spawn::UpdateFailure::Cancelled
+            })
+            || matches!(
+                cause.downcast_ref::<DockerError>(),
+                Some(DockerError::PullCancelled(_))
+            )
+    })
 }
 
 pub(super) fn log_create_failure(
@@ -1790,6 +2036,29 @@ pub async fn create_session_progress(
         None => bare_not_found(),
     }
 }
+/// A local owner also sees why a requested image pull failed; the replayed failure stays public.
+pub(super) fn with_local_pull_detail(
+    failure: crate::server::create_progress::CreateFailure,
+    error: &anyhow::Error,
+    local_owner: bool,
+) -> crate::server::create_progress::CreateFailure {
+    let detail = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::server::session_spawn::ImageUpdateFailed>())
+        .map(|failed| failed.detail.as_str())
+        .filter(|detail| local_owner && !detail.is_empty());
+    match detail {
+        Some(detail) => crate::server::create_progress::CreateFailure::new(
+            failure.status,
+            failure.code,
+            &format!("{} {detail}", failure.message),
+            failure.stage,
+            &failure.reference,
+        ),
+        None => failure,
+    }
+}
+
 pub(super) fn local_create_hook_error_response(
     error: &anyhow::Error,
     local_owner: bool,
@@ -1839,6 +2108,16 @@ async fn created_session_response(
     crate::server::runtime::mutation_response(&snapshot.value.cursor, (status, Json(response)))
 }
 
+/// What a create failed on, seen through a failed on_create hook, which keeps its cause as a
+/// field, not a source, so `chain()` alone doesn't reach it. Container setup, and with it a
+/// missing image's pull, runs inside the hooks.
+fn create_cause(e: &anyhow::Error) -> (&anyhow::Error, Option<&CreateHookFailed>) {
+    let hook = e
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<CreateHookFailed>());
+    (hook.map_or(e, |hook| &hook.cause), hook)
+}
+
 /// Expose typed creation failures without leaking raw output or internal paths.
 pub(super) fn public_create_session_error(e: &anyhow::Error) -> (&'static str, String) {
     if let Some(duplicate) = e.downcast_ref::<crate::server::session_spawn::CliDuplicateSession>() {
@@ -1848,12 +2127,8 @@ pub(super) fn public_create_session_error(e: &anyhow::Error) -> (&'static str, S
     use crate::session::builder::BuildRefusal;
     use crate::session::config::repo_config::HookFailed;
 
-    // A failed on_create hook keeps its cause, so its typed parts can still be found.
-    let create_hook = e
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<CreateHookFailed>());
+    let (e, create_hook) = create_cause(e);
     let from_repo = create_hook.is_some_and(|hook| hook.from_repo);
-    let e = create_hook.map_or(e, |hook| &hook.cause);
     let runtime = || crate::containers::get_container_runtime().display_name();
     let unavailable = |why: String| ("sandbox_unavailable", why);
     for cause in e.chain() {
@@ -1880,6 +2155,31 @@ pub(super) fn public_create_session_error(e: &anyhow::Error) -> (&'static str, S
                 ),
             };
         }
+        if let Some(failed) =
+            cause.downcast_ref::<crate::server::session_spawn::ImageUpdateFailed>()
+        {
+            // The banner's wording for the same pull failure; the runtime's output is added for local owners.
+            let message = match failed.failure {
+                crate::server::session_spawn::UpdateFailure::Cancelled => format!(
+                    "Couldn't pull the latest Sandbox image {}: {}.",
+                    failed.image,
+                    crate::server::session_spawn::CANCELLED_UPDATE
+                ),
+                crate::server::session_spawn::UpdateFailure::Pull(reason) => reason.user_text(),
+            };
+            return ("sandbox_image_update_failed", message);
+        }
+        if let Some(both) =
+            cause.downcast_ref::<crate::containers::sandbox_image::AutomaticImagesUnavailable>()
+        {
+            return (
+                "sandbox_image_pull_failed",
+                format!(
+                    "Couldn't pull the Sandbox image {} or its minor tag {}.",
+                    both.exact, both.minor
+                ),
+            );
+        }
         match cause.downcast_ref::<DockerError>() {
             Some(DockerError::NotInstalled) => return unavailable(not_installed(runtime())),
             Some(DockerError::DaemonNotRunning) => return unavailable(not_running(runtime())),
@@ -1895,14 +2195,21 @@ pub(super) fn public_create_session_error(e: &anyhow::Error) -> (&'static str, S
                     format!("Couldn't pull the Sandbox image {image}."),
                 )
             }
+            // A missing image's pull, cancelled for everyone while this create waited on it.
+            Some(DockerError::PullCancelled(image)) => {
+                return (
+                    "sandbox_image_pull_failed",
+                    format!("Couldn't pull the Sandbox image {image}: the pull was cancelled."),
+                )
+            }
             _ => {}
         }
     }
     if let Some(git_err) = e.chain().find_map(|c| c.downcast_ref::<GitError>()) {
         match git_err {
+            GitError::BranchNotFound(_) => return ("branch_not_found", git_err.to_string()),
             GitError::WorktreeAlreadyExists(_)
             | GitError::BranchAlreadyCheckedOut(_)
-            | GitError::BranchNotFound(_)
             | GitError::InvalidTemplate(_)
             | GitError::NotAGitRepo => return ("create_failed", git_err.to_string()),
             // Raw command output / libgit2 / IO: not safe to expose.

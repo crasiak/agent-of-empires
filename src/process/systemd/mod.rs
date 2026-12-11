@@ -22,6 +22,11 @@ const UNIT_PREFIX: &str = "aoe-session-";
 pub(crate) const INJECTED_VAR: &str = "INVOCATION_ID";
 /// systemd's limit for a unit name.
 const UNIT_NAME_MAX: usize = 255;
+/// How long a stopped scope may keep draining its last processes.
+#[cfg(not(test))]
+const SCOPE_DRAIN_WINDOW: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const SCOPE_DRAIN_WINDOW: Duration = Duration::from_millis(500);
 
 /// Escapes every character outside `[A-Za-z0-9:.]` as `_xx` per byte. `-`
 /// and `_` are escaped too, so the encoding is injective, never nests a slice
@@ -352,17 +357,31 @@ impl ProbeFailure {
     }
 }
 
+/// Where the probe runs when the slice depends on the session. Not a session
+/// slice: that sits under `background.slice`, whose `MemoryHigh` can throttle
+/// the probe past its timeout, and a probe must not leave a slice of its own
+/// behind.
+const PROBE_SLICE: &str = "app.slice";
+
 /// Runs `systemd-run ... -- true` once through `run` (argv includes the
-/// program), with the same flags and limits as a real start.
+/// program), with the same flags and limits as a real start. A slice that does
+/// not depend on the session is known before any session starts, so the probe
+/// runs in it; otherwise (including an invalid setting, which falls back to
+/// the per-session default) in `PROBE_SLICE`.
 fn probe_with(
     cfg: &ScopeConfig,
     profile: &str,
     run: &dyn Fn(&[String]) -> Result<(), ProbeFailure>,
 ) -> Result<(), ProbeFailure> {
     let unit = format!("aoe-probe-{}-{}.scope", std::process::id(), now_ms());
+    let mut cfg = cfg.clone();
+    let slice = |session| resolve_slice(&cfg.slice_template, profile, session);
+    if slice("a") != slice("b") {
+        cfg.slice_template = PROBE_SLICE.into();
+    }
     let mut argv = vec!["systemd-run".to_string()];
     argv.extend(scope_args(
-        cfg,
+        &cfg,
         &unit,
         "aoe capability probe",
         profile,
@@ -425,56 +444,77 @@ fn log_probe_failure(limits: &Limits, failure: &ProbeFailure) {
 }
 
 /// `None` outside Linux, under `cfg(test)`, when disabled, or when the probe
-/// fails.
+/// fails. Blocks for up to `PROBE_ATTEMPTS` probes of 5 s each.
 fn capability() -> Option<&'static Capability> {
     static CAP: OnceLock<Option<Capability>> = OnceLock::new();
-    CAP.get_or_init(|| {
-        if cfg!(test) || !cfg!(target_os = "linux") {
-            return None;
+    CAP.get_or_init(probe_capability).as_ref()
+}
+
+/// Retries a timed-out probe (a busy user manager) a few times, so one slow
+/// start does not disable scopes for the whole process.
+fn probe_capability() -> Option<Capability> {
+    if cfg!(test) || !cfg!(target_os = "linux") {
+        return None;
+    }
+    if !settings().enabled {
+        tracing::info!(target: "process.systemd", "systemd.enabled=false; sessions start unscoped");
+        return None;
+    }
+    let tools = which::which("systemd-run").and_then(|run| Ok((run, which::which("env")?)));
+    let Ok((systemd_run, env_bin)) = tools else {
+        tracing::info!(
+            target: "process.systemd",
+            "systemd-run or env not found; sessions start unscoped"
+        );
+        return None;
+    };
+    let cfg = ScopeConfig::from_config(settings());
+    let real = |argv: &[String]| -> Result<(), ProbeFailure> {
+        let mut cmd = Command::new(&systemd_run);
+        cmd.args(&argv[1..]);
+        match crate::process::run_with_timeout(&mut cmd, Duration::from_secs(5)) {
+            Ok(Some(o)) if o.status.success() => Ok(()),
+            Ok(Some(o)) => Err(ProbeFailure::Rejected(
+                String::from_utf8_lossy(&o.stderr).trim().to_string(),
+            )),
+            Ok(None) => Err(ProbeFailure::TimedOut),
+            Err(e) => Err(ProbeFailure::SpawnFailed(e.to_string())),
         }
-        if !settings().enabled {
-            tracing::info!(target: "process.systemd", "systemd.enabled=false; sessions start unscoped");
-            return None;
+    };
+    let profile = crate::session::config::effective_profile("");
+    match probe_until_answered(|| probe_with(&cfg, &profile, &real)) {
+        Ok(()) => {
+            tracing::info!(target: "process.systemd", "systemd scopes enabled");
+            Some(Capability {
+                systemd_run,
+                env_bin,
+                cfg,
+            })
         }
-        let tools = which::which("systemd-run").and_then(|run| Ok((run, which::which("env")?)));
-        let Ok((systemd_run, env_bin)) = tools else {
-            tracing::info!(
-                target: "process.systemd",
-                "systemd-run or env not found; sessions start unscoped"
-            );
-            return None;
-        };
-        let cfg = ScopeConfig::from_config(settings());
-        let real = |argv: &[String]| -> Result<(), ProbeFailure> {
-            let mut cmd = Command::new(&systemd_run);
-            cmd.args(&argv[1..]);
-            match crate::process::run_with_timeout(&mut cmd, Duration::from_secs(5)) {
-                Ok(Some(o)) if o.status.success() => Ok(()),
-                Ok(Some(o)) => Err(ProbeFailure::Rejected(
-                    String::from_utf8_lossy(&o.stderr).trim().to_string(),
-                )),
-                Ok(None) => Err(ProbeFailure::TimedOut),
-                Err(e) => Err(ProbeFailure::SpawnFailed(e.to_string())),
-            }
-        };
-        // The real profile, so the probe creates no slice a session would not.
-        let profile = crate::session::config::effective_profile("");
-        match probe_with(&cfg, &profile, &real) {
-            Ok(()) => {
-                tracing::info!(target: "process.systemd", "systemd scopes enabled");
-                Some(Capability {
-                    systemd_run,
-                    env_bin,
-                    cfg,
-                })
-            }
-            Err(failure) => {
-                log_probe_failure(&cfg.limits, &failure);
-                None
-            }
+        Err(failure) => {
+            log_probe_failure(&cfg.limits, &failure);
+            None
         }
-    })
-    .as_ref()
+    }
+}
+
+/// Probes per process; with the 5 s timeout each, about 15 s at most.
+const PROBE_ATTEMPTS: usize = 3;
+
+/// Repeats `attempt` while it times out, up to `PROBE_ATTEMPTS` times; any
+/// other result is final. Exhausted attempts return the last timeout.
+fn probe_until_answered(
+    mut attempt: impl FnMut() -> Result<(), ProbeFailure>,
+) -> Result<(), ProbeFailure> {
+    for _ in 1..PROBE_ATTEMPTS {
+        match attempt() {
+            Err(ProbeFailure::TimedOut) => {
+                tracing::info!(target: "process.systemd", "systemd-run timed out; retrying");
+            }
+            result => return result,
+        }
+    }
+    attempt()
 }
 
 /// The words to put in front of a session command.
@@ -534,8 +574,8 @@ fn scope_prefix_argv(
 /// unavailable. `unit_id` is the scope's own identity (a helper uses a
 /// synthetic one); the slice follows `owner_session_id` and `profile`, where an
 /// empty `profile` resolves to the effective profile. Blocking: the first call
-/// in a process runs the capability probe (one attempt, 5 s at most), so call
-/// it from `spawn_blocking` in async code.
+/// in a process runs the capability probe (up to three attempts, 15 s at
+/// most), so call it from `spawn_blocking` in async code.
 pub(crate) fn scope_prefix_for(
     unit_id: &str,
     owner_session_id: &str,
@@ -826,7 +866,14 @@ pub(crate) fn retire_scope(
     command.args(["--user", "stop", unit]);
     let output = crate::process::run_with_timeout(&mut command, Duration::from_secs(3))?
         .ok_or_else(|| anyhow::anyhow!("scope stop timed out"))?;
-    let proven_empty = scope_stopped(session_id, scope)?;
+    let mut proven_empty = scope_stopped(session_id, scope)?;
+    if output.status.success() {
+        let deadline = std::time::Instant::now() + SCOPE_DRAIN_WINDOW;
+        while !proven_empty && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            proven_empty = scope_stopped(session_id, scope)?;
+        }
+    }
     anyhow::ensure!(
         output.status.success() || proven_empty,
         "scope stop rejected: {}",
@@ -1060,6 +1107,15 @@ case "$2" in
       collected) printf 'LoadState=not-found\nActiveState=inactive\nControlGroup=\n' ;;
       nonempty) printf 'LoadState=loaded\nActiveState=inactive\nControlGroup=/owned\n' ;;
       unknown) printf 'LoadState=loaded\nControlGroup=\n' ;;
+      settling)
+        n=$(cat "$root/n")
+        if [ "$n" -gt 0 ]; then
+          echo $((n - 1)) > "$root/n"
+          printf 'LoadState=loaded\nActiveState=inactive\nControlGroup=/owned\n'
+        else
+          printf 'LoadState=not-found\nActiveState=inactive\nControlGroup=\n'
+        fi
+        ;;
       unavailable) exit 7 ;;
       *) exit 2 ;;
     esac
@@ -1073,6 +1129,11 @@ case "$2" in
         ;;
       nonempty)
         printf 'nonempty\n' > "$root/$unit"
+        exit 0
+        ;;
+      settling)
+        printf 'settling\n' > "$root/$unit"
+        echo 2 > "$root/n"
         exit 0
         ;;
       active) exit 1 ;;
@@ -1092,6 +1153,7 @@ esac
         let scope = ScopeOwnership::Owned { unit: unit.clone() };
         for (mode, succeeds, expected) in [
             ("collected", true, "collected\n"),
+            ("settling", true, "settling\n"),
             ("active", false, "active\n"),
             ("nonempty", false, "nonempty\n"),
             ("unknown", false, "unknown\n"),
@@ -1378,7 +1440,65 @@ esac
                 assert!(argv.iter().any(|a| a == flag), "{flag}");
             }
             assert!(argv.iter().any(|a| a.starts_with("--unit=aoe-probe-")));
+            assert!(argv.iter().any(|a| a == "--slice=app.slice"));
             assert_eq!(argv.last().map(String::as_str), Some("true"));
+        }
+    }
+
+    #[test]
+    fn probe_runs_in_a_slice_known_before_any_session() {
+        for (template, want) in [
+            ("aoe.slice", "--slice=aoe.slice"),
+            ("aoe", "--slice=app.slice"),
+            (
+                "background-aoe-{profile}.slice",
+                "--slice=background-aoe-main.slice",
+            ),
+        ] {
+            let cfg = ScopeConfig {
+                slice_template: template.into(),
+                limits: Limits {
+                    memory_max: None,
+                    tasks_max: None,
+                },
+                part_of: None,
+            };
+            let seen = std::cell::RefCell::new(Vec::new());
+            probe_with(&cfg, "main", &|argv| {
+                seen.borrow_mut().push(argv.to_vec());
+                Ok(())
+            })
+            .unwrap();
+            assert!(seen.into_inner()[0].iter().any(|a| a == want), "{template}");
+        }
+    }
+
+    #[test]
+    fn probe_retries_timeouts_up_to_the_attempt_cap() {
+        let timed_out = || Err(ProbeFailure::TimedOut);
+        let cases: [(Vec<Result<(), ProbeFailure>>, Result<(), ProbeFailure>); 5] = [
+            (vec![Ok(())], Ok(())),
+            (vec![timed_out(), timed_out(), Ok(())], Ok(())),
+            (
+                vec![timed_out(), Err(ProbeFailure::Rejected("no bus".into()))],
+                Err(ProbeFailure::Rejected("no bus".into())),
+            ),
+            (
+                vec![timed_out(), Err(ProbeFailure::SpawnFailed("gone".into()))],
+                Err(ProbeFailure::SpawnFailed("gone".into())),
+            ),
+            (vec![timed_out(); PROBE_ATTEMPTS], timed_out()),
+        ];
+        for (script, want) in cases {
+            let len = script.len();
+            let mut script = script.into_iter();
+            let mut calls = 0;
+            let got = probe_until_answered(|| {
+                calls += 1;
+                script.next().expect("probed past a definitive answer")
+            });
+            assert_eq!(got, want);
+            assert_eq!(calls, len, "{want:?}");
         }
     }
 

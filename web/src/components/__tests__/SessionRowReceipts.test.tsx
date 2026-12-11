@@ -44,6 +44,7 @@ function Harness({
         workspaces.map((workspace) => (
           <SessionRow
             key={workspace.id}
+            rowKey={workspace.id}
             workspace={workspace}
             observedById={current.observedById}
             runtimeEpoch={current.runtimeEpoch}
@@ -56,6 +57,8 @@ function Harness({
             onArchiveToggle={() => {}}
             onSnooze={() => {}}
             onUnreadToggle={() => {}}
+            onIgnoreToggle={() => {}}
+            onReclaimOwnership={() => {}}
             bulkApi={{ prepareScope: () => ({ kind: "single" }), pin: () => {}, archive: () => {}, snooze: () => {} }}
           />
         ))}

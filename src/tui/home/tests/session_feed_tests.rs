@@ -71,16 +71,19 @@ fn daemon_status_clears_a_stale_error_message() {
     // Canonical last_error replaces stale pane diagnostics.
     let mut env = create_test_env_empty();
     let id = structured_row(&mut env, Status::Error);
-    env.view.mutate_instance(&id, |inst| {
-        inst.last_error = Some("Container is not running".to_string())
-    });
+    env.view
+        .mutate_instance(&id, |inst| inst.last_error.set("Container is not running"));
 
     env.view
         .apply_daemon_status_update(&update(&env.view, &id, Status::Idle));
 
     let inst = env.view.get_instance(&id).expect("row still present");
     assert_eq!(inst.status, Status::Idle);
-    assert_eq!(inst.last_error, None, "the phantom container error is gone");
+    assert_eq!(
+        inst.last_error.as_deref(),
+        None,
+        "the phantom container error is gone"
+    );
 }
 
 #[test]
@@ -144,7 +147,7 @@ pub(super) fn archived_daemon_snapshot(view: &HomeView, id: &str) -> SessionFeed
         unreachable!()
     };
     Arc::make_mut(&mut snapshot).contents.sessions[0].archived_at =
-        Some(chrono::Utc::now().to_rfc3339());
+        Some(crate::time::Timestamp::now().to_rfc3339());
     SessionFeedResult::Snapshot(snapshot)
 }
 
@@ -173,7 +176,7 @@ fn session_dialogs_follow_their_original_identity_across_snapshots() {
                         branch: "fixture".into(),
                         main_repo_path: "/tmp".into(),
                         managed_by_aoe: true,
-                        created_at: chrono::Utc::now(),
+                        created_at: crate::time::Timestamp::now(),
                         base_branch: None,
                     });
                 });
@@ -200,7 +203,8 @@ fn session_dialogs_follow_their_original_identity_across_snapshots() {
             let next = Arc::make_mut(&mut snapshot);
             match change {
                 "trash" => {
-                    next.contents.sessions[0].trashed_at = Some(chrono::Utc::now().to_rfc3339());
+                    next.contents.sessions[0].trashed_at =
+                        Some(crate::time::Timestamp::now().to_rfc3339());
                     next.contents.sessions[0].lifecycle_generation += 1;
                 }
                 "purge" => next.contents.sessions.retain(|row| row.id != id),
@@ -910,8 +914,9 @@ fn terminal_rows_take_status_and_observations_from_the_daemon_only() {
     env.view.mutate_instance(&id, |instance| {
         instance.view = crate::session::View::Terminal;
         instance.status = Status::Running;
-        instance.last_error =
-            Some("tmux session is gone. The agent process may have exited or been killed.".into());
+        instance
+            .last_error
+            .set("tmux session is gone. The agent process may have exited or been killed.");
         instance.pane_dead_observed = false;
         instance.agent_pane = PaneObservation::default();
         instance.auxiliary = vec![crate::session::AuxiliaryObservation {
@@ -946,7 +951,7 @@ fn terminal_rows_take_status_and_observations_from_the_daemon_only() {
     env.view.apply_session_feed();
     let instance = env.view.get_instance(&id).unwrap();
     assert_eq!(instance.status, Status::Idle);
-    assert_eq!(instance.last_error, None);
+    assert_eq!(instance.last_error.as_deref(), None);
     assert_eq!(instance.agent_pane.state, PanePresence::Alive);
     assert_eq!(
         instance.auxiliary_presence(&AuxiliaryTarget::Host { index: 0 }),
@@ -1184,7 +1189,7 @@ fn daemon_status_reconciles_last_error_on_a_same_status_tick() {
         let mut env = create_test_env_empty();
         let id = structured_row(&mut env, status);
         env.view
-            .mutate_instance(&id, |inst| inst.last_error = Some(seeded.to_string()));
+            .mutate_instance(&id, |inst| inst.last_error.set(seeded));
 
         let mut u = update(&env.view, &id, status);
         u.last_error = incoming.map(str::to_string);
@@ -1193,7 +1198,7 @@ fn daemon_status_reconciles_last_error_on_a_same_status_tick() {
         assert_eq!(
             env.view
                 .get_instance(&id)
-                .and_then(|i| i.last_error.clone()),
+                .and_then(|i| i.last_error.as_deref().map(str::to_owned)),
             expected.map(str::to_string),
             "status={status:?} incoming={incoming:?}"
         );
@@ -1227,7 +1232,7 @@ fn daemon_update_clears_cached_approvals_when_a_row_is_sunk() {
         env.view
             .structured_pending_approvals
             .insert(id.clone(), pending_daemon_approvals());
-        let now = chrono::Utc::now();
+        let now = crate::time::Timestamp::now();
         env.view.mutate_instance(&id, |inst| {
             if label == "archived" {
                 inst.archived_at = Some(now);
@@ -1262,7 +1267,7 @@ fn terminal_status_converges_in_one_feed_apply_without_a_local_probe() {
     env.view.mutate_instance(&id, |instance| {
         instance.view = crate::session::View::Terminal;
         instance.status = Status::Running;
-        instance.last_error = Some("stale local probe error".into());
+        instance.last_error.set("stale local probe error");
         instance.pane_dead_observed = false;
         instance.agent_pane = PaneObservation {
             state: PanePresence::Alive,
@@ -1337,7 +1342,7 @@ fn daemon_stop_result_lands_stopped_without_a_local_write() {
     let id = env.view.instance_at(0).id.clone();
     env.view.mutate_instance(&id, |inst| {
         inst.status = Status::Running;
-        inst.last_error = Some("stale local probe error".into());
+        inst.last_error.set("stale local probe error");
     });
 
     let mut respond = env.view.session_feed.command_driver_for_test();
@@ -1354,7 +1359,7 @@ fn daemon_stop_result_lands_stopped_without_a_local_write() {
     assert_eq!(
         env.view
             .get_instance(&id)
-            .and_then(|inst| inst.last_error.clone()),
+            .and_then(|inst| inst.last_error.as_deref().map(str::to_owned)),
         Some("stale local probe error".to_string())
     );
     let submitted = respond(Ok(crate::daemon::RuntimeCursor {
@@ -1377,7 +1382,7 @@ fn daemon_stop_result_lands_stopped_without_a_local_write() {
     env.view.apply_daemon_status_update(&stopped);
     let inst = env.view.get_instance(&id).expect("row still present");
     assert_eq!(inst.status, Status::Stopped);
-    assert_eq!(inst.last_error, None);
+    assert_eq!(inst.last_error.as_deref(), None);
 }
 
 /// A refused stop submit fails loudly with reconnect guidance and leaves the
@@ -1389,7 +1394,7 @@ fn daemon_unreachable_stop_fails_without_a_local_write() {
     let id = env.view.instance_at(0).id.clone();
     env.view.mutate_instance(&id, |inst| {
         inst.status = Status::Running;
-        inst.last_error = Some("stale local probe error".into());
+        inst.last_error.set("stale local probe error");
     });
 
     // No command driver: the feed has no runtime, so the submit refuses.
@@ -1437,6 +1442,14 @@ fn restart_attachment_waits_for_its_receipt_and_lifecycle_generation() {
         ),
         (
             "Running",
+            PanePresence::Alive,
+            5,
+            Some("restarted-agent"),
+            "test",
+            true,
+        ),
+        (
+            "Unknown",
             PanePresence::Alive,
             5,
             Some("restarted-agent"),
@@ -1589,6 +1602,88 @@ fn restart_attachment_waits_for_its_receipt_and_lifecycle_generation() {
     }
 }
 
+/// Live send into an agent whose status adapter has not classified its screen
+/// yet must attach: the daemon confirms the pane by identity, and the snapshot
+/// reports that same pane alive. A status the row is not in (stopped) still
+/// refuses the attachment.
+#[test]
+#[serial]
+fn live_send_attaches_an_agent_pane_whose_status_is_unclassified() {
+    use crate::daemon::{RuntimeCursor, TerminalTarget, TerminalTargetStatus};
+    use crate::session::{PaneObservation, PanePresence};
+    use crate::tui::home::live_send::LiveSendTarget;
+    use crate::tui::home::panes::PaneIntent;
+
+    for (reflected_status, attach) in [("Unknown", true), ("Stopped", false)] {
+        let mut env = create_test_env_with_sessions(1);
+        let id = env.view.instance_at(0).id.clone();
+        env.view.select_session_by_id(&id);
+        let mut row = daemon_row(env.view.get_instance(&id).unwrap(), "Unknown");
+        row.view = crate::session::View::Terminal;
+        row.lifecycle_generation = 4;
+        row.agent_pane = PaneObservation {
+            state: PanePresence::Alive,
+            tmux_session: Some("agent-4".into()),
+            legacy_tool: None,
+        };
+        let SessionFeedResult::Snapshot(mut snapshot) = snapshot_of(vec![row]) else {
+            unreachable!()
+        };
+        env.view
+            .session_feed
+            .publish_for_test(SessionFeedResult::Snapshot(snapshot.clone()));
+        env.view.apply_session_feed();
+        let mut respond = env.view.session_feed.engagement_native_driver_for_test();
+        env.view
+            .prepare_live_send_target(&id, LiveSendTarget::Agent, None)
+            .unwrap();
+        assert!(matches!(
+            respond(
+                Ok(RuntimeCursor {
+                    epoch: "test".into(),
+                    revision: 2,
+                }),
+                Some(TerminalTarget {
+                    tmux_session: "agent-4".into(),
+                    status: TerminalTargetStatus::Alive,
+                    lifecycle_generation: 4,
+                    profile: "test".into(),
+                }),
+            ),
+            Some(crate::tui::session_feed::SessionRequest::EnsureAgent { .. })
+        ));
+        env.view.apply_session_feed();
+        assert!(
+            env.view.take_native_attachment().is_none(),
+            "{reflected_status}: the receipt alone is not canonical application"
+        );
+
+        let committed = std::sync::Arc::make_mut(&mut snapshot);
+        committed.cursor.revision = 2;
+        committed.contents.sessions[0].status = reflected_status.into();
+        env.view
+            .session_feed
+            .publish_for_test(SessionFeedResult::Snapshot(snapshot));
+        env.view.apply_session_feed();
+        let attachment = env.view.take_native_attachment();
+        if attach {
+            let attachment = attachment.expect("an unclassified but live pane must go live");
+            assert_eq!(attachment.id, id);
+            assert_eq!(attachment.tmux_name, "agent-4");
+            assert!(matches!(
+                attachment.intent,
+                PaneIntent::LiveSend(LiveSendTarget::Agent)
+            ));
+        } else {
+            assert!(
+                attachment.is_none(),
+                "{reflected_status}: a stopped row must not attach"
+            );
+        }
+        assert!(env.view.take_native_attachment().is_none());
+    }
+}
+
 /// A complete runtime row, with deliberate canonical changes for the scenario.
 fn canonical_row(
     instance: &Instance,
@@ -1621,95 +1716,52 @@ fn publish_canonical_snapshot(
 
 #[test]
 #[serial]
-fn canonical_peer_addition_preserves_live_send_and_drafts_when_active_row_is_hidden() {
-    let mut env = create_test_env_empty();
-    let active = local_row(&mut env, "active-live", "/tmp/active-live");
-    let active_id = active.id.clone();
-    seed_profile("test", std::slice::from_ref(&active));
-    let _native_driver = env.view.session_feed.terminal_driver_for_test();
-    publish_canonical_snapshot(
-        &mut env,
-        vec![canonical_row(&active, serde_json::json!({}))],
-        vec![],
-        1,
-    );
-    let native_lease = env.view.session_feed.native_lease_for_test();
-    assert!(native_lease.is_valid());
-    env.view.select_session_by_id(&active_id);
-    let tmux_name = crate::tmux::Session::resolve_name(&active_id, "active-live");
-    env.view.live_send = Some(live_send_state(&active_id, "active-live", &tmux_name));
-    env.view.pending_paste = Some("queued paste".into());
-    env.view.preview_capture_target = Some(tmux_name.clone());
-    env.view.live_send_last_resize = Some((100, 30));
-    env.view.trashed_section_collapsed = true;
-    env.view.search_active = true;
-    env.view.search_query = Input::new("peer-added".into());
+fn canonical_trash_disarms_live_input_without_revoking_peer_authority() {
+    for trashed in [false, true] {
+        let mut env = create_test_env_empty();
+        let mut row = local_row(&mut env, "live", "/tmp/live");
+        let id = row.id.clone();
+        seed_profile("test", std::slice::from_ref(&row));
+        let _native_driver = env.view.session_feed.terminal_driver_for_test();
+        publish_canonical_snapshot(
+            &mut env,
+            vec![canonical_row(&row, serde_json::json!({}))],
+            vec![],
+            1,
+        );
+        let native_lease = env.view.session_feed.native_lease_for_test();
+        env.view.select_session_by_id(&id);
+        let tmux_name = crate::tmux::Session::resolve_name(&id, "live");
+        env.view.live_send = Some(live_send_state(&id, "live", &tmux_name));
+        env.view.pending_paste = Some("queued paste".into());
+        env.view.preview_capture_target = Some(tmux_name);
+        env.view.trashed_section_collapsed = false;
+        if trashed {
+            row.trash();
+        }
+        let mut peer = Instance::new("peer", "/tmp/peer");
+        peer.source_profile = "test".into();
+        seed_profile("test", &[row.clone(), peer.clone()]);
+        publish_canonical_snapshot(
+            &mut env,
+            vec![
+                canonical_row(&row, serde_json::json!({})),
+                canonical_row(&peer, serde_json::json!({})),
+            ],
+            vec![],
+            2,
+        );
 
-    let mut hidden = active.clone();
-    hidden.trash();
-    let mut peer = Instance::new("peer-added", "/tmp/peer-added");
-    peer.source_profile = "test".into();
-    seed_profile("test", &[hidden.clone(), peer.clone()]);
-    publish_canonical_snapshot(
-        &mut env,
-        vec![
-            canonical_row(&hidden, serde_json::json!({})),
-            canonical_row(&peer, serde_json::json!({})),
-        ],
-        vec![],
-        2,
-    );
-
-    let view = &env.view;
-    assert!(
-        native_lease.is_valid(),
-        "unchanged native authority remains live"
-    );
-    assert!(view
-        .get_instance(&active_id)
-        .is_some_and(Instance::is_trashed));
-    assert!(
-        !view
-            .flat_items
-            .iter()
-            .any(|item| matches!(item, Item::Session { id, .. } if id == &active_id)),
-        "precondition: the active row moved under the collapsed trash shelf"
-    );
-    assert_eq!(view.selected_session.as_deref(), Some(active_id.as_str()));
-    assert_eq!(view.pending_paste.as_deref(), Some("queued paste"));
-    assert_eq!(
-        view.preview_capture_target.as_deref(),
-        Some(tmux_name.as_str())
-    );
-    assert_eq!(view.live_send_last_resize, Some((100, 30)));
-    assert_eq!(
-        view.displayed_pane_tmux_name().as_deref(),
-        Some(tmux_name.as_str()),
-        "preview capture must stay pinned to the live-send pane"
-    );
-    let peer_index = view
-        .flat_items
-        .iter()
-        .position(|item| matches!(item, Item::Session { id, .. } if id == &peer.id))
-        .expect("peer row remains visible");
-    assert!(view.search_matches.contains(&peer_index));
-    assert!(
-        !view.is_sidebar_item_selected(&view.flat_items[peer_index], peer_index),
-        "cursor fallback must not visibly retarget selection during live-send"
-    );
-    let live = view.live_send.as_ref().expect("live-send remains active");
-    assert_eq!(
-        (
-            live.session_id.as_str(),
-            live.title.as_str(),
-            live.tmux_name.as_str()
-        ),
-        (active_id.as_str(), "active-live", tmux_name.as_str())
-    );
-    assert_eq!(
-        live.target,
-        crate::tui::home::live_send::LiveSendTarget::Agent
-    );
+        assert!(native_lease.is_valid(), "peer authority stays available");
+        assert_eq!(env.view.live_send.is_some(), !trashed);
+        if trashed {
+            assert!(env.view.preview_capture_target.is_none());
+            assert!(env.view.take_native_attachment().is_none());
+        } else {
+            assert_eq!(env.view.selected_session.as_deref(), Some(id.as_str()));
+            assert_eq!(env.view.pending_paste.as_deref(), Some("queued paste"));
+        }
+    }
 }
 
 #[test]
@@ -1741,7 +1793,7 @@ fn canonical_revision_reloads_renames_moves_and_view_changes() {
         branch: "feature".into(),
         main_repo_path: "/tmp/repo".into(),
         managed_by_aoe: true,
-        created_at: chrono::Utc::now(),
+        created_at: crate::time::Timestamp::now(),
         base_branch: Some("main".into()),
     });
     Storage::new_unwatched("test")
@@ -2471,9 +2523,7 @@ fn disk_ahead_reload_keeps_complete_model_and_newer_frame_applies_without_waitin
             Ok(())
         })
         .unwrap();
-    env.view
-        .reload_storage_only()
-        .expect("routine disk-ahead reload is recoverable");
+    env.view.reload_storage_only();
     assert_eq!(
         serde_json::to_value(env.view.cloned_instances()).unwrap(),
         before
@@ -2538,7 +2588,7 @@ fn persistent_metadata_lag_latches_across_revisions_without_focus_theft() {
         1,
     );
     seed_profile("test", &[]);
-    env.view.reload_storage_only().unwrap();
+    env.view.reload_storage_only();
     let first = env.view.canonical_metadata_lag.as_mut().unwrap();
     first.first_seen = std::time::Instant::now() - HomeView::CANONICAL_RELOAD_RETRY_INTERVAL;
     let first_seen = first.first_seen;
@@ -2683,8 +2733,7 @@ fn snooze_refusal_preserves_target_duration_and_requires_explicit_resubmit() {
         let bytes = payload_bytes("test");
         if mouse {
             let buffer = draw(110, 40, |frame, theme| {
-                env.view
-                    .render(frame, frame.area(), theme, None, None, None)
+                env.view.render(frame, frame.area(), theme, None)
             });
             let (column, row) = find(&buffer, "2 hours");
             assert!(env.view.handle_dialog_click(column, row));
@@ -2698,8 +2747,7 @@ fn snooze_refusal_preserves_target_duration_and_requires_explicit_resubmit() {
         assert!(env.view.snooze_duration_dialog.is_some());
         assert_eq!(payload_bytes("test"), bytes);
         let buffer = draw(110, 40, |frame, theme| {
-            env.view
-                .render(frame, frame.area(), theme, None, None, None)
+            env.view.render(frame, frame.area(), theme, None)
         });
         find(&buffer, "Snooze Not Changed");
         let (submitted, _) = respond(Err("held operation rejected".into())).unwrap();
@@ -2707,8 +2755,7 @@ fn snooze_refusal_preserves_target_duration_and_requires_explicit_resubmit() {
         env.view.apply_session_feed();
         env.view.select_session_by_id(&other);
         let buffer = draw(110, 40, |frame, theme| {
-            env.view
-                .render(frame, frame.area(), theme, None, None, None)
+            env.view.render(frame, frame.area(), theme, None)
         });
         find(&buffer, "Runtime change");
         if mouse {
@@ -2723,8 +2770,7 @@ fn snooze_refusal_preserves_target_duration_and_requires_explicit_resubmit() {
         );
         assert!(env.view.snooze_duration_dialog.is_some());
         let buffer = draw(110, 40, |frame, theme| {
-            env.view
-                .render(frame, frame.area(), theme, None, None, None)
+            env.view.render(frame, frame.area(), theme, None)
         });
         find(&buffer, "Snooze Not Changed");
         if mouse {
@@ -2843,8 +2889,7 @@ fn diff_keyboard_and_mouse_refusal_are_visible_dismissible_and_keep_comparison()
             .unwrap();
         if mouse {
             draw(120, 40, |frame, theme| {
-                env.view
-                    .render(frame, frame.area(), theme, None, None, None)
+                env.view.render(frame, frame.area(), theme, None)
             });
             let rect = env
                 .view
@@ -2879,8 +2924,7 @@ fn diff_keyboard_and_mouse_refusal_are_visible_dismissible_and_keep_comparison()
             .flat_map(|hunk| &hunk.lines)
             .any(|line| line.old_line_num.is_some() && line.content.trim() == "base"));
         let buffer = draw(120, 40, |frame, theme| {
-            env.view
-                .render(frame, frame.area(), theme, None, None, None)
+            env.view.render(frame, frame.area(), theme, None)
         });
         find(&buffer, "Diff Base Not Saved");
         env.view.handle_key(key(KeyCode::Enter), None);
@@ -2892,8 +2936,7 @@ fn diff_keyboard_and_mouse_refusal_are_visible_dismissible_and_keep_comparison()
             .warning_dialog
             .is_none());
         let buffer = draw(120, 40, |frame, theme| {
-            env.view
-                .render(frame, frame.area(), theme, None, None, None)
+            env.view.render(frame, frame.area(), theme, None)
         });
         find(&buffer, "[not saved]");
         assert_eq!(payload_bytes("test"), bytes);
@@ -2912,8 +2955,9 @@ fn trash_transition_discards_diff_and_delayed_base_save() {
         .as_mut()
         .unwrap()
         .select_branch("review".into());
-    env.view
-        .mutate_instance(&id, |inst| inst.trashed_at = Some(chrono::Utc::now()));
+    env.view.mutate_instance(&id, |inst| {
+        inst.trashed_at = Some(crate::time::Timestamp::now())
+    });
     env.view.drain_pending_diff_override();
     assert!(commands(Err("unexpected diff save".into())).is_none());
     env.view.enforce_trash_read_only();
@@ -2944,8 +2988,9 @@ fn trash_transition_cancels_auxiliary_stop_confirmation_and_late_submit() {
             "fixture",
             "stop_auxiliary",
         ));
-        env.view
-            .mutate_instance(&id, |inst| inst.trashed_at = Some(chrono::Utc::now()));
+        env.view.mutate_instance(&id, |inst| {
+            inst.trashed_at = Some(crate::time::Timestamp::now())
+        });
         if late_submit {
             env.view.dispatch_confirm_submit("stop_auxiliary");
         } else {
@@ -2960,7 +3005,7 @@ fn trash_transition_cancels_auxiliary_stop_confirmation_and_late_submit() {
 #[test]
 #[serial]
 fn trash_confirmation_rejects_a_changed_original_target() {
-    for change in ["trash", "generation", "purge", "selection"] {
+    for change in ["trash", "generation", "purge", "selection", "epoch"] {
         for late_submit in [false, true] {
             let mut env = create_test_env_with_sessions(2);
             let id = env.view.selected_session.clone().unwrap();
@@ -2980,12 +3025,14 @@ fn trash_confirmation_rejects_a_changed_original_target() {
             let next = Arc::make_mut(&mut snapshot);
             match change {
                 "trash" => {
-                    next.contents.sessions[0].trashed_at = Some(chrono::Utc::now().to_rfc3339());
+                    next.contents.sessions[0].trashed_at =
+                        Some(crate::time::Timestamp::now().to_rfc3339());
                     next.contents.sessions[0].lifecycle_generation += 1;
                 }
                 "generation" => next.contents.sessions[0].lifecycle_generation += 1,
                 "purge" => next.contents.sessions.retain(|row| row.id != id),
                 "selection" => {}
+                "epoch" => next.cursor.epoch = "replacement".into(),
                 _ => unreachable!(),
             }
             env.view
@@ -3017,7 +3064,7 @@ fn trash_confirmation_rejects_a_changed_original_target() {
             let request = requests(Err("trash request observed".into()));
             if change == "selection" {
                 assert!(
-                    matches!(request, Some((target, crate::tui::session_feed::SessionRequest::Trash(_))) if target == id)
+                    matches!(request, Some((target, crate::tui::session_feed::SessionRequest::Trash { .. })) if target == id)
                 );
             } else {
                 assert!(request.is_none(), "{change}");
@@ -3084,8 +3131,7 @@ fn diff_save_uses_its_own_receipt_and_surfaces_rejection_or_unknown_in_takeover(
         assert!(diff.base_save.is_none());
         assert_eq!(diff.base_unsaved, outcome != "saved");
         let buffer = draw(120, 40, |frame, theme| {
-            env.view
-                .render(frame, frame.area(), theme, None, None, None)
+            env.view.render(frame, frame.area(), theme, None)
         });
         if outcome != "saved" {
             find(&buffer, "Diff Base Not Saved");
@@ -3389,8 +3435,7 @@ fn projects_home_dispatch_reads_current_policy_for_keyboard_mouse_and_auto_add()
                         }
                     }
                     let before = draw(120, 42, |frame, theme| {
-                        env.view
-                            .render(frame, frame.area(), theme, None, None, None)
+                        env.view.render(frame, frame.area(), theme, None)
                     });
                     let gesture = find(&before, if remove { "d remove" } else { "Enter save" });
                     let registry = crate::session::get_app_dir().unwrap().join("projects.json");
@@ -3432,8 +3477,7 @@ fn projects_home_dispatch_reads_current_policy_for_keyboard_mouse_and_auto_add()
                     assert!(env.view.projects_dialog.is_some());
                     if policy != "disconnected" {
                         let buffer = draw(120, 42, |frame, theme| {
-                            env.view
-                                .render(frame, frame.area(), theme, None, None, None)
+                            env.view.render(frame, frame.area(), theme, None)
                         });
                         find(
                             &buffer,
@@ -3477,10 +3521,11 @@ fn retained_serve_takeover_owns_keyboard_and_mouse_without_consuming_other_draft
         find(&form, "retained-serve-form");
         env.view.diff_view = retained_diff;
         env.view.pending_paste = Some("retained-serve-paste".into());
-        env.view.serve_view = Some(crate::tui::dialogs::ServeView::new());
+        env.view.serve_view = Some(crate::tui::dialogs::ServeView::new(
+            &mut env.view.serve_jobs,
+        ));
         let foreground = draw(120, 42, |frame, theme| {
-            env.view
-                .render(frame, frame.area(), theme, None, None, None)
+            env.view.render(frame, frame.area(), theme, None)
         });
         let close = find(&foreground, "[Esc] cancel");
         if mouse {
@@ -3549,7 +3594,7 @@ fn purge_dialog_rejects_stale_target_on_keyboard_and_mouse() {
                 unreachable!()
             };
             let row = &mut Arc::make_mut(&mut snapshot).contents.sessions[0];
-            row.trashed_at = Some(chrono::Utc::now().to_rfc3339());
+            row.trashed_at = Some(crate::time::Timestamp::now().to_rfc3339());
             row.trash_lifecycle_id = Some(uuid::Uuid::new_v4().to_string());
             row.lifecycle_generation = 7;
             env.view
@@ -3579,8 +3624,6 @@ fn purge_dialog_rejects_stale_target_on_keyboard_and_mouse() {
                         frame,
                         frame.area(),
                         &crate::tui::styles::Theme::default(),
-                        None,
-                        None,
                         None,
                     );
                 })
@@ -3618,8 +3661,10 @@ fn purge_dialog_rejects_stale_target_on_keyboard_and_mouse() {
                     }
                     "generation" => row.lifecycle_generation += 1,
                     "timestamp" => {
-                        row.trashed_at =
-                            Some((chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339())
+                        row.trashed_at = Some(
+                            (crate::time::Timestamp::now() + crate::time::Duration::seconds(1))
+                                .to_rfc3339(),
+                        )
                     }
                     "uuid" => row.trash_lifecycle_id = Some(uuid::Uuid::new_v4().to_string()),
                     "selection" => {}
@@ -3826,7 +3871,7 @@ fn sidebar_badge_cache_does_not_label_error_rows() {
 
 #[test]
 #[serial]
-fn storage_reload_prunes_badge_identities_of_removed_sessions() {
+fn canonical_reload_prunes_badge_identities_of_removed_sessions() {
     let mut env = create_test_env_with_sessions(2);
     let kept = env
         .view
@@ -3841,7 +3886,13 @@ fn storage_reload_prunes_badge_identities_of_removed_sessions() {
             .insert(id.to_string(), (0, pi_ledger_identity()));
     }
 
-    env.view.load_storage_projection().unwrap();
+    let rows = env
+        .view
+        .instances()
+        .map(|row| daemon_row(row, "Stopped"))
+        .collect();
+    env.view.session_feed.publish_for_test(snapshot_of(rows));
+    env.view.apply_session_feed();
 
     assert!(env.view.instances.contains_key(&kept), "fixture row kept");
     assert!(env.view.badge_identities.contains_key(&kept));
@@ -3896,5 +3947,346 @@ fn launch_identity_gaps_are_counted_once_per_same_generation_loss() {
     assert_eq!(
         env.view.launch_identity_gaps, 2,
         "a new generation without an identity is not a gap"
+    );
+}
+
+#[test]
+#[serial]
+fn retained_trash_context_menu_keeps_opening_epoch() {
+    use crate::session::{LifecycleOperation, LifecycleReservation};
+    use crate::tui::dialogs::{ContextMenuAction, ContextMenuDialog};
+    for replacement in [false, true] {
+        let mut env = create_test_env_with_sessions(1);
+        let id = env.view.instance_at(0).id.clone();
+        env.view.mutate_instance(&id, |row| {
+            row.trash();
+            row.lifecycle_generation = 4;
+            row.lifecycle_reservation = Some(LifecycleReservation {
+                op: LifecycleOperation::Trash,
+                generation: 4,
+                at: crate::time::Timestamp::now() - crate::time::Duration::hours(1),
+            });
+        });
+        env.view.trashed_section_collapsed = false;
+        env.view.rebuild_flat_items();
+        env.view.select_session_by_id(&id);
+        env.view
+            .session_feed
+            .publish_for_test(daemon_snapshot(&env.view, &id, "Stopped"));
+        env.view.apply_session_feed();
+        let row = env.view.get_instance(&id).unwrap();
+        env.view.context_menu = Some(
+            ContextMenuDialog::for_trashed_session((1, 1), true).with_session_target(
+                &id,
+                &row.source_profile,
+                row.lifecycle_generation,
+                env.view.session_feed.applied_epoch(),
+            ),
+        );
+        if replacement {
+            let SessionFeedResult::Snapshot(mut next) = daemon_snapshot(&env.view, &id, "Stopped")
+            else {
+                unreachable!()
+            };
+            Arc::make_mut(&mut next).cursor.epoch = "replacement".into();
+            env.view
+                .session_feed
+                .publish_for_test(SessionFeedResult::Snapshot(next));
+            env.view.apply_session_feed();
+        }
+        let mut commands = env.view.session_feed.request_driver_for_test();
+        assert!(env.view.session_feed.native_interaction_available());
+        env.view
+            .dispatch_context_menu_action(ContextMenuAction::RetryTrash);
+        let submitted = commands(Err("test completion".into()));
+        assert_eq!(
+            submitted.is_some(),
+            !replacement,
+            "an old menu cannot use a replacement runtime's writer"
+        );
+        assert!(env.view.get_instance(&id).unwrap().has_pending_trash());
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn keyboard_palette_recovery_executes_captured_commands_and_preserves_files() {
+    use super::pickers_groups_sort::receipt_cursor;
+    use crate::tui::session_feed::{SessionCommandOutcome, SessionRequest};
+    for (action, fresh) in [
+        ("Restore selected Trash", false),
+        ("Retry selected unfinished", false),
+        ("Retry selected unfinished", true),
+    ] {
+        let mut env = create_test_env_with_sessions(1);
+        let id = env.view.instance_at(0).id.clone();
+        let path = env._temp.path().join("recovery-project");
+        std::fs::create_dir_all(&path).unwrap();
+        let sentinel = path.join("recovery-sentinel");
+        std::fs::write(&sentinel, b"keep recovery files").unwrap();
+        let restore = action.starts_with("Restore");
+        let scopes = Vec::new();
+        env.view.mutate_instance(&id, |row| {
+            row.terminal_scopes = Some(scopes.clone());
+            row.project_path = path.to_string_lossy().into_owned();
+            if !restore {
+                row.try_acquire_lifecycle_reservation(
+                    LifecycleOperation::Trash,
+                    Instance::LIFECYCLE_RESERVATION_TTL,
+                    if fresh {
+                        crate::time::Timestamp::now()
+                    } else {
+                        crate::time::Timestamp::now() - crate::time::Duration::hours(1)
+                    },
+                )
+                .unwrap();
+            }
+            row.trash();
+        });
+        seed_profile("test", &env.view.cloned_instances());
+        let state = native_state(&["test"]).await;
+        apply_published(&mut env.view, &state).await;
+        env.view.trashed_section_collapsed = false;
+        env.view.rebuild_flat_items();
+        env.view.select_session_by_id(&id);
+        let epoch = env.view.session_feed.applied_epoch().unwrap().to_owned();
+        let storage = Storage::open_unwatched("test").unwrap();
+        let registry_before = std::fs::read(storage.sessions_path()).unwrap();
+        let journal_path = crate::session::get_app_dir()
+            .unwrap()
+            .join(crate::session::purge_owners::FILE_NAME);
+        let journal_before = std::fs::read(&journal_path).unwrap();
+        let mut capture = env.view.session_feed.capture_request_driver_for_test();
+        env.view.handle_key(
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+            None,
+        );
+        assert!(env.view.command_palette.is_some());
+        for ch in action.chars() {
+            env.view.handle_key(key(KeyCode::Char(ch)), None);
+        }
+        env.view.handle_key(key(KeyCode::Enter), None);
+        let captured = capture().expect("palette recovery submitted");
+        assert_eq!(captured.id, id);
+        let (suffix, body, request_epoch) = match &captured.request {
+            SessionRequest::Restore => ("restore", serde_json::json!({}), epoch.as_str()),
+            SessionRequest::Trash {
+                body,
+                expected_epoch,
+            } => (
+                "trash",
+                serde_json::to_value(body).unwrap(),
+                expected_epoch.as_str(),
+            ),
+            _ => panic!("palette selected a different operation"),
+        };
+        let (status, headers, value) = request_at_epoch_with_headers(
+            &state,
+            "POST",
+            &format!("/api/sessions/{}/{suffix}", captured.id),
+            body,
+            request_epoch,
+        )
+        .await;
+        if fresh {
+            assert_eq!(status, axum::http::StatusCode::CONFLICT);
+            assert_eq!(
+                headers[crate::daemon::ERROR_CODE_HEADER],
+                crate::daemon::ApiErrorCode::LifecycleLocked.as_str()
+            );
+            captured.finish(Err(value.to_string()));
+            env.view.apply_session_feed();
+            apply_published(&mut env.view, &state).await;
+            assert!(env.view.session_feed.can_submit(&id));
+            assert_eq!(
+                std::fs::read(storage.sessions_path()).unwrap(),
+                registry_before
+            );
+            assert_eq!(std::fs::read(&journal_path).unwrap(), journal_before);
+            assert_eq!(std::fs::read(sentinel).unwrap(), b"keep recovery files");
+            continue;
+        }
+        assert!(status.is_success(), "{action}: {status} {value}");
+        let cursor = receipt_cursor(&headers);
+        assert_eq!(cursor.epoch, epoch);
+        assert!(cursor.revision > 0);
+        match &captured.request {
+            SessionRequest::Restore => captured.finish(Ok(SessionCommandOutcome::Restored(
+                crate::daemon::MutationReceipt {
+                    cursor,
+                    outcome: serde_json::from_value(value["outcome"].clone()).unwrap(),
+                },
+            ))),
+            SessionRequest::Trash { .. } => captured.finish(Ok(SessionCommandOutcome::Trashed(
+                crate::daemon::MutationReceipt {
+                    cursor,
+                    outcome: serde_json::from_value(value["outcome"].clone()).unwrap(),
+                },
+            ))),
+            _ => unreachable!(),
+        }
+        env.view.apply_session_feed();
+        apply_published(&mut env.view, &state).await;
+        let rows = Storage::open_unwatched("test").unwrap().load().unwrap();
+        let row = rows.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.is_trashed(), !restore);
+        assert!(!row.has_pending_trash());
+        assert_eq!(std::fs::read(sentinel).unwrap(), b"keep recovery files");
+    }
+}
+
+/// A committed deletion reports its cleanup notes without a modal: the delete
+/// already happened, and an InfoDialog here can land underneath a permission or
+/// question dialog and swallow every keystroke until it is acknowledged.
+#[test]
+#[serial]
+fn purge_cleanup_messages_flash_instead_of_opening_a_modal() {
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.instance_at(0).id.clone();
+    let mut notes = Vec::new();
+    env.view.record_purge_outcome(
+        &id,
+        crate::daemon::PurgeOutcome::Deleted {
+            messages: vec!["Branch 'aoe/work' deleted".to_string()],
+            cleanup_errors: Vec::new(),
+        },
+        &mut notes,
+    );
+    assert!(env.view.info_dialog.is_none());
+    assert_eq!(
+        super::super::status::purge_flash_text(&notes),
+        format!("{id}: Branch 'aoe/work' deleted")
+    );
+
+    env.view.record_purge_outcome(
+        &id,
+        crate::daemon::PurgeOutcome::Deleted {
+            messages: Vec::new(),
+            cleanup_errors: vec!["Branch: not fully merged".to_string()],
+        },
+        &mut Vec::new(),
+    );
+    assert!(
+        env.view.info_dialog.is_none(),
+        "the modal opens on the next apply_session_feed"
+    );
+    env.view.apply_session_feed();
+    assert_eq!(
+        env.view.info_dialog.as_ref().map(|d| d.title()),
+        Some("Runtime change"),
+        "an incomplete cleanup still needs an acknowledgement"
+    );
+}
+
+/// A group delete reports one note per session in one pass. Every note has to
+/// reach the single status line that replaces the old modal, with the session
+/// it belongs to, so nothing is lost to the last write winning.
+#[test]
+#[serial]
+fn purge_cleanup_notes_survive_a_multi_session_delete_in_one_flash() {
+    let mut env = create_test_env_with_sessions(2);
+    let first = env.view.instance_at(0).id.clone();
+    let second = env.view.instance_at(1).id.clone();
+    let mut notes = Vec::new();
+    for id in [&first, &second] {
+        env.view.record_purge_outcome(
+            id,
+            crate::daemon::PurgeOutcome::Deleted {
+                messages: vec![
+                    "Worktree removed".to_string(),
+                    format!("Branch 'aoe/{id}' deleted"),
+                ],
+                cleanup_errors: Vec::new(),
+            },
+            &mut notes,
+        );
+    }
+    assert_eq!(
+        super::super::status::purge_flash_text(&notes),
+        format!(
+            "{first}, {second}: Worktree removed; {first}: Branch 'aoe/{first}' deleted; \
+             {second}: Branch 'aoe/{second}' deleted"
+        ),
+        "a shared note names both sessions and no session's note is dropped"
+    );
+}
+
+/// The flash window measures time on screen. A takeover view renders before the
+/// status bar, so a note that arrives behind settings must not count down there
+/// and expire before it is ever shown.
+#[test]
+#[serial]
+fn status_flash_window_starts_when_the_bar_is_drawn() {
+    let mut env = create_test_env_with_sessions(1);
+    env.view.flash_status("Copied selection");
+    assert!(
+        env.view.status_flash.as_ref().unwrap().until.is_none(),
+        "a fresh flash has not started counting down"
+    );
+    assert!(!env.view.expire_status_flash());
+
+    env.view.settings_view = Some(crate::tui::settings::SettingsView::new("test", None).unwrap());
+    render_home_to_string(&mut env.view, 120, 24);
+    assert!(
+        env.view.status_flash.as_ref().unwrap().until.is_none(),
+        "settings covers the status bar, so the window cannot have started"
+    );
+
+    env.view.settings_view = None;
+    render_home_to_string(&mut env.view, 120, 24);
+    assert!(
+        env.view.status_flash.as_ref().unwrap().until.is_some(),
+        "the bar is drawn, so the window starts now"
+    );
+    assert_eq!(env.view.status_flash_text(), Some("Copied selection"));
+    assert!(!env.view.expire_status_flash());
+}
+
+/// A dialog promoted while a key event is being handled would consume that same
+/// key before the user ever sees it. Only the tick path promotes, and it always
+/// draws first.
+#[test]
+#[serial]
+fn runtime_change_dialog_is_promoted_only_before_a_draw() {
+    let mut env = create_test_env_with_sessions(1);
+    env.view
+        .record_runtime_message("Reveal cancelled: no such session".to_string());
+    env.view.apply_session_feed_before_input();
+    assert!(
+        env.view.info_dialog.is_none(),
+        "the key that woke the loop must reach the view, not a dialog"
+    );
+    assert_eq!(
+        env.view.runtime_outcome_messages.len(),
+        1,
+        "the note waits for a draw instead of being dropped"
+    );
+
+    env.view.apply_session_feed();
+    assert_eq!(
+        env.view.info_dialog.as_ref().map(|dialog| dialog.title()),
+        Some("Runtime change")
+    );
+    assert!(env.view.runtime_outcome_messages.is_empty());
+
+    // A dialog that already owns the keyboard holds the note back, and the note
+    // survives until that dialog closes.
+    env.view.info_dialog = None;
+    env.view
+        .record_runtime_message("Reveal cancelled: still open".to_string());
+    env.view.confirm_dialog = Some(crate::tui::home::ConfirmDialog::new(
+        "Delete",
+        "Delete it?",
+        "delete",
+    ));
+    env.view.apply_session_feed();
+    assert!(env.view.info_dialog.is_none());
+    assert_eq!(env.view.runtime_outcome_messages.len(), 1);
+    env.view.confirm_dialog = None;
+    env.view.apply_session_feed();
+    assert_eq!(
+        env.view.info_dialog.as_ref().map(|dialog| dialog.title()),
+        Some("Runtime change"),
+        "the note was held, not dropped"
     );
 }

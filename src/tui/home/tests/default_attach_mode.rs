@@ -382,7 +382,7 @@ fn render_home(env: &mut TestEnv) -> String {
     terminal
         .draw(|f| {
             let area = f.area();
-            env.view.render(f, area, &theme, None, None, None);
+            env.view.render(f, area, &theme, None);
         })
         .unwrap();
     let buf = terminal.backend().buffer();
@@ -520,6 +520,148 @@ fn footer_advertises_tab_as_attach_when_default_is_live_send() {
     );
 }
 
+/// After a takeover the footer names the key that enters live mode, which is Enter once
+/// live-send owns it; Tab keeps its attach hint.
+#[test]
+#[serial]
+fn takeover_footer_names_enter_when_enter_is_live() {
+    let mut env = create_test_env_empty();
+    write_global_default_attach_mode(AttachMode::LiveSend);
+    let id = add_session(&mut env.view, "session-one");
+    env.view.flat_items = env.view.build_flat_items();
+    env.view.cursor = 0;
+    env.view.update_selected();
+    env.view.live_takeover = Some(crate::tui::home::live_send::TakenLive {
+        session_id: id,
+        tmux_name: "aoe_taken".into(),
+        taker: crate::tui::home::live_send::LiveTakeover::Web,
+    });
+    let out = render_home(&mut env);
+    let footer = out.lines().last().unwrap_or_default();
+    assert!(
+        footer.contains("Web dashboard took control · ↵ take control"),
+        "{footer}"
+    );
+    assert!(footer.contains("⇥  Attach"), "{footer}");
+    assert!(!footer.contains("Live"), "{footer}");
+}
+
+/// With the shortcut bar hidden the takeover line never shows, so a flash says who took
+/// control and names the live key; with the bar shown the footer line names it instead.
+/// A structured Session's Terminal and Tool views go live on Tab like any other row.
+#[test]
+#[serial]
+fn a_takeover_names_the_live_key_in_a_flash_or_the_footer() {
+    use crate::tui::home::live_send::{LiveTakeover, TakenLive};
+    use crate::tui::home::ViewMode;
+    // (default attach mode, structured Session's pane, shortcut bar shown, live key)
+    for (mode, structured_pane, bar, live_key) in [
+        (AttachMode::Tmux, None, false, Some("Tab")),
+        (AttachMode::LiveSend, None, false, Some("Enter")),
+        (AttachMode::Tmux, None, true, Some("Tab")),
+        (
+            AttachMode::Tmux,
+            Some(ViewMode::Terminal),
+            false,
+            Some("Tab"),
+        ),
+        (
+            AttachMode::Tmux,
+            Some(ViewMode::Tool("probe".into())),
+            true,
+            Some("Tab"),
+        ),
+        (
+            AttachMode::LiveSend,
+            Some(ViewMode::Structured),
+            false,
+            None,
+        ),
+    ] {
+        let case = format!("{mode:?} {structured_pane:?} bar={bar}");
+        let mut env = create_test_env_empty();
+        write_global_default_attach_mode(mode);
+        let id = add_session(&mut env.view, "session-one");
+        if let Some(pane) = structured_pane {
+            env.view.instances.get_mut(&id).unwrap().view = crate::session::View::Structured;
+            env.view.view_mode = pane;
+        }
+        env.view.flat_items = env.view.build_flat_items();
+        env.view.cursor = 0;
+        env.view.update_selected();
+        env.view.show_shortcut_bar = bar;
+        let taken = TakenLive {
+            session_id: id,
+            tmux_name: "aoe_taken".into(),
+            taker: LiveTakeover::Web,
+        };
+        env.view.note_live_takeover(taken.clone());
+        assert_eq!(env.view.live_takeover, Some(taken), "{case}");
+        let flash = match live_key {
+            Some(key) => format!("Web dashboard took control: {key} to take it back"),
+            None => "Web dashboard took control".to_string(),
+        };
+        let footer_hint = match live_key {
+            Some("Tab") => "Tab take control",
+            _ => "↵ take control",
+        };
+        let out = render_home(&mut env);
+        let footer = out.lines().last().unwrap_or_default();
+        if bar {
+            assert_eq!(env.view.status_flash_text(), None, "{case}");
+            assert!(footer.contains(footer_hint), "{case}: {footer}");
+        } else {
+            assert_eq!(env.view.status_flash_text(), Some(flash.as_str()), "{case}");
+            assert!(footer.contains(&flash), "{case}: {footer}");
+        }
+    }
+}
+
+/// A takeover in a structured Session's Terminal pane, then the view toggle: in Structured
+/// view there is no pane to relay into, so both keys attach the native view and the footer
+/// names no key.
+#[test]
+#[serial]
+fn a_takeover_names_no_key_where_neither_key_takes_control() {
+    use crate::tui::home::live_send::{LiveTakeover, TakenLive};
+    use crate::tui::home::ViewMode;
+    for mode in [AttachMode::Tmux, AttachMode::LiveSend] {
+        let mut env = create_test_env_empty();
+        write_global_default_attach_mode(mode);
+        let id = add_session(&mut env.view, "session-one");
+        env.view.instances.get_mut(&id).unwrap().view = crate::session::View::Structured;
+        env.view.view_mode = ViewMode::Terminal;
+        env.view.flat_items = env.view.build_flat_items();
+        env.view.cursor = 0;
+        env.view.update_selected();
+        env.view.note_live_takeover(TakenLive {
+            session_id: id.clone(),
+            tmux_name: "aoe_taken".into(),
+            taker: LiveTakeover::Web,
+        });
+        env.view.handle_key(key(KeyCode::Char('t')), None);
+        assert_eq!(env.view.view_mode, ViewMode::Structured, "{mode:?}");
+        assert!(env.view.live_takeover.is_some(), "{mode:?}");
+        let out = render_home(&mut env);
+        let footer = out.lines().last().unwrap_or_default();
+        assert!(
+            footer.contains("Web dashboard took control"),
+            "{mode:?}: {footer}"
+        );
+        assert!(!footer.contains("take control"), "{mode:?}: {footer}");
+        assert!(footer.contains("↵ Attach"), "{mode:?}: {footer}");
+        // Neither key takes control: both open the structured view, which is this
+        // session's live form.
+        for key_code in [KeyCode::Enter, KeyCode::Tab] {
+            let action = env.view.handle_key(key(key_code), None);
+            assert!(
+                matches!(&action, Some(Action::OpenStructuredView(opened)) if opened == &id),
+                "{mode:?} {key_code:?}: {action:?}"
+            );
+        }
+    }
+}
+
 /// Structured rows have no distinct Tab action to advertise.
 #[test]
 #[serial]
@@ -564,8 +706,11 @@ fn send_message_drains_pending_paste_for_structured_view() {
         "pending_paste must be drained when routing to structured view"
     );
     assert_eq!(
-        env.view.pending_paste_for_structured_view.get(&id),
-        Some(&"cached text".to_string()),
+        env.view
+            .pending_paste_for_structured_view
+            .get(&id)
+            .map(crate::tui::home::PendingStructuredInput::text),
+        Some("cached text".to_string()),
         "drained text must land in pending_paste_for_structured_view, bound to the selected session"
     );
 }
@@ -581,10 +726,26 @@ fn send_message_merges_buffered_paste_for_same_session() {
     env.view.pending_paste = Some("second".to_string());
     env.view.handle_key(key(KeyCode::Char('m')), None);
     assert_eq!(
-        env.view.pending_paste_for_structured_view.get(&id),
-        Some(&"first second".to_string()),
+        env.view
+            .pending_paste_for_structured_view
+            .get(&id)
+            .map(crate::tui::home::PendingStructuredInput::text),
+        Some("first second".to_string()),
         "same-target paste must merge into the buffered text"
     );
+}
+
+/// A whitespace-only Enter freezes nothing: the composer trims the text and
+/// sends nothing, so a frozen segment of spaces would stop the replay on every
+/// mount and hold back the segments after it.
+#[test]
+fn a_whitespace_only_enter_freezes_no_segment() {
+    let mut pending = crate::tui::home::PendingStructuredInput::default();
+    pending.push_str("   ");
+    pending.submit();
+    let (completed, draft) = pending.into_parts();
+    assert!(completed.is_empty(), "no segment for what submits nothing");
+    assert_eq!(draft, "   ", "the text stays the draft the reader can edit");
 }
 
 /// A paste captured for another structured session gets its own entry, so the earlier
@@ -605,13 +766,19 @@ fn send_message_keeps_buffered_paste_per_session() {
     env.view.select_session_by_id(&other);
     env.view.handle_key(key(KeyCode::Char('m')), None);
     assert_eq!(
-        env.view.pending_paste_for_structured_view.get(&other),
-        Some(&"session b draft".to_string()),
+        env.view
+            .pending_paste_for_structured_view
+            .get(&other)
+            .map(crate::tui::home::PendingStructuredInput::text),
+        Some("session b draft".to_string()),
         "the new target owns its own draft"
     );
     assert_eq!(
-        env.view.pending_paste_for_structured_view.get(&id_a),
-        Some(&"session a draft".to_string()),
+        env.view
+            .pending_paste_for_structured_view
+            .get(&id_a)
+            .map(crate::tui::home::PendingStructuredInput::text),
+        Some("session a draft".to_string()),
         "the previous target's unsent draft must survive the switch"
     );
 }

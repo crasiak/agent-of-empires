@@ -20,7 +20,13 @@ import {
 } from "../../lib/acpDrafts";
 import { MAX_ATTACHMENTS } from "./composerInput";
 import { isVisiblyBusy } from "../../lib/acpTypes";
-import type { AcpState, ApprovalDecision, ElicitationResolution, PromptAttachmentInput } from "../../lib/acpTypes";
+import type {
+  AcpState,
+  ApprovalDecision,
+  ElicitationResolution,
+  PromptAttachmentInput,
+  RejectedPrompt,
+} from "../../lib/acpTypes";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import { canOfferEarlier, earlierAction } from "../../lib/historyScroll";
 import { activityToThreadMessages, clearFoldGeneration } from "./activityMessages";
@@ -35,6 +41,8 @@ interface Props {
   /** Snoozed sessions auto-wake on send; archived ones refuse it. */
   archivedAt?: string | null;
   snoozedUntil?: string | null;
+  /** The session list's `queued_count`, so a queue changed elsewhere is re-listed. */
+  queuedCount?: number;
   /** Render rows before the latest `/clear` instead of folding them. */
   showClearedTurns?: boolean;
   children: (ctx: AcpContext) => ReactNode;
@@ -55,17 +63,19 @@ export interface AcpContext {
   resolveApproval: (nonce: string, decision: ApprovalDecision, optionId?: string) => Promise<void>;
   resolveElicitation: (nonce: string, resolution: ElicitationResolution) => Promise<void>;
   sendPrompt: (text: string, attachments?: PromptAttachmentInput[]) => Promise<void>;
+  retryRejectedPrompt: (prompt: RejectedPrompt) => Promise<void>;
   /** The composer's Stop, escalating a cancel the Agent ignores. */
   stopTurn: () => void;
   /** Staged for the next send; owned here so assistant-ui's `onNew` can send them. */
   pendingAttachments: PromptAttachmentInput[];
   setPendingAttachments: React.Dispatch<React.SetStateAction<PromptAttachmentInput[]>>;
   forceEndTurn: () => Promise<void>;
+  cancelSubagent: (childId: string) => Promise<void>;
   lastActivityRef: Session["lastActivityRef"];
   dismissError: () => void;
   dismissPrimer: () => void;
   /** After this dashboard's restart of a start in progress succeeds. */
-  markRestartStarted: (epoch: number, stoppedSent: boolean) => void;
+  markRestartStarted: (epoch: number, stoppedSent: boolean, retriedError?: string) => void;
   /** After this dashboard's restart fails once it has stopped the Worker. */
   markRestartFailed: (epoch: number, message: string, stoppedSent: boolean) => void;
   dismissCompactionReminder: () => void;
@@ -86,6 +96,8 @@ export interface AcpContext {
   loadEarlierHistory: () => void;
   loadingEarlierHistory: boolean;
 }
+
+const identityMessage: ExternalStoreAdapter<ThreadMessageLike>["convertMessage"] = (m) => m;
 
 /** Owns the external store so a new `key` builds a fresh runtime. A `/clear`
  *  shortens a kept message's parts, and assistant-ui's store would otherwise read
@@ -150,10 +162,11 @@ export function AcpRuntime({
   acpWorkerState = "running",
   archivedAt = null,
   snoozedUntil = null,
+  queuedCount,
   showClearedTurns = false,
   children,
 }: Props) {
-  const acp = useAcpSession(sessionId, acpWorkerState, archivedAt, snoozedUntil);
+  const acp = useAcpSession(sessionId, acpWorkerState, archivedAt, snoozedUntil, queuedCount);
   const agentProfile = useAgentProfile();
   const { pendingAttachments, setPendingAttachments, pendingAttachmentsRef } = usePendingAttachments(sessionId);
   const onCancel = useCancelEscalation(
@@ -211,7 +224,7 @@ export function AcpRuntime({
     // gate, or a background sub-agent with an idle main turn silently eats
     // every keystroke.
     isRunning: acp.state.turnActive,
-    convertMessage: (m) => m,
+    convertMessage: identityMessage,
     // The idle Enter path: text comes from the message, attachments from our staging.
     onNew: async (msg) => {
       const text = msg.content
@@ -243,10 +256,12 @@ export function AcpRuntime({
         resolveApproval: acp.resolveApproval,
         resolveElicitation: acp.resolveElicitation,
         sendPrompt: acp.sendPrompt,
+        retryRejectedPrompt: acp.retryRejectedPrompt,
         stopTurn: () => void onCancel(),
         pendingAttachments,
         setPendingAttachments,
         forceEndTurn: acp.forceEndTurn,
+        cancelSubagent: acp.cancelSubagent,
         lastActivityRef: acp.lastActivityRef,
         dismissError: acp.dismissError,
         dismissPrimer: acp.dismissPrimer,

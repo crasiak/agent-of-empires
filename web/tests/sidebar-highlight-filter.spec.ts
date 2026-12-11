@@ -43,8 +43,11 @@ test("highlight filters support keyboard selection, grouping, compact mode, and 
   await page.getByRole("button", { name: "Filter projects by Sky" }).click();
   await expect(rows).toHaveCount(1);
   await expect(rows).toContainText("Fix login");
-  for (let i = 0; i < 4; i++) {
-    await page.getByTestId("sidebar-axis-toggle").click();
+  for (const axis of ["org", "group", "repo+group", "status", "repo"]) {
+    const picker = page.getByTestId("sidebar-axis-toggle");
+    await picker.click();
+    await page.getByTestId(`sidebar-axis-option-${axis}`).click();
+    await expect(picker).toHaveAttribute("data-axis", axis);
     await expect(rows).toHaveCount(1);
     await expect(rows).toContainText("Fix login");
   }
@@ -53,9 +56,11 @@ test("highlight filters support keyboard selection, grouping, compact mode, and 
   await page.screenshot({ path: testInfo.outputPath("highlight-filters-desktop.png") });
   await input.fill("tests");
   await expect(page.getByText("No matches for “tests”")).toBeVisible();
-  await page.getByRole("button", { name: "Compact sidebar" }).click();
+  // Enter on the resize handle toggles the compact rail.
+  const resize = page.getByRole("separator", { name: "Resize sidebar" });
+  await resize.press("Enter");
   await expect(rows).toHaveCount(4);
-  await page.getByRole("button", { name: "Expand sidebar" }).click();
+  await resize.press("Enter");
   await expect(rows).toHaveCount(0);
   await red.focus();
   await page.keyboard.press("Escape");

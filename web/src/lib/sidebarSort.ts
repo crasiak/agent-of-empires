@@ -49,7 +49,7 @@ export function workspaceIsPinned(ws: Workspace): boolean {
   return ws.sessions.some((s) => s.pinned_at != null);
 }
 
-/** Every session archived or snoozed, so one live session keeps the workspace out of the footer. */
+/** Every session archived or snoozed; one live session keeps the workspace out of the footer. Ignored rows stay in the live list: they are not archived. */
 export function workspaceIsSunk(ws: Workspace): boolean {
   if (ws.sessions.length === 0) return false;
   return ws.sessions.every((s) => s.archived_at != null || s.snoozed_until != null || s.trashed_at != null);
@@ -180,7 +180,10 @@ const ATTENTION_SINK_RANK = 99;
 /** Plugin attention ranks with Error: behind Waiting, which needs input right now. */
 const PLUGIN_ATTENTION_RANK = 1;
 
-function statusAttentionRank(status: SessionStatus): number {
+/** Sidebar attention order for a bare status: Waiting, Error, Idle, Unknown, Running,
+ *  Stopped, then the transients. The Attention sort and the status grouping axis both
+ *  read it, and it matches the Board's within-column card order. */
+export function statusAttentionRank(status: SessionStatus): number {
   switch (status) {
     case "Waiting":
       return 0;
@@ -206,7 +209,7 @@ function statusAttentionRank(status: SessionStatus): number {
 
 /** Lower ranks sort first. Mirrors the TUI `attention_tier`; sunk sessions take the sink rank. `pluginAttention` holds session ids with a plugin danger/warn tone. */
 export function sessionAttentionRank(s: SessionResponse, pluginAttention?: ReadonlySet<string>): number {
-  if (s.archived_at != null || s.snoozed_until != null) {
+  if (s.archived_at != null || s.ignored_at != null || s.snoozed_until != null) {
     return ATTENTION_SINK_RANK;
   }
   const rank = statusAttentionRank(s.status);
@@ -233,7 +236,7 @@ export function workspaceIsUrgent(ws: Workspace): boolean {
 
 /** A live session that is Waiting, in Error, flagged urgent, or carries a plugin danger/warn tone. Shared by badges, markers, and jump-to-next so counts match. */
 export function sessionNeedsAttention(s: SessionResponse, pluginAttention?: ReadonlySet<string>): boolean {
-  if (s.archived_at != null || s.snoozed_until != null || s.trashed_at != null) {
+  if (s.archived_at != null || s.ignored_at != null || s.snoozed_until != null || s.trashed_at != null) {
     return false;
   }
   return s.status === "Waiting" || s.status === "Error" || s.urgent === true || pluginAttention?.has(s.id) === true;
@@ -245,6 +248,20 @@ export function workspaceAttentionCount(ws: Workspace, pluginAttention?: Readonl
     if (sessionNeedsAttention(s, pluginAttention)) n += 1;
   }
   return n;
+}
+
+/** The Error Sessions among those `workspaceAttentionCount` counts. */
+export function workspaceErrorCount(ws: Workspace): number {
+  return ws.sessions.filter((s) => s.status === "Error" && sessionNeedsAttention(s)).length;
+}
+
+/** A Group attention badge's tooltip, naming errors apart from other attention. */
+export function attentionBadgeText(attention: number, errors: number): string {
+  const sessions = (n: number) => `${n} Session${n === 1 ? "" : "s"}`;
+  const haveErrors = (n: number) => (n === 1 ? "has an error" : "have errors");
+  if (errors > 0 && errors === attention) return `${sessions(errors)} ${haveErrors(errors)}`;
+  const needs = `${sessions(attention)} need${attention === 1 ? "s" : ""} attention`;
+  return errors > 0 ? `${needs} · ${errors} ${haveErrors(errors)}` : needs;
 }
 
 /** Next attention session after `activeId` in display order, wrapping; returns `activeId` when it is the only one. */

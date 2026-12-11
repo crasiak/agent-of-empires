@@ -35,6 +35,7 @@ use crate::acp::client::{
 };
 use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::protocol::ApprovalDecisionWire;
+use crate::acp::state::ConfigOptionSwitchFailure;
 use crate::daemon::{DaemonEndpoint, QueuedPromptEntry, WsError};
 use crate::plugin::ui_state::{Tone, UiSnapshot};
 use crate::session::config::{resolve_theme_name, resolve_theme_palette_mode};
@@ -272,6 +273,11 @@ async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSe
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 ticker.tick().await;
+                // Checked before the poll so a view nobody holds stops here even
+                // while every poll keeps failing.
+                if plugin_tx.is_closed() {
+                    break;
+                }
                 let snapshot = match http.plugin_ui_state().await {
                     Ok(snapshot) => snapshot,
                     // A fixed env credential cannot recover inside this view.
@@ -465,9 +471,11 @@ async fn apply_ws_message(
             unchanged,
         }) => {
             let was_active = state.transcript.turn_active;
+            let prior_failure = state.transcript.config_option_switch_failed.clone();
             state
                 .transcript
                 .apply_reduced_state(seq, *reduced, &unchanged);
+            toast_new_switch_failure(state, toast_deadline, prior_failure);
             state.reconcile_selection();
             state.prune_dismissed_notices();
             auto_present_elicitation(state, toast_deadline);
@@ -628,6 +636,7 @@ async fn handle_terminal_event(
                     Some(ChoicePurpose::OpenLink)
                 ),
                 has_modes: !state.transcript.available_modes.is_empty(),
+                has_toggles: state.transcript.toggles().next().is_some(),
                 has_notices: state.visible_notices().next().is_some(),
                 // Esc-to-cancel and other action gates read this: it must
                 // track only the main turn, not a display-only background
@@ -797,6 +806,10 @@ async fn handle_terminal_event(
             send_prompt_now(state, toast_deadline, &text).await;
             Ok(false)
         }
+        Intent::ToggleToolFold => {
+            state.toggle_tool_fold();
+            Ok(false)
+        }
         Intent::DismissNotice(id) => {
             let id = id.or_else(|| state.visible_notices().next().map(|n| n.id.clone()));
             if let Some(id) = id {
@@ -941,8 +954,63 @@ async fn handle_terminal_event(
             }
             Ok(false)
         }
+        Intent::StopSubagent => {
+            let Some(target) = state.transcript.stoppable_subagent() else {
+                set_toast(
+                    state,
+                    toast_deadline,
+                    "no stoppable subagent".into(),
+                    ToastKind::Info,
+                );
+                return Ok(false);
+            };
+            let child_id = target.session_id.clone();
+            let label = target
+                .title
+                .clone()
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| child_id.chars().take(8).collect());
+            match state
+                .http
+                .cancel_subagent(&state.session_id, &child_id)
+                .await
+            {
+                Ok(()) => set_toast(
+                    state,
+                    toast_deadline,
+                    format!("stop sent to subagent: {label}"),
+                    ToastKind::Info,
+                ),
+                Err(e) => set_toast(
+                    state,
+                    toast_deadline,
+                    format!("stop subagent failed: {e}"),
+                    ToastKind::Error,
+                ),
+            }
+            Ok(false)
+        }
         Intent::OpenModePicker => {
             open_mode_picker(state);
+            Ok(false)
+        }
+        Intent::OpenToggles => {
+            open_toggle_picker(state);
+            Ok(false)
+        }
+        Intent::ToggleThinking => {
+            // Expanding a thought above the reader would push their row down, so
+            // hold onto the one at the top and let the next frame find it again.
+            if state.scroll_offset.get() != u16::MAX {
+                state.anchor_scroll_to_top_line();
+            }
+            state.show_full_thinking = !state.show_full_thinking;
+            let message = if state.show_full_thinking {
+                "showing full thinking"
+            } else {
+                "thinking collapsed to a preview"
+            };
+            set_toast(state, toast_deadline, message.into(), ToastKind::Info);
             Ok(false)
         }
         Intent::AnswerElicitation => {
@@ -1093,9 +1161,42 @@ fn open_mode_picker(state: &mut StructuredViewState) {
         .collect();
     state.choice = Some(ChoicePicker {
         title: " Mode (Enter=set · Esc=close) ".to_string(),
+        context: None,
+        details: Vec::new(),
         options,
         selected,
         purpose: ChoicePurpose::Mode,
+    });
+}
+
+/// One row per Fast mode / Ultracode toggle; accepting flips it. A row's value
+/// is `<config_id>=<new value>`.
+fn open_toggle_picker(state: &mut StructuredViewState) {
+    let options: Vec<(String, String)> = state
+        .transcript
+        .toggles()
+        .map(|t| {
+            let (now, next) = if t.current_value == "on" {
+                ("on", "off")
+            } else {
+                ("off", "on")
+            };
+            (
+                format!("{}={next}", t.id),
+                format!("{}: {now} (Enter turns {next})", t.name),
+            )
+        })
+        .collect();
+    if options.is_empty() {
+        return;
+    }
+    state.choice = Some(ChoicePicker {
+        title: " Toggles (Enter=flip · Esc=close) ".to_string(),
+        context: None,
+        details: Vec::new(),
+        options,
+        selected: 0,
+        purpose: ChoicePurpose::Toggle,
     });
 }
 
@@ -1171,20 +1272,33 @@ fn question_picker(
     remaining: Vec<crate::acp::elicitations::ElicitationQuestion>,
     answers: std::collections::BTreeMap<String, crate::acp::elicitations::AnswerValue>,
 ) -> ChoicePicker {
-    let prompt = question
-        .title
-        .clone()
-        .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| {
-            // Later questions advance with an empty lead-in; never a blank title.
-            if message.trim().is_empty() {
-                "Answer".to_string()
-            } else {
-                message.to_string()
-            }
-        });
+    let titled = question.title.as_deref().filter(|t| !t.trim().is_empty());
+    let prompt = match (titled, message.trim()) {
+        (Some(title), _) => title.to_string(),
+        // Later questions advance with an empty lead-in; never a blank title.
+        (None, "") => "Answer".to_string(),
+        (None, lead_in) => lead_in.to_string(),
+    };
+    // The title holds the question; the lead-in and the question's own detail
+    // are what tell the user how to read the options. Some agents send the lead-in
+    // as the title too, so skip a repeat rather than print it twice.
+    let context: Vec<String> = [
+        titled.map(|_| message.trim()),
+        question.description.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|text| !text.is_empty() && Some(*text) != titled)
+    .map(str::to_string)
+    .collect();
     ChoicePicker {
         title: format!(" {prompt} (Enter=pick · Esc=dismiss) "),
+        context: (!context.is_empty()).then(|| context.join("\n")),
+        details: question
+            .options
+            .iter()
+            .map(|o| o.description.clone().filter(|d| !d.trim().is_empty()))
+            .collect(),
         options: question
             .options
             .iter()
@@ -1235,6 +1349,8 @@ fn approval_key_outcome(
 fn approval_option_picker(pending: &reducer::PendingApproval) -> ChoicePicker {
     ChoicePicker {
         title: format!(" {} (Enter=pick · Esc=dismiss) ", pending.title),
+        context: None,
+        details: Vec::new(),
         options: pending
             .options
             .iter()
@@ -1283,6 +1399,24 @@ async fn accept_choice(state: &mut StructuredViewState, toast_deadline: &mut Opt
                 );
             }
         },
+        ChoicePurpose::Toggle => {
+            let Some((config_id, next)) = value.split_once('=') else {
+                return;
+            };
+            // Pessimistic: the status line follows the adapter's reported value.
+            if let Err(e) = state
+                .http
+                .set_config_option(&state.session_id, config_id, next)
+                .await
+            {
+                set_toast(
+                    state,
+                    toast_deadline,
+                    format!("toggle failed: {e}"),
+                    ToastKind::Error,
+                );
+            }
+        }
         // `value` is the option_id the agent offered; the server checks
         // it still belongs to the pending request.
         ChoicePurpose::Approval { nonce } => {
@@ -1456,6 +1590,8 @@ fn open_link_picker(state: &mut StructuredViewState, links: Vec<(String, String)
         .collect();
     state.choice = Some(ChoicePicker {
         title: " Open link (1-9=open · Esc=close) ".to_string(),
+        context: None,
+        details: Vec::new(),
         options,
         selected: 0,
         purpose: ChoicePurpose::OpenLink,
@@ -1603,11 +1739,11 @@ fn accept_mention(state: &mut StructuredViewState) {
 
 fn apply_scroll(state: &mut StructuredViewState, delta: i32) {
     if delta == i32::MIN {
-        state.scroll_offset = 0;
+        state.scroll_offset.set(0);
         return;
     }
     if delta == i32::MAX {
-        state.scroll_offset = u16::MAX;
+        state.scroll_offset.set(u16::MAX);
         return;
     }
     // Resolve the current position first: `scroll_offset == u16::MAX`
@@ -1616,14 +1752,18 @@ fn apply_scroll(state: &mut StructuredViewState, delta: i32) {
     // still clamps to the bottom, so scrollback never moves (the
     // reported "wheel scroll does nothing").
     let max = state.last_scroll_max.get();
-    let current = state.scroll_offset.min(max);
+    let current = state.scroll_offset.get().min(max);
     if delta < 0 {
-        state.scroll_offset = current.saturating_sub((-delta) as u16);
+        state
+            .scroll_offset
+            .set(current.saturating_sub((-delta) as u16));
     } else {
         let next = current.saturating_add(delta as u16);
         // Scrolling back down to the bottom re-arms auto-follow so new
         // streaming content keeps the view pinned to the latest row.
-        state.scroll_offset = if next >= max { u16::MAX } else { next };
+        state
+            .scroll_offset
+            .set(if next >= max { u16::MAX } else { next });
     }
 }
 
@@ -1654,6 +1794,34 @@ fn apply_pane_scroll(state: &mut StructuredViewState, delta: i32) {
     }
 }
 
+/// Surface an adapter rejection of a pick once; the 202 the daemon answers
+/// with hides it from the request that caused it.
+fn toast_new_switch_failure(
+    state: &mut StructuredViewState,
+    deadline: &mut Option<Instant>,
+    prior: Option<ConfigOptionSwitchFailure>,
+) {
+    let Some(failure) = state
+        .transcript
+        .config_option_switch_failed
+        .clone()
+        .filter(|f| prior.as_ref() != Some(f))
+    else {
+        return;
+    };
+    let option = state
+        .transcript
+        .config_options
+        .iter()
+        .find(|o| o.id == failure.config_id);
+    let name = option.map_or(failure.config_id.as_str(), |o| o.name.as_str());
+    let value = option
+        .and_then(|o| o.options.iter().find(|c| c.value == failure.value))
+        .map_or(failure.value.as_str(), |c| c.name.as_str());
+    let text = format!("{name} could not switch to {value}: {}", failure.reason);
+    set_toast(state, deadline, text, ToastKind::Error);
+}
+
 fn set_toast(
     state: &mut StructuredViewState,
     deadline: &mut Option<Instant>,
@@ -1682,32 +1850,62 @@ async fn send_prompt_now(
     text: &str,
 ) {
     use crate::acp::client::http::PromptDispositionWire;
+    // A test submit stands in for a `Sent` response: accepted, with the submit
+    // lock still held until the turn-start echo arrives.
+    #[cfg(test)]
+    if state.accept_submits_for_test > 0 {
+        state.accept_submits_for_test -= 1;
+        state.submitted_prompts.push(text.to_owned());
+        state.accepted_submits += 1;
+        state.submit_rejected = false;
+        state.restored_prompt = None;
+        state.in_flight = true;
+        return;
+    }
+    #[cfg(test)]
+    state.submitted_prompts.push(text.to_owned());
     state.in_flight = true;
-    match state.http.prompt(&state.session_id, text, false).await {
-        Ok(dispatch) => match dispatch.disposition {
-            PromptDispositionWire::Queued => {
-                // A queued prompt starts no turn, so nothing will clear the
-                // submit lock for us.
-                state.in_flight = false;
-                refresh_queue(state).await;
-                set_toast(
-                    state,
-                    toast_deadline,
-                    format!("queued ({} waiting)", state.queue.len()),
-                    ToastKind::Info,
-                );
+    match state
+        .http
+        .prompt(
+            &state.session_id,
+            text,
+            false,
+            crate::daemon::PromptOrigin::Tui,
+        )
+        .await
+    {
+        Ok(dispatch) => {
+            state.accepted_submits += 1;
+            state.submit_rejected = false;
+            state.restored_prompt = None;
+            match dispatch.disposition {
+                PromptDispositionWire::Queued => {
+                    // A queued prompt starts no turn, so nothing will clear the
+                    // submit lock for us.
+                    state.in_flight = false;
+                    refresh_queue(state).await;
+                    set_toast(
+                        state,
+                        toast_deadline,
+                        format!("queued ({} waiting)", state.queue.len()),
+                        ToastKind::Info,
+                    );
+                }
+                PromptDispositionWire::Sent | PromptDispositionWire::Steered => {
+                    set_toast(
+                        state,
+                        toast_deadline,
+                        format!("prompt sent ({} bytes)", text.len()),
+                        ToastKind::Info,
+                    );
+                }
             }
-            PromptDispositionWire::Sent | PromptDispositionWire::Steered => {
-                set_toast(
-                    state,
-                    toast_deadline,
-                    format!("prompt sent ({} bytes)", text.len()),
-                    ToastKind::Info,
-                );
-            }
-        },
+        }
         Err(e) => {
             state.in_flight = false;
+            state.submit_rejected = true;
+            state.restored_prompt = Some(text.to_owned());
             state.set_composer_text(text);
             set_toast(
                 state,
@@ -1882,6 +2080,7 @@ async fn wait_for_dismiss(event_stream: &mut EventStream) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::state::{ConfigOptionCategory, ConfigOptionChoice, ConfigOptionDescriptor};
     use crate::daemon::Source;
 
     fn test_state() -> StructuredViewState {
@@ -2086,6 +2285,134 @@ mod tests {
         }
     }
 
+    fn config_option(
+        id: &str,
+        name: &str,
+        category: ConfigOptionCategory,
+        current: &str,
+        values: &[&str],
+    ) -> ConfigOptionDescriptor {
+        ConfigOptionDescriptor {
+            id: id.into(),
+            name: name.into(),
+            description: None,
+            category,
+            current_value: current.into(),
+            options: values
+                .iter()
+                .map(|v| ConfigOptionChoice {
+                    value: (*v).into(),
+                    name: (*v).into(),
+                    description: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn toggle_picker_rows_carry_the_flipped_value_for_on_off_model_config_options() {
+        let mut state = test_state();
+        open_toggle_picker(&mut state);
+        assert!(state.choice.is_none(), "no advertised toggles: no-op");
+
+        let model_config = || ConfigOptionCategory::Other("model_config".into());
+        state.transcript.config_options = vec![
+            config_option(
+                "model",
+                "Model",
+                ConfigOptionCategory::Model,
+                "a",
+                &["a", "b"],
+            ),
+            config_option("fast", "Fast mode", model_config(), "off", &["on", "off"]),
+            config_option(
+                "ultracode",
+                "Ultracode",
+                model_config(),
+                "on",
+                &["off", "on"],
+            ),
+            config_option("tier", "Tier", model_config(), "std", &["std", "pro"]),
+            config_option(
+                "beta",
+                "Beta",
+                ConfigOptionCategory::Other("misc".into()),
+                "off",
+                &["on", "off"],
+            ),
+        ];
+        open_toggle_picker(&mut state);
+        let picker = state.choice.as_ref().expect("picker open");
+        assert!(matches!(picker.purpose, ChoicePurpose::Toggle));
+        assert_eq!(
+            picker.options,
+            vec![
+                (
+                    "fast=on".to_string(),
+                    "Fast mode: off (Enter turns on)".to_string()
+                ),
+                (
+                    "ultracode=off".to_string(),
+                    "Ultracode: on (Enter turns off)".to_string()
+                ),
+            ]
+        );
+    }
+
+    /// The daemon answers a pick with 202, so the adapter's rejection only
+    /// arrives on a later frame: one error toast, value display untouched.
+    #[tokio::test]
+    async fn a_rejected_toggle_pick_toasts_once_and_keeps_the_confirmed_value() {
+        use crate::acp::state::{AcpSessionId, AcpState, AgentName, Event};
+        let model_config = ConfigOptionCategory::Other("model_config".into());
+        let mut acp = AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
+        acp.apply_event(
+            1,
+            Event::ConfigOptionsUpdated {
+                options: vec![config_option(
+                    "ultracode",
+                    "Ultracode",
+                    model_config,
+                    "off",
+                    &["on", "off"],
+                )],
+            },
+        )
+        .unwrap();
+        let frame = |acp: &AcpState, seq| {
+            Ok(WsMessage::ReducedState {
+                seq,
+                state: Box::new(acp.clone()),
+                unchanged: Vec::new(),
+            })
+        };
+        let mut state = test_state();
+        let mut deadline = None;
+        apply_ws_message(&mut state, &mut deadline, frame(&acp, 1)).await;
+        assert!(state.toast.is_none());
+
+        acp.apply_event(
+            2,
+            Event::ConfigOptionSwitchFailed {
+                config_id: "ultracode".into(),
+                value: "on".into(),
+                reason: "not on this model".into(),
+            },
+        )
+        .unwrap();
+        apply_ws_message(&mut state, &mut deadline, frame(&acp, 2)).await;
+        let toast = state.toast.take().expect("rejection toasted");
+        assert!(matches!(toast.kind, ToastKind::Error));
+        assert_eq!(
+            toast.text,
+            "Ultracode could not switch to on: not on this model"
+        );
+        assert_eq!(state.transcript.config_options[0].current_value, "off");
+
+        apply_ws_message(&mut state, &mut deadline, frame(&acp, 3)).await;
+        assert!(state.toast.is_none(), "the same failure is not re-toasted");
+    }
+
     #[test]
     fn mode_picker_opens_preselecting_current_mode() {
         let mut state = test_state();
@@ -2196,7 +2523,10 @@ mod tests {
                 assert_eq!(remaining[0].field_key, "question_1");
                 assert!(answers.is_empty());
             }
-            ChoicePurpose::Mode | ChoicePurpose::OpenLink | ChoicePurpose::Approval { .. } => {
+            ChoicePurpose::Mode
+            | ChoicePurpose::Toggle
+            | ChoicePurpose::OpenLink
+            | ChoicePurpose::Approval { .. } => {
                 panic!("expected elicitation purpose")
             }
         }
@@ -2240,6 +2570,49 @@ mod tests {
         );
     }
 
+    /// A titled question keeps the form's lead-in and its own detail as context,
+    /// and each option carries the description the highlighted row shows. An
+    /// agent that repeats the lead-in as the title must not print it twice.
+    #[test]
+    fn question_picker_carries_the_context_and_option_details_once() {
+        let mut q = select_question("question_1", "Which store?", true, &["pg", "sqlite"]);
+        q.description = Some("Both are supported today.".into());
+        q.options[1].description = Some("No server to run.".into());
+        let picker = question_picker(
+            test_nonce(),
+            "Choose where the new service keeps its data.",
+            q,
+            Vec::new(),
+            std::collections::BTreeMap::new(),
+        );
+        let context = picker.context.as_deref().unwrap_or_default();
+        assert!(
+            context.contains("Choose where the new service"),
+            "{context}"
+        );
+        assert!(context.contains("Both are supported today."), "{context}");
+        assert_eq!(
+            picker.details,
+            [None, Some("No server to run.".to_string())],
+            "a detail belongs to its own option"
+        );
+
+        let mut repeated = select_question("question_1", "Which store?", true, &["pg"]);
+        repeated.description = None;
+        let picker = question_picker(
+            test_nonce(),
+            "Which store?",
+            repeated,
+            Vec::new(),
+            std::collections::BTreeMap::new(),
+        );
+        assert_eq!(
+            picker.context, None,
+            "the title already says it: {:?}",
+            picker.context
+        );
+    }
+
     fn draw(state: &mut StructuredViewState) {
         let theme = Theme::default();
         let backend = ratatui::backend::TestBackend::new(60, 20);
@@ -2274,6 +2647,7 @@ mod tests {
                     name: (*name).into(),
                     description: String::new(),
                     accepts_input: false,
+                    input_hint: None,
                 })
                 .collect();
             state.composer.insert_str("/c");

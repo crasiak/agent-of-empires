@@ -1,17 +1,33 @@
 //! The Connections hub behind R: this computer's Web dashboard, plus its Daemon whenever the
 //! Daemon needs attention. While the Daemon is offline it is also the home screen's takeover.
 
-use crossterm::event::{KeyCode, KeyEvent};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 
 use super::DialogResult;
+use crate::tui::home::bindings::{self, ActionId};
 use crate::tui::styles::Theme;
+
+/// How long after a Serve chord the next one still counts as the same press. Above the common
+/// OS key-repeat delays (225 to 660 ms), so a held key's first repeat falls inside it.
+const SEPARATE_PRESS: Duration = Duration::from_millis(700);
 
 /// Why the Daemon row is listed. A healthy Daemon has no row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonAttention {
     Offline,
+    /// An older local Daemon this aoe can restart in place: this incarnation only.
+    Outdated(crate::daemon::DaemonIncarnation),
+    /// An older Daemon aoe launched, under `--no-autostart`: the user runs the restart.
+    OutdatedCommand,
+    /// An older Daemon that something other than this aoe has to restart.
+    OutdatedManual,
+    DaemonNewer,
+    Restarting,
+    RestartFailed,
     OutcomeUnknown,
     ReadOnly,
     NativeUnavailable,
@@ -22,6 +38,12 @@ impl DaemonAttention {
     pub fn footer_label(self) -> &'static str {
         match self {
             DaemonAttention::Offline => "Daemon offline",
+            DaemonAttention::Outdated(_)
+            | DaemonAttention::OutdatedCommand
+            | DaemonAttention::OutdatedManual => "Daemon outdated",
+            DaemonAttention::DaemonNewer => "Daemon newer",
+            DaemonAttention::Restarting => "Daemon restarting",
+            DaemonAttention::RestartFailed => "Restart failed",
             DaemonAttention::OutcomeUnknown => "Runtime outcome unknown",
             DaemonAttention::ReadOnly => "Unavailable",
             DaemonAttention::NativeUnavailable => "Native unavailable",
@@ -32,13 +54,47 @@ impl DaemonAttention {
     pub fn is_problem(self) -> bool {
         matches!(
             self,
-            DaemonAttention::Offline | DaemonAttention::OutcomeUnknown
+            DaemonAttention::Offline
+                | DaemonAttention::Outdated(_)
+                | DaemonAttention::OutdatedCommand
+                | DaemonAttention::OutdatedManual
+                | DaemonAttention::DaemonNewer
+                | DaemonAttention::RestartFailed
+                | DaemonAttention::OutcomeUnknown
         )
+    }
+
+    /// Whether this state replaces the home screen, because no Daemon is serving it.
+    fn is_takeover(self) -> bool {
+        !matches!(
+            self,
+            DaemonAttention::OutcomeUnknown
+                | DaemonAttention::ReadOnly
+                | DaemonAttention::NativeUnavailable
+        )
+    }
+
+    /// The r key's button and footer hint; `None` while a restart is running.
+    fn action(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            DaemonAttention::Outdated(_) => Some(("Restart Daemon", " restart  ")),
+            DaemonAttention::OutdatedCommand
+            | DaemonAttention::OutdatedManual
+            | DaemonAttention::DaemonNewer => Some(("Check again", " check again  ")),
+            DaemonAttention::Restarting => None,
+            _ => Some(("Reconnect", " reconnect  ")),
+        }
     }
 
     fn status(self) -> &'static str {
         match self {
             DaemonAttention::Offline => "Not responding",
+            DaemonAttention::Outdated(_)
+            | DaemonAttention::OutdatedCommand
+            | DaemonAttention::OutdatedManual => "Outdated",
+            DaemonAttention::DaemonNewer => "Newer than this aoe",
+            DaemonAttention::Restarting => "Restarting",
+            DaemonAttention::RestartFailed => "Restart failed",
             DaemonAttention::OutcomeUnknown => "Outcome unknown",
             DaemonAttention::ReadOnly => "Read-only",
             DaemonAttention::NativeUnavailable => "Native unavailable",
@@ -49,6 +105,22 @@ impl DaemonAttention {
         match self {
             DaemonAttention::Offline => {
                 "Your Sessions keep running in tmux, but the list can't update until it's back."
+            }
+            DaemonAttention::Outdated(_) => {
+                "It's from before your last aoe upgrade and must restart to match. Your Sessions keep running in tmux."
+            }
+            DaemonAttention::OutdatedCommand => {
+                "Run `aoe serve --restart`, then check again."
+            }
+            DaemonAttention::OutdatedManual => {
+                "aoe didn't start this Daemon, so restart it from its terminal or service manager, then check again."
+            }
+            DaemonAttention::DaemonNewer => {
+                "A newer aoe started this Daemon. Update this aoe, then check again."
+            }
+            DaemonAttention::Restarting => "Your Sessions keep running in tmux.",
+            DaemonAttention::RestartFailed => {
+                "Your Sessions keep running in tmux. Reconnect checks where the Daemon stands."
             }
             DaemonAttention::OutcomeUnknown => {
                 "A change was sent, but whether it applied isn't known yet. Check the list before you retry it."
@@ -89,6 +161,9 @@ pub struct ConnectionsView {
     web: WebState,
     selected: usize,
     row_rects: Vec<(Row, Rect)>,
+    /// The last Serve chord while no other key has arrived, starting with the one that opened
+    /// the hub; a held key keeps renewing it.
+    last_serve: Option<Instant>,
 }
 
 impl ConnectionsView {
@@ -100,6 +175,7 @@ impl ConnectionsView {
             web,
             selected: 0,
             row_rects: Vec::new(),
+            last_serve: None,
         };
         // A failed launch opens on its row, so Enter shows why at once.
         if view.web == WebState::Failed {
@@ -114,7 +190,7 @@ impl ConnectionsView {
 
     /// The home screen's takeover while the Daemon can't be reached. `launch_failed`: a Web
     /// dashboard start hidden with Esc failed, and Enter shows why.
-    pub fn offline(reason: Option<&str>, launch_failed: bool) -> Self {
+    pub fn offline(attention: DaemonAttention, reason: Option<&str>, launch_failed: bool) -> Self {
         let web = if launch_failed {
             WebState::Failed
         } else {
@@ -122,7 +198,15 @@ impl ConnectionsView {
         };
         Self {
             reason: reason.map(str::to_owned),
-            ..Self::new(Some(DaemonAttention::Offline), web)
+            ..Self::new(Some(attention), web)
+        }
+    }
+
+    /// Opened by the Serve chord at `now`, which a second press must be separate from.
+    pub fn opened_by_serve(self, now: Instant) -> Self {
+        Self {
+            last_serve: Some(now),
+            ..self
         }
     }
 
@@ -152,12 +236,27 @@ impl ConnectionsView {
     }
 
     fn offline_takeover(&self) -> bool {
-        self.daemon == Some(DaemonAttention::Offline)
+        self.daemon.is_some_and(DaemonAttention::is_takeover)
     }
 
-    /// Enter on the Web dashboard row submits; the Daemon row has nothing to open.
-    pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<()> {
+    /// Enter on the Web dashboard row submits; the Daemon row has nothing to open. The Serve
+    /// key that opened the hub submits from any row, except on a takeover, once it is a
+    /// separate press: 700 ms after the last one, or after any other key. A key-repeat event
+    /// never counts.
+    pub fn handle_key(&mut self, key: KeyEvent, strict: bool, now: Instant) -> DialogResult<()> {
         let rows = self.rows();
+        if !self.offline_takeover() && bindings::is_bound(ActionId::Serve, strict, &key) {
+            let held = key.kind == KeyEventKind::Repeat
+                || self
+                    .last_serve
+                    .is_some_and(|last| now.saturating_duration_since(last) < SEPARATE_PRESS);
+            if !held {
+                return DialogResult::Submit(());
+            }
+            self.last_serve = Some(now);
+            return DialogResult::Continue;
+        }
+        self.last_serve = None;
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => DialogResult::Cancel,
             KeyCode::Up => {
@@ -300,24 +399,32 @@ impl ConnectionsView {
             }
             if row == Row::Daemon && self.offline_takeover() {
                 lines.push(Line::raw(""));
-                lines.push(Line::from(vec![
-                    Span::raw(indent.clone()),
-                    Span::styled("[ ", key),
-                    Span::styled("r", key),
-                    Span::styled(" Reconnect ]", key),
-                ]));
-                lines.push(Line::raw(""));
+                if let Some((button, _)) = self.daemon.and_then(DaemonAttention::action) {
+                    lines.push(Line::from(vec![
+                        Span::raw(indent.clone()),
+                        Span::styled("[ ", key),
+                        Span::styled("r", key),
+                        Span::styled(format!(" {button} ]"), key),
+                    ]));
+                    lines.push(Line::raw(""));
+                }
             }
         }
         lines.push(Line::raw(""));
-        let hints: Vec<(&str, &str)> = if self.offline_takeover() && self.web == WebState::Failed {
-            vec![
-                ("r", " reconnect  "),
-                ("Enter", " why it didn't start  "),
-                ("q", " quit"),
-            ]
-        } else if self.offline_takeover() {
-            vec![("r", " reconnect  "), ("q", " quit")]
+        let takeover_hint = self
+            .daemon
+            .filter(|_| self.offline_takeover())
+            .map(DaemonAttention::action);
+        let hints: Vec<(&str, &str)> = if let Some(hint) = takeover_hint {
+            match hint.map(|(_, hint)| hint) {
+                None => vec![("Ctrl+C", " quit without waiting")],
+                Some(hint) if self.web == WebState::Failed => vec![
+                    ("r", hint),
+                    ("Enter", " why it didn't start  "),
+                    ("q", " quit"),
+                ],
+                Some(hint) => vec![("r", hint), ("q", " quit")],
+            }
         } else if self.rows().len() > 1 {
             vec![
                 ("\u{2191}\u{2193}", " move  "),
@@ -385,9 +492,71 @@ mod tests {
         } else {
             "API server"
         };
-        let offline = || ConnectionsView::offline(Some("connection refused"), false);
+        let offline = || {
+            ConnectionsView::offline(DaemonAttention::Offline, Some("connection refused"), false)
+        };
         // (view, text shown, text absent)
-        let cases: [(ConnectionsView, &[&str], &[&str]); 8] = [
+        let takeover = |attention, reason| ConnectionsView::offline(attention, Some(reason), false);
+        let cases: [(ConnectionsView, &[&str], &[&str]); 14] = [
+            // A reachable older Daemon is not "not responding", and the fix is a restart.
+            (
+                takeover(
+                    DaemonAttention::Outdated(crate::daemon::DaemonIncarnation::sample("old")),
+                    "Daemon protocol 3, this aoe 4",
+                ),
+                &[
+                    "Outdated",
+                    "Daemon protocol 3, this aoe 4",
+                    "[ r Restart Daemon ]",
+                    "r restart",
+                    "q quit",
+                ],
+                &["Not responding", "Reconnect", "Check again"],
+            ),
+            // Nothing this aoe may restart: instructions, and r only re-checks.
+            (
+                takeover(
+                    DaemonAttention::OutdatedCommand,
+                    "Daemon protocol 3, this aoe 4",
+                ),
+                &["Outdated", "aoe serve --restart", "[ r Check again ]"],
+                &[
+                    "Not responding",
+                    "Restart Daemon",
+                    "service manager",
+                    "didn't start",
+                ],
+            ),
+            (
+                takeover(
+                    DaemonAttention::OutdatedManual,
+                    "Daemon protocol 3, this aoe 4",
+                ),
+                &["Outdated", "service manager", "[ r Check again ]"],
+                &["Not responding", "Restart Daemon"],
+            ),
+            (
+                takeover(
+                    DaemonAttention::DaemonNewer,
+                    "Daemon protocol 5, this aoe 4",
+                ),
+                &[
+                    "Newer than this aoe",
+                    "Update this aoe",
+                    "[ r Check again ]",
+                ],
+                &["Not responding", "Restart Daemon"],
+            ),
+            (
+                takeover(DaemonAttention::Restarting, "Applying data migrations"),
+                &["Restarting", "Applying data migrations", "Ctrl+C quit"],
+                &["[ r", "q quit"],
+            ),
+            (
+                takeover(DaemonAttention::RestartFailed, "bind failed"),
+                &["Restart failed", "bind failed", "[ r Reconnect ]"],
+                &["Restart Daemon"],
+            ),
             // Healthy: no Daemon row and one row, so no move hint.
             (
                 ConnectionsView::new(None, WebState::Off),
@@ -416,7 +585,11 @@ mod tests {
             ),
             // The takeover after a hidden start failed: its row and how to see why.
             (
-                ConnectionsView::offline(Some("connection refused"), true),
+                ConnectionsView::offline(
+                    DaemonAttention::Offline,
+                    Some("connection refused"),
+                    true,
+                ),
                 &[
                     "Didn't start \u{00B7} Enter shows why",
                     "why it didn't start",
@@ -457,6 +630,7 @@ mod tests {
         // A detail one cell wider than the space under the indent wraps its last cell, not cuts it.
         let fill = "x".repeat(51);
         let text = screen(&mut ConnectionsView::offline(
+            DaemonAttention::Offline,
             Some(&format!("{fill}Q")),
             false,
         ));
@@ -481,10 +655,75 @@ mod tests {
         }
     }
 
+    /// #5832: the second Serve chord must be a separate press, in either mode. Times are
+    /// offsets from the chord that opened the hub.
+    #[test]
+    fn the_second_serve_chord_opens_the_dashboard_only_as_a_separate_press() {
+        let ms = Duration::from_millis;
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        let repeat =
+            |key: KeyEvent| KeyEvent::new_with_kind(key.code, key.modifiers, KeyEventKind::Repeat);
+        // A held key: the first repeat after a 500 ms OS delay, then one every 33 ms for 2 s.
+        let held: Vec<Duration> = std::iter::once(ms(500))
+            .chain((1..=60).map(|i| ms(500 + 33 * i)))
+            .collect();
+        for (strict, serve) in [
+            (
+                false,
+                KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT),
+            ),
+            (
+                true,
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            ),
+        ] {
+            let cases: Vec<(&str, Vec<(Duration, KeyEvent)>, bool)> = vec![
+                ("inside the gap", vec![(ms(150), serve)], false),
+                ("after the gap", vec![(SEPARATE_PRESS, serve)], true),
+                (
+                    "a held key",
+                    held.iter().map(|&at| (at, serve)).collect(),
+                    false,
+                ),
+                (
+                    "another key between",
+                    vec![(ms(50), down), (ms(100), serve)],
+                    true,
+                ),
+                (
+                    "repeat events, however far apart",
+                    (1..=3)
+                        .map(|i| (SEPARATE_PRESS * 2 * i, repeat(serve)))
+                        .collect(),
+                    false,
+                ),
+                (
+                    "a pause after a hold",
+                    vec![(ms(500), serve), (ms(500) + SEPARATE_PRESS, serve)],
+                    true,
+                ),
+            ];
+            for (case, keys, opens) in cases {
+                let opened = Instant::now();
+                let mut view = ConnectionsView::new(Some(DaemonAttention::ReadOnly), WebState::Off)
+                    .opened_by_serve(opened);
+                let submitted = keys
+                    .iter()
+                    .map(|&(at, key)| view.handle_key(key, strict, opened + at))
+                    .any(|result| matches!(result, DialogResult::Submit(())));
+                assert_eq!(submitted, opens, "strict={strict}: {case}");
+            }
+        }
+    }
+
     #[test]
     fn enter_opens_only_the_web_dashboard_row() {
         let press = |view: &mut ConnectionsView, code| {
-            view.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+            view.handle_key(
+                KeyEvent::new(code, KeyModifiers::NONE),
+                false,
+                Instant::now(),
+            )
         };
         let mut view = ConnectionsView::new(None, WebState::Off);
         assert!(matches!(

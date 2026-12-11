@@ -77,7 +77,7 @@ fn hidden_bar_preserves_temporary_feedback_and_keyboard_actions() {
     let screen = render_home_to_string(&mut env.view, 120, 24);
     assert!(screen.contains("Copied selection"));
     assert_eq!(env.view.preview_outer_area.bottom(), 23);
-    env.view.status_flash.as_mut().unwrap().1 = std::time::Instant::now();
+    env.view.status_flash.as_mut().unwrap().until = Some(std::time::Instant::now());
     assert!(env.view.expire_status_flash());
     render_home_to_string(&mut env.view, 120, 24);
     assert_eq!(env.view.preview_outer_area.bottom(), 24);
@@ -223,7 +223,7 @@ fn shortcut_bar_tip_waits_for_idle_and_persists_seen_state() {
     env.view.refresh_shortcut_bar_tip();
     assert!(!env.view.try_present_shortcut_bar_tip());
     crate::tips::record_session_creations(1);
-    env.view.reload().unwrap();
+    env.view.reload();
     assert_eq!(
         env.view.pending_tip_pop.map(|tip| tip.id),
         Some(SHORTCUT_BAR_TIP_ID)
@@ -265,7 +265,7 @@ fn shortcut_bar_tip_waits_for_idle_and_persists_seen_state() {
         .tips_seen
         .iter()
         .any(|id| id == SHORTCUT_BAR_TIP_ID));
-    env.view.reload().unwrap();
+    env.view.reload();
     assert!(!env.view.try_present_shortcut_bar_tip());
     let mut restarted = test_view(Some("test"));
     assert!(!restarted.try_present_shortcut_bar_tip());

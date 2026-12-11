@@ -57,6 +57,12 @@ pub struct WorkerRecord {
     pub started_at: u64,
     pub last_attached_at: Option<u64>,
     pub detached_at: Option<u64>,
+    /// The adapter program this worker was spawned with, and where it resolved then. Older
+    /// records default to `None` and are never offered an update restart.
+    #[serde(default)]
+    pub launch_executable: Option<PathBuf>,
+    #[serde(default)]
+    pub launch_resolved_executable: Option<PathBuf>,
 }
 
 impl WorkerRecord {
@@ -95,6 +101,8 @@ impl WorkerRecord {
             started_at: now_secs(),
             last_attached_at: None,
             detached_at: None,
+            launch_executable: None,
+            launch_resolved_executable: None,
         }
     }
 
@@ -170,21 +178,26 @@ pub(crate) fn request_stop(selected: &WorkerRecord) -> Result<StopIntent> {
     })
 }
 
+/// An explicit resume was refused because the stop fence is not the one it observed.
+#[derive(Debug, thiserror::Error)]
+#[error("worker stop intent fences automatic or superseded resume")]
+pub(crate) struct StopSuperseded;
+
 pub(crate) fn admit_resume(
     session_id: &str,
     authority: ResumeAuthority,
     observed: &Option<StopIntent>,
 ) -> Result<()> {
     with_registry_lock(session_id, || {
-        let current = stop_intent(session_id)?;
+        // An unreadable intent still fences: it is as unobserved as a newer one.
+        let current = stop_intent(session_id).map_err(|e| e.context(StopSuperseded))?;
         let record = load_strict_unlocked(session_id)?;
         if current.is_none() {
             return Ok(());
         }
-        anyhow::ensure!(
-            authority == ResumeAuthority::Explicit && &current == observed,
-            "worker stop intent fences automatic or superseded resume"
-        );
+        if authority != ResumeAuthority::Explicit || &current != observed {
+            return Err(StopSuperseded.into());
+        }
         anyhow::ensure!(
             record.is_none(),
             "worker shutdown is not settled; resume remains fenced"
@@ -585,14 +598,18 @@ pub fn update_stored_acp_session_id(session_id: &str, owner_pid: u32, acp_id: &s
     Ok(())
 }
 
-/// A live registry owner has the recorded birth and its expected socket.
+/// A live registry owner has the recorded birth, is still executing (not a zombie) and has
+/// its expected socket.
 pub fn is_record_live(rec: &WorkerRecord) -> bool {
     let same_birth = rec.runner_identity.as_ref().is_none_or(|expected| {
         crate::process::process_birth_identity(rec.pid)
             .map(|actual| actual.as_ref() == Some(expected))
             .unwrap_or(false)
     });
-    same_birth && is_pid_alive(rec.pid) && socket_exists(&expected_socket(rec))
+    // An unreadable state stays live: "not live" lets teardown and purge proceed.
+    let executing =
+        crate::process::process_executing(rec.pid).unwrap_or_else(|_| is_pid_alive(rec.pid));
+    same_birth && executing && socket_exists(&expected_socket(rec))
 }
 
 fn expected_socket(rec: &WorkerRecord) -> std::path::PathBuf {
@@ -963,7 +980,10 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(&control).unwrap();
         let first = request_stop(&record).unwrap();
         assert!(admit_resume(id, ResumeAuthority::Automatic, &Some(first.clone())).is_err());
-        assert!(admit_resume(id, ResumeAuthority::Explicit, &Some(first.clone())).is_err());
+        // Matching intent but an unsettled record: a refusal, not a superseded stop.
+        let unsettled =
+            admit_resume(id, ResumeAuthority::Explicit, &Some(first.clone())).unwrap_err();
+        assert!(!unsettled.is::<StopSuperseded>());
         let replacement = record.clone().with_generation(2);
         assert!(register_runner(&replacement).is_err());
         assert_eq!(
@@ -973,7 +993,8 @@ mod tests {
         let latest = request_stop(&record).unwrap();
         drop(listener);
         retire_selected(&record).unwrap();
-        assert!(admit_resume(id, ResumeAuthority::Explicit, &Some(first)).is_err());
+        let superseded = admit_resume(id, ResumeAuthority::Explicit, &Some(first)).unwrap_err();
+        assert!(superseded.is::<StopSuperseded>());
         assert!(stop_requested(id));
         admit_resume(id, ResumeAuthority::Explicit, &Some(latest)).unwrap();
         let listener = register_runner(&replacement).unwrap();
@@ -1130,6 +1151,100 @@ mod tests {
             assert!(!crate::process::runner_group_executing(pid).unwrap());
             assert!(is_pid_alive(pid));
         }
+    }
+
+    /// A zombie runner's own group can outlive it, so the record reads dead while the guard,
+    /// which settles the group, still sees it executing.
+    #[test]
+    #[serial]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn a_zombie_runner_is_not_live_while_its_group_still_executes() {
+        use std::io::BufRead as _;
+        use std::os::unix::process::CommandExt as _;
+        use std::time::{Duration, Instant};
+        struct Group(Option<std::process::Child>);
+        impl Drop for Group {
+            fn drop(&mut self) {
+                if let Some(mut leader) = self.0.take() {
+                    crate::process::worker::kill_process_group(leader.id());
+                    let _ = leader.wait();
+                }
+            }
+        }
+        // The guard can attest a zombie leader's group only on Linux.
+        let members: &[bool] = if cfg!(target_os = "linux") {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        with_temp_home(|| {
+            for &member in members {
+                let script = if member {
+                    "sleep 600 & printf 'ready\n'; read -r ignored"
+                } else {
+                    "printf 'ready\n'; read -r ignored"
+                };
+                let mut group = Group(Some(
+                    std::process::Command::new("bash")
+                        .args(["-c", script])
+                        .process_group(0)
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .spawn()
+                        .unwrap(),
+                ));
+                let leader = group.0.as_mut().unwrap();
+                let pid = leader.id();
+                let mut line = String::new();
+                std::io::BufReader::new(leader.stdout.take().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                assert_eq!(line, "ready\n");
+                let record = new_record(
+                    "zombie-runner",
+                    pid,
+                    socket_path_for("zombie-runner").unwrap(),
+                );
+                touch_live_socket(&record.socket_path);
+                assert!(
+                    is_record_live(&record),
+                    "member {member}: a running runner is live"
+                );
+
+                drop(leader.stdin.take());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while crate::process::process_executing(pid).unwrap() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "member {member}: leader did not exit"
+                    );
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                assert!(is_pid_alive(pid), "member {member}: the leader is unreaped");
+                assert!(
+                    !is_record_live(&record),
+                    "member {member}: a zombie runner is not live"
+                );
+                if member {
+                    let fingerprint = record
+                        .runner_identity
+                        .as_ref()
+                        .map(|birth| birth.fingerprint());
+                    let guard =
+                        crate::process::RunnerProcessGuard::capture(pid, fingerprint).unwrap();
+                    assert!(
+                        guard.executing().unwrap(),
+                        "its live child keeps the group executing"
+                    );
+                }
+
+                drop(group);
+                assert!(
+                    !crate::process::process_executing(pid).unwrap(),
+                    "member {member}: reaped"
+                );
+            }
+        });
     }
 
     struct KillOnDrop(std::process::Child);

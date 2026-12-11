@@ -43,6 +43,34 @@ impl EventStore {
         }
     }
 
+    /// The newest startup error and its recorded time (epoch ms), unless a session
+    /// assignment followed it: an assigned worker got past login.
+    pub fn unassigned_startup_error(&self, session_id: &str) -> Option<(String, i64)> {
+        let (json, created_at, assigned): (String, i64, bool) = self
+            .conn()
+            .query_row(
+                "SELECT event_json, created_at, EXISTS(
+                     SELECT 1 FROM acp_events a
+                     WHERE a.session_id = ?1 AND a.seq > e.seq
+                       AND a.discriminant = 'AcpSessionAssigned')
+                 FROM acp_events e
+                 WHERE e.session_id = ?1 AND e.discriminant = 'AgentStartupError'
+                 ORDER BY e.seq DESC LIMIT 1",
+                params![session_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        if assigned {
+            return None;
+        }
+        match decode_logged(&json, session_id, "unassigned_startup_error")? {
+            Event::AgentStartupError { message, .. } => Some((message, created_at)),
+            _ => None,
+        }
+    }
+
     /// The session's current rate-limit park, unless a real continuation
     /// (a prompt, an agent switch, a new session, or an organic stop) superseded it.
     pub fn rate_limit_park(&self, session_id: &str) -> Option<RateLimitPark> {
@@ -168,8 +196,7 @@ impl EventStore {
                 "SELECT event_json FROM acp_events
                  WHERE session_id = ?1
                    AND seq > ?2
-                   AND (json_extract(event_json, '$.Stopped') IS NOT NULL
-                     OR json_extract(event_json, '$.AgentStartupError') IS NOT NULL)
+                   AND discriminant IN ('Stopped', 'AgentStartupError')
                  ORDER BY seq ASC
                  LIMIT 1",
                 params![session_id, prompt_seq],
@@ -199,6 +226,7 @@ impl EventStore {
             conn.query_row(
                 "SELECT MAX(seq) FROM acp_events
                  WHERE session_id = ?1
+                   AND discriminant = 'Stopped'
                    AND json_extract(event_json, '$.Stopped.reason') = 'rate_limited'",
                 params![session_id],
                 |row| row.get::<_, Option<i64>>(0),
@@ -412,13 +440,15 @@ fn seed_budget_from_log(
 mod tests {
     use super::super::test_support::*;
     use super::*;
-    use chrono::Utc;
+    use crate::time::Timestamp;
 
     fn rate_limit_event(secs_until_reset: i64) -> Event {
         Event::RateLimit {
             info: RateLimitInfo {
                 status: "usage limit reached".into(),
-                resets_at: Some(Utc::now() + chrono::Duration::seconds(secs_until_reset)),
+                resets_at: Some(
+                    Timestamp::now() + crate::time::Duration::seconds(secs_until_reset),
+                ),
                 kind: "rate_limit".into(),
             },
         }
@@ -426,7 +456,7 @@ mod tests {
 
     fn auto_resume() -> Event {
         Event::RateLimitAutoResumed {
-            resets_at: Utc::now(),
+            resets_at: Timestamp::now(),
             manual: false,
         }
     }
@@ -443,12 +473,7 @@ mod tests {
             ("bare park", vec![], true, false),
             (
                 "failed resume",
-                vec![
-                    auto_resume(),
-                    Event::AgentStartupError {
-                        message: "spawn failed".into(),
-                    },
-                ],
+                vec![auto_resume(), Event::startup_error("spawn failed")],
                 true,
                 false,
             ),
@@ -478,7 +503,7 @@ mod tests {
                 "resumed with nothing to redeliver",
                 vec![
                     Event::RateLimitAutoResumed {
-                        resets_at: Utc::now(),
+                        resets_at: Timestamp::now(),
                         manual: true,
                     },
                     Event::AcpSessionAssigned {
@@ -543,11 +568,13 @@ mod tests {
             size: 42,
         };
         let with_attachment = Event::UserPromptSent {
+            merged_prompt_ids: Vec::new(),
             prompt_id: None,
             text: "look at this".into(),
             attachments: vec![attachment.clone()],
             synthesized: false,
             origin_plugin: None,
+            origin: crate::daemon::PromptOrigin::Unknown,
         };
         // (events, expected prompt)
         let cases = [
@@ -591,7 +618,7 @@ mod tests {
             assert_eq!(store.rate_limited_turn_prompt(&id), want, "case {i}");
         }
 
-        let before = Utc::now().timestamp_millis();
+        let before = Timestamp::now().as_millis();
         store.record("latest", 1, &rate_limit_event(3600)).unwrap();
         let second = rate_limit_event(7200);
         let Event::RateLimit { info: ref expected } = second else {
@@ -599,19 +626,33 @@ mod tests {
         };
         let expected_resets = expected.resets_at;
         store.record("latest", 2, &second).unwrap();
-        let after = Utc::now().timestamp_millis();
+        let after = Timestamp::now().as_millis();
 
         let (info, recorded_at) = store.latest_rate_limit_event("latest").expect("stored");
         assert_eq!(info.resets_at, expected_resets, "latest event wins");
         assert!((before..=after).contains(&recorded_at));
         assert!(store.latest_rate_limit_event("latest-none").is_none());
+
+        // chrono wrote years past 9999 with a sign; such rows still load.
+        store.record("legacy", 1, &rate_limit_event(0)).unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE acp_events SET event_json = json_set(event_json, '$.RateLimit.info.resets_at', '+57000-01-01T00:00:00Z') WHERE session_id = 'legacy'",
+                [],
+            )
+            .unwrap();
+        let (info, _) = store.latest_rate_limit_event("legacy").expect("legacy row");
+        assert_eq!(info.status, "usage limit reached");
+        assert_eq!(info.kind, "rate_limit");
+        assert_eq!(info.resets_at, Some(Timestamp::MAX));
     }
 
     #[test]
     fn rate_limit_redelivery_streak_counts_resumes_and_resets_organically() {
         let (_tmp, store) = open_store(1000);
         let manual_resume = || Event::RateLimitAutoResumed {
-            resets_at: Utc::now(),
+            resets_at: Timestamp::now(),
             manual: true,
         };
         let streak = || store.rate_limit_redelivery_streak("s-1");
@@ -667,9 +708,7 @@ mod tests {
                 rate_limit_event(0),
                 stopped("rate_limited"),
                 auto_resume(),
-                Event::AgentStartupError {
-                    message: "boom".into(),
-                },
+                Event::startup_error("boom"),
             ],
         );
         assert_eq!(streak(), 1, "a resume whose spawn failed spends nothing");

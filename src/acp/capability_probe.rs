@@ -43,6 +43,7 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
         tool: agent.to_string(),
         spec,
         cwd: tmp.path().to_path_buf(),
+        config_path: tmp.path().to_path_buf(),
         additional_dirs: Vec::new(),
         // Same as the reconciler/session-spawn paths: auth comes from the
         // daemon's inherited environment, not this field.
@@ -50,6 +51,7 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
         host_environment: Vec::new(),
         default_effort: None,
         default_effort_explicit: false,
+        default_model_config: Default::default(),
         default_mode: None,
         default_model: None,
         // In-process stdio: no detached runner, no persistent worker entry.
@@ -57,6 +59,7 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
         stored_acp_session_id: None,
         fork_from: None,
         sandbox_info: None,
+        workspace_info: None,
         source_profile: None,
         mcp_servers: Vec::new(),
         seed_history_replay: false,
@@ -104,7 +107,7 @@ async fn drain_first_snapshot(client: &mut AcpClient, agent: &str) -> bool {
                 continue;
             }
             let agent = agent.to_string();
-            let now = chrono::Utc::now().to_rfc3339();
+            let now = crate::time::Timestamp::now().to_rfc3339();
             let _ = tokio::task::spawn_blocking(move || {
                 crate::acp::option_catalog::record(&agent, &options, now)
             })

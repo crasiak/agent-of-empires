@@ -49,7 +49,7 @@ pub(super) async fn repair_missing_terminal(state: &Arc<AppState>) {
             return;
         }
     };
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = crate::time::Timestamp::now().as_millis();
     let grace_ms = i64::from(TERMINAL_REPAIR_GRACE_SECS) * 1000;
     for id in candidates {
         if latest_at
@@ -198,23 +198,26 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
             return;
         }
     };
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = crate::time::Timestamp::now().as_millis();
     for (id, profile, idle_secs, lease, admissions) in live {
         // A resume is activity: its prompt is recorded only after the worker is ready.
         let last_ms = latest.get(&id).map(|&ms| ms.max(lease.idle_baseline_ms()));
         if !should_auto_stop(now_ms, last_ms, idle_secs, false) {
             continue;
         }
-        // Re-check mid-turn: a turn may have started since the snapshot.
-        let in_flight = query_store(
+        // Re-check mid-turn: work may have started since the snapshot. A failed probe counts
+        // as busy so live work is never stopped.
+        let holds_live_work = super::query_flushed(
+            &state.acp_supervisor,
             &state.acp_event_store,
             &id,
-            "idle-reap in-flight",
-            |s, id| s.has_in_flight_turn(id),
+            "idle-reap live work",
+            |s, id| s.holds_live_work(id),
         )
         .await
-        .unwrap_or(false);
-        if !should_auto_stop(now_ms, last_ms, idle_secs, in_flight)
+        .flatten()
+        .unwrap_or(true);
+        if !should_auto_stop(now_ms, last_ms, idle_secs, holds_live_work)
             || !set_dormant_in_memory(state, &id, true).await
         {
             continue;
@@ -248,7 +251,7 @@ mod tests {
     use super::*;
     use crate::acp::state::{SessionUsage, ToolCall, UsageCost};
     use crate::acp::Event;
-    use chrono::Utc;
+    use crate::time::Timestamp;
 
     #[test]
     fn should_auto_stop_policy() {
@@ -301,6 +304,10 @@ mod tests {
             },
             /// Quiet for an hour, but a prompt was admitted and not yet stored.
             PromptPending,
+            /// Quiet for an hour, but an agent-initiated turn never got its `Stopped`.
+            OpenAgentTurn,
+            /// Quiet for an hour after the root's terminal, but a child still runs.
+            RunningChild,
         }
         // (worker, reaped)
         let cases = [
@@ -319,6 +326,8 @@ mod tests {
                 true,
             ),
             (Worker::PromptPending, false),
+            (Worker::OpenAgentTurn, false),
+            (Worker::RunningChild, false),
         ];
         for (worker, reaped) in cases {
             let id = "resuming-session";
@@ -329,7 +338,7 @@ mod tests {
                 "[acp]\nauto_stop_idle_secs = 60\n",
             )
             .unwrap();
-            let stale_ms = Utc::now().timestamp_millis() - 3_600_000;
+            let stale_ms = Timestamp::now().as_millis() - 3_600_000;
             state
                 .acp_event_store
                 .record_at(
@@ -346,7 +355,7 @@ mod tests {
                 Worker::Starting => (Some(sup.test_hold_starting(id)), Resuming),
                 Worker::SlowStart => {
                     let lease = sup.test_hold_starting(id);
-                    lease.test_backdate_idle_baseline(Utc::now().timestamp_millis() - 3_600_000);
+                    lease.test_backdate_idle_baseline(Timestamp::now().as_millis() - 3_600_000);
                     sup.test_finish_starting(&lease);
                     (None, Running)
                 }
@@ -354,14 +363,63 @@ mod tests {
                     sup.test_insert_worker(id).await;
                     let lease = sup.running_lease(id).unwrap();
                     lease.test_backdate_idle_baseline(
-                        Utc::now().timestamp_millis() - admitted_secs_ago * 1000,
+                        Timestamp::now().as_millis() - admitted_secs_ago * 1000,
                     );
+                    (None, Running)
+                }
+                Worker::OpenAgentTurn => {
+                    state
+                        .acp_event_store
+                        .record_at(
+                            id,
+                            2,
+                            &Event::AgentMessageChunk {
+                                text: "woken".into(),
+                                message_id: None,
+                            },
+                            stale_ms,
+                        )
+                        .unwrap();
+                    sup.test_insert_worker(id).await;
+                    let lease = sup.running_lease(id).unwrap();
+                    lease.test_backdate_idle_baseline(Timestamp::now().as_millis() - 3_600_000);
+                    (None, Running)
+                }
+                Worker::RunningChild => {
+                    let child = crate::acp::state::SubagentRecord {
+                        session_id: "child".into(),
+                        parent_session_id: "root".into(),
+                        parent_tool_call_id: Some("msg-1".into()),
+                        title: None,
+                        description: None,
+                        state: crate::acp::state::SubagentState::Running,
+                        stop_reason: None,
+                        error: None,
+                        cancel_capable: true,
+                        model: None,
+                        background: true,
+                    };
+                    state
+                        .acp_event_store
+                        .record_at(
+                            id,
+                            2,
+                            &Event::SubagentUpdated {
+                                subagent: child,
+                                at: Timestamp::now(),
+                            },
+                            stale_ms,
+                        )
+                        .unwrap();
+                    sup.test_insert_worker(id).await;
+                    let lease = sup.running_lease(id).unwrap();
+                    lease.test_backdate_idle_baseline(Timestamp::now().as_millis() - 3_600_000);
                     (None, Running)
                 }
                 Worker::PromptPending => {
                     sup.test_insert_worker(id).await;
                     let lease = sup.running_lease(id).unwrap();
-                    lease.test_backdate_idle_baseline(Utc::now().timestamp_millis() - 3_600_000);
+                    lease.test_backdate_idle_baseline(Timestamp::now().as_millis() - 3_600_000);
                     sup.test_note_admission(id);
                     (None, Running)
                 }
@@ -410,6 +468,92 @@ mod tests {
         assert_eq!(sup.worker_state(id).await, Running);
     }
 
+    /// One log: a child running past the root's `Stopped` keeps the row busy and
+    /// the worker alive; its idle releases both.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_running_child_holds_the_session_until_it_idles() {
+        use crate::acp::state::test_support::{prompt, stopped};
+        use crate::acp::state::{AcpSessionId, AcpState, AgentName, SubagentRecord, SubagentState};
+        use crate::session::Status;
+        let id = "child-session";
+        let (_home, state, _project) = super::super::test_fixtures::test_state(id);
+        let app_dir = crate::session::get_app_dir().unwrap();
+        std::fs::write(
+            app_dir.join("config.toml"),
+            "[acp]\nauto_stop_idle_secs = 60\n",
+        )
+        .unwrap();
+        let store = &state.acp_event_store;
+        let sup = &state.acp_supervisor;
+        let stale_ms = Timestamp::now().as_millis() - 3_600_000;
+        let child = |state| Event::SubagentUpdated {
+            subagent: SubagentRecord {
+                session_id: "child".into(),
+                parent_session_id: "root".into(),
+                parent_tool_call_id: None,
+                title: None,
+                description: None,
+                state,
+                stop_reason: None,
+                error: None,
+                cancel_capable: true,
+                model: None,
+                background: true,
+            },
+            at: Timestamp::now(),
+        };
+        let events = [
+            prompt("go"),
+            child(SubagentState::Running),
+            stopped("end_turn"),
+        ];
+        for (seq, event) in (1..).zip(&events) {
+            store.record_at(id, seq, event, stale_ms).unwrap();
+        }
+        sup.test_insert_worker(id).await;
+        sup.running_lease(id)
+            .unwrap()
+            .test_backdate_idle_baseline(stale_ms);
+        let sidebar = || {
+            let mut folded =
+                AcpState::new(AcpSessionId(id.into()), AgentName("claude".into()), None);
+            for (seq, event) in store.replay_from(id, 0) {
+                folded.apply_event(seq, event).unwrap();
+            }
+            folded.sidebar_status()
+        };
+        let dormant = || async {
+            let instances = state.instances.read().await;
+            instances
+                .iter()
+                .find(|i| i.id == id)
+                .unwrap()
+                .is_idle_dormant()
+        };
+
+        assert_eq!(sidebar(), Status::Running);
+        assert_eq!(store.holds_live_work(id), Some(true));
+        reap_idle_workers(&state).await;
+        assert!(!dormant().await, "a running child is not idle");
+        assert_eq!(
+            sup.worker_state(id).await,
+            crate::daemon::AcpWorkerState::Running
+        );
+
+        store
+            .record_at(id, 4, &child(SubagentState::Idle), stale_ms)
+            .unwrap();
+        assert_eq!(sidebar(), Status::Idle);
+        assert_eq!(store.holds_live_work(id), Some(false));
+        reap_idle_workers(&state).await;
+        assert!(dormant().await, "the idle child releases the worker");
+        assert_ne!(
+            sup.worker_state(id).await,
+            crate::daemon::AcpWorkerState::Running
+        );
+    }
+
     /// Case 0 replays the real occurrence: an agent-initiated turn after the
     /// prompt's own `Stopped`, ending on the cost-bearing marker. The rest are vetoes.
     #[tokio::test]
@@ -429,11 +573,12 @@ mod tests {
         }
         fn tool_call(id: &str) -> ToolCall {
             ToolCall {
+                prompt: None,
                 id: id.to_string(),
                 name: "Terminal".to_string(),
                 kind: "execute".to_string(),
                 args_preview: "{}".to_string(),
-                started_at: Utc::now(),
+                started_at: Timestamp::now(),
                 parent_tool_call_id: None,
                 memory_recall: None,
                 diffs: Vec::new(),
@@ -441,11 +586,13 @@ mod tests {
         }
         fn prompt(text: &str) -> Event {
             Event::UserPromptSent {
+                merged_prompt_ids: Vec::new(),
                 prompt_id: None,
                 text: text.to_string(),
                 attachments: Vec::new(),
                 synthesized: false,
                 origin_plugin: None,
+                origin: crate::daemon::PromptOrigin::Unknown,
             }
         }
         let finished_turn = |extra: Vec<Event>, tail: Vec<Event>| {
@@ -462,7 +609,7 @@ mod tests {
                     is_error: false,
                     content: String::new(),
                     output: Vec::new(),
-                    completed_at: Utc::now(),
+                    completed_at: Timestamp::now(),
                     async_subagent: false,
                 },
                 Event::AgentMessageChunk {
@@ -484,7 +631,7 @@ mod tests {
                 options: Vec::new(),
                 choice: false,
                 plan: None,
-                requested_at: Utc::now(),
+                requested_at: Timestamp::now(),
                 resolved: None,
             },
         };
@@ -566,7 +713,7 @@ mod tests {
             let mut inst = structured_instance(id, &project.path().to_string_lossy());
             inst.status = status;
             let state = crate::server::test_support::build_test_app_state(vec![inst]);
-            let at_ms = Utc::now().timestamp_millis() - age_secs * 1000;
+            let at_ms = Timestamp::now().as_millis() - age_secs * 1000;
             let last_seq = events.len() as u64;
             for (idx, event) in events.iter().enumerate() {
                 state

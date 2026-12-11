@@ -1,6 +1,6 @@
 //! ACP structured-view CLI subcommands.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Subcommand;
 
 use crate::acp::agent_registry::AgentRegistry;
@@ -38,6 +38,19 @@ pub enum AcpCommands {
     },
     /// List configured agents (claude-code, aoe-agent, etc.).
     Agents,
+    /// Check a recorded agent-to-client NDJSON stream (one JSON-RPC frame per
+    /// line) against the `_meta.aoe` primitive contract. Exits 1 on any
+    /// finding, so a plugin can run it in CI.
+    LintStream {
+        /// NDJSON file, or `-` for stdin.
+        path: String,
+        /// Emit findings as JSON instead of a human report.
+        #[arg(long)]
+        json: bool,
+        /// Fail a stream with no `_meta.aoe.proxy` hello.
+        #[arg(long)]
+        require_hello: bool,
+    },
     /// Internal: trap for `aoe acp ps`, removed in favour of the unified
     /// `aoe ps --acp`. Redirects rather than 404ing on an unknown subcommand.
     /// Hidden from help.
@@ -94,12 +107,15 @@ pub enum AcpCommands {
         #[arg(long)]
         follow: bool,
     },
-    /// Restart a wedged worker after its runner and native workers have stopped.
+    /// Restart a worker, or start a stopped one through `aoe serve`.
     Restart {
         /// Session id whose worker to restart.
         session: String,
     },
     /// Print the persisted transcript for an agent session.
+    ///
+    /// By default prints a readable transcript: streamed agent chunks joined
+    /// into whole messages, user prompts, and one line per tool call.
     History {
         /// Acp session id.
         session: String,
@@ -109,6 +125,12 @@ pub enum AcpCommands {
         /// Emit raw frames as JSON (one frame per line).
         #[arg(long)]
         json: bool,
+        /// Only the last N transcript entries (after `--role` filtering).
+        #[arg(long, value_name = "N", conflicts_with = "json")]
+        last: Option<usize>,
+        /// Only entries from these roles (comma-separated).
+        #[arg(long, value_enum, value_delimiter = ',', conflicts_with = "json")]
+        role: Vec<super::acp_history::Role>,
     },
     /// Print live status for an agent session: highest/lowest seq, and
     /// whether the on-disk retention window has truncated history.
@@ -236,6 +258,11 @@ pub async fn run(command: AcpCommands) -> Result<()> {
             all_adapters,
         } => doctor(json, fix, adapter, all_adapters).await,
         AcpCommands::Agents => agents(),
+        AcpCommands::LintStream {
+            path,
+            json,
+            require_hello,
+        } => lint_stream(&path, json, require_hello),
         AcpCommands::Ps { .. } => ps_trap(),
         AcpCommands::Stop {
             session,
@@ -254,7 +281,9 @@ pub async fn run(command: AcpCommands) -> Result<()> {
             session,
             since,
             json,
-        } => history(&session, since, json).await,
+            last,
+            role,
+        } => history(&session, since, json, last, &role).await,
         AcpCommands::Status { session, json } => status(&session, json).await,
         AcpCommands::Prompt { session, text } => prompt(&session, &text).await,
         AcpCommands::SetOption {
@@ -791,6 +820,28 @@ fn agents() -> Result<()> {
     Ok(())
 }
 
+fn lint_stream(path: &str, json: bool, require_hello: bool) -> Result<()> {
+    use crate::acp::aoe_meta::lint::{lint, LintOptions};
+    let opts = LintOptions { require_hello };
+    let findings = if path == "-" {
+        lint(std::io::stdin().lock(), opts)
+    } else {
+        let file = std::fs::File::open(path).with_context(|| format!("open {path}"))?;
+        lint(std::io::BufReader::new(file), opts)
+    };
+    if json {
+        crate::cli::output::print_json(&findings)?;
+    } else {
+        for f in &findings {
+            println!("line {}: {}: {}", f.line, f.code, f.message);
+        }
+    }
+    if !findings.is_empty() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 pub(crate) fn ps_trap() -> Result<()> {
     anyhow::bail!(
         "`aoe acp ps` has been removed. Use the unified runtime view:\n  \
@@ -835,21 +886,44 @@ pub(crate) async fn stop_all_workers(timeout_secs: u64) -> Result<usize> {
     Ok(targets.len())
 }
 
+/// Stops a structured session's runner from outside the daemon, then retires the scope its
+/// record names, then the record itself, so a failed scope retirement can be retried. The
+/// scope is left alone when the stop fails, so a runner the supervisor still owns is not
+/// cut off. A record that cannot be parsed fails the call instead of counting as no runner.
+pub(crate) async fn stop_runner(session_id: &str) -> Result<()> {
+    use crate::process::worker_registry;
+    if let Some(record) = worker_registry::load_strict(session_id)? {
+        settle_worker(&record, 5).await?;
+        crate::process::systemd::retire_scopes(session_id, std::slice::from_ref(&record.scope))?;
+        worker_registry::retire_selected(&record)?;
+    }
+    Ok(())
+}
+
+/// The stop intent goes first so the supervisor reads a user stop, not a crash to respawn.
+async fn settle_worker(
+    record: &crate::process::worker_registry::WorkerRecord,
+    timeout_secs: u64,
+) -> Result<()> {
+    crate::process::worker_registry::request_stop(record)?;
+    signal_and_wait(record, timeout_secs).await
+}
+
+async fn stop_worker_record(
+    record: &crate::process::worker_registry::WorkerRecord,
+    timeout_secs: u64,
+) -> Result<()> {
+    settle_worker(record, timeout_secs).await?;
+    crate::process::worker_registry::retire_selected(record)
+}
+
 async fn stop_worker_records(
     targets: &[crate::process::worker_registry::WorkerRecord],
     timeout_secs: u64,
 ) -> Result<()> {
-    use crate::process::worker_registry;
     let mut failures = Vec::new();
     for record in targets {
-        let result = async {
-            worker_registry::request_stop(record)?;
-            signal_and_wait(record, timeout_secs).await?;
-            worker_registry::retire_selected(record)?;
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        match result {
+        match stop_worker_record(record, timeout_secs).await {
             Ok(()) => println!(
                 "Stopped agent worker for {} (PID {}).",
                 record.session_id, record.pid
@@ -963,7 +1037,12 @@ fn logs(session: Option<String>, follow: bool) -> Result<()> {
 async fn restart(session: &str) -> Result<()> {
     use crate::process::worker_registry;
     let Some(record) = worker_registry::load(session)? else {
-        anyhow::bail!("No agent worker registry entry for session {session}");
+        // A cleanly stopped worker has no registry entry; start it like the dashboard's Retry.
+        let client = HttpClient::new(require_daemon().await?)?;
+        println!("Starting agent worker for {session}...");
+        client.spawn_acp(session).await.map_err(map_http)?;
+        println!("Started agent worker for {session}.");
+        return Ok(());
     };
     let native = match record.source_profile.clone() {
         Some(profile) => {
@@ -1039,39 +1118,68 @@ async fn restart(session: &str) -> Result<()> {
 use crate::acp::client::{require_daemon, HttpClient, HttpError, WsMessage, REPLAY_PAGE_SIZE};
 use crate::acp::protocol::ApprovalDecisionWire;
 
-async fn history(session: &str, since: u64, json: bool) -> Result<()> {
+async fn history(
+    session: &str,
+    since: u64,
+    json: bool,
+    last: Option<usize>,
+    roles: &[super::acp_history::Role],
+) -> Result<()> {
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
-    let resp = client
-        .replay_paged(session, since, REPLAY_PAGE_SIZE)
-        .await
-        .map_err(map_http)?;
-    if resp.lost {
-        eprintln!(
-            "warning: retention window evicted events before seq {}; transcript is partial.",
-            since
-        );
-    }
     if json {
+        let resp = client
+            .replay_paged(session, since, REPLAY_PAGE_SIZE)
+            .await
+            .map_err(map_http)?;
+        if resp.lost {
+            eprintln!(
+                "warning: retention window evicted events before seq {}; transcript is partial.",
+                since
+            );
+        }
         for frame in &resp.frames {
             println!("{}", serde_json::to_string(&frame)?);
         }
         return Ok(());
     }
-    if resp.frames.is_empty() {
+    let transcript = transcript_entries(&client, session, since, REPLAY_PAGE_SIZE).await?;
+    if transcript.partial {
+        eprintln!("warning: retention window evicted earlier events; transcript is partial.");
+    }
+    if transcript.entries.is_empty() {
         println!(
-            "(no events; highest_seq={}, lowest_seq={})",
-            resp.highest_seq,
-            resp.lowest_seq
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "-".into())
+            "(no transcript entries after seq {since}; highest_seq={})",
+            transcript.highest_seq
         );
         return Ok(());
     }
-    for frame in &resp.frames {
-        println!("seq {:>6}  {}", frame.seq, event_kind(&frame.event));
-    }
+    use super::acp_history::{render, select};
+    print!("{}", render(&select(transcript.entries, roles, last)));
     Ok(())
+}
+
+struct Transcript {
+    entries: Vec<super::acp_history::Entry>,
+    partial: bool,
+    highest_seq: u64,
+}
+
+async fn transcript_entries(
+    client: &HttpClient,
+    session: &str,
+    since: u64,
+    page_size: u64,
+) -> Result<Transcript> {
+    let retained = client
+        .replay_retained_snapshot_since(session, since, page_size)
+        .await
+        .map_err(map_http)?;
+    Ok(Transcript {
+        entries: super::acp_history::entries(&retained.transcript),
+        partial: retained.incomplete,
+        highest_seq: retained.highest_seq,
+    })
 }
 
 async fn status(session: &str, json: bool) -> Result<()> {
@@ -1110,7 +1218,7 @@ async fn prompt(session: &str, text: &str) -> Result<()> {
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
     client
-        .prompt(session, &body, false)
+        .prompt(session, &body, false, crate::daemon::PromptOrigin::Cli)
         .await
         .map_err(map_http)?;
     println!("prompt accepted ({} bytes)", body.len());
@@ -1259,69 +1367,171 @@ fn map_http(e: HttpError) -> anyhow::Error {
     anyhow::Error::new(e)
 }
 
-fn event_kind(event: &crate::acp::Event) -> &'static str {
-    use crate::acp::Event;
-    match event {
-        Event::PlanUpdated { .. } => "plan_updated",
-        Event::TodoListUpdated { .. } => "todo_list_updated",
-        Event::SessionTitleSuggested { .. } => "session_title_suggested",
-        Event::ToolCallStarted { .. } => "tool_call_started",
-        Event::ToolCallCompleted { .. } => "tool_call_completed",
-        Event::ToolCallContent { .. } => "tool_call_content",
-        Event::ToolCallUpdated { .. } => "tool_call_updated",
-        Event::ApprovalRequested { .. } => "approval_requested",
-        Event::ApprovalResolved { .. } => "approval_resolved",
-        Event::ElicitationRequested { .. } => "elicitation_requested",
-        Event::ElicitationResolved { .. } => "elicitation_resolved",
-        Event::DiffEmitted { .. } => "diff_emitted",
-        Event::ThinkingStarted => "thinking_started",
-        Event::AgentThoughtChunk { .. } => "agent_thought_chunk",
-        Event::ThinkingEnded => "thinking_ended",
-        Event::RateLimit { .. } => "rate_limit",
-        Event::RateLimitAutoResumed { .. } => "rate_limit_auto_resumed",
-        Event::UsageUpdated { .. } => "usage_updated",
-        Event::ModeChanged { .. } => "mode_changed",
-        Event::ModesAvailable { .. } => "modes_available",
-        Event::CurrentModeChanged { .. } => "current_mode_changed",
-        Event::ModeSwitchFailed { .. } => "mode_switch_failed",
-        Event::AvailableCommandsUpdated { .. } => "available_commands_updated",
-        Event::ConfigOptionsUpdated { .. } => "config_options_updated",
-        Event::ConfigOptionSwitchFailed { .. } => "config_option_switch_failed",
-        Event::AuthStatusUpdated { .. } => "auth_status_updated",
-        Event::RawAgentUpdate { .. } => "raw_agent_update",
-        Event::BackgroundAgentLaunched { .. } => "background_agent_launched",
-        Event::BackgroundAgentProgress { .. } => "background_agent_progress",
-        Event::BackgroundAgentCompleted { .. } => "background_agent_completed",
-        Event::BackgroundTaskStarted { .. } => "background_task_started",
-        Event::BackgroundTaskFinished { .. } => "background_task_finished",
-        Event::PromptRuntimeError { .. } => "prompt_runtime_error",
-        Event::AgentMessageChunk { .. } => "agent_message_chunk",
-        Event::CancelRequested { .. } => "cancel_requested",
-        Event::Stopped { .. } => "stopped",
-        Event::AgentStartupError { .. } => "agent_startup_error",
-        Event::IncompatibleAgent { .. } => "incompatible_agent",
-        Event::UserPromptSent { .. } => "user_prompt_sent",
-        Event::UserDiffCommentsPrompt { .. } => "user_diff_comments_prompt",
-        Event::PromptCapabilities { .. } => "prompt_capabilities",
-        Event::AcpSessionAssigned { .. } => "acp_session_assigned",
-        Event::SessionContextReset { .. } => "session_context_reset",
-        Event::SessionCleared => "session_cleared",
-        Event::ConversationCompactionStarted => "conversation_compaction_started",
-        Event::ConversationCompacted => "conversation_compacted",
-        Event::ConversationCompactionFailed => "conversation_compaction_failed",
-        Event::ConversationCompactionSummary { .. } => "conversation_compaction_summary",
-        Event::ConversationSummary { .. } => "conversation_summary",
-        Event::WakeupScheduled { .. } => "wakeup_scheduled",
-        Event::MonitorArmed { .. } => "monitor_armed",
-        Event::PromptRejected { .. } => "prompt_rejected",
-        Event::AgentSwitched { .. } => "agent_switched",
-        Event::SessionNotice { .. } => "session_notice",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::process::CommandExt;
+
+    /// A pruned log (first retained seq 5) served in two pages of two frames.
+    #[tokio::test]
+    async fn transcript_reads_past_a_retention_gap_to_the_newest_entries() {
+        use axum::{extract::Query, routing::get, Router};
+        use std::collections::HashMap;
+        let frame = move |seq: u64| {
+            serde_json::json!({
+                "session_id": "s", "seq": seq,
+                "event": {"AgentMessageChunk": {"text": format!("m{seq}"), "message_id": format!("id{seq}")}},
+            })
+        };
+        let app = Router::new().route(
+            "/api/sessions/{id}/acp/replay",
+            get(move |Query(q): Query<HashMap<String, String>>| async move {
+                let first = q["since"] == "0";
+                axum::Json(serde_json::json!({
+                    "frames": if first { vec![frame(5), frame(6)] } else { vec![frame(7), frame(8)] },
+                    "lost": first, "highest_seq": 8, "lowest_seq": 5,
+                    "next_cursor": if first { 6 } else { 8 }, "has_more": first,
+                    "history_identity": "snapshot",
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = HttpClient::new(crate::daemon::DaemonEndpoint::new(
+            base,
+            Some("token".into()),
+            crate::daemon::Source::Env,
+        ))
+        .unwrap();
+        let got = transcript_entries(&client, "s", 0, 2).await.unwrap();
+        server.abort();
+        let texts: Vec<_> = got.entries.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, ["m5", "m6", "m7", "m8"]);
+        assert!(got.partial);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn stop_runner_fences_resume_ends_the_runner_then_releases_the_scope() {
+        use crate::process::worker_registry;
+        let tmp = tempfile::TempDir::with_prefix_in("aoe-stop-runner-", "/tmp").unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let child = std::rc::Rc::new(std::cell::RefCell::new(child));
+        worker_registry::save(&worker_registry::WorkerRecord::new(
+            "sess-stop".into(),
+            pid,
+            tmp.path().join("sock"),
+            "aoe-agent".into(),
+            "aoe-agent".into(),
+            std::path::PathBuf::from("/repo"),
+            None,
+            vec![],
+            vec![],
+            None,
+            None,
+        ))
+        .unwrap();
+        let released = std::rc::Rc::new(std::cell::Cell::new(false));
+        let _probe = crate::process::systemd::release_probe::install({
+            let released = released.clone();
+            let child = child.clone();
+            move |id| {
+                assert_eq!(id, "sess-stop");
+                // `try_wait` reaps; `is_pid_alive` would still see a zombie.
+                assert!(
+                    child.borrow_mut().try_wait().unwrap().is_some(),
+                    "scope released while the runner was alive"
+                );
+                released.set(true);
+            }
+        });
+
+        stop_runner("sess-stop").await.unwrap();
+
+        assert!(worker_registry::load("sess-stop").unwrap().is_none());
+        assert!(
+            worker_registry::stop_requested("sess-stop"),
+            "the stop intent must fence an automatic respawn"
+        );
+        assert!(released.get());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn stop_runner_keeps_the_scope_when_the_stop_fails() {
+        use crate::process::worker_registry;
+        let _app = crate::session::test_support::isolate_app_dir();
+        worker_registry::save(&worker_registry::WorkerRecord::new(
+            "untracked-prime".into(),
+            i32::MAX as u32,
+            worker_registry::socket_path_for("untracked-prime").unwrap(),
+            "prime-agent".into(),
+            "prime-agent".into(),
+            "/tmp".into(),
+            None,
+            vec![],
+            vec![],
+            None,
+            None,
+        ))
+        .unwrap();
+        let _probe = crate::process::systemd::release_probe::install(|id| {
+            panic!("scope of {id} released after a failed stop")
+        });
+
+        assert!(stop_runner("untracked-prime").await.is_err());
+        assert!(worker_registry::load("untracked-prime").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn stop_runner_fails_on_a_record_it_cannot_parse() {
+        use crate::process::worker_registry;
+        let _app = crate::session::test_support::isolate_app_dir();
+        let record = worker_registry::record_path("garbled").unwrap();
+        std::fs::write(&record, b"{ not json").unwrap();
+        let _probe = crate::process::systemd::release_probe::install(|id| {
+            panic!("scope of {id} released without a provable stop")
+        });
+
+        assert!(stop_runner("garbled").await.is_err());
+        assert!(record.exists(), "the evidence must stay for recovery");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn stop_runner_keeps_the_record_when_the_scope_cannot_be_retired() {
+        use crate::process::worker_registry::{self, ScopeOwnership};
+        let _app = crate::session::test_support::isolate_app_dir();
+        let mut record = worker_registry::WorkerRecord::new(
+            "scope-stuck".into(),
+            i32::MAX as u32,
+            worker_registry::socket_path_for("scope-stuck").unwrap(),
+            "aoe-agent".into(),
+            "aoe-agent".into(),
+            "/tmp".into(),
+            None,
+            vec![],
+            vec![],
+            None,
+            None,
+        );
+        record.scope = ScopeOwnership::Unresolved;
+        worker_registry::save(&record).unwrap();
+
+        assert!(stop_runner("scope-stuck").await.is_err());
+        assert!(
+            worker_registry::load("scope-stuck").unwrap().is_some(),
+            "the record names the scope, so it must outlive a failed retirement"
+        );
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -1344,7 +1554,7 @@ mod tests {
                 .try_acquire_lifecycle_reservation(
                     LifecycleOperation::Stop,
                     Instance::LIFECYCLE_RESERVATION_TTL,
-                    chrono::Utc::now(),
+                    crate::time::Timestamp::now(),
                 )
                 .unwrap();
             crate::server::test_support::seed_instances_on_disk_for_test(
@@ -1400,7 +1610,7 @@ mod tests {
                             let generation = row.try_acquire_lifecycle_reservation(
                                 LifecycleOperation::Stop,
                                 Instance::LIFECYCLE_RESERVATION_TTL,
-                                chrono::Utc::now(),
+                                crate::time::Timestamp::now(),
                             )?;
                             row.status = Status::Stopped;
                             row.mark_idle_dormant();
@@ -1694,7 +1904,7 @@ mod tests {
             version_issue: issue,
         };
         let stale_issue = AgentVersionIssue {
-            reason: "installed 0.37.0; requires >=0.99.1".to_string(),
+            reason: "installed 0.37.0; requires >=0.103.0".to_string(),
             install_command: "npm install -g @x/y@latest".to_string(),
         };
         let marks = [

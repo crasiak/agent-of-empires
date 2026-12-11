@@ -58,17 +58,11 @@ fn tailored_history_hide_is_persistent_without_touching_session_lifecycle() {
     instance.tool = "pi".into();
     instance.scratch = true;
     instance.command = "ledger run pi --profile aoe-capture-personal --".into();
+    instance.title = "Existing captured conversation".into();
     let original = serde_json::to_value(&*instance).unwrap();
     let shortcut = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
     env.view.handle_key(shortcut, None);
-    env.view
-        .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), None);
-    env.view
-        .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), None);
-    env.view
-        .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), None);
-    env.view
-        .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), None);
+    env.view.handle_paste("Existing captured conversation");
     env.view
         .handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE), None);
     assert!(
@@ -271,7 +265,7 @@ fn preview_info_follows_flag_and_never_auto_shows_in_live() {
         terminal
             .draw(|f| {
                 let area = f.area();
-                view.render(f, area, &theme, None, None, None);
+                view.render(f, area, &theme, None);
             })
             .unwrap();
         let buf = terminal.backend().buffer().clone();
@@ -431,7 +425,7 @@ fn ctrl_c_flash_renders_in_live_footer() {
         terminal
             .draw(|f| {
                 let area = f.area();
-                view.render(f, area, &theme, None, None, None);
+                view.render(f, area, &theme, None);
             })
             .unwrap();
         let buf = terminal.backend().buffer().clone();
@@ -491,7 +485,7 @@ fn preview_visible_rows_equal_output_area_with_info_shown() {
     terminal
         .draw(|f| {
             let area = f.area();
-            env.view.render(f, area, &theme, None, None, None);
+            env.view.render(f, area, &theme, None);
         })
         .unwrap();
 
@@ -524,7 +518,7 @@ fn unread_dot_yields_to_a_running_status() {
         let backend = TestBackend::new(120, 40);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|f| env.view.render(f, f.area(), &theme, None, None, None))
+            .draw(|f| env.view.render(f, f.area(), &theme, None))
             .unwrap();
         let buf = terminal.backend().buffer();
         let mut out = String::new();
@@ -555,12 +549,12 @@ fn unread_dot_yields_to_a_running_status() {
     );
 }
 
-/// Sunk rows never paint the unread dot. Archiving or snoozing an unread
-/// row dismisses it; surfacing it as unread contradicts that. The snooze
+/// Sunk rows never paint the unread dot. Archiving, snoozing, or ignoring an
+/// unread row dismisses it; surfacing it as unread contradicts that. The snooze
 /// case must hold in every sort mode, not just Attention (#2571).
 #[test]
 #[serial]
-fn unread_dot_suppressed_on_archived_and_snoozed() {
+fn unread_dot_suppressed_on_archived_snoozed_and_ignored() {
     use crate::session::config::SortOrder;
     use crate::tui::styles::load_theme;
     use ratatui::backend::TestBackend;
@@ -575,7 +569,7 @@ fn unread_dot_suppressed_on_archived_and_snoozed() {
         let backend = TestBackend::new(120, 40);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|f| env.view.render(f, f.area(), &theme, None, None, None))
+            .draw(|f| env.view.render(f, f.area(), &theme, None))
             .unwrap();
         let buf = terminal.backend().buffer();
         let mut out = String::new();
@@ -621,6 +615,23 @@ fn unread_dot_suppressed_on_archived_and_snoozed() {
         !render(&mut env).contains('●'),
         "an archived unread row must not paint the unread dot"
     );
+
+    env.view.mutate_instance(&id, |inst| {
+        inst.unarchive();
+        inst.ignore();
+    });
+    env.view.flat_items = env.view.build_flat_items();
+    assert!(
+        !render(&mut env).contains('●'),
+        "an ignored unread row must not paint the unread dot"
+    );
+
+    env.view.mutate_instance(&id, |inst| inst.unignore());
+    env.view.flat_items = env.view.build_flat_items();
+    assert!(
+        render(&mut env).contains('●'),
+        "unignoring restores the unread dot"
+    );
 }
 
 /// Unread is an Agent-view concept: the dot marks agent output the user hasn't
@@ -642,7 +653,7 @@ fn unread_dot_never_paints_in_terminal_view() {
         let backend = TestBackend::new(120, 40);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|f| env.view.render(f, f.area(), &theme, None, None, None))
+            .draw(|f| env.view.render(f, f.area(), &theme, None))
             .unwrap();
         let buf = terminal.backend().buffer();
         let mut out = String::new();
@@ -1135,6 +1146,18 @@ fn test_quit_confirm_without_opt_out_keeps_flag() {
     assert!(env.view.confirm_before_quit);
 }
 
+/// The quit confirm names its keys, and the `q` that opened it accepts it.
+#[test]
+#[serial]
+fn test_quit_confirm_accepts_repeated_quit_key() {
+    let mut env = create_test_env_empty();
+    env.view.show_quit_confirm();
+    let screen = render_home_to_string(&mut env.view, 120, 40);
+    assert!(screen.contains("Press q again to confirm"), "{screen}");
+    let action = env.view.handle_key(key(KeyCode::Char('q')), None);
+    assert_eq!(action, Some(Action::Quit));
+}
+
 /// `?` opens help (a dialog for routing purposes); `Esc`, `?`, `q` and strict mode's `Q`
 /// all close it.
 #[test]
@@ -1369,6 +1392,13 @@ fn test_g_key_opens_group_picker() {
     env.view.handle_key(key(KeyCode::Enter), None);
     assert!(env.view.group_picker_dialog.is_none());
     assert_eq!(env.view.group_by, GroupByMode::Org);
+
+    // 'g' again, Down + Enter advances Org -> Status (#4867).
+    env.view.handle_key(key(KeyCode::Char('g')), None);
+    env.view.handle_key(key(KeyCode::Down), None);
+    env.view.handle_key(key(KeyCode::Enter), None);
+    assert!(env.view.group_picker_dialog.is_none());
+    assert_eq!(env.view.group_by, GroupByMode::Status);
 }
 
 #[test]
@@ -1594,4 +1624,56 @@ fn workshop_history_lock_contention_does_not_block_tui_keys_or_ticks() {
     release_tx.send(()).unwrap();
     owner.join().unwrap();
     worker.join().unwrap();
+}
+
+#[test]
+#[serial]
+fn untargeted_paste_survives_trash_and_enters_the_next_runnable_composer_once() {
+    let mut env = create_test_env_with_sessions(2);
+    let trash = env.view.selected_session.clone().unwrap();
+    let live = env
+        .view
+        .instances()
+        .find(|row| row.id != trash)
+        .unwrap()
+        .id
+        .clone();
+    env.view.mutate_instance(&trash, Instance::trash);
+    env.view.pending_paste = Some("saved dictation".into());
+    env.view.enforce_trash_read_only();
+    env.view.handle_paste("must not target Trash");
+    assert!(env.view.send_message_dialog.is_none());
+    assert_eq!(env.view.pending_paste.as_deref(), Some("saved dictation"));
+    env.view.select_session_by_id(&live);
+    env.view.view_mode = crate::tui::home::ViewMode::Terminal;
+    env.view.handle_key(key(KeyCode::Char('m')), None);
+    let mut composer = env
+        .view
+        .send_message_dialog
+        .take()
+        .expect("runnable composer");
+    assert!(matches!(composer.handle_key(key(KeyCode::Enter)),
+        crate::tui::dialogs::DialogResult::Submit(text) if text == "saved dictation"));
+    assert!(env.view.pending_paste.is_none());
+    env.view.handle_key(key(KeyCode::Char('m')), None);
+    let mut composer = env.view.send_message_dialog.take().expect("new composer");
+    composer.handle_paste("new message");
+    assert!(matches!(
+        composer.handle_key(key(KeyCode::Enter)),
+        crate::tui::dialogs::DialogResult::Submit(text) if text == "new message"
+    ));
+}
+
+/// Restoring a row that is not in the Trash says so instead of doing nothing.
+#[test]
+#[serial]
+fn restore_on_a_live_row_explains_itself() {
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.instance_at(0).id.clone();
+    env.view.select_session_by_id(&id);
+    env.view.restore_selected_from_trash();
+    assert_eq!(
+        env.view.status_flash_text(),
+        Some("Select a session under Trash to restore it")
+    );
 }

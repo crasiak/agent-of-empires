@@ -267,6 +267,50 @@ pub(in crate::tui) struct LiveSendState {
     pub leader: Option<(KeyCode, KeyModifiers)>,
 }
 
+/// A Session whose live control another window took. The footer names `taker`, and the
+/// preview reads `tmux_name` through capture-pane so the new owner can arm its VT pipe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tui) struct TakenLive {
+    pub session_id: String,
+    pub tmux_name: String,
+    pub taker: LiveTakeover,
+}
+
+/// The key that enters live mode on a Session's row: Tab, or Enter under
+/// `default_attach_mode = LiveSend`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum LiveKey {
+    Tab,
+    Enter,
+}
+
+/// Which kind of window took a Session's live control from this TUI, read from the
+/// size-owner id: the Web dashboard registers `live-*`, a TUI `tui-*`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum LiveTakeover {
+    Web,
+    Tui,
+    Other,
+}
+
+impl LiveTakeover {
+    pub(in crate::tui) fn from_owner_id(id: Option<&str>) -> Self {
+        match id {
+            Some(id) if id.starts_with("live-") => Self::Web,
+            Some(id) if id.starts_with("tui-") => Self::Tui,
+            _ => Self::Other,
+        }
+    }
+
+    pub(in crate::tui) fn label(self) -> &'static str {
+        match self {
+            Self::Web => "Web dashboard took control",
+            Self::Tui => "Another TUI took control",
+            Self::Other => "Another window took control",
+        }
+    }
+}
+
 /// Which paired tmux pane a live-send dispatch targets: the agent pane is the historical
 /// default, and the host and container terminal panes reuse the same machinery.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1454,6 +1498,11 @@ impl LiveCaptureWorker {
                         Option<String>,
                         Option<crate::tmux::PaneCursor>,
                     )> = None;
+                    // Whether the frame is pane 0's VT grid, for the link trace.
+                    #[cfg(unix)]
+                    let mut from_grid = false;
+                    #[cfg(not(unix))]
+                    let from_grid = false;
                     #[cfg(unix)]
                     let (capture, cursor_now) = if let Some(capture) = capture_override {
                         capture
@@ -1523,6 +1572,7 @@ impl LiveCaptureWorker {
                                         &command_deadline,
                                     )
                                 } else {
+                                    from_grid = true;
                                     let sample = v.sample_with_deadline(lines, &command_deadline);
                                     // A half-drawn synchronized-output frame is not
                                     // published: the bracket closing brings a whole one and
@@ -1620,6 +1670,18 @@ impl LiveCaptureWorker {
                                     None => 0,
                                 };
                                 if floor == 0 && debounce == 0 {
+                                    if tracing::enabled!(
+                                        target: "tui.preview_links",
+                                        tracing::Level::DEBUG
+                                    ) && crate::tmux::osc8::has_hyperlink(content.as_bytes())
+                                    {
+                                        tracing::debug!(
+                                            target: "tui.preview_links",
+                                            pane = %name,
+                                            from_grid,
+                                            "preview: published a frame carrying OSC 8"
+                                        );
+                                    }
                                     if let Ok(mut guard) = slot.lock() {
                                         *guard = Some(CaptureFrame {
                                             generation: generation_now,

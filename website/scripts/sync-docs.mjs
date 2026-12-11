@@ -201,7 +201,7 @@ const PAGES = [
     dest: "docs/development/releases.md",
     title: "Releases",
     description:
-      "Weekly release cadence, automated staging PR, post-merge tagger, and emergency-release path for Agent of Empires maintainers.",
+      "Release-plz release PRs, the release pipeline, and the nightly channel for Agent of Empires maintainers.",
   },
   {
     source: "docs/development/internals/structured-view.md",
@@ -255,9 +255,9 @@ const PAGES = [
   {
     source: "docs/structured-view.md",
     dest: "docs/structured-view.md",
-    title: "Structured View (Web Dashboard)",
+    title: "Structured View",
     description:
-      "The web dashboard's default structured view: native rendering of AI agent state via the Agent Client Protocol (ACP). Plan panels, tool-call cards, swipe-to-approve, multi-provider support.",
+      "The web dashboard's default structured view: native rendering of AI agent state via the Agent Client Protocol (ACP). Plan panels, tool-call cards, approval cards, multi-provider support.",
   },
   {
     source: "docs/structured-view/interface.md",

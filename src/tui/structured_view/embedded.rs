@@ -39,7 +39,6 @@ pub enum EmbeddedEvent {
 }
 
 const RETAINED_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
-const RETAINED_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 struct RetainedTextCache {
     width: u16,
@@ -63,10 +62,10 @@ pub struct RetainedView {
         Result<Option<crate::acp::client::http::RetainedReplay>, String>,
     >,
     known_highest: Option<u64>,
+    known_identity: Option<String>,
     known_coverage: Vec<(u64, u64)>,
     known_incomplete: bool,
     next_read: Instant,
-    next_recheck: Instant,
     message: String,
 }
 
@@ -110,10 +109,10 @@ impl RetainedView {
             load: None,
             result,
             known_highest: None,
+            known_identity: None,
             known_coverage: Vec::new(),
             known_incomplete: false,
             next_read: now,
-            next_recheck: now,
             message: "Daemon unavailable; retained transcript could not be read.".into(),
         };
         let Some(endpoint) = endpoint else {
@@ -139,6 +138,7 @@ impl RetainedView {
             self.state = Some(state);
         }
         self.known_highest = None;
+        self.known_identity = None;
         self.rediscover = false;
         Ok(())
     }
@@ -161,17 +161,19 @@ impl RetainedView {
         };
         let http = state.http.clone();
         let id = self.session_id.clone();
-        let known_highest = if self.known_incomplete && Instant::now() >= self.next_recheck {
-            None
-        } else {
-            self.known_highest
-        };
+        let known_identity = self.known_identity.clone();
         let (tx, result) = tokio::sync::oneshot::channel();
         self.result = result;
         self.load = Some(tokio::spawn(async move {
             let read = async {
-                if let Some(highest) = known_highest {
-                    if http.replay(&id, u64::MAX).await?.highest_seq == highest {
+                if let Some(identity) = known_identity {
+                    if http
+                        .replay_retained_page(&id, u64::MAX, 1, None)
+                        .await?
+                        .history_identity
+                        .as_deref()
+                        == Some(identity.as_str())
+                    {
                         return Ok(None);
                     }
                 }
@@ -208,18 +210,15 @@ impl RetainedView {
         self.next_read = now + RETAINED_REFRESH_INTERVAL;
         match result {
             Ok(Some(replay)) => {
-                let changed = self.known_highest != Some(replay.highest_seq)
+                let changed = self.known_identity.as_deref()
+                    != Some(replay.history_identity.as_str())
+                    || self.known_highest != Some(replay.highest_seq)
                     || self.known_coverage != replay.coverage
                     || self.known_incomplete != replay.incomplete;
                 self.known_highest = Some(replay.highest_seq);
+                self.known_identity = Some(replay.history_identity);
                 self.known_coverage = replay.coverage;
                 self.known_incomplete = replay.incomplete;
-                self.next_recheck = now
-                    + if changed {
-                        RETAINED_REFRESH_INTERVAL
-                    } else {
-                        RETAINED_RECHECK_INTERVAL
-                    };
                 if !changed {
                     return false;
                 }
@@ -239,13 +238,14 @@ impl RetainedView {
                     );
                 }
                 if let Some(state) = self.state.as_mut() {
-                    state.transcript.server_rows = snapshot.rows;
+                    state.transcript.set_rows(snapshot.rows);
                 }
                 self.unfinished_outputs = snapshot.unfinished_outputs;
             }
             Ok(None) => return false,
             Err(error) => {
                 self.known_highest = None;
+                self.known_identity = None;
                 self.rediscover = true;
                 let message = format!("Transcript read failed: {error}");
                 let changed = self.message != message;
@@ -270,7 +270,7 @@ impl RetainedView {
             .state
             .as_ref()
             .filter(|state| {
-                !state.transcript.server_rows.is_empty() || !self.unfinished_outputs.is_empty()
+                !state.transcript.rows().is_empty() || !self.unfinished_outputs.is_empty()
             })
             .map_or_else(Default::default, |state| {
                 render::wrapped_transcript(
@@ -379,7 +379,6 @@ impl Drop for RetainedView {
         }
     }
 }
-
 pub struct EmbeddedView {
     state: StructuredViewState,
     toast_deadline: Option<Instant>,
@@ -448,11 +447,111 @@ impl EmbeddedView {
         }
     }
 
+    /// Toast the view is showing, for the paste handoff's submit assertion.
+    #[cfg(test)]
+    pub(crate) fn toast_text(&self) -> Option<&str> {
+        self.state.toast.as_ref().map(|toast| toast.text.as_str())
+    }
+
+    /// Offer these slash commands to the composer, so a pasted `/` query opens
+    /// the picker the replay has to get past.
+    #[cfg(test)]
+    pub(crate) fn offer_commands_for_test(&mut self, names: &[&str]) {
+        self.state.transcript.available_commands = names
+            .iter()
+            .map(|name| crate::acp::state::AvailableCommand {
+                name: (*name).to_string(),
+                description: String::new(),
+                accepts_input: false,
+                input_hint: None,
+            })
+            .collect();
+    }
+
+    /// Prompts the daemon took from this view. The paste drain advances its
+    /// replay only when this grows, so a rejected prompt is not counted as sent.
+    pub(crate) fn accepted_submits(&self) -> u64 {
+        self.state.accepted_submits
+    }
+
+    /// True when the last submit was refused and its text restored to the
+    /// composer.
+    pub(crate) fn last_submit_rejected(&self) -> bool {
+        self.state.submit_rejected
+    }
+
+    /// Prompts this view submitted, in order: test read for the paste-drain
+    /// handoff's Enter boundary.
+    #[cfg(test)]
+    pub(crate) fn submitted_prompts(&self) -> &[String] {
+        &self.state.submitted_prompts
+    }
+
     /// Composer content, joined on newlines: test read for the paste-drain
     /// handoff.
     #[cfg(test)]
     pub(crate) fn composer_text(&self) -> String {
         self.state.composer.lines().join("\n")
+    }
+
+    /// Take the prompt a refused send restored to the composer, so the replay
+    /// submits it on its own Enter instead of appending the next segment to it.
+    /// Empty once the composer holds anything else: that is the reader's own
+    /// draft, not the refused segment.
+    pub(crate) fn take_restored_prompt(&mut self) -> String {
+        let restored = self.state.restored_prompt.take();
+        self.state.submit_rejected = false;
+        match restored {
+            Some(text) if text == self.state.composer.lines().join("\n").trim() => {
+                self.state.take_composer_text()
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// Drain the composer into the caller's buffer, whitespace intact. The
+    /// replay parks text the composer already holds, so it lands on an empty
+    /// composer and a blocked send takes only the segment it pasted.
+    pub(crate) fn take_held_text(&mut self) -> String {
+        self.state.take_composer_raw()
+    }
+
+    /// Submit one frozen replay segment as its own prompt. A paste can open the
+    /// `/` or `@` completion pickers, whose Enter accepts the completion instead
+    /// of sending, so the segment goes through the composer's submit path
+    /// directly and the picker never sees the key.
+    pub(crate) async fn submit_replayed_segment(&mut self, segment: &str) {
+        self.paste_text_with_file_load(segment).await;
+        let text = self.state.take_composer_text();
+        // The submit lock holds the segment as a draft, matching a live Enter.
+        if self.state.in_flight {
+            self.state.set_composer_text(&text);
+            return;
+        }
+        super::send_prompt_now(&mut self.state, &mut self.toast_deadline, &text).await;
+    }
+
+    /// Take back whatever the view left in its composer after an Enter it did not
+    /// submit, whether the daemon refused it or the submit lock held it, so the
+    /// caller's buffer is the segment's only owner.
+    pub(crate) fn take_unsubmitted_text(&mut self) {
+        self.state.take_composer_text();
+        self.state.submit_rejected = false;
+        self.state.restored_prompt = None;
+    }
+
+    /// Accept the next `count` submits without a daemon, holding the submit lock
+    /// as a `Sent` response does until the turn-start echo clears it.
+    #[cfg(test)]
+    pub(crate) fn accept_submits_for_test(&mut self, count: usize) {
+        self.state.accept_submits_for_test = count;
+    }
+
+    /// The socket's turn-start echo releasing the submit lock, for tests with no
+    /// connection to deliver it.
+    #[cfg(test)]
+    pub(crate) fn end_turn_for_test(&mut self) {
+        self.state.in_flight = false;
     }
 
     /// The session this view is streaming.
@@ -586,7 +685,7 @@ impl EmbeddedView {
     /// `width` columns, so the home view's selection extraction slices match the
     /// on-screen geometry. Styles are irrelevant to extraction.
     pub fn selection_text(&self, width: u16) -> ratatui::text::Text<'static> {
-        render::wrapped_transcript(
+        render::project_transcript(
             &self.state,
             &crate::tui::styles::Theme::default(),
             width,
@@ -648,11 +747,11 @@ mod retained_tests {
             branch: "retained-paths".into(),
             main_repo_path: main.to_string_lossy().into_owned(),
             managed_by_aoe: true,
-            created_at: chrono::Utc::now(),
+            created_at: crate::time::Timestamp::now(),
             base_branch: None,
         });
         let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
-        let at = chrono::DateTime::from_timestamp(100, 0).unwrap();
+        let at = crate::time::Timestamp::from_unix_secs(100).unwrap();
         state
             .acp_event_store
             .record(
@@ -664,6 +763,7 @@ mod retained_tests {
                         name: "Edit".into(),
                         kind: "edit".into(),
                         args_preview: "{}".into(),
+                        prompt: None,
                         started_at: at,
                         parent_tool_call_id: None,
                         memory_recall: None,
@@ -795,7 +895,7 @@ mod retained_tests {
                     message_id: None,
                 },
             );
-            state.transcript.server_rows = model.into_rows();
+            state.transcript.set_rows(model.into_rows());
             let mut view = RetainedView::new(None, &inst);
             view.state = Some(state);
             for width in [8, 32] {
@@ -850,7 +950,7 @@ mod retained_tests {
         let http = crate::acp::client::HttpClient::new(endpoint.clone()).unwrap();
         let mut state = StructuredViewState::new(inst.id.clone(), endpoint, http, None);
         let mut model = crate::acp::transcript::TranscriptModel::new();
-        let at = chrono::DateTime::from_timestamp(100, 0).unwrap();
+        let at = crate::time::Timestamp::from_unix_secs(100).unwrap();
         model.apply_event(
             1,
             &Event::ToolCallStarted {
@@ -859,6 +959,7 @@ mod retained_tests {
                     name: "ProjectionTool".into(),
                     kind: "edit".into(),
                     args_preview: "arguments ".repeat(12),
+                    prompt: None,
                     started_at: at,
                     parent_tool_call_id: None,
                     memory_recall: None,
@@ -882,7 +983,7 @@ mod retained_tests {
                 async_subagent: false,
             },
         );
-        state.transcript.server_rows = model.into_rows();
+        state.transcript.set_rows(model.into_rows());
         let mut view = RetainedView::new(None, &inst);
         view.state = Some(state);
         assert!(view.rendered_text(80).is_none());
@@ -981,7 +1082,7 @@ mod retained_tests {
                 let http = crate::acp::client::HttpClient::new(endpoint.clone()).unwrap();
                 let mut state = StructuredViewState::new(inst.id.clone(), endpoint, http, None);
                 let mut model = crate::acp::transcript::TranscriptModel::new();
-                let at = chrono::DateTime::from_timestamp(100, 0).unwrap();
+                let at = crate::time::Timestamp::from_unix_secs(100).unwrap();
                 model.apply_event(
                     1,
                     &Event::ToolCallStarted {
@@ -990,6 +1091,7 @@ mod retained_tests {
                             name: "RetainedTool".into(),
                             kind: kind.into(),
                             args_preview: format!("{}\nARGUMENT-END", "argument ".repeat(40)),
+                            prompt: None,
                             started_at: at,
                             parent_tool_call_id: None,
                             memory_recall: None,
@@ -1039,7 +1141,7 @@ mod retained_tests {
                         async_subagent: false,
                     },
                 );
-                state.transcript.server_rows = model.into_rows();
+                state.transcript.set_rows(model.into_rows());
                 let mut view = RetainedView::new(None, &inst);
                 view.state = Some(state);
                 for width in [32, 80] {
@@ -1174,11 +1276,11 @@ mod retained_tests {
                         is_error: failed,
                         content: final_text.into(),
                         output: blocks.clone(),
-                        completed_at: chrono::Utc::now(),
+                        completed_at: crate::time::Timestamp::now(),
                         async_subagent: false,
                     },
                 );
-                state.transcript.server_rows = model.into_rows();
+                state.transcript.set_rows(model.into_rows());
                 let mut view = RetainedView::new(None, &inst);
                 view.state = Some(state);
                 for width in [32, 80] {
@@ -1249,6 +1351,7 @@ mod retained_tests {
                         vec![(1, highest_seq)]
                     },
                     incomplete,
+                    history_identity: "fixture".into(),
                 })))
                 .unwrap();
                 assert!(view.tick());
@@ -1302,7 +1405,8 @@ mod retained_tests {
                                 name: "RetainedTool".into(),
                                 kind: "execute".into(),
                                 args_preview: "{}".into(),
-                                started_at: chrono::Utc::now(),
+                                prompt: None,
+                                started_at: crate::time::Timestamp::now(),
                                 parent_tool_call_id: None,
                                 memory_recall: None,
                                 diffs: Vec::new(),
@@ -1394,7 +1498,8 @@ mod retained_tests {
                             name: "PendingTool".into(),
                             kind: "execute".into(),
                             args_preview: "{}".into(),
-                            started_at: chrono::Utc::now(),
+                            prompt: None,
+                            started_at: crate::time::Timestamp::now(),
                             parent_tool_call_id: None,
                             memory_recall: None,
                             diffs: Vec::new(),
@@ -1520,7 +1625,7 @@ mod retained_tests {
     async fn retained_refresh_preserves_content_on_failure_and_replaces_reset_history() {
         use crate::acp::state::Event;
         use axum::{middleware, response::IntoResponse};
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let _app = crate::session::test_support::isolate_app_dir();
         let _discovery = crate::session::test_support::EnvGuard::unset(&[
             "AOE_DAEMON_URL",
@@ -1537,13 +1642,14 @@ mod retained_tests {
                     &id,
                     seq,
                     &Event::AgentMessageChunk {
-                        text: "KEEP-ON-ERROR\n\n".into(),
+                        text: "ORIGINAL-RETAINED\n\n".into(),
                         message_id: None,
                     },
                 )
                 .unwrap();
         }
         let failing = Arc::new(AtomicBool::new(false));
+        let full_reads = Arc::new(AtomicUsize::new(0));
         let app = Router::new()
             .route(
                 "/api/sessions/{id}/acp/replay",
@@ -1551,13 +1657,17 @@ mod retained_tests {
             )
             .with_state(state.clone())
             .layer(middleware::from_fn_with_state(
-                failing.clone(),
-                |State(failing): State<Arc<AtomicBool>>,
+                (failing.clone(), full_reads.clone()),
+                |State((failing, full_reads)): State<(Arc<AtomicBool>, Arc<AtomicUsize>)>,
                  request: axum::extract::Request,
                  next: middleware::Next| async move {
                     if failing.load(Ordering::SeqCst) {
                         StatusCode::SERVICE_UNAVAILABLE.into_response()
                     } else {
+                        let query = axum::extract::Query::<crate::acp::protocol::ReplayQuery>::try_from_uri(request.uri()).unwrap().0;
+                        if query.since != u64::MAX {
+                            full_reads.fetch_add(1, Ordering::SeqCst);
+                        }
                         next.run(request).await
                     }
                 },
@@ -1591,12 +1701,33 @@ mod retained_tests {
         assert!(finish(&mut view).await);
         assert!(prepared_text(&mut view, 80)
             .to_string()
-            .contains("KEEP-ON-ERROR"));
+            .contains("ORIGINAL-RETAINED"));
         assert!(!view.tick(), "not due");
         assert!(
             !refresh(&mut view).await,
             "unchanged metadata must not invalidate selection"
         );
+        state.acp_event_store.delete_session(&id);
+        for seq in 1..=2 {
+            state
+                .acp_event_store
+                .record(
+                    &id,
+                    seq,
+                    &Event::AgentMessageChunk {
+                        text: "KEEP-ON-ERROR\n\n".into(),
+                        message_id: None,
+                    },
+                )
+                .unwrap();
+        }
+        assert!(
+            refresh(&mut view).await,
+            "same sequence bounds must not hide replacement"
+        );
+        let changed = prepared_text(&mut view, 80).to_string();
+        assert!(changed.contains("KEEP-ON-ERROR"));
+        assert!(!changed.contains("ORIGINAL-RETAINED"));
         failing.store(true, Ordering::SeqCst);
         assert!(refresh(&mut view).await);
         assert!(view.message.contains("503"));
@@ -1676,16 +1807,30 @@ mod retained_tests {
             .unwrap();
         assert!(refresh(&mut view).await);
         assert!(view.message.contains("incomplete"));
-        let rechecked_at = Instant::now();
-        view.next_recheck = rechecked_at;
-        assert!(
-            !refresh(&mut view).await,
-            "unchanged authoritative replay must preserve selection"
-        );
-        assert!(
-            view.next_recheck >= rechecked_at + RETAINED_RECHECK_INTERVAL,
-            "stable gaps must not cause full replays at every metadata poll"
-        );
+        let previous_reads = full_reads.load(Ordering::SeqCst);
+        for unrelated_write in [false, true] {
+            if unrelated_write {
+                state
+                    .acp_event_store
+                    .record(
+                        "unrelated",
+                        1,
+                        &Event::Stopped {
+                            reason: "done".into(),
+                        },
+                    )
+                    .unwrap();
+            }
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(3600)).await;
+            tokio::time::resume();
+            assert!(!refresh(&mut view).await);
+            assert_eq!(
+                full_reads.load(Ordering::SeqCst),
+                previous_reads,
+                "unchanged retention gaps must not refetch or refold history"
+            );
+        }
         state
             .acp_event_store
             .record(
@@ -1697,12 +1842,12 @@ mod retained_tests {
                 },
             )
             .unwrap();
-        view.next_recheck = Instant::now();
         assert!(refresh(&mut view).await);
+        assert!(!view.message.contains("incomplete"));
         assert!(prepared_text(&mut view, 80)
             .to_string()
             .contains("BACKFILLED"));
-        assert!(!view.message.contains("incomplete"));
+        assert_eq!(full_reads.load(Ordering::SeqCst), previous_reads + 1);
         replacement.abort();
         let _ = replacement.await;
     }
@@ -1728,6 +1873,7 @@ mod retained_tests {
                             return axum::Json(serde_json::json!({
                                 "frames": [], "lost": false, "highest_seq": 0,
                                 "lowest_seq": null, "next_cursor": null, "has_more": false,
+                                "history_identity": "refresh-fixture",
                             }))
                             .into_response();
                         }
@@ -1744,7 +1890,7 @@ mod retained_tests {
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut inst = crate::session::Instance::new("retained", "/tmp");
-        inst.trashed_at = Some(chrono::Utc::now());
+        inst.trashed_at = Some(crate::time::Timestamp::now());
         for id in ["obsolete", "refresh"] {
             inst.id = id.into();
             let mut obsolete = RetainedView::new(Some(endpoint.clone()), &inst);
