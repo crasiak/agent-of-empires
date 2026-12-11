@@ -491,6 +491,7 @@ impl Instance {
     }
 
     /// A recovered fork child skips the policy, as the pending fork did.
+    #[cfg(test)]
     fn capture_then_apply_resume_policy(
         &mut self,
         storage: &dyn crate::session::SessionStore,

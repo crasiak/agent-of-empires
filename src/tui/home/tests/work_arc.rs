@@ -1662,7 +1662,7 @@ fn the_first_snapshot_settles_every_band_before_the_first_draw() {
     let sessions = env
         .view
         .instances()
-        .map(|row| crate::server::api::sessions::session_response_from_instance(row))
+        .map(crate::server::api::sessions::session_response_from_instance)
         .collect();
     env.view
         .apply_canonical_projection(&fixture_snapshot(sessions, "test", "test", 3), false)

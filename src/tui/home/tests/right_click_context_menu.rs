@@ -650,28 +650,27 @@ fn right_click_session_menu_hides_group_actions_outside_manual_mode() {
     use crate::session::config::GroupByMode;
     let mut env = create_test_env_with_groups();
     setup_inner(&mut env);
-    for mode in [GroupByMode::Project] {
-        env.view.group_by = mode;
-        env.view.flat_items = env.view.build_flat_items();
-        env.view.context_menu = None;
-        let idx = env
-            .view
-            .flat_items
-            .iter()
-            .position(|item| matches!(item, Item::Session { .. }))
-            .expect("session row");
-        let row = env.view.list_inner_area.y + idx as u16;
-        assert!(env.view.handle_right_click(5, row));
-        let actions = menu_actions(&env);
-        assert!(
-            !actions.contains(&ContextMenuAction::MoveToGroup),
-            "{mode:?}"
-        );
-        assert!(
-            !actions.contains(&ContextMenuAction::RemoveFromGroup),
-            "{mode:?}"
-        );
-    }
+    let mode = GroupByMode::Project;
+    env.view.group_by = mode;
+    env.view.flat_items = env.view.build_flat_items();
+    env.view.context_menu = None;
+    let idx = env
+        .view
+        .flat_items
+        .iter()
+        .position(|item| matches!(item, Item::Session { .. }))
+        .expect("session row");
+    let row = env.view.list_inner_area.y + idx as u16;
+    assert!(env.view.handle_right_click(5, row));
+    let actions = menu_actions(&env);
+    assert!(
+        !actions.contains(&ContextMenuAction::MoveToGroup),
+        "{mode:?}"
+    );
+    assert!(
+        !actions.contains(&ContextMenuAction::RemoveFromGroup),
+        "{mode:?}"
+    );
 }
 
 /// "Move to group" opens the Edit Session dialog with the cursor already on

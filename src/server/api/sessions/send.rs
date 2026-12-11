@@ -88,6 +88,7 @@ pub(crate) async fn send_terminal_message(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_terminal_message_inner(
     service: &SessionService,
     id: &str,

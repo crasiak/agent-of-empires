@@ -610,7 +610,7 @@ pub fn flatten_tree(
     );
 
     for root in roots_to_iterate {
-        flatten_group(root, instances, ranked, &mut items, 0, order, None);
+        flatten_group(root, instances, ranked, &mut items, 0, order);
     }
 
     items
@@ -623,7 +623,6 @@ fn flatten_group(
     items: &mut Vec<Item>,
     depth: usize,
     order: RowOrder,
-    profile: Option<&str>,
 ) {
     let session_count = count_sessions_in_group(&group.path, instances);
 
@@ -666,7 +665,7 @@ fn flatten_group(
     );
 
     for child in children_to_iterate {
-        flatten_group(child, instances, ranked, items, depth + 1, order, profile);
+        flatten_group(child, instances, ranked, items, depth + 1, order);
     }
 }
 
