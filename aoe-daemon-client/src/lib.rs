@@ -454,15 +454,32 @@ impl DaemonClient {
         epoch: &str,
         origin: PromptOrigin,
     ) -> Result<MutationReceipt<SessionResponse>, DaemonClientError> {
+        self.create_session_with_disposition(body, epoch, origin)
+            .await
+            .map(|(receipt, _)| receipt)
+    }
+
+    /// The boolean is true only for the daemon's authoritative 201 fresh-create reply.
+    pub async fn create_session_with_disposition(
+        &self,
+        body: &CreateSessionBody,
+        epoch: &str,
+        origin: PromptOrigin,
+    ) -> Result<(MutationReceipt<SessionResponse>, bool), DaemonClientError> {
         let mut request = self
             .http
             .post(self.sessions_url.clone())
             .timeout(Duration::from_secs(30 * 60))
+            .header(RUNTIME_EPOCH_HEADER, epoch)
             .json(body);
         if let Some(origin) = origin.as_header_value() {
             request = request.header(PromptOrigin::HEADER, origin);
         }
-        self.request_mutation_with_outcome(request, epoch).await
+        let response = self.request_response(request).await?;
+        let created = response.status() == reqwest::StatusCode::CREATED;
+        let cursor = mutation_cursor(response.headers(), epoch)?;
+        let outcome = decode_json(response).await?;
+        Ok((MutationReceipt { cursor, outcome }, created))
     }
 
     /// Request deferred cancellation; the returned cursor confirms the daemon
