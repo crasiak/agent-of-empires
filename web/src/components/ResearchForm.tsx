@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { getResearch, getResearchOutput, replyResearch, researchOperation } from "../lib/api";
 import type { ResearchDraft, ResearchInputs, ResearchOperation } from "../lib/types";
+import { newRandomId } from "../lib/randomId";
 
 interface Props {
   account: "personal" | "work";
@@ -13,7 +14,7 @@ interface Props {
 const fieldClass = "mt-1 w-full rounded-md border border-surface-700 bg-surface-950 p-2 text-sm text-text-primary";
 export function ResearchForm({ account, readOnly, initial, active = true, onAccountChange, onIdentity }: Props) {
   const [draft, setDraft] = useState(initial);
-  const [id] = useState(() => initial?.id ?? crypto.randomUUID());
+  const [id] = useState(() => initial?.id ?? newRandomId());
   const [original, setOriginal] = useState(initial?.original_prompt ?? "");
   const [inputs, setInputs] = useState<ResearchInputs>(
     initial?.inputs ?? {

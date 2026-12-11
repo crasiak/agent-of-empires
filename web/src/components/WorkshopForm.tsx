@@ -3,6 +3,7 @@ import { isWorkshopRequest } from "../lib/workshop";
 import { WorkshopWorkflow } from "./WorkshopWorkflow";
 import { getWorkshop, getWorkshopDefaults, workshopOperation } from "../lib/api";
 import type { WorkshopBundle, WorkshopEnvelope, WorkshopOperation, WorkshopRequest } from "../lib/types";
+import { newRandomId } from "../lib/randomId";
 
 interface Props {
   account: "personal" | "work";
@@ -17,7 +18,7 @@ const control =
 const button =
   "h-9 rounded-md border border-surface-700 px-3 text-xs text-text-primary hover:bg-surface-800 disabled:opacity-50";
 export function WorkshopForm({ account, readOnly, initial, active = true, onAccountChange, onIdentity }: Props) {
-  const [id] = useState(() => initial?.id ?? crypto.randomUUID());
+  const [id] = useState(() => initial?.id ?? newRandomId());
   const [request, setRequest] = useState(initial);
   const [envelope, setEnvelope] = useState<WorkshopEnvelope>(
     initial?.envelope ?? { account, idea: "", repository: "", slug: "", source_scope: "" },

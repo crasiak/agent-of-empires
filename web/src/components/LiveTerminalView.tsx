@@ -530,7 +530,8 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   useEffect(() => {
     const onFocusEvent = (e: Event) => {
       const detail = (e as CustomEvent<FocusTerminalDetail>).detail;
-      if (!active || policyRef.current.readOnly || !focusIntentMatches(detail, focusTarget, focusIndex, focusSession)) return;
+      if (!active || policyRef.current.readOnly || !focusIntentMatches(detail, focusTarget, focusIndex, focusSession))
+        return;
       // Latch the request's own target, so an indexless one stays open to any paired view.
       // Taking focus also settles a latched request for this view, so a later drain cannot reapply it.
       if (focusSelf()) consumePendingTerminalFocus(focusTarget, focusIndex, focusSession);

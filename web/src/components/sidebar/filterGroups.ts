@@ -62,13 +62,15 @@ function filterLevel<G extends SidebarGroup>(
   keepEmpty?: EmptyGroupFilter,
   ...parentNames: string[]
 ): G[] {
-  return groups
-    .map((g) => {
-      const names = g.headerless ? parentNames : [g.displayName, ...parentNames];
-      return { ...g, workspaces: g.workspaces.filter((v) => keep(v, ...names)) };
-    })
-    // Fork: a pinned empty header survives when its own filter keeps it.
-    .filter((g) => g.workspaces.length > 0 || (g.pinnedEmpty && keepEmpty?.(g, ...parentNames)));
+  return (
+    groups
+      .map((g) => {
+        const names = g.headerless ? parentNames : [g.displayName, ...parentNames];
+        return { ...g, workspaces: g.workspaces.filter((v) => keep(v, ...names)) };
+      })
+      // Fork: a pinned empty header survives when its own filter keeps it.
+      .filter((g) => g.workspaces.length > 0 || (g.pinnedEmpty && keepEmpty?.(g, ...parentNames)))
+  );
 }
 
 export function filterFlat(groups: SidebarGroup[], keep: RowFilter, keepEmpty?: EmptyGroupFilter): SidebarGroup[] {

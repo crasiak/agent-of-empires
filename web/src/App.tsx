@@ -1734,7 +1734,9 @@ function AppContent({
       // Named as its sidebar header is: the alias, else the folder name.
       const groupId = (session.main_repo_path ?? session.project_path).replace(/\/+$/, "");
       return {
-        project: sidebar.repoGroups.find((group) => group.id === groupId)?.displayName ?? (groupId.split("/").pop() || groupId),
+        project:
+          sidebar.repoGroups.find((group) => group.id === groupId)?.displayName ??
+          (groupId.split("/").pop() || groupId),
         open: () => {
           const profile = session.profile || requireProjectProfile();
           if (!profile) return;

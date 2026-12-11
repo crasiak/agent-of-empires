@@ -37,6 +37,7 @@ export function appEscape() {
     onToggleRightPanel: noop,
     onToggleTerminalFocus: noop,
     onSwitchTerminal: noop,
+    onTailored: noop,
   };
   renderHook(() => useKeyboardShortcuts(() => actions));
   return onEscape;
@@ -264,6 +265,9 @@ export function sidebarProps(workspaces: Workspace[], over: Partial<SidebarProps
       isCollapsed: () => false,
     }),
     nestedGroups: [],
+    repoGroups: [],
+    mainPanelFocused: false,
+    onUpdateRepoAppearance: noop,
     onToggleRepo: noop,
     onToggleSubgroup: noop,
     onMoveWorkspace: noop,
