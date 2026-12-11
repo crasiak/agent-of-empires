@@ -1588,21 +1588,34 @@ pub(crate) fn pi_supports_pinned_fork() -> bool {
 /// a full launch; a cold one took 12.7 s. The probe runs off the UI thread.
 pub(crate) const PI_WRAPPER_HELP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Whether the declared Pi wrapper at `program` forks with a pinned id, or `None` when its
-/// `--help` did not answer in time or failed. It is asked itself, because it may run a
+/// Inspects the `--help` of the declared Pi wrapper at `program`, or returns `None` when it
+/// did not answer in time or failed. The wrapper is asked itself, because it may run a
 /// different Pi than `which pi`. A launcher may start helpers, so a timeout kills the probe's
 /// process group; `run_agent_help` gives it null stdin, so it does not read the terminal.
-pub(crate) fn pi_wrapper_supports_pinned_fork(program: &std::path::Path) -> Option<bool> {
+/// Every caller shares one cached answer per wrapper file.
+fn pi_wrapper_help<R>(program: &std::path::Path, inspect: impl FnOnce(&str) -> R) -> Option<R> {
     let budget = HelpBudget {
         minimum_timeout: PI_WRAPPER_HELP_TIMEOUT,
         process_group: true,
     };
     // A real answer is never empty; the cache reports no answer as empty help.
     with_agent_help_in(&ambient_help_command(program), true, budget, |help| {
-        (!help.is_empty()).then(|| {
-            help_advertises_flag(help, "--fork") && help_advertises_flag(help, "--session-id")
-        })
+        (!help.is_empty()).then(|| inspect(help))
     })
+}
+
+/// Whether the declared Pi wrapper at `program` forks with a pinned id, or `None` when its
+/// `--help` did not answer in time or failed.
+pub(crate) fn pi_wrapper_supports_pinned_fork(program: &std::path::Path) -> Option<bool> {
+    pi_wrapper_help(program, |help| {
+        help_advertises_flag(help, "--fork") && help_advertises_flag(help, "--session-id")
+    })
+}
+
+/// Whether the declared Pi wrapper at `program` loads AoE's identity extension (`--extension`),
+/// or `None` when its `--help` did not answer in time or failed.
+pub(crate) fn pi_wrapper_supports_extension_flag(program: &std::path::Path) -> Option<bool> {
+    pi_wrapper_help(program, |help| help_advertises_flag(help, "--extension"))
 }
 
 const HELP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
