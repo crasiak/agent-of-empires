@@ -33,7 +33,13 @@ fn persisted_shapes_match_the_snapshot() {
                     ("skills.workshop_repository", "Fork: the Skill Workshop repository is unset by default"),
                 ],
             ),
-            "Instance": shape_skeleton(&crate::session::persisted_instance_sample(), &[]),
+            "Instance": shape_skeleton(
+                &crate::session::persisted_instance_sample(),
+                &[
+                    ("work_arc.attempts", "Fork: a fresh work arc has made no attempts"),
+                    ("work_arc.pending", "Fork: a fresh work arc has nothing pending"),
+                ],
+            ),
             "WorkerRecord": shape_skeleton(&crate::process::worker_registry::persisted_sample(), &[]),
         },
     });

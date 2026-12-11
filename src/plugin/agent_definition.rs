@@ -273,7 +273,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|group| {
+                .filter_map(|group| {
                     let hooks: Vec<_> = group["hooks"]
                         .as_array()
                         .unwrap()
@@ -303,7 +303,6 @@ mod tests {
                         || serde_json::json!({ "matcher": group.get("matcher"), "hooks": hooks }),
                     )
                 })
-                .flatten()
                 .collect();
             if !groups.is_empty() {
                 summary.insert(event.clone(), groups.into());
