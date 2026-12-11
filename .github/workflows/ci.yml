@@ -68,7 +68,10 @@ jobs:
       # #6339: shipped migrations stay an exact prefix of the table. Lists tags with
       # ls-remote and fetches only the newest stable and nightly tag (depth 1).
       - run: python3 scripts/check-migration-prefix.py --self-test
+      # Fork: the fork numbers upstream's migrations after its own, so upstream's release tags
+      # are not a prefix of its table. Its shipped history is fork main, checked by review.
       - name: Check shipped migrations are unchanged
+        if: github.repository == 'agent-of-empires/agent-of-empires'
         run: python3 scripts/check-migration-prefix.py --fetch-tags
       # Disabled until C25 to C29 remove Claude from core on
       # integration/claude-removal; enable there by dropping the `if`.
