@@ -650,7 +650,7 @@ fn commit_creation_under_filter(
     committed.source_profile = "default".into();
     committed.idempotency_key = Some(key.clone());
     committed.status = Status::Idle;
-    let row = crate::server::api::sessions::session_response_from_instance(&committed, false);
+    let row = crate::server::api::sessions::session_response_from_instance(&committed);
     Storage::new_unwatched("default")
         .unwrap()
         .update(|rows, _| {

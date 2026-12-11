@@ -137,6 +137,7 @@ fn local_pdf_extraction_and_failed_extractor_are_bounded() {
 fn shared_build_finalizes_before_return_and_cleans_partial_scratch_on_failure() {
     let _app = crate::session::test_support::isolate_app_dir();
     let params = || InstanceParams {
+        session_id: None,
         title: "Document".into(),
         title_typed: false,
         path: String::new(),

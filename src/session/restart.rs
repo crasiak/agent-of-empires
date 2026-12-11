@@ -230,6 +230,7 @@ mod tests {
         scheduled.tool = "codex".into();
         scheduled.status = Status::Running;
         scheduled.active_execution = Some(ActiveExecution {
+            container_cwd: None,
             launch_id: uuid::Uuid::new_v4().to_string(),
             binding: ExecutionBinding {
                 agent: "codex".into(),

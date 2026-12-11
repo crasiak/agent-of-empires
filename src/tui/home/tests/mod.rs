@@ -1135,9 +1135,7 @@ fn publish_stored_rows(env: &mut TestEnv, revision: u64) {
         .unwrap()
         .into_iter()
         .flat_map(|profile| Storage::new_unwatched(&profile).unwrap().load().unwrap())
-        .map(|instance| {
-            crate::server::api::sessions::session_response_from_instance(&instance, false)
-        })
+        .map(|instance| crate::server::api::sessions::session_response_from_instance(&instance))
         .collect();
     let snapshot = fixture_snapshot(sessions, "test", "test", revision);
     env.view

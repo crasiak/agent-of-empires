@@ -616,7 +616,7 @@ fn session_row(env: &TestEnv, grouped: bool) -> u16 {
                 .view
                 .get_instance(id)
                 .is_some_and(|inst| !inst.group_path.is_empty() == grouped),
-            Item::Group { .. } => false,
+            _ => false,
         })
         .expect("test env should have a matching session row");
     env.view.list_inner_area.y + idx as u16
@@ -650,7 +650,7 @@ fn right_click_session_menu_hides_group_actions_outside_manual_mode() {
     use crate::session::config::GroupByMode;
     let mut env = create_test_env_with_groups();
     setup_inner(&mut env);
-    for mode in [GroupByMode::Project, GroupByMode::Org] {
+    for mode in [GroupByMode::Project] {
         env.view.group_by = mode;
         env.view.flat_items = env.view.build_flat_items();
         env.view.context_menu = None;

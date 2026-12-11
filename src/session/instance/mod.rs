@@ -610,6 +610,11 @@ pub struct Instance {
     /// different concept with a different type and lifetime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_entered_at: Option<Timestamp>,
+    /// Fork: wall-clock launch of the current agent process; `None` until the first launch.
+    /// Intake reads it to tell a relaunch from the first launch, so it is not retired with
+    /// upstream's agent-update restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Timestamp>,
     /// The absolute agent program the last host launch ran, when native launch resolved it. It is
     /// a path only; hook output is never recorded here.
     #[serde(default, skip_serializing_if = "Option::is_none")]

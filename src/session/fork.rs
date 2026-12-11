@@ -56,26 +56,6 @@ pub enum ForkDenied {
 }
 
 impl ForkDenied {
-    /// A short reason for a refused create request: one clause, no title, id or remedy, so it
-    /// is safe to log and to put in an HTTP body.
-    pub fn reason(&self) -> &'static str {
-        match self {
-            Self::AgentCannotFork { .. } => "the parent's agent has no native fork capability",
-            Self::ChildNotCapturable { .. } => {
-                "the parent's agent mints the child's id, which AoE cannot capture for this launch"
-            }
-            Self::NoParentSession => "the parent has no single captured agent session id",
-            Self::UnqualifiedParent {
-                preallocated: true, ..
-            } => "the parent's agent session id was reserved at launch and never confirmed",
-            Self::UnqualifiedParent {
-                preallocated: false,
-                ..
-            } => "the parent's agent session id is recorded, but nothing qualifies it",
-            Self::UnlaunchedFork => "the parent is a fork that has not launched yet",
-        }
-    }
-
     /// The refusal phrased for a user, so the wording and its remedy live in
     /// one place. `title` names the session as the user knows it; `id` is what
     /// the remedy carries, because `resolve_session` resolves a title to

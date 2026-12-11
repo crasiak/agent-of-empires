@@ -121,6 +121,7 @@ impl Fixture {
             exported_default_store: None,
         };
         session.active_execution = Some(ActiveExecution {
+            container_cwd: None,
             launch_id: launch.into(),
             binding: binding.clone(),
             capture: Some(CaptureContext::Pi {

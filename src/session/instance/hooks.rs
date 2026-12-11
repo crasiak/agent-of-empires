@@ -365,7 +365,7 @@ pub(crate) fn host_hook_disclosure(
                      {}/$AOE_INSTANCE_ID/attention: an AskUserQuestion question, a notification \
                      message, or the permission's tool name; no other tool input; its output is \
                      discarded, so it never makes or alters a permission decision)",
-                    crate::hooks::identity_publisher_arg(event.publisher),
+                    crate::hooks::identity_publisher_arg(event.publisher.as_deref()),
                     crate::hooks::hook_base_path().display(),
                 ));
             }

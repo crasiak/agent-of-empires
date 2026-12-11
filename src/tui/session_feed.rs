@@ -1276,6 +1276,20 @@ impl SessionFeed {
                 .is_some_and(|commands| !commands.is_closed())
     }
 
+    /// Fork: a lease for a live-send worker the fork drives outside the attach flow (the
+    /// Tailored capture terminal), valid until the native grant changes.
+    pub(crate) fn native_live_lease(&self) -> Option<NativeLease> {
+        let generation = self.native_grant.load(Ordering::SeqCst);
+        if generation & 1 == 0 || !self.native_interaction_available() {
+            return None;
+        }
+        Some(NativeLease {
+            grant: self.native_grant.clone(),
+            generation,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
     pub(crate) fn native_input_lease(&self) -> Option<NativeInputLease> {
         let generation = self.native_grant.load(Ordering::SeqCst);
         if generation & 1 == 0 || !self.native_interaction_available() {

@@ -335,10 +335,10 @@ pub(super) async fn resolve_canonical_fork_seed(
             ));
         }
         let Ok(parent) = source.fork_parent_ref() else {
-            return Err(fork_refused(
+            return Err(api_error(
                 StatusCode::BAD_REQUEST,
-                &source.id,
-                "the parent's launch does not support a native fork",
+                "fork_unsupported",
+                "The source session's launch does not support a native fork",
             ));
         };
         return crate::session::fork::terminal_fork_seed(

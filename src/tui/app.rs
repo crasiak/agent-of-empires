@@ -3674,7 +3674,8 @@ impl App {
             self.home.clear_unread_on_view(id);
             self.home.stamp_last_accessed(id);
         }
-        self.select_after_attach(shown.last().map_or(session_id, String::as_str));
+        self.home
+            .select_session_by_id(shown.last().map_or(session_id, String::as_str));
 
         if let Err(e) = attach_result {
             tracing::warn!(target: "tui.input", "tmux attach returned error: {}", e);

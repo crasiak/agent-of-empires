@@ -30,7 +30,8 @@ fn event_commands(event: &ResolvedHookEvent, target: HookInstallTarget) -> Vec<S
         status_command_for_event(status, &event.waiting_tools, target, bound)
     });
     // The sandbox image has no `aoe` to parse the payload.
-    let attention = (event.attention && host).then(|| hook_command_attention(event.publisher));
+    let attention =
+        (event.attention && host).then(|| hook_command_attention(event.publisher.as_deref()));
     identity
         .into_iter()
         .chain(usage)

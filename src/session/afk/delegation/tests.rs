@@ -636,6 +636,7 @@ fn operator_grant_requires_two_fresh_acknowledgements_before_executable_confirma
         instance.source_profile = "afk-runtime-test".into();
         instance.agent_session_id = Some(uuid::Uuid::new_v4().to_string());
         instance.active_execution = Some(ActiveExecution {
+            container_cwd: None,
             launch_id: uuid::Uuid::new_v4().to_string(),
             capture: None,
             container: None,

@@ -1268,7 +1268,6 @@ async fn metadata_commit_rejects_partial_rows_without_rewriting_them() -> anyhow
     let response = update_session_color(
         State(state.clone()),
         Path(id.clone()),
-        axum::http::HeaderMap::new(),
         Ok(Json(serde_json::from_value(
             serde_json::json!({"color": "red"}),
         )?)),
@@ -16856,6 +16855,7 @@ async fn the_selected_work_verdict_survives_a_concurrent_pending_turn_drain() {
             prompt_id: None,
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         },
         Event::RateLimit {

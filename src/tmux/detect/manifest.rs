@@ -735,7 +735,14 @@ impl Manifest {
 
     pub(super) fn input_ready(&self, screen: &Screen, input_rules: &[&str]) -> bool {
         let matches = |rule: &Rule| {
-            !rule.is_hook && rule.matches(screen, None, &self.prompt_marker, &self.markers)
+            !rule.is_hook
+                && rule.matches(
+                    screen,
+                    None,
+                    &self.prompt_marker,
+                    self.input_box.as_ref(),
+                    &self.markers,
+                )
         };
         self.rules
             .iter()

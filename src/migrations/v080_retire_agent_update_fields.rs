@@ -1,6 +1,7 @@
-//! Migration v080: drop the fields the retired agent-update restart read. Session rows lose
-//! `started_at` and `launch_resolved_executable`. Both are ignored on load, so this only stops
-//! dead keys from lingering. Worker records are rewritten at each spawn, so theirs need nothing.
+//! Migration v080: drop the field the retired agent-update restart read. Session rows lose
+//! `launch_resolved_executable`; the fork keeps `started_at` for intake. The field is ignored
+//! on load, so this only stops a dead key from lingering. Worker records are rewritten at each
+//! spawn, so theirs need nothing.
 
 use super::sessions_file;
 use anyhow::Result;
@@ -8,7 +9,8 @@ use std::fs;
 use std::path::Path;
 use tracing::{info, warn};
 
-const RETIRED: [&str; 2] = ["started_at", "launch_resolved_executable"];
+// Fork: `started_at` stays; intake reads it to tell a relaunch from the first launch.
+const RETIRED: [&str; 1] = ["launch_resolved_executable"];
 
 pub fn run() -> Result<()> {
     for path in sessions_file::session_files(&crate::session::get_app_dir()?)? {
@@ -58,7 +60,7 @@ mod tests {
                         r#"[{"id":"a","started_at":"2026-01-01T00:00:00Z","launch_executable":"/bin/claude","launch_resolved_executable":"/opt/claude/2.1"},{"id":"b","launch_executable":"/bin/claude"}]"#,
                     ),
                     Some(
-                        r#"[{"id":"a","launch_executable":"/bin/claude"},{"id":"b","launch_executable":"/bin/claude"}]"#,
+                        r#"[{"id":"a","started_at":"2026-01-01T00:00:00Z","launch_executable":"/bin/claude"},{"id":"b","launch_executable":"/bin/claude"}]"#,
                     ),
                 ),
                 (Some(kept), Some(kept)),

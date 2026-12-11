@@ -138,7 +138,7 @@ fn hide_stopped_composes_with_highlight_filters_and_project_aliases() {
         let mut env = seeded_env(test_home(), &instances, true);
         env.view.hide_empty_groups = false;
         env.view.group_by = grouping;
-        env.view.sort_order = SortOrder::AZ;
+        env.view.sort_order = SortOrder::Name;
         for group in ["alpha", "beta", "gamma"] {
             env.view.repo_appearances.insert(
                 format!("/tmp/{group}"),

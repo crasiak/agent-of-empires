@@ -120,6 +120,7 @@ impl Instance {
             before_start_minted_for_launch: false,
             terminal_destination_preflight: false,
             capture_started_at: None,
+            started_at: None,
             launch_executable: None,
             pi_extension_launched: false,
             identity_publisher_launched: false,

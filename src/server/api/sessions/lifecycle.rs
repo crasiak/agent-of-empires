@@ -3234,6 +3234,7 @@ async fn finish_structured_restart(
                                     synthesized: true,
                                     origin: crate::daemon::PromptOrigin::Aoe,
                                     no_revive: true,
+                                    origin_session: None,
                                 },
                             )
                             .await;

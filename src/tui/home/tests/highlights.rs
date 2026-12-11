@@ -74,7 +74,7 @@ fn highlight_rebuild_restores_shifted_group_and_attention_skips_filtered_waiting
     let mut env = seeded_env(test_home(), &[a.clone(), b.clone()], false);
     let v = &mut env.view;
     v.group_by = GroupByMode::Project;
-    v.sort_order = SortOrder::AZ;
+    v.sort_order = SortOrder::Name;
     v.highlight_filters.sessions = vec![Some("red".into())];
     v.rebuild_flat_items();
     v.cursor = v
@@ -153,7 +153,7 @@ fn highlight_manual_groups_unify_headers_but_only_show_matching_sessions() {
     seed_profile("two", &[green]);
     let mut v = test_view(None);
     v.group_by = GroupByMode::Group;
-    v.sort_order = SortOrder::AZ;
+    v.sort_order = SortOrder::Name;
     v.highlight_filters.sessions = vec![Some("red".into())];
     v.rebuild_flat_items();
     let groups: Vec<_> = v

@@ -25,6 +25,7 @@ fn fixture(shared: Option<u16>) -> Fixture {
         row.source_profile = "batch-control".into();
         row.agent_session_id = Some(uuid::Uuid::new_v4().to_string());
         row.active_execution = Some(ActiveExecution {
+            container_cwd: None,
             launch_id: uuid::Uuid::new_v4().to_string(),
             capture: None,
             container: None,

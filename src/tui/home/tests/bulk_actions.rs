@@ -31,9 +31,7 @@ fn settle(env: &mut TestEnv) {
     let sessions = env
         .view
         .instances()
-        .map(|instance| {
-            crate::server::api::sessions::session_response_from_instance(instance, false)
-        })
+        .map(|instance| crate::server::api::sessions::session_response_from_instance(instance))
         .collect();
     let revision = env.view.session_feed.next_revision_for_test();
     env.view

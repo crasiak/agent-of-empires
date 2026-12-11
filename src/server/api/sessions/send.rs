@@ -1217,6 +1217,7 @@ mod send_output_tests {
                 false,
                 true,
                 false,
+                SendPane::LIVE,
                 &mut None,
             )
             .await;

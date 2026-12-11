@@ -4338,7 +4338,7 @@ fn unified_nested_groups_reveal_and_collapse_without_losing_selection() {
     }
     let mut view = test_view(None);
     view.group_by = crate::session::config::GroupByMode::Group;
-    view.sort_order = crate::session::config::SortOrder::AZ;
+    view.sort_order = crate::session::config::SortOrder::Name;
     view.unified_group_collapsed = std::collections::HashMap::from([
         ("work".to_string(), true),
         ("work/sub".to_string(), true),
@@ -4433,16 +4433,18 @@ fn same_named_groups_across_profiles_share_one_heading_and_picker_entry() {
     );
     // The shared heading still routes a row action to that row's own profile.
     let mut respond = view.session_feed.command_driver_for_test();
-    view.toggle_favorite_at_cursor().unwrap();
+    view.toggle_pin_at_cursor().unwrap();
     let (id, mutation) = respond(Ok(crate::daemon::RuntimeCursor {
         epoch: "test".into(),
         revision: view.session_feed.next_revision_for_test(),
     }))
-    .expect("favorite submitted");
+    .expect("pin submitted");
     assert_eq!(id, beta_work);
     assert!(matches!(
         mutation,
-        crate::daemon::SessionMutation::Favorite(body) if body.favorited
+        crate::daemon::SessionMutation::Pin(crate::daemon::UpdatePinBody::Unscoped {
+            pinned: true
+        })
     ));
 
     let theme = crate::tui::styles::Theme::default();

@@ -1005,6 +1005,7 @@ mod tests {
             pane_title: None,
             window_activity: None,
             window_size: None,
+            launch_report: None,
         };
         let host =
             |index| crate::tmux::TerminalSession::generate_name_indexed(&row.id, &row.title, index);
