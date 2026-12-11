@@ -519,14 +519,12 @@ update_check_mode = "off"
 
 [session]
 default_tool = "fake-agent"
+session_search_supervise = false
 
 [acp]
 structured_view = "off"
 
 {SYSTEMD_OFF}
-[session]
-session_search_supervise = false
-
 [app_state]
 has_seen_welcome = true
 has_responded_to_telemetry = true
