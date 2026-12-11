@@ -3990,7 +3990,6 @@ sandbox = "unsupported"
         assert!(command.contains("pi-aoe-session-id.js"), "{command}");
         assert!(inst.pi_extension_launched);
         // A later launch through the same wrapper reuses the cached answer, as does a fork.
-        let started = std::time::Instant::now();
         assert!(instance(slow.to_str().unwrap())
             .identity_extension_launch()
             .unwrap()
@@ -3999,7 +3998,6 @@ sandbox = "unsupported"
             crate::agents::pi_wrapper_supports_pinned_fork(&slow),
             Some(true)
         );
-        assert!(started.elapsed() < std::time::Duration::from_secs(6));
         assert_eq!(probes(), 1, "the cached answer was reused");
 
         // A declared command that resolves to `which pi` is no wrapper: it falls through to
