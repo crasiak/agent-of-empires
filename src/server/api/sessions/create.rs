@@ -229,7 +229,11 @@ pub(super) async fn resolve_canonical_fork_seed(
 ) -> Result<crate::session::ForkSeed, axum::response::Response> {
     let _namespace = state.profile_namespace.read().await;
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
-        return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        return Err(fork_refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            source_id,
+            "the daemon's session store is not healthy",
+        ));
     }
     let lock = state.instance_lock(source_id).await;
     let _guard = lock.lock().await;
@@ -239,7 +243,13 @@ pub(super) async fn resolve_canonical_fork_seed(
             let source = instances
                 .iter()
                 .find(|row| row.id == source_id)
-                .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+                .ok_or_else(|| {
+                    fork_refused(
+                        StatusCode::NOT_FOUND,
+                        source_id,
+                        "the parent session is gone",
+                    )
+                })?;
             let cache = state
                 .runtime_read_cache
                 .read()
@@ -249,7 +259,13 @@ pub(super) async fn resolve_canonical_fork_seed(
                 .iter()
                 .find(|profile| profile.name == source.source_profile)
                 .map(|profile| profile.identity)
-                .ok_or_else(|| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
+                .ok_or_else(|| {
+                    fork_refused(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        source_id,
+                        "the parent's profile is not loaded",
+                    )
+                })?;
             (source.source_profile.clone(), identity)
         };
         let worker_state = state.clone();
@@ -341,7 +357,13 @@ pub(super) async fn resolve_canonical_fork_seed(
     let source = instances
         .iter()
         .find(|row| row.id == source_id)
-        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+        .ok_or_else(|| {
+            fork_refused(
+                StatusCode::NOT_FOUND,
+                source_id,
+                "the parent session is gone",
+            )
+        })?;
     if source.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) {
         return Err((
             StatusCode::CONFLICT,

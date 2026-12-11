@@ -620,27 +620,26 @@ impl Instance {
         }
     }
 
-    /// The program of a launch the profile declares as Pi (`agent_execution_as.<tool> = "pi"`
-    /// plus an `agent_config_dir`) when it is not `which pi`. The caller has already checked the
-    /// rest of `NativeExecution::pi_declared_wrapper`: a host launch, no PATH override, and no
-    /// Ledger or document runtime.
-    fn declared_pi_wrapper(
+    /// The program of a launch the profile declares as Pi when it is not `which pi`: the
+    /// identity gate's copy of `NativeExecution::pi_declared_wrapper` (execution.rs), which
+    /// cannot be used here because the gate's answer is an input to that execution.
+    ///
+    /// - The declaration itself is the shared `declares_pi_execution`, so the two cannot
+    ///   disagree on it.
+    /// - The caller has already checked the host and PATH half with its own existing checks
+    ///   (not sandboxed, no PATH in the command or the resolved host environment), the same
+    ///   ones the `which pi` probe relies on; `runs_on_host_path` also compares the pane
+    ///   environment, which the gate has not built yet.
+    /// - The program resolves through AoE's own PATH from the project directory. With no PATH
+    ///   override that is the lookup `NativeLaunchInputs::resolve_program` makes.
+    /// - Ledger and document runtimes never reach this: the caller admits them first.
+    pub(super) fn declared_pi_wrapper(
         &self,
         config: &crate::session::config::Config,
     ) -> Option<std::path::PathBuf> {
-        if config
-            .session
-            .agent_execution_as
-            .get(&self.tool)
-            .map(String::as_str)
-            != Some("pi")
-        {
+        if !self.declares_pi_execution(&config.session) {
             return None;
         }
-        // Only whether a directory is declared matters here, not where `~` points.
-        config
-            .session
-            .agent_config_dir_for(&self.tool, &dirs::home_dir().unwrap_or_default())?;
         let parsed = launch_command::parse_launch_command(&self.get_tool_command())?;
         let program = which::which_in(
             parsed.words.first()?,

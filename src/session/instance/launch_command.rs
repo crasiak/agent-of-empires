@@ -3953,11 +3953,17 @@ sandbox = "unsupported"
         );
 
         // Slower than the 5 s first budget `which pi` gets, well inside the wrapper's 30 s.
+        // Each run appends a line to `calls`, so the test can count probes.
         crate::agents::forget_agent_help_for_test();
+        let calls = home.path().join("pi-slow.calls");
         let slow = write_wrapper(
             "pi-slow",
-            "#!/bin/sh\nsleep 7\nprintf '%s\\n' '--extension --session-id --fork'\n",
+            &format!(
+                "#!/bin/sh\necho run >> {}\nsleep 6\nprintf '%s\\n' '--extension --session-id --fork'\n",
+                shell_escape(calls.to_str().unwrap())
+            ),
         );
+        let probes = || std::fs::read_to_string(&calls).unwrap().lines().count();
         let mut inst = instance(slow.to_str().unwrap());
         let started = std::time::Instant::now();
         let (flag, env) = inst
@@ -3965,9 +3971,10 @@ sandbox = "unsupported"
             .unwrap()
             .expect("a slow declared wrapper that lists --extension gets the extension");
         assert!(
-            started.elapsed() >= std::time::Duration::from_secs(7),
+            started.elapsed() >= std::time::Duration::from_secs(6),
             "the wrapper itself was probed"
         );
+        assert_eq!(probes(), 1);
         assert!(flag.contains("pi-aoe-session-id.js"), "{flag}");
         assert!(env.contains("AOE_SESSION_ID_FILE="), "{env}");
         // The launch line carries it, so the row is eligible for a session-id poller.
@@ -3982,6 +3989,37 @@ sandbox = "unsupported"
             .unwrap();
         assert!(command.contains("pi-aoe-session-id.js"), "{command}");
         assert!(inst.pi_extension_launched);
+        // A later launch through the same wrapper reuses the cached answer, as does a fork.
+        let started = std::time::Instant::now();
+        assert!(instance(slow.to_str().unwrap())
+            .identity_extension_launch()
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            crate::agents::pi_wrapper_supports_pinned_fork(&slow),
+            Some(true)
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(6));
+        assert_eq!(probes(), 1, "the cached answer was reused");
+
+        // A declared command that resolves to `which pi` is no wrapper: it falls through to
+        // the `which pi` probe, whose stub here does not list --extension.
+        let config = crate::session::config::profile_config::resolve_config_or_warn(PROFILE);
+        let which_pi = home.path().join("bin/pi");
+        for command in ["pi", which_pi.to_str().unwrap()] {
+            crate::agents::forget_agent_help_for_test();
+            let inst = instance(command);
+            assert!(inst.declares_pi_execution(&config.session), "{command}");
+            assert_eq!(inst.declared_pi_wrapper(&config), None, "{command}");
+            assert!(
+                inst.identity_extension_launch().unwrap().is_none(),
+                "{command}"
+            );
+        }
+        assert_eq!(
+            instance(slow.to_str().unwrap()).declared_pi_wrapper(&config),
+            Some(slow.clone())
+        );
 
         // A wrapper whose help lacks the flag gets none, though nothing else changed.
         crate::agents::forget_agent_help_for_test();
