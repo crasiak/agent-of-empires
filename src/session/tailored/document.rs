@@ -188,11 +188,11 @@ fn validate_lock(bytes: &[u8], account: CaptureAccount) -> Result<()> {
         .as_array()
         .context("Missing document model resources")?;
     ensure!(
-        !resources.is_empty()
-            && resources.iter().all(|r| r["key"]
-                .as_str()
-                .is_some_and(|key| key.starts_with("models/") && key.len() > 7)),
-        "Document profiles must contain only model resources"
+        resources.iter().all(|r| r["key"].is_string())
+            && crate::session::tailored_surface::is_model_only(
+                resources.iter().filter_map(|r| r["key"].as_str())
+            ),
+        "Document profiles must contain only model resources and prompt-only packages"
     );
     Ok(())
 }
@@ -602,6 +602,10 @@ mod tests {
             CaptureAccount::Personal
         )
         .is_err());
+        let mut styled = lock.clone();
+        styled["resources"] =
+            serde_json::json!([{"key":"pi-package/house-writing-style"}, {"key":"models/work"}]);
+        assert!(validate_lock(&serde_json::to_vec(&styled).unwrap(), CaptureAccount::Work).is_ok());
         for key in [
             "skill/capture-idea",
             "pi-package/foo",
