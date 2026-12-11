@@ -320,6 +320,7 @@ pub(super) async fn resolve_canonical_fork_seed(
             ));
         }
         if source.effective_profile() != body.profile.as_deref().unwrap_or(&state.served_profile())
+            || !same_project
         {
             return Err(api_error(
                 StatusCode::CONFLICT,

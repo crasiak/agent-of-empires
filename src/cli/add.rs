@@ -359,7 +359,7 @@ struct CreationInputs {
     branch: Option<String>,
 }
 
-fn creation_inputs(args: &AddArgs) -> Result<CreationInputs> {
+fn creation_inputs(profile: &str, args: &AddArgs) -> Result<CreationInputs> {
     if args.interactive && !std::io::stdin().is_terminal() {
         bail!("--interactive requires a terminal; pass --title for non-interactive naming");
     }
@@ -373,7 +373,7 @@ fn creation_inputs(args: &AddArgs) -> Result<CreationInputs> {
     }
     if initial_prompt.is_some()
         && !(args.structured_view || args.agent.is_some())
-        && !terminal_prompt_is_deliverable(profile, &args)
+        && !terminal_prompt_is_deliverable(profile, args)
     {
         bail!(PROMPT_UNDELIVERABLE);
     }
@@ -427,7 +427,7 @@ fn resolve_creation<'a>(
     }
     Ok(CreationDecision::New(match inputs {
         Some(inputs) => inputs,
-        None => creation_inputs(args)?,
+        None => creation_inputs(profile, args)?,
     }))
 }
 
@@ -437,7 +437,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     let inputs = args
         .idempotency_key
         .is_none()
-        .then(|| creation_inputs(&args))
+        .then(|| creation_inputs(profile, &args))
         .transpose()?;
     let endpoint = require_daemon().await?;
     let local = endpoint.unix_path().is_some();
