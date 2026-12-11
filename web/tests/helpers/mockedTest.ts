@@ -100,6 +100,13 @@ export async function installDefaultMocks(page: Page) {
   await inert("/api/sandbox/login", { status: { state: "not_applicable" }, running: null, held_sessions: 0 });
   await inert(/^\/api\/sessions\/[^/]+\/queue$/, []);
   await inert(/^\/api\/sessions\/[^/]+\/diff\/files$/, { files: [], per_repo_bases: [], warning: null });
+  // Fork: repo appearances load with the sidebar; Session info polls usage, the Ledger run and host
+  // health, which answer as absent unless a spec routes them.
+  await inert("/api/app-state/repo-appearances", {});
+  await page.route(
+    (url) => url.pathname === "/api/system/health" || /^\/api\/sessions\/[^/]+\/(usage|ledger-run)$/.test(url.pathname),
+    (r) => (r.request().method() === "GET" ? r.fulfill({ status: 404, json: { error: "not_found" } }) : r.fallback()),
+  );
   await page.route(
     (url) => url.pathname === "/api/app-state/web-ui-state",
     (r) => (r.request().method() === "GET" ? r.fulfill({ json: {} }) : r.fulfill({ status: 204 })),
