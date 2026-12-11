@@ -465,7 +465,7 @@ jobs:
     # Queue runs read this file and that script from the group commit, so the
     # boundary is code-owner review of .github/.
     # Killswitch: repo variable AOE_MINI_DISABLED=true sends every run to macos-latest.
-    runs-on: ${{ ((github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.actor == 'dependabot[bot]' || github.event.pull_request.user.login == 'dependabot[bot]')) || (github.event_name == 'merge_group' && needs.macos-runner.outputs.runner != 'aoe-mini') || vars.AOE_MINI_DISABLED == 'true') && 'macos-latest' || fromJSON('["self-hosted","macOS","ARM64","aoe-mini"]') }}
+    runs-on: ${{ ((github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.actor == 'dependabot[bot]' || github.event.pull_request.user.login == 'dependabot[bot]')) || (github.event_name == 'merge_group' && needs.macos-runner.outputs.runner != 'aoe-mini') || github.repository != 'agent-of-empires/agent-of-empires' || vars.AOE_MINI_DISABLED == 'true') && 'macos-latest' || fromJSON('["self-hosted","macOS","ARM64","aoe-mini"]') }}
     permissions:
       contents: read
     # Allow cold compilation and both test stages within a bounded job.
