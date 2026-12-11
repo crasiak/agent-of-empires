@@ -287,9 +287,13 @@ fn prompt_too_large() -> String {
     )
 }
 
-#[tracing::instrument(target = "cli.add", skip_all, fields(profile = %profile))]
-pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
-    use crate::acp::client::{require_daemon, HttpClient};
+struct CreationInputs {
+    initial_prompt: Option<String>,
+    sandbox: bool,
+    branch: Option<String>,
+}
+
+fn creation_inputs(args: &AddArgs) -> Result<CreationInputs> {
     if args.interactive && !std::io::stdin().is_terminal() {
         bail!("--interactive requires a terminal; pass --title for non-interactive naming");
     }
@@ -330,6 +334,42 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     if args.workspace && branch.is_none() {
         bail!("--workspace requires --worktree with a non-empty branch name");
     }
+    Ok(CreationInputs {
+        initial_prompt,
+        sandbox,
+        branch: branch.map(str::to_owned),
+    })
+}
+
+enum CreationDecision<'a> {
+    Existing(&'a SessionResponse),
+    New(CreationInputs),
+}
+
+fn resolve_creation<'a>(
+    args: &AddArgs,
+    rows: &'a [SessionResponse],
+    key: &str,
+    profile: &str,
+    inputs: Option<CreationInputs>,
+) -> Result<CreationDecision<'a>> {
+    if let Some(row) = existing_creation(rows, key, profile)? {
+        return Ok(CreationDecision::Existing(row));
+    }
+    Ok(CreationDecision::New(match inputs {
+        Some(inputs) => inputs,
+        None => creation_inputs(args)?,
+    }))
+}
+
+#[tracing::instrument(target = "cli.add", skip_all, fields(profile = %profile))]
+pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
+    use crate::acp::client::{require_daemon, HttpClient};
+    let inputs = args
+        .idempotency_key
+        .is_none()
+        .then(|| creation_inputs(&args))
+        .transpose()?;
     let endpoint = require_daemon().await?;
     let local = endpoint.unix_path().is_some();
     let http = HttpClient::new(endpoint)?;
@@ -349,17 +389,25 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         .idempotency_key
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    if let Some(row) = existing_creation(&rows, &key, &profile)? {
-        if args.json {
-            print_creation_json(row, CreationDisposition::Existing, None, None)?;
-        } else {
-            println!("Resolved existing session: {} ({})", row.title, row.id);
+    let CreationInputs {
+        initial_prompt,
+        sandbox,
+        branch,
+    } = match resolve_creation(&args, &rows, &key, &profile, inputs)? {
+        CreationDecision::Existing(row) => {
+            if args.json {
+                print_creation_json(row, CreationDisposition::Existing, None, None)?;
+            } else {
+                println!("Resolved existing session: {} ({})", row.title, row.id);
+            }
+            if args.launch {
+                eprintln!("Existing creation was not relaunched; inspect the session before starting it explicitly");
+            }
+            return Ok(());
         }
-        if args.launch {
-            eprintln!("Existing creation was not relaunched; inspect the session before starting it explicitly");
-        }
-        return Ok(());
-    }
+        CreationDecision::New(inputs) => inputs,
+    };
+    let branch = branch.as_deref();
     anyhow::ensure!(
         !info.read_only && !info.cityhall_mode,
         "Daemon does not permit CLI creation"
@@ -1055,6 +1103,33 @@ mod tests {
         assert!(outcomes
             .iter()
             .all(|result| result.session.id == "same-session"));
+    }
+
+    #[test]
+    fn keyed_replay_does_not_read_an_obsolete_prompt_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("deleted-prompt.md");
+        let args = parse_add(&[
+            "aoe",
+            "add",
+            "--json",
+            "--idempotency-key",
+            "retry-key",
+            "--structured-view",
+            "--prompt-file",
+            missing.to_str().unwrap(),
+        ])
+        .unwrap();
+        let rows = vec![serde_json::from_value(serde_json::json!({
+            "id": "original", "profile": "owner", "status": "idle", "view": "structured",
+            "idempotency_key": "retry-key",
+        }))
+        .unwrap()];
+        match resolve_creation(&args, &rows, "retry-key", "owner", None).unwrap() {
+            CreationDecision::Existing(row) => assert_eq!(row.id, "original"),
+            CreationDecision::New(_) => panic!("a known key must resolve the original session"),
+        }
+        assert!(resolve_creation(&args, &[], "retry-key", "owner", None).is_err());
     }
 
     #[test]
