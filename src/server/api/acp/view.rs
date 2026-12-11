@@ -6345,494 +6345,499 @@ mod tests {
     #[serial_test::serial]
     async fn an_owed_switch_the_command_selector_refuses_ends_and_a_restart_launches(
     ) -> anyhow::Result<()> {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
-        let _store = crate::session::test_support::EnvGuard::set(&[(
-            "CLAUDE_CONFIG_DIR",
-            home.join(".claude"),
-        )]);
-        let argv = home.join("claude-argv");
-        let _claude = crate::session::test_support::install_login_shell_path_command(
-            &home,
-            "claude",
-            &format!(
-                "#!/bin/sh\necho \"$@\" >> {}\nexec sleep 60\n",
-                argv.display()
-            ),
-        );
-        crate::session::config::update_app_state(|state| {
-            state.has_acknowledged_agent_hooks = true
-        })?;
-        let project = tempfile::tempdir()?;
-        let path = project.path().to_str().unwrap();
-        // Each way out the ended text names: remove the flag, or clear AoE's id.
-        let owed = |title: &str| {
-            let mut row = structured_claude_row(title, path, None);
-            row.command = "claude --resume old-id".into();
-            row.agent_session_id = Some("sid-held".into());
-            row
-        };
-        let flag_removed = owed("owed own selector, flag removed");
-        let id_cleared = owed("owed own selector, id cleared");
-        // An earlier attempt leaves `launch_started` set: refused before a pane, or with its pane
-        // kept when the daemon stopped before moving the stage on.
-        #[derive(PartialEq)]
-        enum Tried {
-            Never,
-            Refused,
-            KeptPane,
-        }
-        let attempted = |title: &str| {
-            let mut row = owed(title);
-            row.command = "claude".into();
-            row
-        };
-        #[derive(PartialEq)]
-        enum Resume {
-            Switch,
-            Recovery,
-            // A retried switch whose handoff removal commits but fails canonical adoption.
-            SwitchAdoptionFails,
-        }
-        // (row, earlier attempt, what resumes the cleanup)
-        let cases = [
-            (flag_removed.clone(), Tried::Never, Resume::Switch),
-            (id_cleared.clone(), Tried::Never, Resume::Recovery),
-            (
-                attempted("owed own selector, refused, by switch"),
-                Tried::Refused,
-                Resume::Switch,
-            ),
-            (
-                attempted("owed own selector, refused, by recovery"),
-                Tried::Refused,
-                Resume::Recovery,
-            ),
-            (
-                attempted("owed own selector, pane kept"),
-                Tried::KeptPane,
-                Resume::Switch,
-            ),
-            (
-                owed("owed own selector, adoption fails"),
-                Tried::Never,
-                Resume::SwitchAdoptionFails,
-            ),
-        ];
-        let rows: Vec<_> = cases.iter().map(|case| case.0.clone()).collect();
-        let _panes: Vec<_> = rows
-            .iter()
-            .map(|row| {
-                crate::tmux::test_helpers::TmuxTestSession::from_name(
-                    crate::tmux::Session::generate_name(&row.id, &row.title),
-                )
-            })
-            .collect();
-        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
-        let db_path = project.path().join("events.db");
-        let state = crate::server::test_support::build_test_app_state_impl_with_event_store(
-            rows.clone(),
-            Vec::new(),
-            Vec::new(),
-            None,
-            Some(Arc::new(crate::acp::event_store::EventStore::open(
-                &db_path, 100,
-            )?)),
-            |_| {},
-            |supervisor| supervisor,
-        );
-        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        let db = rusqlite::Connection::open(&db_path)?;
-        let stored = |id: &str| -> anyhow::Result<Instance> {
-            let rows = crate::session::Storage::open_unwatched("default")?.load()?;
-            Ok(rows.into_iter().find(|r| r.id == id).unwrap())
-        };
-
-        // A poll of an ended row without its remedy, past the wait for a missing tmux server
-        // (none is left once the last pane ends), gives the remedy back after the pane's fate
-        // (#5829).
-        let poll = |row: &mut Instance| {
-            crate::tmux::refresh_session_cache();
-            row.unknown_since =
-                Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
-            row.update_status_with_metadata(None, None);
-            let remedy = format!(
-                " Terminal view can't start this Session again: {}",
-                Instance::command_selector_remedy(&row.id)
+        // Fork: the restart path's future outgrows a 2 MiB test thread when it sits inline
+        // on the test's stack, so the body runs boxed.
+        Box::pin(async move {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+            let _store = crate::session::test_support::EnvGuard::set(&[(
+                "CLAUDE_CONFIG_DIR",
+                home.join(".claude"),
+            )]);
+            let argv = home.join("claude-argv");
+            let _claude = crate::session::test_support::install_login_shell_path_command(
+                &home,
+                "claude",
+                &format!(
+                    "#!/bin/sh\necho \"$@\" >> {}\nexec sleep 60\n",
+                    argv.display()
+                ),
             );
-            assert_eq!(row.status, Status::Error, "{}", row.title);
-            assert!(
-                row.last_error
-                    .as_deref()
-                    .is_some_and(|error| error.ends_with(&remedy)),
-                "{}: {:?}",
-                row.title,
-                row.last_error
-            );
-        };
-
-        let mut kept_pane = None;
-        for (held, tried, resume) in &cases {
-            // Reserve as a daemon without the refusal did; the switch then drives it.
-            {
-                let (native, durable) = load_handoff_row(&state, "default", &held.id).await?;
-                let cached = find_instance(&state, &held.id).await.unwrap();
-                let instance = adopt_persisted_structured_instance(cached, durable, "default");
-                let driver = Arc::new(
-                    crate::session::try_acquire_terminal_handoff_driver(&held.id)?.unwrap(),
-                );
-                let seq = state.acp_event_store.highest_seq_checked(&held.id)?;
-                let reserve_state = state.clone();
-                tokio::task::spawn_blocking(move || {
-                    reserve_handoff_in(
-                        native,
-                        &instance,
-                        HandoffContext::Discard,
-                        None,
-                        seq,
-                        reserve_state,
-                        driver,
-                    )
-                    .map(|_| ())
-                })
-                .await??;
-            }
-            assert!(stored(&held.id)?.terminal_handoff.is_some());
-            let switch = || {
-                acp_disable(
-                    State(state.clone()),
-                    Path(held.id.clone()),
-                    axum::body::Bytes::from_static(b""),
-                )
+            crate::session::config::update_app_state(|state| {
+                state.has_acknowledged_agent_hooks = true
+            })?;
+            let project = tempfile::tempdir()?;
+            let path = project.path().to_str().unwrap();
+            // Each way out the ended text names: remove the flag, or clear AoE's id.
+            let owed = |title: &str| {
+                let mut row = structured_claude_row(title, path, None);
+                row.command = "claude --resume old-id".into();
+                row.agent_session_id = Some("sid-held".into());
+                row
             };
-            if *tried != Tried::Never {
-                let set_command = |command: &'static str| -> anyhow::Result<()> {
-                    crate::session::Storage::open_unwatched("default")?.update(|rows, _| {
-                        rows.iter_mut().find(|r| r.id == held.id).unwrap().command = command.into();
-                        Ok(())
-                    })
-                };
-                // The launch rereads its row after the hooks, so a selector added while they run
-                // reaches preflight past the switch's own check: refused after the reservation
-                // set `launch_started`, before any receipt or pane.
-                let entered = project.path().join("hook-entered");
-                let release = project.path().join("hook-release");
-                crate::session::config::update_config(|config| {
-                    config.hooks.on_launch = vec![format!(
-                        ": > '{}'; while [ ! -e '{}' ]; do sleep 0.01; done",
-                        entered.display(),
-                        release.display()
-                    )]
-                })?;
-                let launching = tokio::spawn(acp_disable(
-                    State(state.clone()),
-                    Path(held.id.clone()),
-                    axum::body::Bytes::from_static(b""),
-                ));
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while !entered.exists() {
-                    assert!(std::time::Instant::now() < deadline, "the launch hook ran");
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-                set_command("claude --resume old-id")?;
-                std::fs::write(&release, "")?;
-                let refused = launching.await?.into_response();
-                assert!(!refused.status().is_success(), "the launch refused it");
-                crate::session::config::update_config(|config| config.hooks.on_launch.clear())?;
-                std::fs::remove_file(&entered)?;
-                std::fs::remove_file(&release)?;
-                let tried_row = stored(&held.id)?;
-                let intent = tried_row
-                    .terminal_handoff
-                    .as_ref()
-                    .expect("launch still owed");
-                assert_eq!(intent.stage, HandoffStage::TerminalLaunchOwed);
-                assert!(intent.launch_started, "{}", held.title);
-                assert!(intent.launch.is_none(), "refused before the receipt");
-                if *tried == Tried::KeptPane {
-                    // A retry without the selector launches its pane, and the daemon stops before
-                    // the switch moves the stage on; the selector then comes back.
-                    set_command("claude")?;
-                    crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
-                    let (native, mut launch) =
-                        load_handoff_row(&state, "default", &held.id).await?;
-                    let key = handoff_key(&launch)?;
+            let flag_removed = owed("owed own selector, flag removed");
+            let id_cleared = owed("owed own selector, id cleared");
+            // An earlier attempt leaves `launch_started` set: refused before a pane, or with its pane
+            // kept when the daemon stopped before moving the stage on.
+            #[derive(PartialEq)]
+            enum Tried {
+                Never,
+                Refused,
+                KeptPane,
+            }
+            let attempted = |title: &str| {
+                let mut row = owed(title);
+                row.command = "claude".into();
+                row
+            };
+            #[derive(PartialEq)]
+            enum Resume {
+                Switch,
+                Recovery,
+                // A retried switch whose handoff removal commits but fails canonical adoption.
+                SwitchAdoptionFails,
+            }
+            // (row, earlier attempt, what resumes the cleanup)
+            let cases = [
+                (flag_removed.clone(), Tried::Never, Resume::Switch),
+                (id_cleared.clone(), Tried::Never, Resume::Recovery),
+                (
+                    attempted("owed own selector, refused, by switch"),
+                    Tried::Refused,
+                    Resume::Switch,
+                ),
+                (
+                    attempted("owed own selector, refused, by recovery"),
+                    Tried::Refused,
+                    Resume::Recovery,
+                ),
+                (
+                    attempted("owed own selector, pane kept"),
+                    Tried::KeptPane,
+                    Resume::Switch,
+                ),
+                (
+                    owed("owed own selector, adoption fails"),
+                    Tried::Never,
+                    Resume::SwitchAdoptionFails,
+                ),
+            ];
+            let rows: Vec<_> = cases.iter().map(|case| case.0.clone()).collect();
+            let _panes: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    crate::tmux::test_helpers::TmuxTestSession::from_name(
+                        crate::tmux::Session::generate_name(&row.id, &row.title),
+                    )
+                })
+                .collect();
+            crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+            let db_path = project.path().join("events.db");
+            let state = crate::server::test_support::build_test_app_state_impl_with_event_store(
+                rows.clone(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                Some(Arc::new(crate::acp::event_store::EventStore::open(
+                    &db_path, 100,
+                )?)),
+                |_| {},
+                |supervisor| supervisor,
+            );
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            let db = rusqlite::Connection::open(&db_path)?;
+            let stored = |id: &str| -> anyhow::Result<Instance> {
+                let rows = crate::session::Storage::open_unwatched("default")?.load()?;
+                Ok(rows.into_iter().find(|r| r.id == id).unwrap())
+            };
+
+            // A poll of an ended row without its remedy, past the wait for a missing tmux server
+            // (none is left once the last pane ends), gives the remedy back after the pane's fate
+            // (#5829).
+            let poll = |row: &mut Instance| {
+                crate::tmux::refresh_session_cache();
+                row.unknown_since =
+                    Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+                row.update_status_with_metadata(None, None);
+                let remedy = format!(
+                    " Terminal view can't start this Session again: {}",
+                    Instance::command_selector_remedy(&row.id)
+                );
+                assert_eq!(row.status, Status::Error, "{}", row.title);
+                assert!(
+                    row.last_error
+                        .as_deref()
+                        .is_some_and(|error| error.ends_with(&remedy)),
+                    "{}: {:?}",
+                    row.title,
+                    row.last_error
+                );
+            };
+
+            let mut kept_pane = None;
+            for (held, tried, resume) in &cases {
+                // Reserve as a daemon without the refusal did; the switch then drives it.
+                {
+                    let (native, durable) = load_handoff_row(&state, "default", &held.id).await?;
+                    let cached = find_instance(&state, &held.id).await.unwrap();
+                    let instance = adopt_persisted_structured_instance(cached, durable, "default");
                     let driver = Arc::new(
                         crate::session::try_acquire_terminal_handoff_driver(&held.id)?.unwrap(),
                     );
+                    let seq = state.acp_event_store.highest_seq_checked(&held.id)?;
+                    let reserve_state = state.clone();
                     tokio::task::spawn_blocking(move || {
-                        launch.start_terminal_handoff_in(&native, key, &driver, true)
+                        reserve_handoff_in(
+                            native,
+                            &instance,
+                            HandoffContext::Discard,
+                            None,
+                            seq,
+                            reserve_state,
+                            driver,
+                        )
+                        .map(|_| ())
                     })
                     .await??;
-                    set_command("claude --resume old-id")?;
-                    assert_eq!(
-                        argv_record(&argv, "--session-id sid-held\n").await,
-                        "--session-id sid-held\n",
-                        "the kept pane ran"
-                    );
-                    // Pane ids are never reused within a tmux server; the PID lookup is not
-                    // available in every environment.
-                    kept_pane =
-                        crate::tmux::first_pane_id(stored(&held.id)?.tmux_session()?.name());
-                    assert!(kept_pane.is_some());
-                    std::fs::remove_file(&argv)?;
                 }
-                crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
-            }
-            // The first cleanup fails after the skipped launch is saved, so the outcome must
-            // survive into a resumed cleanup.
-            db.execute(
-                "INSERT OR REPLACE INTO acp_rate_limit_budgets (session_id, spent, armed) VALUES (?1,2,1)",
-                [&held.id],
-            )?;
-            db.execute_batch(&format!("CREATE TRIGGER refuse_handoff_delete BEFORE DELETE ON acp_rate_limit_budgets WHEN OLD.session_id = '{}' BEGIN SELECT RAISE(ABORT, 'durable handoff cleanup blocked'); END;", held.id))?;
-            // Each fixture has the shape its row claims right before the switch under test.
-            let before = stored(&held.id)?;
-            let intent = before.terminal_handoff.as_ref().unwrap();
-            let shape = (intent.stage, intent.launch_started, intent.launch.is_some());
-            match tried {
-                Tried::Never => assert_eq!(
-                    shape,
-                    (HandoffStage::RetirementPending, false, false),
+                assert!(stored(&held.id)?.terminal_handoff.is_some());
+                let switch = || {
+                    acp_disable(
+                        State(state.clone()),
+                        Path(held.id.clone()),
+                        axum::body::Bytes::from_static(b""),
+                    )
+                };
+                if *tried != Tried::Never {
+                    let set_command = |command: &'static str| -> anyhow::Result<()> {
+                        crate::session::Storage::open_unwatched("default")?.update(|rows, _| {
+                            rows.iter_mut().find(|r| r.id == held.id).unwrap().command = command.into();
+                            Ok(())
+                        })
+                    };
+                    // The launch rereads its row after the hooks, so a selector added while they run
+                    // reaches preflight past the switch's own check: refused after the reservation
+                    // set `launch_started`, before any receipt or pane.
+                    let entered = project.path().join("hook-entered");
+                    let release = project.path().join("hook-release");
+                    crate::session::config::update_config(|config| {
+                        config.hooks.on_launch = vec![format!(
+                            ": > '{}'; while [ ! -e '{}' ]; do sleep 0.01; done",
+                            entered.display(),
+                            release.display()
+                        )]
+                    })?;
+                    let launching = tokio::spawn(acp_disable(
+                        State(state.clone()),
+                        Path(held.id.clone()),
+                        axum::body::Bytes::from_static(b""),
+                    ));
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while !entered.exists() {
+                        assert!(std::time::Instant::now() < deadline, "the launch hook ran");
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    set_command("claude --resume old-id")?;
+                    std::fs::write(&release, "")?;
+                    let refused = launching.await?.into_response();
+                    assert!(!refused.status().is_success(), "the launch refused it");
+                    crate::session::config::update_config(|config| config.hooks.on_launch.clear())?;
+                    std::fs::remove_file(&entered)?;
+                    std::fs::remove_file(&release)?;
+                    let tried_row = stored(&held.id)?;
+                    let intent = tried_row
+                        .terminal_handoff
+                        .as_ref()
+                        .expect("launch still owed");
+                    assert_eq!(intent.stage, HandoffStage::TerminalLaunchOwed);
+                    assert!(intent.launch_started, "{}", held.title);
+                    assert!(intent.launch.is_none(), "refused before the receipt");
+                    if *tried == Tried::KeptPane {
+                        // A retry without the selector launches its pane, and the daemon stops before
+                        // the switch moves the stage on; the selector then comes back.
+                        set_command("claude")?;
+                        crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+                        let (native, mut launch) =
+                            load_handoff_row(&state, "default", &held.id).await?;
+                        let key = handoff_key(&launch)?;
+                        let driver = Arc::new(
+                            crate::session::try_acquire_terminal_handoff_driver(&held.id)?.unwrap(),
+                        );
+                        tokio::task::spawn_blocking(move || {
+                            launch.start_terminal_handoff_in(&native, key, &driver, true)
+                        })
+                        .await??;
+                        set_command("claude --resume old-id")?;
+                        assert_eq!(
+                            argv_record(&argv, "--session-id sid-held\n").await,
+                            "--session-id sid-held\n",
+                            "the kept pane ran"
+                        );
+                        // Pane ids are never reused within a tmux server; the PID lookup is not
+                        // available in every environment.
+                        kept_pane =
+                            crate::tmux::first_pane_id(stored(&held.id)?.tmux_session()?.name());
+                        assert!(kept_pane.is_some());
+                        std::fs::remove_file(&argv)?;
+                    }
+                    crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+                }
+                // The first cleanup fails after the skipped launch is saved, so the outcome must
+                // survive into a resumed cleanup.
+                db.execute(
+                    "INSERT OR REPLACE INTO acp_rate_limit_budgets (session_id, spent, armed) VALUES (?1,2,1)",
+                    [&held.id],
+                )?;
+                db.execute_batch(&format!("CREATE TRIGGER refuse_handoff_delete BEFORE DELETE ON acp_rate_limit_budgets WHEN OLD.session_id = '{}' BEGIN SELECT RAISE(ABORT, 'durable handoff cleanup blocked'); END;", held.id))?;
+                // Each fixture has the shape its row claims right before the switch under test.
+                let before = stored(&held.id)?;
+                let intent = before.terminal_handoff.as_ref().unwrap();
+                let shape = (intent.stage, intent.launch_started, intent.launch.is_some());
+                match tried {
+                    Tried::Never => assert_eq!(
+                        shape,
+                        (HandoffStage::RetirementPending, false, false),
+                        "{}",
+                        held.title
+                    ),
+                    Tried::Refused => assert_eq!(
+                        shape,
+                        (HandoffStage::TerminalLaunchOwed, true, false),
+                        "{}",
+                        held.title
+                    ),
+                    Tried::KeptPane => {
+                        assert_eq!(shape, (HandoffStage::TerminalLaunchOwed, true, true));
+                        let pane = before.tmux_session()?;
+                        assert!(pane.exists_live() && !pane.is_pane_dead());
+                        assert_eq!(crate::tmux::first_pane_id(pane.name()), kept_pane);
+                    }
+                }
+                assert_eq!(before.command, "claude --resume old-id", "{}", held.title);
+                if *tried == Tried::KeptPane {
+                    // A tmux too slow to answer can't say whether the kept pane lives: the switch
+                    // stays owed rather than ending on the selector.
+                    let timeout = crate::tmux::TmuxTimeoutGuard::arm(before.tmux_session()?.name());
+                    let unknown = switch().await.into_response();
+                    drop(timeout);
+                    assert_eq!(unknown.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    assert_eq!(
+                        unknown
+                            .headers()
+                            .get(crate::daemon::ERROR_CODE_HEADER)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("handoff_pending")
+                    );
+                    let still = stored(&held.id)?;
+                    let intent = still.terminal_handoff.as_ref().expect("the switch is owed");
+                    assert_eq!(
+                        (intent.stage, intent.launch_started, intent.launch.is_some()),
+                        (HandoffStage::TerminalLaunchOwed, true, true)
+                    );
+                    assert_eq!(
+                        crate::tmux::first_pane_id(still.tmux_session()?.name()),
+                        kept_pane
+                    );
+                }
+                let interrupted = switch().await.into_response();
+                assert_eq!(interrupted.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let pending = stored(&held.id)?;
+                let intent = pending
+                    .terminal_handoff
+                    .as_ref()
+                    .expect("cleanup still owed");
+                assert_eq!(intent.stage, HandoffStage::ProjectionCleanupOwed);
+                assert_eq!(
+                    intent.selector_ended,
+                    *tried != Tried::KeptPane,
                     "{}",
                     held.title
-                ),
-                Tried::Refused => assert_eq!(
-                    shape,
-                    (HandoffStage::TerminalLaunchOwed, true, false),
-                    "{}",
-                    held.title
-                ),
-                Tried::KeptPane => {
-                    assert_eq!(shape, (HandoffStage::TerminalLaunchOwed, true, true));
-                    let pane = before.tmux_session()?;
+                );
+                assert_eq!(pending.view, View::Terminal);
+                db.execute_batch("DROP TRIGGER refuse_handoff_delete")?;
+                if *resume == Resume::SwitchAdoptionFails {
+                    let failing = state.clone();
+                    *BEFORE_FINISH_ADOPTION.lock().unwrap() = Some((
+                        held.id.clone(),
+                        Box::new(move || {
+                            failing
+                                .canonical_metadata
+                                .blocking_write()
+                                .profiles
+                                .retain(|profile| profile.name != "default");
+                        }),
+                    ));
+                }
+                if *tried == Tried::KeptPane {
+                    // The kept pane was adopted, so the retried cleanup completes the switch.
+                    assert_eq!(switch().await.into_response().status(), StatusCode::OK);
+                    let adopted = stored(&held.id)?;
+                    assert!(adopted.terminal_handoff.is_none());
+                    assert_eq!(adopted.view, View::Terminal);
+                    let pane = adopted.tmux_session()?;
                     assert!(pane.exists_live() && !pane.is_pane_dead());
                     assert_eq!(crate::tmux::first_pane_id(pane.name()), kept_pane);
+                    let cached = find_instance(&state, &held.id).await.unwrap();
+                    assert_ne!(cached.status, Status::Error);
+                    assert!(cached.last_error.is_none());
+                    assert!(!argv.exists(), "the adopted pane was not replaced");
+                    continue;
                 }
-            }
-            assert_eq!(before.command, "claude --resume old-id", "{}", held.title);
-            if *tried == Tried::KeptPane {
-                // A tmux too slow to answer can't say whether the kept pane lives: the switch
-                // stays owed rather than ending on the selector.
-                let timeout = crate::tmux::TmuxTimeoutGuard::arm(before.tmux_session()?.name());
-                let unknown = switch().await.into_response();
-                drop(timeout);
-                assert_eq!(unknown.status(), StatusCode::SERVICE_UNAVAILABLE);
-                assert_eq!(
-                    unknown
+                if *resume != Resume::Recovery {
+                    // A retried switch drives the cleanup and still answers with the coded refusal.
+                    let response = switch().await.into_response();
+                    let status = response.status();
+                    let code = response
                         .headers()
                         .get(crate::daemon::ERROR_CODE_HEADER)
-                        .and_then(|v| v.to_str().ok()),
-                    Some("handoff_pending")
-                );
-                let still = stored(&held.id)?;
-                let intent = still.terminal_handoff.as_ref().expect("the switch is owed");
-                assert_eq!(
-                    (intent.stage, intent.launch_started, intent.launch.is_some()),
-                    (HandoffStage::TerminalLaunchOwed, true, true)
-                );
-                assert_eq!(
-                    crate::tmux::first_pane_id(still.tmux_session()?.name()),
-                    kept_pane
-                );
-            }
-            let interrupted = switch().await.into_response();
-            assert_eq!(interrupted.status(), StatusCode::SERVICE_UNAVAILABLE);
-            let pending = stored(&held.id)?;
-            let intent = pending
-                .terminal_handoff
-                .as_ref()
-                .expect("cleanup still owed");
-            assert_eq!(intent.stage, HandoffStage::ProjectionCleanupOwed);
-            assert_eq!(
-                intent.selector_ended,
-                *tried != Tried::KeptPane,
-                "{}",
-                held.title
-            );
-            assert_eq!(pending.view, View::Terminal);
-            db.execute_batch("DROP TRIGGER refuse_handoff_delete")?;
-            if *resume == Resume::SwitchAdoptionFails {
-                let failing = state.clone();
-                *BEFORE_FINISH_ADOPTION.lock().unwrap() = Some((
-                    held.id.clone(),
-                    Box::new(move || {
-                        failing
-                            .canonical_metadata
-                            .blocking_write()
-                            .profiles
-                            .retain(|profile| profile.name != "default");
-                    }),
-                ));
-            }
-            if *tried == Tried::KeptPane {
-                // The kept pane was adopted, so the retried cleanup completes the switch.
-                assert_eq!(switch().await.into_response().status(), StatusCode::OK);
-                let adopted = stored(&held.id)?;
-                assert!(adopted.terminal_handoff.is_none());
-                assert_eq!(adopted.view, View::Terminal);
-                let pane = adopted.tmux_session()?;
-                assert!(pane.exists_live() && !pane.is_pane_dead());
-                assert_eq!(crate::tmux::first_pane_id(pane.name()), kept_pane);
-                let cached = find_instance(&state, &held.id).await.unwrap();
-                assert_ne!(cached.status, Status::Error);
-                assert!(cached.last_error.is_none());
-                assert!(!argv.exists(), "the adopted pane was not replaced");
-                continue;
-            }
-            if *resume != Resume::Recovery {
-                // A retried switch drives the cleanup and still answers with the coded refusal.
-                let response = switch().await.into_response();
-                let status = response.status();
-                let code = response
-                    .headers()
-                    .get(crate::daemon::ERROR_CODE_HEADER)
-                    .cloned();
-                let body = axum::body::to_bytes(response.into_body(), 8192).await?;
-                assert_eq!(status, StatusCode::CONFLICT, "{body:?}");
-                assert_eq!(
-                    code.as_ref().and_then(|v| v.to_str().ok()),
-                    Some("command_selector_conflict")
-                );
-                assert_eq!(
-                    std::str::from_utf8(&body)?,
-                    Instance::handoff_refused(&held.id)
-                );
-            } else {
-                // So does the daemon's own recovery, which has no request to answer.
-                recover_pending_terminal_handoffs(&state, HandoffRecovery::Maintenance).await;
-            }
-            let ended = stored(&held.id)?;
-            assert!(ended.terminal_handoff.is_none(), "the handoff ended");
-            assert!(ended.lifecycle_reservation.is_none());
-            assert_eq!(ended.view, View::Terminal);
-            let cached = find_instance(&state, &held.id).await.unwrap();
-            assert_eq!(cached.status, Status::Error);
-            if *resume == Resume::SwitchAdoptionFails {
-                // The degraded store keeps the stale published row, so only the 409 above carried
-                // the remedy, and reconciliation rebuilds the row from disk, where it isn't kept.
-                assert!(cached.last_error.is_none());
-                assert_ne!(
-                    *state.canonical_health.read().await,
-                    crate::daemon::RuntimeHealth::Healthy
-                );
-                crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-                crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
-                assert_eq!(
-                    *state.canonical_health.read().await,
-                    crate::daemon::RuntimeHealth::Healthy
-                );
-                let reconciled = find_instance(&state, &held.id).await.unwrap();
-                assert!(reconciled.terminal_handoff.is_none());
-                assert_eq!(reconciled.view, View::Terminal);
-                assert_eq!(reconciled.status, Status::Error);
-                assert!(reconciled.last_error.is_none());
-                // The next poll explains the Error with the remedy again.
-                poll(&mut reconciled.clone());
-                // The ended switch is in Terminal view, so a retry just reports that.
-                assert_eq!(switch().await.into_response().status(), StatusCode::OK);
-            } else {
-                let ended = Instance::handoff_refused(&held.id);
-                assert_eq!(cached.last_error.as_deref(), Some(ended.as_str()));
-                // Either way out drops the ended text's remedy on the next poll; until then the
-                // poll keeps it as written, without naming the remedy twice.
-                let remedies: [(&str, fn(&mut Instance)); 3] = [
-                    ("still refused", |_| {}),
-                    ("flag removed", |row| row.command = "claude".into()),
-                    ("AoE's id cleared", |row| {
-                        row.resume_intent = ResumeIntent::Cleared
-                    }),
-                ];
-                for (fix, apply) in remedies {
-                    let mut row = cached.clone();
-                    apply(&mut row);
-                    crate::tmux::refresh_session_cache();
-                    row.unknown_since =
-                        Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
-                    row.update_status_with_metadata(None, None);
-                    let want = if fix == "still refused" {
-                        ended.clone()
-                    } else {
-                        "Terminal view couldn't start this Session.".to_owned()
-                    };
+                        .cloned();
+                    let body = axum::body::to_bytes(response.into_body(), 8192).await?;
+                    assert_eq!(status, StatusCode::CONFLICT, "{body:?}");
                     assert_eq!(
-                        (row.status, row.last_error.as_deref()),
-                        (Status::Error, Some(want.as_str())),
-                        "{fix}"
+                        code.as_ref().and_then(|v| v.to_str().ok()),
+                        Some("command_selector_conflict")
                     );
+                    assert_eq!(
+                        std::str::from_utf8(&body)?,
+                        Instance::handoff_refused(&held.id)
+                    );
+                } else {
+                    // So does the daemon's own recovery, which has no request to answer.
+                    recover_pending_terminal_handoffs(&state, HandoffRecovery::Maintenance).await;
                 }
+                let ended = stored(&held.id)?;
+                assert!(ended.terminal_handoff.is_none(), "the handoff ended");
+                assert!(ended.lifecycle_reservation.is_none());
+                assert_eq!(ended.view, View::Terminal);
+                let cached = find_instance(&state, &held.id).await.unwrap();
+                assert_eq!(cached.status, Status::Error);
+                if *resume == Resume::SwitchAdoptionFails {
+                    // The degraded store keeps the stale published row, so only the 409 above carried
+                    // the remedy, and reconciliation rebuilds the row from disk, where it isn't kept.
+                    assert!(cached.last_error.is_none());
+                    assert_ne!(
+                        *state.canonical_health.read().await,
+                        crate::daemon::RuntimeHealth::Healthy
+                    );
+                    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+                    crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+                    assert_eq!(
+                        *state.canonical_health.read().await,
+                        crate::daemon::RuntimeHealth::Healthy
+                    );
+                    let reconciled = find_instance(&state, &held.id).await.unwrap();
+                    assert!(reconciled.terminal_handoff.is_none());
+                    assert_eq!(reconciled.view, View::Terminal);
+                    assert_eq!(reconciled.status, Status::Error);
+                    assert!(reconciled.last_error.is_none());
+                    // The next poll explains the Error with the remedy again.
+                    poll(&mut reconciled.clone());
+                    // The ended switch is in Terminal view, so a retry just reports that.
+                    assert_eq!(switch().await.into_response().status(), StatusCode::OK);
+                } else {
+                    let ended = Instance::handoff_refused(&held.id);
+                    assert_eq!(cached.last_error.as_deref(), Some(ended.as_str()));
+                    // Either way out drops the ended text's remedy on the next poll; until then the
+                    // poll keeps it as written, without naming the remedy twice.
+                    let remedies: [(&str, fn(&mut Instance)); 3] = [
+                        ("still refused", |_| {}),
+                        ("flag removed", |row| row.command = "claude".into()),
+                        ("AoE's id cleared", |row| {
+                            row.resume_intent = ResumeIntent::Cleared
+                        }),
+                    ];
+                    for (fix, apply) in remedies {
+                        let mut row = cached.clone();
+                        apply(&mut row);
+                        crate::tmux::refresh_session_cache();
+                        row.unknown_since =
+                            Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+                        row.update_status_with_metadata(None, None);
+                        let want = if fix == "still refused" {
+                            ended.clone()
+                        } else {
+                            "Terminal view couldn't start this Session.".to_owned()
+                        };
+                        assert_eq!(
+                            (row.status, row.last_error.as_deref()),
+                            (Status::Error, Some(want.as_str())),
+                            "{fix}"
+                        );
+                    }
+                }
+                // A daemon restart loads the row without the remedy too, and its first poll puts it
+                // back.
+                let mut restarted = stored(&held.id)?;
+                assert_eq!(
+                    (restarted.status, restarted.last_error.as_deref()),
+                    (Status::Error, None)
+                );
+                poll(&mut restarted);
+                assert!(!argv.exists(), "the refused launch ran nothing");
             }
-            // A daemon restart loads the row without the remedy too, and its first poll puts it
-            // back.
-            let mut restarted = stored(&held.id)?;
-            assert_eq!(
-                (restarted.status, restarted.last_error.as_deref()),
-                (Status::Error, None)
-            );
-            poll(&mut restarted);
-            assert!(!argv.exists(), "the refused launch ran nothing");
-        }
 
-        // Restart with the session flag removed (AoE's own id, which has no transcript here yet,
-        // replaces it), or clear AoE's id with the CLI the text names and the command runs as
-        // written.
-        use clap::Parser;
-        #[derive(Parser)]
-        struct SessionCli {
-            #[command(subcommand)]
-            command: crate::cli::session::SessionCommands,
-        }
-        let parsed =
-            SessionCli::try_parse_from(["aoe-session", "set-session-id", &id_cleared.id, ""])?;
-        crate::cli::session::run("default", parsed.command).await?;
-        crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
-        for (row, command_override, command, launched) in [
-            (
-                &flag_removed,
-                Some("claude".to_string()),
-                "claude",
-                "--session-id sid-held\n",
-            ),
-            (
-                &id_cleared,
-                None,
-                "claude --resume old-id",
-                "--resume old-id\n",
-            ),
-        ] {
-            let _ = std::fs::remove_file(&argv);
-            let response = crate::server::api::restart_session(
-                State(state.clone()),
-                Path(row.id.clone()),
-                None,
-                Ok(Some(axum::Json(crate::daemon::RestartSessionBody {
-                    command_override,
-                    ..Default::default()
-                }))),
-            )
-            .await;
-            let status = response.status();
-            let body = axum::body::to_bytes(response.into_body(), 8192).await?;
-            assert!(status.is_success(), "{}: {status}: {body:?}", row.title);
-            assert_eq!(
-                argv_record(&argv, launched).await,
-                launched,
-                "{}",
-                row.title
-            );
-            let restarted = stored(&row.id)?;
-            assert_eq!(restarted.command, command, "{}", row.title);
-            assert!(restarted.terminal_handoff.is_none());
-            // Either remedy leaves nothing for a later poll to explain with it.
-            assert!(
-                !restarted.command_selector_refuses_launch(),
-                "{}",
-                row.title
-            );
-        }
-        let cleared = stored(&id_cleared.id)?;
-        assert_eq!(cleared.agent_session_id, None, "the clear dropped AoE's id");
-        Ok(())
+            // Restart with the session flag removed (AoE's own id, which has no transcript here yet,
+            // replaces it), or clear AoE's id with the CLI the text names and the command runs as
+            // written.
+            use clap::Parser;
+            #[derive(Parser)]
+            struct SessionCli {
+                #[command(subcommand)]
+                command: crate::cli::session::SessionCommands,
+            }
+            let parsed =
+                SessionCli::try_parse_from(["aoe-session", "set-session-id", &id_cleared.id, ""])?;
+            crate::cli::session::run("default", parsed.command).await?;
+            crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+            for (row, command_override, command, launched) in [
+                (
+                    &flag_removed,
+                    Some("claude".to_string()),
+                    "claude",
+                    "--session-id sid-held\n",
+                ),
+                (
+                    &id_cleared,
+                    None,
+                    "claude --resume old-id",
+                    "--resume old-id\n",
+                ),
+            ] {
+                let _ = std::fs::remove_file(&argv);
+                let response = crate::server::api::restart_session(
+                    State(state.clone()),
+                    Path(row.id.clone()),
+                    None,
+                    Ok(Some(axum::Json(crate::daemon::RestartSessionBody {
+                        command_override,
+                        ..Default::default()
+                    }))),
+                )
+                .await;
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 8192).await?;
+                assert!(status.is_success(), "{}: {status}: {body:?}", row.title);
+                assert_eq!(
+                    argv_record(&argv, launched).await,
+                    launched,
+                    "{}",
+                    row.title
+                );
+                let restarted = stored(&row.id)?;
+                assert_eq!(restarted.command, command, "{}", row.title);
+                assert!(restarted.terminal_handoff.is_none());
+                // Either remedy leaves nothing for a later poll to explain with it.
+                assert!(
+                    !restarted.command_selector_refuses_launch(),
+                    "{}",
+                    row.title
+                );
+            }
+            let cleared = stored(&id_cleared.id)?;
+            assert_eq!(cleared.agent_session_id, None, "the clear dropped AoE's id");
+            Ok(())
+        })
+        .await
     }
 
     #[tokio::test]
