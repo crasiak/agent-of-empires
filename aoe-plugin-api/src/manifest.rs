@@ -1261,8 +1261,12 @@ fn validate_agent_hooks(
                 "agent_integrations[{i}].hooks.events[{j}].event must be one of {AGENT_HOOK_EVENTS:?}"
             ),
         );
+        // Fork: a usage or attention entry is a hook of its own without a status.
         check(
-            event.status.is_some() || event.identity_field.is_some(),
+            event.status.is_some()
+                || event.identity_field.is_some()
+                || event.usage
+                || event.attention,
             format!(
                 "agent_integrations[{i}].hooks.events[{j}] needs a status or an identity_field"
             ),
