@@ -251,6 +251,8 @@ Add a new session
 * `-P`, `--parent <PARENT>` — Parent session (creates sub-session, inherits group, not worktree or path). Without `--worktree` or `--scratch`, opens at `<path>` (default: current directory) on its checked-out branch. `--scratch` uses a fresh directory
 * `--fork-from <FORK_FROM>` — Fork an existing session: resume its conversation context in a new, independent session that then diverges. Give the source session's id or title. Terminal fork; available for agents that support forking (claude, codex, opencode, pi)
 * `-l`, `--launch` — Launch the session immediately after creating
+* `--json` — Output one JSON object with the resolved session and launch outcome. Never attaches to the session. Diagnostics remain on stderr
+* `--idempotency-key <IDEMPOTENCY_KEY>` — Resolve a prior creation instead of creating another session. Use a globally unique key per task. A known key ignores new creation arguments and never relaunches the session; a key owned by another profile is refused. Keys last until their session is permanently deleted, not forever
 * `-w`, `--worktree <WORKTREE_BRANCH>` — Create session in a git worktree for the specified branch
 * `-b`, `--new-branch` — Create a new branch (use with --worktree)
 * `--generated-name` — Use a generated civilization name as the session title and as the `{branch}` value of the worktree path template, instead of the branch name (use with --worktree). The git branch stays as given. Attaching to an existing worktree keeps its directory and only generates the title. Cannot be combined with --title, --repo or --project
