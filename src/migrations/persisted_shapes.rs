@@ -25,7 +25,14 @@ fn persisted_shapes_match_the_snapshot() {
                     "Fork: capture-history visibility is a map keyed by profile, empty in the sample",
                 )],
             ),
-            "Config": shape_skeleton(&config, &[]),
+            "Config": shape_skeleton(
+                &config,
+                &[
+                    ("breakout.agent_hosts", "Fork: Breakout hosts are user-listed, none by default"),
+                    ("session.quick_launch", "Fork: quick-launch presets are user-defined, none by default"),
+                    ("skills.workshop_repository", "Fork: the Skill Workshop repository is unset by default"),
+                ],
+            ),
             "Instance": shape_skeleton(&crate::session::persisted_instance_sample(), &[]),
             "WorkerRecord": shape_skeleton(&crate::process::worker_registry::persisted_sample(), &[]),
         },

@@ -2649,7 +2649,11 @@ impl NewSessionDialog {
             &mut self.sandbox_image
         } else {
             let fields = self.field_indices();
-            if ![fields.title, fields.path, fields.group].contains(&self.focused_field) {
+            // Fork: the Ledger quick-launch profile takes a paste too.
+            let ledger = (self.ledger_profile.is_some()).then_some(fields.ledger_profile);
+            if ![fields.title, fields.path, fields.group].contains(&self.focused_field)
+                && ledger != Some(self.focused_field)
+            {
                 return;
             }
             self.current_input_mut()
