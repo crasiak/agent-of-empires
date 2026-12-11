@@ -234,13 +234,17 @@ pub(crate) fn resolve_config_or_warn_via(profile: &str, read: super::ReadFile) -
     }
 }
 
-/// Merge profile overrides, keeping schema-declared global-only fields global.
+/// Merge profile overrides, keeping schema-declared global-only fields, and the
+/// unschematized global-only `keybinds` table, global.
 pub fn merge_configs(global: Config, profile: &ProfileConfig) -> Config {
     let mut overrides = profile.overrides_value();
     for field in super::settings_schema::schema_ref() {
         if !field.profile_overridable {
             super::settings_schema::clear_path(&mut overrides, &field.section, &field.field);
         }
+    }
+    if let serde_json::Value::Object(map) = &mut overrides {
+        map.remove("keybinds");
     }
     merge_configs_generic(&global, &overrides)
 }
@@ -870,6 +874,17 @@ mod tests {
     }
 
     #[test]
+    fn profile_keybinds_never_replace_the_global_table() {
+        let global = Config {
+            keybinds: [("delete".to_string(), vec!["F2".to_string()])].into(),
+            ..Default::default()
+        };
+        let profile: ProfileConfig = toml::from_str("[keybinds]\ndelete = []\n").unwrap();
+        let merged = merge_configs(global, &profile);
+        assert_eq!(merged.keybinds["delete"], vec!["F2".to_string()]);
+    }
+
+    #[test]
     fn test_description_round_trips() {
         let toml_in = r#"description = "Read-only review profile""#;
         let config: ProfileConfig = toml::from_str(toml_in).unwrap();
@@ -962,7 +977,7 @@ mod tests {
         }}));
 
         let merged = merge_configs(global, &profile);
-        assert_eq!(merged.acp.default_agent, "claude-code");
+        assert_eq!(merged.acp.default_agent.as_deref(), Some("claude-code"));
         assert_eq!(merged.acp.replay_events, 1024);
         assert_eq!(merged.acp.node_path, "/opt/node");
         // Not overridden: inherits global default.
@@ -982,13 +997,13 @@ mod tests {
     #[test]
     fn test_merge_configs_acp_inherits_when_none() {
         let mut global = Config::default();
-        global.acp.default_agent = "from-global".to_string();
+        global.acp.default_agent = Some("from-global".to_string());
         global.acp.max_concurrent_workers = 7;
 
         let profile = profile_from(json!({"acp": {"replay_events": 42}}));
         let merged = merge_configs(global, &profile);
         assert_eq!(merged.acp.replay_events, 42);
-        assert_eq!(merged.acp.default_agent, "from-global");
+        assert_eq!(merged.acp.default_agent.as_deref(), Some("from-global"));
         assert_eq!(merged.acp.max_concurrent_workers, 7);
     }
 
@@ -1109,5 +1124,21 @@ mod tests {
         let saved = load_profile_config("work").unwrap();
         assert_eq!(saved.overrides["sound"]["enabled"], json!(true));
         assert!(saved.overrides.get("diff").is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn update_profile_config_leaves_a_wrong_typed_file_untouched() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let path = get_profile_config_path("work").unwrap();
+        let original = "# keep me\n\n[sound]\n  enabled   =   \"yes\" # trailing\n";
+        std::fs::write(&path, original).unwrap();
+
+        let result = update_profile_config("work", |p| {
+            set_leaf(p, "diff", "split_view", json!(false));
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
     }
 }

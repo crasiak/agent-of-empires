@@ -18,8 +18,8 @@ use crate::daemon::{
     ContextResumeUnavailableReason, CreateSessionBody, DeleteSessionBody, ListSessionsQuery,
     PendingApproval, PlanSummary, PurgeOutcome, ReclaimOwnershipBody, SessionResponse,
     TrashSessionBody, Tristate, UpdateArchiveBody, UpdateColorBody, UpdateDiffBaseBody,
-    UpdateFavoriteBody, UpdateGroupBody, UpdateIgnoredBody, UpdateNotificationsBody, UpdatePinBody,
-    UpdateSnoozeBody, UpdateUnreadBody, WorkspaceRepoSummary,
+    UpdateGroupBody, UpdateIgnoredBody, UpdateNotificationsBody, UpdatePinBody, UpdateSnoozeBody,
+    UpdateUnreadBody, WorkspaceRepoSummary,
 };
 
 use crate::git::error::GitError;

@@ -7,7 +7,6 @@ pub mod acp;
 pub mod agents;
 pub mod breakout;
 pub mod build_info;
-pub mod claude_settings;
 pub mod cli;
 pub mod containers;
 pub mod daemon;
@@ -16,6 +15,7 @@ pub mod file_watch;
 pub mod git;
 pub mod github;
 pub mod hooks;
+pub mod json_probe;
 pub mod ledger_run;
 pub mod logging;
 pub mod migrations;
@@ -30,10 +30,15 @@ mod status_hooks;
 pub mod task_util;
 pub mod telemetry;
 pub mod terminal;
+/// Machine-state dump a test prints when it panics.
+#[cfg(test)]
+pub(crate) mod test_diag;
 /// Shared exclusion for the participating server/session environment guards.
 #[cfg(any(test, debug_assertions))]
 pub(crate) mod test_env_lock;
-pub mod time;
+#[doc(hidden)]
+pub mod test_require;
+pub use aoe_daemon_client::time;
 pub mod tips;
 pub mod tmux;
 pub mod tui;

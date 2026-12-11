@@ -472,10 +472,16 @@ fn double_click_tears_down_live_send_before_tmux_attach() {
     });
 
     let t0 = std::time::Instant::now();
-    // Seed last_click so the next click within the threshold is treated
-    // as the second click of a double-click on the same row.
-    env.view.last_click = Some((t0, 5, ROW_2_BELOW_LIVE_BOX));
+    // Seed last_click so the next click within the threshold is treated as the second
+    // click of a double-click, but only on the same session.
+    env.view.last_click = Some((t0, 5, ROW_2_BELOW_LIVE_BOX, Some("another-session".into())));
     let t1 = t0 + std::time::Duration::from_millis(100);
+    assert_ne!(
+        env.view.handle_click_at(t1, 5, ROW_2_BELOW_LIVE_BOX),
+        Some(crate::tui::app::Action::AttachSession(expected_id.clone())),
+        "a row that now holds another session is not a double-click"
+    );
+    env.view.last_click = Some((t0, 5, ROW_2_BELOW_LIVE_BOX, Some(expected_id.clone())));
     let action = env.view.handle_click_at(t1, 5, ROW_2_BELOW_LIVE_BOX);
 
     assert_eq!(
@@ -1074,7 +1080,7 @@ fn create_all_profiles_env_with_shared_group_path(temp: &TempDir) -> HomeView {
     let tools = AvailableTools::with_tools(&["claude"]);
     let mut view =
         HomeView::new_for_test(None, tools, crate::file_watch::FileWatchService::noop()).unwrap();
-    view.group_by = crate::session::config::GroupByMode::Manual;
+    view.group_by = crate::session::config::GroupByMode::Group;
     view.sort_order = crate::session::config::SortOrder::Newest;
     view.flat_items = view.build_flat_items();
     view.list_inner_area = Rect::new(1, 1, 28, 10);

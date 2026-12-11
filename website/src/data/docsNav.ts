@@ -30,6 +30,7 @@ export const docsNav: NavSection[] = [
       { title: "Git Worktrees", href: "/guides/worktrees/", description: "How AoE creates and cleans up a git worktree per session." },
       { title: "Multi-Repo Workspaces", href: "/guides/multi-repo-workspaces/", description: "Drive one session across several git repositories at once." },
       { title: "Scratch Sessions", href: "/guides/scratch-sessions/", description: "Throwaway sessions for quick experiments without a worktree." },
+      { title: "Suggested Sessions", href: "/guides/suggested-sessions/", description: "Start sessions from suggestions that plugins publish, from the web dashboard or the TUI." },
       { title: "Diff View", href: "/guides/diff-view/", description: "Review a session's changes from the TUI or the web dashboard." },
       { title: "tmux Status Bar", href: "/guides/tmux-status-bar/", description: "Show live session status in your tmux status bar." },
       { title: "Tool Sessions", href: "/guides/tool-sessions/", description: "Run plain shell or tool sessions alongside your agents." },
@@ -54,6 +55,7 @@ export const docsNav: NavSection[] = [
     title: "Structured View",
     items: [
       { title: "Overview", href: "/docs/structured-view/" },
+      { title: "Quickstart", href: "/docs/structured-view/quickstart/" },
       { title: "Interface", href: "/docs/structured-view/interface/" },
       { title: "Modes, Approvals & Models", href: "/docs/structured-view/controls/" },
       { title: "Troubleshooting", href: "/docs/structured-view/troubleshooting/" },
@@ -66,6 +68,7 @@ export const docsNav: NavSection[] = [
       { title: "HTTP API Reference", href: "/docs/api/" },
       { title: "Telemetry", href: "/docs/telemetry/" },
       { title: "Configuration", href: "/docs/guides/configuration/" },
+      { title: "Upgrades and Recovery", href: "/docs/upgrading/" },
       { title: "Plugins", href: "/docs/plugins/" },
       { title: "Plugin API Reference", href: "/docs/plugin-api/" },
     ],

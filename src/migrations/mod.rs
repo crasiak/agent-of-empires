@@ -5,6 +5,8 @@
 mod afk_tests;
 mod config_file;
 mod legacy_scope_recovery;
+#[cfg(test)]
+mod persisted_shapes;
 pub mod progress;
 pub(crate) mod recovery;
 mod runner_lock;
@@ -89,6 +91,15 @@ mod v074_owner_only_event_logs;
 mod v075_terminal_handoff_outcome;
 mod v076_unpin_default_sandbox_image;
 mod v077_plugin_staging_evidence;
+mod v078_builtin_sounds;
+mod v079_account_limit_estimate_rows;
+mod v080_retire_agent_update_fields;
+mod v081_retire_restart_wake;
+mod v082_shared_sidebar_view;
+mod v083_shared_custom_order;
+mod v084_favorite_to_pin;
+mod v085_mcp_section;
+mod v086_default_instructions_sent;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -131,7 +142,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 77;
+const CURRENT_VERSION: u32 = 86;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -391,6 +402,27 @@ const MIGRATIONS: &[Migration] = &[
         "plugin_staging_evidence",
         v077_plugin_staging_evidence::run,
     ),
+    (78, "builtin_sounds", v078_builtin_sounds::run),
+    (
+        79,
+        "account_limit_estimate_rows",
+        v079_account_limit_estimate_rows::run,
+    ),
+    (
+        80,
+        "retire_agent_update_fields",
+        v080_retire_agent_update_fields::run,
+    ),
+    (81, "retire_restart_wake", v081_retire_restart_wake::run),
+    (82, "shared_sidebar_view", v082_shared_sidebar_view::run),
+    (83, "shared_custom_order", v083_shared_custom_order::run),
+    (84, "favorite_to_pin", v084_favorite_to_pin::run),
+    (85, "mcp_section", v085_mcp_section::run),
+    (
+        86,
+        "default_instructions_sent",
+        v086_default_instructions_sent::run,
+    ),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
@@ -591,6 +623,10 @@ fn run_migrations_inner(
             info!(target: "migrations", version, name, duration_ms = start.elapsed().as_millis() as u64, "migration completed");
         }
     }
+    // A run that just executed v002 already probed Docker.
+    if current >= 2 {
+        retry_v002_import(announce, transaction, serve)?;
+    }
     if announce {
         run_explicit_recovery(transaction, serve)?;
     }
@@ -604,6 +640,26 @@ fn ensure_supported_version(current: u32, supported: u32) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Retry v002's deferred import under the exclusion a migration needs:
+/// serve.lock, which also serializes its marker, and no live daemon. Ordinary
+/// TUI and CLI starts hold neither, so only daemon starts and `aoe migrate`
+/// retry.
+fn retry_v002_import(
+    explicit: bool,
+    transaction: Option<&crate::daemon::lifecycle::Transaction>,
+    serve: Option<&crate::cli::serve::ServeLock>,
+) -> Result<()> {
+    let (Some(transaction), Some(_)) = (transaction, serve) else {
+        return Ok(());
+    };
+    if !matches!(transaction.try_lifetime(), Ok(Some(_)))
+        || crate::cli::serve::daemon_status() != crate::cli::serve::DaemonStatus::Absent
+    {
+        return Ok(());
+    }
+    v002_seed_sandbox_from_volumes::retry(explicit)
 }
 
 fn run_explicit_recovery(
@@ -635,7 +691,9 @@ fn run_explicit_recovery(
     crate::cli::serve::with_inactive_serve_state(transaction, Some(serve), |_| {
         recovery::reconcile_repaired_components()?;
         // Explicit recovery also retries repaired handoff metadata after the schema pass.
-        v075_terminal_handoff_outcome::run()
+        v075_terminal_handoff_outcome::run()?;
+        v083_shared_custom_order::recover()?;
+        v084_favorite_to_pin::recover()
     })?;
     legacy_scope_recovery::run_under_exclusion(transaction, serve)
 }
@@ -1216,13 +1274,13 @@ mod tests {
         let app = crate::session::get_app_dir().unwrap();
         fs::create_dir_all(&app).unwrap();
         fs::write(app.join(VERSION_FILE), "34").unwrap();
-        let state = "sort_order = \"oldest\"\n";
+        let state = "sort_order = \"name\"\n";
         fs::write(app.join("state.toml"), state).unwrap();
         assert_eq!(
             crate::session::config::AppStateConfig::load()
                 .unwrap()
                 .sort_order,
-            Some(crate::session::config::SortOrder::Oldest),
+            Some(crate::session::config::SortOrder::Name),
             "the fixture holds a non-default order the previous schema can read"
         );
 
@@ -1234,7 +1292,7 @@ mod tests {
             crate::session::config::AppStateConfig::load()
                 .unwrap()
                 .sort_order,
-            Some(crate::session::config::SortOrder::Oldest)
+            Some(crate::session::config::SortOrder::Name)
         );
         let migrated_state = fs::read_to_string(app.join("state.toml")).unwrap();
 
@@ -1474,6 +1532,8 @@ mod tests {
             let mut row = crate::session::Instance::new("old", "/tmp/repo");
             row.view = crate::session::View::Terminal;
             row.terminal_scopes = None;
+            // Already marked, so the newest migration leaves the row's bytes alone.
+            row.default_instructions_sent = true;
             store.update(|rows, _| {
                 rows.push(row.clone());
                 Ok(())

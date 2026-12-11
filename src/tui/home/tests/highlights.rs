@@ -96,7 +96,7 @@ fn highlight_rebuild_restores_shifted_group_and_attention_skips_filtered_waiting
     idle.color = Some("red".into());
     v.instances.insert(waiting.id.clone(), waiting.clone());
     v.instances.insert(idle.id.clone(), idle.clone());
-    v.group_by = GroupByMode::Manual;
+    v.group_by = GroupByMode::Group;
     v.rebuild_group_trees();
     v.rebuild_flat_items();
     v.select_session_by_id(&b.id);
@@ -124,7 +124,7 @@ fn highlight_rebuild_restores_shifted_group_and_attention_skips_filtered_waiting
     let revision = env.view.session_feed.next_revision_for_test();
     publish_canonical_rows(&mut env, &[], revision);
     let v = &mut env.view;
-    v.group_by = GroupByMode::Manual;
+    v.group_by = GroupByMode::Group;
     v.rebuild_flat_items();
     assert!(!v
         .flat_items
@@ -152,7 +152,7 @@ fn highlight_manual_groups_unify_headers_but_only_show_matching_sessions() {
     seed_profile("one", &[red]);
     seed_profile("two", &[green]);
     let mut v = test_view(None);
-    v.group_by = GroupByMode::Manual;
+    v.group_by = GroupByMode::Group;
     v.sort_order = SortOrder::AZ;
     v.highlight_filters.sessions = vec![Some("red".into())];
     v.rebuild_flat_items();
@@ -236,7 +236,7 @@ fn highlight_filter_rebuild_selection_search_and_duplicate_basename_safety() {
         "a committed query with zero matches must be recomputed"
     );
     v.highlight_filters.sessions = vec![Some("red".into())];
-    v.group_by = GroupByMode::Manual;
+    v.group_by = GroupByMode::Group;
     v.sort_order = SortOrder::Custom;
     v.rebuild_flat_items_keeping_cursor();
     v.move_row_at_cursor(1).unwrap();

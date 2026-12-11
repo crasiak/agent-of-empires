@@ -5,7 +5,6 @@
 //! A `status` frame goes out only after a snapshot publication that began after the move, and
 //! carries that snapshot's cursor, so a `GET /api/sessions` after the frame is never staler than it.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,12 +15,11 @@ use serde_json::json;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::time::Instant;
 
-use crate::session::Status;
-
 use crate::daemon::RuntimeCursor;
 
 use super::push::{NotificationEvent, StatusChange};
 use super::runtime::PublishedSnapshot;
+use super::sound_cues::Dwells;
 use super::AppState;
 
 const PING_INTERVAL: Duration = Duration::from_secs(25);
@@ -32,61 +30,9 @@ pub async fn session_status_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    if let Some(response) = super::api::cityhall_block(&state) {
-        return response;
-    }
     ws.protocols(["aoe-auth"])
         .on_upgrade(move |socket| serve(socket, state))
         .into_response()
-}
-
-/// Pending dwell per session; a later move replaces the entry, so a flap never cues.
-#[derive(Default)]
-struct Dwells(HashMap<String, (Instant, NotificationEvent)>);
-
-impl Dwells {
-    fn track(&mut self, id: &str, status: Status, now: Instant) {
-        match NotificationEvent::for_status(status) {
-            Some(event) => {
-                let due = now + Duration::from_millis(event.dwell_ms());
-                self.0.insert(id.to_string(), (due, event));
-            }
-            None => {
-                self.0.remove(id);
-            }
-        }
-    }
-
-    fn on_change(&mut self, change: &StatusChange, now: Instant) {
-        self.track(&change.instance_id, change.new, now);
-    }
-
-    /// A dwell for every session already in a cueing status, so a new connection still cues a
-    /// status that started before it; the client drops a cue it already sounded.
-    async fn seeded(state: &AppState) -> Self {
-        let now = Instant::now();
-        let mut dwells = Self::default();
-        for inst in state.instances.read().await.iter() {
-            dwells.track(&inst.id, inst.status, now);
-        }
-        dwells
-    }
-
-    fn next_due(&self) -> Option<Instant> {
-        self.0.values().map(|(due, _)| *due).min()
-    }
-
-    fn take_due(&mut self, now: Instant) -> Vec<(String, NotificationEvent)> {
-        let ids: Vec<String> = self
-            .0
-            .iter()
-            .filter(|(_, (due, _))| *due <= now)
-            .map(|(id, _)| id.clone())
-            .collect();
-        ids.into_iter()
-            .filter_map(|id| self.0.remove(&id).map(|(_, event)| (id, event)))
-            .collect()
-    }
 }
 
 fn status_frame(id: &str, status: &str, cursor: &RuntimeCursor) -> String {
@@ -116,6 +62,23 @@ fn sound_due_frame(id: &str, event: NotificationEvent) -> String {
     json!({ "kind": "sound_due", "id": id, "event": event.as_str() }).to_string()
 }
 
+/// A cue is sent only while its session still holds the status that earned it, and, in CityHall
+/// mode, only for structured sessions. A writer commits a move before it broadcasts, so a move
+/// still queued behind this call is already visible under the lock.
+async fn sound_due_frames(state: &AppState, due: Vec<(String, NotificationEvent)>) -> Vec<String> {
+    let instances = state.instances.read().await;
+    due.into_iter()
+        .filter(|(id, event)| {
+            instances.iter().any(|inst| {
+                inst.id == *id
+                    && NotificationEvent::for_status(inst.status) == Some(*event)
+                    && (!state.cityhall_mode || inst.is_structured())
+            })
+        })
+        .map(|(id, event)| sound_due_frame(&id, event))
+        .collect()
+}
+
 async fn send(socket: &mut WebSocket, message: Message) -> bool {
     matches!(
         tokio::time::timeout(WRITE_TIMEOUT, socket.send(message)).await,
@@ -125,7 +88,8 @@ async fn send(socket: &mut WebSocket, message: Message) -> bool {
 
 #[derive(Debug, PartialEq)]
 enum Next {
-    Frames(Vec<String>),
+    /// Cues that came due, not yet scoped to what this mode may expose.
+    Frames(Vec<(String, NotificationEvent)>),
     /// A move to publish before it is sent; awaited outside this cancellable future so it is not lost.
     Change(StatusChange),
     /// Moves were dropped; the caller reseeds and resyncs outside this cancellable future.
@@ -155,13 +119,7 @@ async fn next_frames(
             }
             Err(RecvError::Closed) => None,
         },
-        _ = sleep => Some(Next::Frames(
-            dwells
-                .take_due(Instant::now())
-                .into_iter()
-                .map(|(id, event)| sound_due_frame(&id, event))
-                .collect(),
-        )),
+        _ = sleep => Some(Next::Frames(dwells.take_due(Instant::now()))),
     }
 }
 
@@ -210,7 +168,7 @@ async fn serve(mut socket: WebSocket, state: Arc<AppState>) {
             },
         };
         let frames = match next {
-            Next::Frames(frames) => frames,
+            Next::Frames(due) => sound_due_frames(&state, due).await,
             Next::Change(change) => match state.runtime.publish(&state).await {
                 Ok(published) => frame_for(&change, &published).into_iter().collect(),
                 Err(error) => {
@@ -234,6 +192,7 @@ async fn serve(mut socket: WebSocket, state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::Status;
     use crate::time::Timestamp;
 
     fn change(id: &str, new: Status) -> StatusChange {
@@ -244,28 +203,8 @@ mod tests {
             old: Status::Running,
             new,
             at: Timestamp::now(),
+            restores_prior: false,
         }
-    }
-
-    #[test]
-    fn dwell_cues_after_the_status_holds_and_a_later_move_cancels_it() {
-        let t0 = Instant::now();
-        let mut dwells = Dwells::default();
-        dwells.on_change(&change("a", Status::Waiting), t0);
-        dwells.on_change(&change("b", Status::Idle), t0);
-        dwells.on_change(&change("c", Status::Running), t0);
-        assert_eq!(dwells.next_due(), Some(t0 + Duration::from_millis(2_000)));
-
-        let mut due = dwells.take_due(t0 + Duration::from_millis(2_000));
-        due.sort_by(|x, y| x.0.cmp(&y.0));
-        assert_eq!(due, vec![("b".to_string(), NotificationEvent::Idle)]);
-
-        dwells.on_change(
-            &change("a", Status::Running),
-            t0 + Duration::from_millis(3_000),
-        );
-        assert!(dwells.take_due(t0 + Duration::from_secs(60)).is_empty());
-        assert_eq!(dwells.next_due(), None);
     }
 
     fn cursor(revision: u64) -> RuntimeCursor {
@@ -307,11 +246,57 @@ mod tests {
         let frames = next_frames(&mut rx, &mut dwells).await;
         assert_eq!(
             frames,
-            Some(Next::Frames(vec![sound_due_frame(
-                &waiting_id,
-                NotificationEvent::Waiting
-            )]))
+            Some(Next::Frames(vec![(waiting_id, NotificationEvent::Waiting)]))
         );
+    }
+
+    #[tokio::test]
+    async fn cityhall_drops_a_native_sessions_cue_and_keeps_a_structured_one() {
+        let mut native = crate::session::Instance::new("n", "/tmp/aoe-ws-n");
+        native.status = Status::Waiting;
+        let mut structured = crate::session::Instance::new("s", "/tmp/aoe-ws-s");
+        structured.status = Status::Waiting;
+        structured.view = crate::session::View::Structured;
+        let (native_id, structured_id) = (native.id.clone(), structured.id.clone());
+        let due = vec![
+            (native_id.clone(), NotificationEvent::Waiting),
+            (structured_id.clone(), NotificationEvent::Waiting),
+        ];
+        let rows = vec![native, structured];
+
+        let cityhall = crate::server::test_support::build_test_app_state_cityhall(rows.clone());
+        assert_eq!(
+            sound_due_frames(&cityhall, due.clone()).await,
+            vec![sound_due_frame(&structured_id, NotificationEvent::Waiting)]
+        );
+        let open = crate::server::test_support::build_test_app_state(rows);
+        assert_eq!(
+            sound_due_frames(&open, due).await,
+            vec![
+                sound_due_frame(&native_id, NotificationEvent::Waiting),
+                sound_due_frame(&structured_id, NotificationEvent::Waiting),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cue_is_dropped_once_its_session_has_moved_on() {
+        let mut row = crate::session::Instance::new("m", "/tmp/aoe-ws-moved");
+        row.status = Status::Waiting;
+        let id = row.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        let due = vec![(id.clone(), NotificationEvent::Waiting)];
+        assert_eq!(sound_due_frames(&state, due.clone()).await.len(), 1);
+
+        state
+            .instances
+            .write()
+            .await
+            .iter_mut()
+            .find(|inst| inst.id == id)
+            .unwrap()
+            .status = Status::Running;
+        assert!(sound_due_frames(&state, due).await.is_empty());
     }
 
     #[tokio::test]

@@ -22,10 +22,13 @@ import {
 } from "../../../lib/api";
 import { agent } from "./fixtures";
 import { toastBus } from "../../../lib/toastBus";
+import { toWizardPrefill } from "../../../lib/suggestionPrefill";
+import type { SuggestionPrepared } from "../../../lib/types";
 import { useAgentDisplayNames } from "../../../lib/agentDisplayName";
 import { startPendingCreates } from "../../../lib/pendingCreates";
 import type { AgentInfo, DockerStatusResponse } from "../../../lib/types";
-import { SANDBOX_IMAGE_PULLED_EVENT } from "../../../lib/sandboxImageEvents";
+import { SANDBOX_IMAGE_PULLED_EVENT, SANDBOX_IMAGE_PULL_STARTED_EVENT } from "../../../lib/sandboxImageEvents";
+import { RUNNING_RECHECK_MS } from "../useSandboxImageRowStatus";
 
 const createSession = vi.fn();
 const onOpenSettingsTab = vi.fn();
@@ -79,7 +82,9 @@ const INSTRUCTION_KEY = "aoe-new-session-last-instruction";
 beforeEach(() => {
   vi.clearAllMocks();
   // clearAllMocks keeps queued answers, and a test can leave some unread.
-  vi.mocked(fetchProfileAgents).mockReset().mockResolvedValue([]);
+  vi.mocked(fetchProfileAgents)
+    .mockReset()
+    .mockResolvedValue([agent("claude")]);
   localStorage.clear();
   createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
   reviewCreationTrust.mockResolvedValue({
@@ -105,7 +110,11 @@ afterEach(() => {
   localStorage.clear();
 });
 
-function renderWizard(prefill: WizardPrefill = { path: "/tmp/proj", tool: "claude" }, servedProfile = "default") {
+function renderWizard(
+  prefill: WizardPrefill = { path: "/tmp/proj", tool: "claude" },
+  servedProfile = "default",
+  canFixStructuredView = false,
+) {
   const onCreated = vi.fn();
   const onClose = vi.fn();
   const onCreatedInBackground = vi.fn();
@@ -118,6 +127,7 @@ function renderWizard(prefill: WizardPrefill = { path: "/tmp/proj", tool: "claud
       onCreated={onCreated}
       onCreatedInBackground={onCreatedInBackground}
       prefill={prefill}
+      canFixStructuredView={canFixStructuredView}
     />,
   );
   return { onCreated, onClose, onCreatedInBackground };
@@ -200,6 +210,10 @@ describe("SessionWizard structured view payload", () => {
     [true, "terminal"],
   ])("opting out=%s sends view %s", async (optOut, view) => {
     renderWizard();
+    // Structured is only offered once the Daemon has reported the agent as ACP-capable.
+    await waitFor(() =>
+      expect(screen.getByRole("radio", { name: "Structured view" })).toHaveProperty("disabled", false),
+    );
     if (optOut) fireEvent.click(screen.getByRole("radio", { name: "Terminal view" }));
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalled());
@@ -243,6 +257,7 @@ describe("SessionWizard structured view payload", () => {
       acp: { acp_defaults: { opencode: { model: "openai/gpt-5.5", effort: "high" } } },
       sandbox: {},
     } as never);
+    vi.mocked(fetchProfileAgents).mockResolvedValue([agent("opencode")]);
     renderWizard({ path: "/tmp/proj" });
     // The Agent row names opencode once the defaults have applied.
     await waitFor(() => expect(screen.getByTestId("wizard-agent-row").textContent).toContain("opencode"));
@@ -276,6 +291,16 @@ describe("SessionWizard structured view payload", () => {
     expect(payload().tool).toBe("claude");
     expect(payload().agent_model).toBeUndefined();
     expect(payload().agent_effort).toBeUndefined();
+  });
+});
+
+describe("SessionWizard last tool memory", () => {
+  it("falls back to claude when the stored tool is not an available agent", async () => {
+    localStorage.setItem("aoe-acp-last-tool", "ghost");
+    renderWizard({ path: "/tmp/proj" });
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload().tool).toBe("claude");
   });
 });
 
@@ -457,8 +482,9 @@ describe("SessionWizard rows", () => {
   });
   const viewSwitch = () => screen.getByRole("radio", { name: "Structured view" }) as HTMLButtonElement;
 
-  const noAdapter = [agent("claude", { acp_create_ready: false })];
+  const noAdapter = [agent("claude", { display_name: "Claude Code", acp_create_ready: false })];
   const cards = /plan, tool calls and diffs as cards/;
+  const notInstalled = /^Claude Code's ACP adapter isn't installed where the Daemon runs\./;
   const viewGates: [
     string,
     string,
@@ -468,14 +494,36 @@ describe("SessionWizard rows", () => {
     RegExp,
   ][] = [
     ["claude", "claude", undefined, {}, false, cards],
-    ["aider", "aider", [agent("aider", { acp_capable: false })], {}, true, /no ACP adapter/],
-    ["custom", "helper", [agent("helper", { kind: "custom", acp_capable: false })], {}, true, /needs agent_acp_cmd/],
-    ["not allowed", "claude", [agent("claude", { acp_allowed: false })], {}, true, /not on the allowed agents list/],
-    ["adapter missing", "claude", noAdapter, {}, true, /ACP adapter not installed/],
+    [
+      "aider",
+      "aider",
+      [agent("aider", { display_name: "Aider", acp_capable: false })],
+      {},
+      true,
+      /^Aider has no ACP adapter, so it runs in Terminal view\.$/,
+    ],
+    // Named by display_name, not the registry name.
+    [
+      "custom",
+      "helper",
+      [agent("helper", { display_name: "Helper Bot", kind: "custom", acp_capable: false })],
+      {},
+      true,
+      /^Helper Bot has no Structured view command\.$/,
+    ],
+    [
+      "not allowed",
+      "claude",
+      [agent("claude", { display_name: "Claude Code", acp_allowed: false })],
+      {},
+      true,
+      /^Structured view isn't allowed for Claude Code on this machine\.$/,
+    ],
+    ["adapter missing", "claude", noAdapter, {}, true, notInstalled],
     ["adapter missing, Sandbox on", "claude", noAdapter, { sandboxEnabled: true }, false, cards],
     ["adapter missing, command override", "claude", noAdapter, { commandOverride: "my-wrapper acp" }, false, cards],
     // The list is loaded for the selected Profile, so its flag answers for that Profile.
-    ["adapter missing, other Profile", "claude", noAdapter, { profile: "other" }, true, /ACP adapter not installed/],
+    ["adapter missing, other Profile", "claude", noAdapter, { profile: "other" }, true, notInstalled],
     // A Profile hook that installs the adapter makes the create ready though it isn't installed yet.
     [
       "installed by a Profile hook",
@@ -486,7 +534,7 @@ describe("SessionWizard rows", () => {
       cards,
     ],
   ];
-  it.each(viewGates)("gates the structured view: %s", async (_label, tool, agents, setup, disabled, summary) => {
+  it.each(viewGates)("gates the structured view: %s", async (_label, tool, agents, setup, disabled, text) => {
     if (agents) vi.mocked(fetchProfileAgents).mockResolvedValueOnce(agents);
     const { commandOverride, ...prefill } = setup;
     renderWizard({ path: "/tmp/proj", tool, ...prefill });
@@ -497,15 +545,97 @@ describe("SessionWizard rows", () => {
       fireEvent.click(screen.getByRole("button", { name: "Done" }));
     }
     await waitFor(() => expect(viewSwitch().disabled).toBe(disabled));
-    expect(screen.getByTestId("wizard-view-row").textContent).toMatch(summary);
-    // A reason cut off at md stays readable on hover.
+    const summary = disabled ? /^Terminal view only$/ : text;
+    // A summary cut off at md stays readable on hover.
     expect(screen.getByTestId("wizard-view-row").querySelector("[title]")?.getAttribute("title")).toMatch(summary);
-    // Screen readers hear the reason with the group.
     const describedBy = screen.getByRole("radiogroup", { name: "View" }).getAttribute("aria-describedby");
     expect(document.getElementById(describedBy ?? "")?.textContent).toMatch(summary);
+    // The reason has its own line, and screen readers hear it with the disabled radio.
+    const reason = screen.queryByTestId("wizard-structured-reason");
+    expect(reason?.textContent ?? null).toEqual(disabled ? expect.stringMatching(text) : null);
+    const radioNote = document.getElementById(viewSwitch().getAttribute("aria-describedby") ?? "");
+    expect(radioNote?.textContent ?? null).toEqual(disabled ? expect.stringMatching(text) : null);
     // Terminal view is what an agent without Structured view gets.
     const terminal = screen.getByRole("radio", { name: "Terminal view" });
     expect(terminal.getAttribute("aria-checked")).toBe(String(disabled));
+  });
+
+  const fixCases: [string, AgentInfo, string | null][] = [
+    ["not allowed", agent("claude", { acp_allowed: false }), "Change in Settings"],
+    [
+      "adapter missing",
+      agent("claude", { acp_create_ready: false, acp_install_command: "npm i -g acp-claude (then `claude acp`)" }),
+      "Show install command",
+    ],
+    ["adapter missing, no known command", agent("claude", { acp_create_ready: false }), null],
+    ["custom", agent("claude", { kind: "custom", acp_capable: false }), null],
+    ["no adapter", agent("claude", { acp_capable: false }), null],
+  ];
+  it.each(fixCases)("offers a fix only where this dashboard can act: %s", async (_label, a, button) => {
+    for (const canFix of [true, false]) {
+      vi.mocked(fetchProfileAgents).mockResolvedValueOnce([a]);
+      renderWizard(undefined, "default", canFix);
+      const reason = await screen.findByTestId("wizard-structured-reason");
+      expect(
+        within(reason)
+          .queryAllByRole("button")
+          .map((b) => b.textContent),
+      ).toEqual(canFix && button ? [button] : []);
+      expect(reason.textContent?.includes("terminal app's Settings")).toBe(canFix && a.kind === "custom");
+      cleanup();
+    }
+  });
+
+  it("Change in Settings closes the wizard on the allowed Agents field", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([agent("claude", { acp_allowed: false })]);
+    const { onClose } = renderWizard(undefined, "default", true);
+    fireEvent.click(await screen.findByRole("button", { name: "Change in Settings" }));
+    expect(onClose).toHaveBeenCalled();
+    expect(onOpenSettingsTab).toHaveBeenCalledWith("structured-view", "acp.allowed_agents");
+  });
+
+  it("shows the install command with Copy, without its trailing note", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([
+      agent("claude", { acp_create_ready: false, acp_install_command: "npm i -g acp-claude (then `claude acp`)" }),
+    ]);
+    renderWizard(undefined, "default", true);
+    const toggle = await screen.findByRole("button", { name: "Show install command" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByTestId("wizard-structured-install-command")).toBeNull();
+    fireEvent.click(toggle);
+    expect(screen.getByTestId("wizard-structured-install-command").textContent).toBe("npm i -g acp-claude");
+    expect(screen.getByText("then `claude acp`")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Copy" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Hide install command" }).getAttribute("aria-expanded")).toBe("true");
+  });
+
+  const missing = (name: string, overrides: Partial<AgentInfo> = {}) =>
+    agent(name, { acp_create_ready: false, acp_install_command: `npm i -g acp-${name}`, ...overrides });
+  const installCommand = () => screen.queryByTestId("wizard-structured-install-command");
+  const showInstall = async () => fireEvent.click(await screen.findByRole("button", { name: "Show install command" }));
+
+  // A Profile switch closes its panel first, so its settings land with the form up.
+  it("collapses the install command when the Profile's settings switch the Agent", async () => {
+    vi.mocked(fetchProfiles).mockResolvedValueOnce([
+      { name: "alpha", is_default: true },
+      { name: "beta", is_default: false },
+    ]);
+    vi.mocked(fetchProfileAgents).mockResolvedValue([missing("claude"), missing("aider")]);
+    let answerBeta!: (settings: Awaited<ReturnType<typeof fetchSettings>>) => void;
+    onTestFinished(() => void vi.mocked(fetchSettings).mockReset().mockResolvedValue({}));
+    vi.mocked(fetchSettings).mockImplementation((profile) =>
+      profile === "beta"
+        ? new Promise((resolve) => (answerBeta = resolve))
+        : Promise.resolve({ session: { default_tool: "claude" } } as never),
+    );
+    renderWizard({ path: "/tmp/proj" }, "alpha", true);
+    fireEvent.click(await screen.findByText("Profile"));
+    fireEvent.click(screen.getByRole("radio", { name: /beta/ }));
+    await showInstall();
+    expect(installCommand()?.textContent).toBe("npm i -g acp-claude");
+    await act(async () => answerBeta({ session: { default_tool: "aider" } } as never));
+    await screen.findByText(/^aider's ACP adapter isn't installed/);
+    expect(installCommand(), "claude's open disclosure carried over to aider").toBeNull();
   });
 
   it("asks for the selected project's readiness, which counts its repository hooks", async () => {
@@ -518,7 +648,7 @@ describe("SessionWizard rows", () => {
     await waitFor(() => expect(createSession).toHaveBeenCalled());
     expect(fetchProfileAgents).toHaveBeenCalledWith("default", { path: "/tmp/proj", scratch: false });
     expect(payload()).toMatchObject({ view: "structured" });
-    expect(screen.getByTestId("wizard-view-row").textContent).not.toMatch(/ACP adapter not installed/);
+    expect(screen.queryByTestId("wizard-structured-reason")).toBeNull();
   });
 
   it("keeps Structured view selectable while the new project's readiness is pending", async () => {
@@ -659,7 +789,7 @@ describe("SessionWizard rows", () => {
       const view = () => screen.getByRole("radio", { name: "Structured view" });
       await screen.findByRole("radio", { name: "Structured view" });
       await waitFor(() => expect(view().getAttribute("aria-checked")).toBe("false"));
-      fireEvent.click(screen.getByText("Profile"));
+      fireEvent.click(await screen.findByText("Profile"));
       fireEvent.click(screen.getByRole("radio", { name: /work/ }));
       await waitFor(() => expect(fetchSettings).toHaveBeenCalledWith("work"));
       fireEvent.click(view());
@@ -682,7 +812,7 @@ describe("SessionWizard rows", () => {
       await waitFor(() =>
         expect(screen.getByRole("switch", { name: "Create a worktree" }).getAttribute("aria-checked")).toBe("true"),
       );
-      fireEvent.click(screen.getByText("Profile"));
+      fireEvent.click(await screen.findByText("Profile"));
       fireEvent.click(screen.getByRole("radio", { name: /work/ }));
       await waitFor(() => expect(fetchSettings).toHaveBeenCalledWith("work"));
       fireEvent.click(screen.getByRole("button", { name: "Configure worktree" }));
@@ -703,7 +833,7 @@ describe("SessionWizard rows", () => {
           .mockResolvedValueOnce({ acp: { structured_view: "terminal" } } as never);
         renderWizard();
         fireEvent.click(await screen.findByRole("radio", { name: "Terminal view" }));
-        fireEvent.click(screen.getByText("Profile"));
+        fireEvent.click(await screen.findByText("Profile"));
         fireEvent.click(screen.getByRole("radio", { name: /work/ }));
         await launch();
         await waitFor(() => expect(createSession).toHaveBeenCalled());
@@ -719,7 +849,7 @@ describe("SessionWizard rows", () => {
       try {
         renderWizard();
         fireEvent.click(await screen.findByRole("switch", { name: "Yolo mode" }));
-        fireEvent.click(screen.getByText("Profile"));
+        fireEvent.click(await screen.findByText("Profile"));
         fireEvent.click(screen.getByRole("radio", { name: /work/ }));
         expect(confirmSpy).toHaveBeenCalled();
         expect(fetchSettings).not.toHaveBeenCalledWith("work");
@@ -1047,6 +1177,7 @@ describe("SessionWizard served-profile authority", () => {
   });
   const open = (label: string) => fireEvent.click(screen.getByText(label).closest("button")!);
   const chooseProfile = async (profile: string) => {
+    await screen.findByText("Profile");
     open("Profile");
     fireEvent.click(screen.getByRole("radio", { name: profile === "" ? /Server default/ : new RegExp(profile) }));
     await waitFor(() =>
@@ -1209,6 +1340,7 @@ describe("SessionWizard served-profile authority", () => {
         const structured = () => screen.getByRole("radio", { name: "Structured view" });
         await waitFor(() => expect(structured().getAttribute("aria-checked")).toBe("false"));
         fireEvent.click(structured());
+        await screen.findByText("Profile");
         open("Profile");
         fireEvent.click(screen.getByRole("radio", { name: /Server default/ }));
         await waitFor(() => expect(fetchSettings).toHaveBeenCalledWith("Alpha"));
@@ -1269,6 +1401,7 @@ describe("SessionWizard Docker readiness", () => {
 
   it("holds a sandboxed Launch for the probe, then reports an unavailable runtime", async () => {
     const answer = pendingProbe();
+    vi.mocked(fetchProfileAgents).mockResolvedValue([agent("opencode")]);
     vi.mocked(fetchSettings).mockResolvedValueOnce({ session: { default_tool: "opencode" }, sandbox: {} } as never);
     renderWizard({ path: "/tmp/proj", sandboxEnabled: true });
     // The seeded defaults are applied, so only the Docker probe can still hold Launch.
@@ -1452,23 +1585,23 @@ describe("SessionWizard Yolo mode", () => {
       if (profile !== "beta") return Promise.resolve(wrapper(true));
       return betaCalls++ === 0 ? new Promise((resolve) => (answerBeta = resolve)) : Promise.resolve(wrapper(false));
     });
-    const pickProfile = (name: string) => {
-      fireEvent.click(screen.getByText("Profile"));
+    const pickProfile = async (name: string) => {
+      fireEvent.click(await screen.findByText("Profile"));
       fireEvent.click(screen.getByRole("radio", { name: new RegExp(name) }));
     };
     renderWizard({ path: "/tmp/proj", tool: "wrapper" }, "alpha");
     await waitFor(() => expect(yoloRow()).toContain("always on for wrapper"));
 
-    pickProfile("beta");
+    await pickProfile("beta");
     await waitFor(() => expect(yoloRow()).toContain("checking the agent…"));
     expect(launchButton().disabled).toBe(true);
-    pickProfile("alpha");
+    await pickProfile("alpha");
     await waitFor(() => expect(yoloRow()).toContain("always on for wrapper"));
     // Beta's late answer is for a profile no longer selected.
     await act(async () => answerBeta(wrapper(false)));
     expect(yoloRow()).toContain("always on for wrapper");
 
-    pickProfile("beta");
+    await pickProfile("beta");
     await waitFor(() => expect(yoloRow()).toContain("asks before running commands"));
     expect(yolo().disabled).toBe(false);
     await launch();
@@ -1527,7 +1660,7 @@ describe("SessionWizard Yolo mode", () => {
       await act(async () => vi.advanceTimersByTimeAsync(60_000));
       expect(vi.mocked(fetchProfileAgents).mock.calls.filter(([p]) => p === "gone")).toHaveLength(1);
 
-      fireEvent.click(screen.getByText("Profile"));
+      fireEvent.click(await screen.findByText("Profile"));
       fireEvent.click(screen.getByRole("radio", { name: /beta/ }));
       await waitFor(() => expect(yoloRow()).toContain("always on for pi"));
       expect(screen.queryByText(/no longer exists/)).toBeNull();
@@ -1544,8 +1677,8 @@ describe("SessionWizard Yolo mode", () => {
     );
     renderWizard({ path: "/tmp/proj", tool: "pi" }, "gone");
     await screen.findByText(/The profile "gone" no longer exists/);
-    fireEvent.click(screen.getByText("Profile"));
-    fireEvent.click(screen.getByRole("radio", { name: /^default/ }));
+    fireEvent.click(await screen.findByText("Profile"));
+    fireEvent.click(await screen.findByRole("radio", { name: /^default/ }));
     await waitFor(() => expect(yoloRow()).toContain("always on for pi"));
     expect(screen.queryByText(/no longer exists/)).toBeNull();
     await waitFor(() => expect(launchButton().disabled).toBe(false));
@@ -1584,7 +1717,7 @@ describe("SessionWizard Yolo mode", () => {
     expect(agentButton()).not.toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Done" }));
 
-    fireEvent.click(screen.getByText("Profile"));
+    fireEvent.click(await screen.findByText("Profile"));
     fireEvent.click(screen.getByRole("radio", { name: /beta/ }));
     await screen.findByText(/Couldn't load the agent list/);
     fireEvent.click(screen.getByTestId("wizard-agent-row"));
@@ -1651,6 +1784,7 @@ describe("SessionWizard Sandbox image status", () => {
       image: "ghcr.io/x/sb:1",
       state: "available",
       remote_digest: "sha256:b",
+      pull: { state: "idle" },
     } as never);
     renderWizard();
     const row = screen.getByTestId("wizard-sandbox-row");
@@ -1670,6 +1804,7 @@ describe("SessionWizard Sandbox image status", () => {
     vi.mocked(fetchSandboxImageStatus).mockResolvedValueOnce({
       image: "ghcr.io/x/sb:2",
       state: "current",
+      pull: { state: "idle" },
     } as never);
     renderWizard();
     await waitFor(() => expect(vi.mocked(fetchSandboxImageStatus)).toHaveBeenCalled());
@@ -1686,6 +1821,7 @@ describe("SessionWizard Pull latest image first", () => {
     dismissed: false,
     pull_blocked: null,
     pull_command: `docker pull ${IMAGE}`,
+    pull: { state: "idle" },
   };
   afterEach(() => {
     vi.mocked(fetchDockerStatus)
@@ -1725,8 +1861,121 @@ describe("SessionWizard Pull latest image first", () => {
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
     expect(payload(0).pull_latest_image).toBe(checked || undefined);
-    // Only a create that pulled tells the update banner to ask again.
+    // Only a create that pulled tells the update banner to ask again, naming the image its row showed.
     await waitFor(() => expect(pulled).toHaveBeenCalledTimes(checked ? 1 : 0));
+    if (checked) expect((pulled.mock.calls[0][0] as CustomEvent).detail, "the pulled image").toBe(IMAGE);
+  });
+
+  describe("while the image downloads", () => {
+    const RUNNING = {
+      ...UPDATE,
+      state: "current",
+      pull: { state: "running", phase: "downloading", layers_done: 3, layers_known: 7 },
+    };
+    const choice = (name: string) => screen.findByRole("radio", { name: new RegExp(`^${name}`) });
+
+    it("offers Wait, by default, and Launch joins the download and says it waits", async () => {
+      const started = vi.fn();
+      window.addEventListener(SANDBOX_IMAGE_PULL_STARTED_EVENT, started);
+      onTestFinished(() => window.removeEventListener(SANDBOX_IMAGE_PULL_STARTED_EVENT, started));
+      let resolve!: (v: unknown) => void;
+      createSession.mockReturnValueOnce(new Promise((r) => (resolve = r)));
+      vi.mocked(fetchCreateProgress).mockResolvedValue({ stage: "pulling_image", hook: null, output: [] });
+      onTestFinished(() => {
+        resolve({ ok: true, session: { id: "s1" } });
+        vi.mocked(fetchCreateProgress).mockResolvedValue(null);
+      });
+      open(RUNNING);
+      const group = await screen.findByRole("radiogroup", { name: "Sandbox image" });
+      expect(group.textContent).toContain(
+        "An update is downloading (3 of 7 layers). This Session starts on the new image when it finishes.",
+      );
+      expect(((await choice("Wait for the update")) as HTMLInputElement).checked).toBe(true);
+      expect(screen.queryByRole("checkbox", { name: "Pull latest image first" })).toBeNull();
+      await launch();
+      await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+      expect(payload(0).pull_latest_image).toBe(true);
+      expect(started).toHaveBeenCalledOnce();
+      await screen.findByText("Waiting for the sandbox image update…", undefined, { timeout: 3000 });
+    });
+
+    it("says a resend pulls on its own once the download it would have joined has ended", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      onTestFinished(() => {
+        vi.useRealTimers();
+        vi.mocked(fetchCreateProgress).mockResolvedValue(null);
+      });
+      let current: object = RUNNING;
+      open(RUNNING);
+      vi.mocked(fetchSandboxImageStatus).mockImplementation(async (image) =>
+        image === IMAGE ? (current as never) : null,
+      );
+      await choice("Wait for the update");
+      // Every response to the first send is lost, so its outcome is unknown.
+      createSession.mockResolvedValue({ ok: false, error: "Network error: offline", network: true });
+      await launch();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await waitFor(() => expect(screen.getByText(/may still be created/)).toBeTruthy());
+      // The download ends before the user resends.
+      current = { ...UPDATE, state: "current", pull: { state: "done" } };
+      await vi.advanceTimersByTimeAsync(RUNNING_RECHECK_MS * 2);
+      createSession.mockReturnValue(new Promise(() => {}));
+      vi.mocked(fetchCreateProgress).mockResolvedValue({ stage: "pulling_image", hook: null, output: [] });
+      const sent = createSession.mock.calls.length;
+      await launch();
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(sent + 1));
+      expect(payload(sent).pull_latest_image).toBe(true);
+      await screen.findByText("Pulling latest image...", undefined, { timeout: 3000 });
+      expect(screen.queryByText("Waiting for the sandbox image update…")).toBeNull();
+    });
+
+    it("says a network retry pulls on its own once the download it would have joined has ended", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      onTestFinished(() => {
+        vi.useRealTimers();
+        vi.mocked(fetchCreateProgress).mockResolvedValue(null);
+      });
+      let current: object = RUNNING;
+      open(RUNNING);
+      vi.mocked(fetchSandboxImageStatus).mockImplementation(async (image) =>
+        image === IMAGE ? (current as never) : null,
+      );
+      await choice("Wait for the update");
+      let loseFirst: (result: object) => void = () => {};
+      createSession.mockImplementationOnce(() => new Promise((resolve) => (loseFirst = resolve)));
+      createSession.mockReturnValue(new Promise(() => {}));
+      vi.mocked(fetchCreateProgress).mockResolvedValue({ stage: "pulling_image", hook: null, output: [] });
+      await launch();
+      await screen.findByText("Waiting for the sandbox image update…", undefined, { timeout: 3000 });
+      // The download ends while the first send is out, and then its answer is lost.
+      current = { ...UPDATE, state: "current", pull: { state: "done" } };
+      await vi.advanceTimersByTimeAsync(RUNNING_RECHECK_MS * 2);
+      loseFirst({ ok: false, error: "Network error: offline", network: true });
+      await vi.advanceTimersByTimeAsync(2_000);
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(2));
+      await screen.findByText("Pulling latest image...", undefined, { timeout: 3000 });
+      expect(screen.queryByText("Waiting for the sandbox image update…")).toBeNull();
+    });
+
+    it("Start now launches on the current image without joining", async () => {
+      const started = vi.fn();
+      window.addEventListener(SANDBOX_IMAGE_PULL_STARTED_EVENT, started);
+      onTestFinished(() => window.removeEventListener(SANDBOX_IMAGE_PULL_STARTED_EVENT, started));
+      open(RUNNING);
+      fireEvent.click(await choice("Start now on the current image"));
+      await launch();
+      await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+      expect(payload(0).pull_latest_image).toBeUndefined();
+      expect(started).not.toHaveBeenCalled();
+    });
+  });
+
+  it("shows no image option at all when the image is current and nothing downloads", async () => {
+    open({ ...UPDATE, state: "current" });
+    const row = screen.getByTestId("wizard-sandbox-row");
+    await waitFor(() => expect(row.textContent).toContain(IMAGE));
+    expect(screen.queryByTestId("wizard-pull-latest")).toBeNull();
+    expect(screen.queryByTestId("wizard-wait-for-update")).toBeNull();
   });
 
   it("unchecking it launches with the current image", async () => {
@@ -1936,7 +2185,7 @@ describe("SessionWizard create failures", () => {
     expect(createSession).toHaveBeenCalledOnce();
     expect(screen.queryByTestId("create-failure")).toBeNull();
     expect(screen.getByRole("switch", { name: "Run in a safe container" }).getAttribute("aria-checked")).toBe("false");
-    expect(screen.getByTestId("wizard-view-row").textContent).toContain("ACP adapter not installed");
+    expect(screen.getByTestId("wizard-structured-reason").textContent).toContain("ACP adapter isn't installed");
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("radio", { name: "Terminal view" })));
   });
 
@@ -1998,7 +2247,13 @@ describe("SessionWizard create failures", () => {
 
   /** Backgrounds a create that then fails with `sent`, and returns what Reopen hands the next wizard.
    *  `whileSending` runs after Launch, before the progress view replaces the form. */
-  const backgroundFailure = async (sent: ReturnType<typeof failure>, tool = "claude", whileSending?: () => void) => {
+  const backgroundFailure = async (
+    sent: ReturnType<typeof failure>,
+    tool = "claude",
+    whileSending?: () => void,
+    extra: Partial<WizardPrefill> = {},
+    beforeLaunch?: () => void,
+  ) => {
     const toastAction = vi.fn();
     toastBus.handler = { push: vi.fn(), error: vi.fn(), info: vi.fn(), openLink: vi.fn(), action: toastAction };
     let finish!: (r: unknown) => void;
@@ -2012,9 +2267,10 @@ describe("SessionWizard create failures", () => {
         onCreated={vi.fn()}
         onCreatedInBackground={vi.fn()}
         onReopenFailure={onReopenFailure}
-        prefill={{ path: "/tmp/proj", tool }}
+        prefill={{ path: "/tmp/proj", tool, ...extra }}
       />,
     );
+    beforeLaunch?.();
     await launch();
     whileSending?.();
     fireEvent.click(await screen.findByText("Continue in background", undefined, { timeout: 3000 }));
@@ -2056,6 +2312,73 @@ describe("SessionWizard create failures", () => {
     expect(screen.getByText("Back")).toBeTruthy();
   });
 
+  it("Reopen keeps the suggestion link of a create that failed in the background", async () => {
+    const suggestion = { provider_id: "github", id: "issue-1" };
+    const { restore } = await backgroundFailure(
+      failure("validation_failed", null, "Title is too long."),
+      "claude",
+      undefined,
+      { suggestion },
+    );
+    expect(restore.suggestion).toEqual(suggestion);
+    createSession.mockClear();
+    render(<SessionWizard servedProfile="default" onClose={vi.fn()} onCreated={vi.fn()} restore={restore} />);
+    fireEvent.click(await screen.findByTestId("create-failure-try_again"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload()).toMatchObject({ suggestion });
+  });
+
+  it("Reopen keeps the issue text switch and sends it on retry", async () => {
+    const { restore } = await backgroundFailure(
+      failure("validation_failed", null, "Title is too long."),
+      "claude",
+      undefined,
+      { source: { label: "GitHub", title: "Fix", url: "https://example.test/1", text: "issue body" } },
+      () => fireEvent.click(screen.getByRole("switch", { name: "Add the issue text to the prompt" })),
+    );
+    createSession.mockClear();
+    render(<SessionWizard servedProfile="default" onClose={vi.fn()} onCreated={vi.fn()} restore={restore} />);
+    const toggle = await screen.findByRole("switch", { name: "Add the issue text to the prompt" });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(await screen.findByTestId("create-failure-try_again"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload()).toMatchObject({ issue_text: "issue body" });
+  });
+
+  it("Reopen keeps the suggestion link through a second background failure", async () => {
+    const suggestion = { provider_id: "github", id: "issue-1" };
+    const { restore } = await backgroundFailure(
+      failure("validation_failed", null, "Title is too long."),
+      "claude",
+      undefined,
+      {
+        suggestion,
+      },
+    );
+    const toastAction = vi.fn();
+    toastBus.handler = { push: vi.fn(), error: vi.fn(), info: vi.fn(), openLink: vi.fn(), action: toastAction };
+    let finish!: (r: unknown) => void;
+    createSession.mockReturnValueOnce(new Promise((r) => (finish = r)));
+    const onReopenFailure = vi.fn();
+    render(
+      <SessionWizard
+        servedProfile="default"
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        onCreatedInBackground={vi.fn()}
+        onReopenFailure={onReopenFailure}
+        restore={restore}
+      />,
+    );
+    fireEvent.click(await screen.findByTestId("create-failure-try_again"));
+    fireEvent.click(await screen.findByText("Continue in background", undefined, { timeout: 3000 }));
+    await act(async () => finish(failure("validation_failed", null, "Title is too long.")));
+    await waitFor(() => expect(toastAction).toHaveBeenCalledOnce());
+    toastBus.handler = null;
+    toastAction.mock.calls[0]![2]();
+    expect(onReopenFailure.mock.calls[0]![0].suggestion).toEqual(suggestion);
+  });
+
   it("Reopen restores the form as sent, not an edit made while the create ran", async () => {
     const title = () => document.getElementById("wizard-title") as HTMLInputElement;
     const { restore } = await backgroundFailure(UNAVAILABLE, "claude", () => {
@@ -2084,7 +2407,7 @@ describe("SessionWizard create failures", () => {
         await screen.findByTestId("create-failure");
         let answer!: (v: never) => void;
         vi.mocked(fetchSettings).mockReturnValueOnce(new Promise((r) => (answer = r)));
-        fireEvent.click(screen.getByText("Profile"));
+        fireEvent.click(await screen.findByText("Profile"));
         fireEvent.click(screen.getByRole("radio", { name: /work/ }));
         await waitFor(() => expect(fetchSettings).toHaveBeenCalledWith("work"));
         release = () => answer({} as never);
@@ -2372,5 +2695,242 @@ describe("SessionWizard View row", () => {
     await waitFor(() => expect(radio("Structured view").disabled).toBe(true));
     fireEvent.keyDown(radio("Terminal view"), { key: "ArrowLeft" });
     expect(selected()).toBe("terminal");
+  });
+});
+
+describe("SessionWizard initial prompt", () => {
+  it("seeds the field from the prefill and sends edits as initial_prompt", async () => {
+    renderWizard({ path: "/tmp/proj", tool: "claude", initialPrompt: "draft" });
+    const field = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    expect(field.value).toBe("draft");
+    fireEvent.change(field, { target: { value: "edited" } });
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload()).toMatchObject({ initial_prompt: "edited" });
+  });
+
+  it("does not send a prefilled prompt from a name-only wizard, which never shows it", async () => {
+    render(
+      <SessionWizard
+        servedProfile="default"
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        nameOnly
+        prefill={{ title: "Fix it", initialPrompt: "provider draft" }}
+      />,
+    );
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload().initial_prompt).toBeUndefined();
+  });
+
+  it("opens the project picker for an unresolved suggestion instead of restoring the last project", async () => {
+    localStorage.setItem("aoe-new-session-last-project", "/other/last");
+    const prepared = { title: "Fix it", initial_prompt: "do it", project: null } as unknown as SuggestionPrepared;
+    renderWizard(toWizardPrefill(prepared, { label: "GitHub", title: "Fix it", url: "" }));
+    fireEvent.click((await screen.findByText("/tmp/proj")).closest("button")!);
+    expect(screen.getByTestId("wizard-project-row").textContent).toContain("/tmp/proj");
+    expect(screen.getByTestId("wizard-project-row").textContent).not.toContain("/other/last");
+  });
+
+  it("omits initial_prompt when the field is blank", async () => {
+    renderWizard();
+    fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "  " } });
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload().initial_prompt).toBeUndefined();
+  });
+});
+
+describe("SessionWizard suggestion link", () => {
+  it("keeps the prefill it opened with when a later one arrives", async () => {
+    const props = { servedProfile: "default", onClose: vi.fn(), onCreated: vi.fn() };
+    const { rerender } = render(<SessionWizard {...props} prefill={{ path: "/tmp/proj", tool: "claude" }} />);
+    rerender(
+      <SessionWizard
+        {...props}
+        prefill={{ path: "/tmp/other", tool: "claude", suggestion: { provider_id: "github", id: "issue-1" } }}
+      />,
+    );
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload().suggestion).toBeUndefined();
+  });
+
+  it("sends the suggestion reference, and nothing when the prefill has none", async () => {
+    renderWizard({ path: "/tmp/proj", tool: "claude", suggestion: { provider_id: "github", id: "issue-1" } });
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload()).toMatchObject({ suggestion: { provider_id: "github", id: "issue-1" } });
+  });
+});
+
+describe("SessionWizard suggestion source", () => {
+  it("says why the Start that led here failed", async () => {
+    renderWizard({
+      path: "/tmp/proj",
+      tool: "claude",
+      source: {
+        label: "GitHub",
+        title: "Fix",
+        url: "",
+        failure: { reason: "branch exists", hint: "Pick another branch name." },
+      },
+    });
+    expect((await screen.findByTestId("wizard-source-failure")).textContent).toBe(
+      "Couldn't start: branch exists. Pick another branch name.",
+    );
+  });
+
+  it("opens in the view the preset names", async () => {
+    const prepared = {
+      title: "t",
+      initial_prompt: "p",
+      project: null,
+      view: "terminal",
+    } as unknown as SuggestionPrepared;
+    expect(toWizardPrefill(prepared, { label: "G", title: "t", url: "" }).useStructuredView).toBe(false);
+    expect(
+      toWizardPrefill({ ...prepared, view: "structured" }, { label: "G", title: "t", url: "" }).useStructuredView,
+    ).toBe(true);
+  });
+
+  it("prefills an agent only when a saved preset chose it", async () => {
+    const prepared = {
+      title: "t",
+      initial_prompt: "p",
+      project: null,
+      tool: "claude",
+      customized: false,
+    } as SuggestionPrepared;
+    const source = { label: "G", title: "t", url: "" };
+    // The prepared tool is only the profile fallback here, so a project picked later may replace it.
+    expect(toWizardPrefill(prepared, source).tool).toBeUndefined();
+    expect(toWizardPrefill({ ...prepared, customized: true }, source).tool).toBe("claude");
+  });
+
+  it("keeps the preset's worktree over the profile default", async () => {
+    const prepared = {
+      title: "t",
+      initial_prompt: "p",
+      project: null,
+      worktree: true,
+    } as unknown as SuggestionPrepared;
+    expect(toWizardPrefill(prepared, { label: "G", title: "t", url: "" }).useWorktree).toBe(true);
+    vi.mocked(fetchSettings).mockResolvedValue({ worktree: { enabled: false } } as never);
+    renderWizard({ path: "/tmp/proj", tool: "claude", useWorktree: true });
+    await waitFor(() => expect(fetchSettings).toHaveBeenCalled());
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
+    expect(payload()).toMatchObject({ worktree_enabled: true });
+  });
+
+  it("keeps the preset's sandbox over the Project's override", async () => {
+    const prepared = { title: "t", initial_prompt: "p", project: null, sandbox: true } as unknown as SuggestionPrepared;
+    expect(toWizardPrefill(prepared, { label: "G", title: "t", url: "" }).useSandbox).toBe(true);
+    vi.mocked(fetchProjects).mockResolvedValue([
+      { name: "proj", path: "/tmp/proj", scope: "global", pinned: false, overrides: { sandbox_enabled: false } },
+    ] as never);
+    renderWizard({ path: "/tmp/proj", tool: "claude", useSandbox: true });
+    await waitFor(() => expect(fetchProjects).toHaveBeenCalled());
+    await waitFor(() => expect(fetchSettings).toHaveBeenCalled());
+    // Both seeds have resolved; let their state updates commit before looking at the switch.
+    await act(async () => {
+      await Promise.all(vi.mocked(fetchProjects).mock.results.map((r) => r.value));
+      await Promise.all(vi.mocked(fetchSettings).mock.results.map((r) => r.value));
+    });
+    expect(screen.getByRole("switch", { name: "Run in a safe container" }).getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("drops the preset's worktree when the profile changes", async () => {
+    vi.mocked(fetchProfiles).mockResolvedValue([
+      { name: "default", is_default: true },
+      { name: "work", is_default: false },
+    ] as never);
+    vi.mocked(fetchSettings).mockResolvedValue({ worktree: { enabled: false } } as never);
+    renderWizard({ path: "/tmp/proj", tool: "claude", useWorktree: true });
+    await waitFor(() => expect(fetchSettings).toHaveBeenCalled());
+    fireEvent.click(await screen.findByText("Profile"));
+    fireEvent.click(await screen.findByRole("radio", { name: /work/ }));
+    await waitFor(() => expect(fetchSettings).toHaveBeenCalledWith("work"));
+    await waitFor(() =>
+      expect(screen.getByRole("switch", { name: "Create a worktree" }).getAttribute("aria-checked")).toBe("false"),
+    );
+  });
+
+  const source = { label: "GitHub", title: "Fix lifecycle", url: "https://example.test/issues/1" };
+
+  it("shows the From strip and seeds the title", async () => {
+    renderWizard({ path: "/tmp/proj", tool: "claude", title: "Review RFC 4562", source });
+    const strip = screen.getByTestId("wizard-source");
+    expect(strip.textContent).toContain("GitHub");
+    expect(strip.textContent).toContain("Fix lifecycle");
+    expect(strip.textContent).toContain("issue text not included");
+    expect(strip.querySelector("a")?.getAttribute("href")).toBe(source.url);
+    expect((screen.getByLabelText("Title") as HTMLInputElement).value).toBe("Review RFC 4562");
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload()).toMatchObject({ title: "Review RFC 4562" });
+  });
+
+  it("shows the Issue text toggle only with source text, and sends it without touching the prompt", async () => {
+    renderWizard({ path: "/tmp/proj", tool: "claude", initialPrompt: "draft", source });
+    expect(screen.queryByTestId("wizard-issue-text-row")).toBeNull();
+    cleanup();
+    renderWizard({
+      path: "/tmp/proj",
+      tool: "claude",
+      initialPrompt: "draft",
+      source: { ...source, text: "issue body" },
+    });
+    const row = screen.getByTestId("wizard-issue-text-row");
+    expect(row.textContent).toContain("Add the GitHub issue to the prompt. Not checked by AoE.");
+    expect(screen.getByTestId("wizard-source").textContent).not.toContain("issue body");
+    expect((screen.getByLabelText("Prompt") as HTMLTextAreaElement).value).toBe("draft");
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload().issue_text).toBeUndefined();
+    cleanup();
+    vi.mocked(createSession).mockClear();
+    renderWizard({
+      path: "/tmp/proj",
+      tool: "claude",
+      initialPrompt: "draft",
+      source: { ...source, text: "issue body" },
+    });
+    fireEvent.click(screen.getByRole("switch", { name: "Add the issue text to the prompt" }));
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload()).toMatchObject({ issue_text: "issue body", initial_prompt: "draft" });
+  });
+
+  it("offers Edit preset only for a suggestion prefill", () => {
+    const onEditPreset = vi.fn();
+    const template = { providerId: "gh", criterion: "review-requested" };
+    const mount = (prefill: WizardPrefill) =>
+      render(
+        <SessionWizard
+          servedProfile="default"
+          onClose={vi.fn()}
+          onCreated={vi.fn()}
+          prefill={prefill}
+          onEditPreset={onEditPreset}
+        />,
+      );
+    mount({ path: "/tmp/proj", tool: "claude", initialPrompt: "/aoe-review", source, template });
+    expect(screen.getByTestId("wizard-template").textContent).toContain("review-requested");
+    fireEvent.click(screen.getByRole("button", { name: "Edit preset" }));
+    expect(onEditPreset).toHaveBeenCalledWith(template);
+    cleanup();
+    mount({ path: "/tmp/proj", tool: "claude", initialPrompt: "draft", source });
+    expect(screen.queryByTestId("wizard-template")).toBeNull();
+  });
+
+  it("does not link a non-http source url, and shows no strip without a source", () => {
+    renderWizard({ path: "/tmp/proj", tool: "claude", source: { ...source, url: "javascript:alert(1)" } });
+    expect(screen.getByTestId("wizard-source").querySelector("a")).toBeNull();
+    cleanup();
+    renderWizard();
+    expect(screen.queryByTestId("wizard-source")).toBeNull();
   });
 });

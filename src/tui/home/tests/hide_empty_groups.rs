@@ -29,7 +29,7 @@ fn empty_groups_follow_settings_without_removing_stored_groups() {
 
     for active in [Some("test"), None] {
         let mut view = test_view(active);
-        view.group_by = GroupByMode::Manual;
+        view.group_by = GroupByMode::Group;
         view.sort_order = SortOrder::AZ;
         view.archived_section_collapsed = false;
         view.trashed_section_collapsed = false;
@@ -79,7 +79,7 @@ fn hidden_stopped_groups_return_when_their_sessions_are_shown() {
     let mut stopped = instance_in("stopped", "/repos/stopped", "stopped");
     stopped.status = Status::Stopped;
     let mut env = seeded_env(test_home(), &[stopped], true);
-    for grouping in [GroupByMode::Manual, GroupByMode::Project, GroupByMode::Org] {
+    for grouping in [GroupByMode::Group, GroupByMode::Project, GroupByMode::Org] {
         env.view.group_by = grouping;
         env.view.hide_stopped_in_groups = true;
         env.view.rebuild_flat_items();

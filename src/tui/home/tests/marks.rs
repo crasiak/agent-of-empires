@@ -220,7 +220,7 @@ fn collapsed_group_env() -> TestEnv {
         })
         .unwrap();
     let mut view = test_view(Some("test"));
-    view.group_by = GroupByMode::Manual;
+    view.group_by = GroupByMode::Group;
     view.flat_items = view.build_flat_items();
     view.update_selected();
     TestEnv {

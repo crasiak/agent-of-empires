@@ -2,6 +2,8 @@
 
 mod account_limits;
 mod attachments;
+#[cfg(test)]
+mod corpus;
 pub(crate) mod identity;
 mod rate_limit;
 mod replay;
@@ -10,6 +12,7 @@ mod turns;
 mod wakeups;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
@@ -21,10 +24,10 @@ use crate::events;
 
 pub use account_limits::{AccountState, WindowLimit};
 pub use attachments::AttachmentBlob;
-pub use rate_limit::RateLimitPark;
+pub use rate_limit::{RateLimitPark, ResetProvenance};
 pub use replay::ReplayPage;
 pub use search::ContentHit;
-pub use turns::{TerminalRepairProbe, UnresolvedBackgroundAgentLaunch};
+pub use turns::{CompletedTurn, TerminalRepairProbe, UnresolvedBackgroundAgentLaunch};
 
 /// Lifecycle and metadata events that do not count as session activity. All
 /// of them are also retention-pinned.
@@ -61,6 +64,7 @@ const BACKGROUND_WORK_EVENTS: &[(&str, &str, &str, &[&str])] = &[
         "agent_id",
         &[],
     ),
+    ("WorkflowRunStarted", "WorkflowRunFinished", "run_id", &[]),
 ];
 
 /// How often (in seqs) a session's completed background work is swept, which
@@ -68,7 +72,8 @@ const BACKGROUND_WORK_EVENTS: &[(&str, &str, &str, &[&str])] = &[
 const COMPLETED_WORK_SWEEP_INTERVAL: u64 = 64;
 
 /// Rows the retention prune keeps: the non-substantive events above, plus the
-/// background work events of [`BACKGROUND_WORK_EVENTS`].
+/// background work events of [`BACKGROUND_WORK_EVENTS`] and a run's latest
+/// progress (one row per run, see [`replace_run_progress`]).
 const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
     "AvailableCommandsUpdated",
     "ModesAvailable",
@@ -82,6 +87,9 @@ const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
     "BackgroundAgentCompleted",
     "BackgroundTaskStarted",
     "BackgroundTaskFinished",
+    "WorkflowRunStarted",
+    "WorkflowRunFinished",
+    "WorkflowRunProgress",
     "SubagentUpdated",
 ];
 
@@ -97,6 +105,8 @@ pub struct EventStore {
     db_path: std::path::PathBuf,
     schema: events::Schema,
     max_events_per_session: usize,
+    /// Bumped after every committed write a projection of the log can see.
+    revision: AtomicU64,
     #[cfg(test)]
     retained_read_gate: Mutex<Option<test_support::RetainedReadGate>>,
     #[cfg(any(test, debug_assertions))]
@@ -175,6 +185,7 @@ impl EventStore {
             db_path: db_path.to_path_buf(),
             schema,
             max_events_per_session,
+            revision: AtomicU64::new(0),
             #[cfg(test)]
             retained_read_gate: Mutex::new(None),
             #[cfg(any(test, debug_assertions))]
@@ -191,6 +202,15 @@ impl EventStore {
         )?;
         store._temp_directory = Some(directory);
         Ok(store)
+    }
+
+    /// Changes whenever a write commits that a read of the log could observe.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn bump_revision(&self) {
+        self.revision.fetch_add(1, Ordering::SeqCst);
     }
 
     fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -236,14 +256,60 @@ impl EventStore {
     pub fn record(&self, session_id: &str, seq: u64, event: &Event) -> Result<()> {
         let json = serde_json::to_string(event)
             .with_context(|| format!("serialise event for {session_id}@{seq}"))?;
+        self.record_json(session_id, seq, event, json)
+    }
+
+    /// Append a `RateLimit` whose reset was copied from an earlier event, stamped with when that
+    /// reset was originally reported and the window it was reported for. Only an inherited reset
+    /// carries the stamp; any other `RateLimit` is observed when it is recorded.
+    pub fn record_inherited_rate_limit(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        observed_at_ms: i64,
+        source_window: &str,
+    ) -> Result<()> {
+        let json = inherited_json(session_id, seq, event, observed_at_ms, source_window)?;
+        self.record_json(session_id, seq, event, json)
+    }
+
+    /// [`Self::record_inherited_rate_limit`] with the event's own recorded time.
+    #[cfg(test)]
+    pub(crate) fn record_inherited_rate_limit_at(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        observed_at_ms: i64,
+        source_window: &str,
+        created_at_ms: i64,
+    ) -> Result<()> {
+        let json = inherited_json(session_id, seq, event, observed_at_ms, source_window)?;
+        events::insert_event(
+            &self.conn(),
+            &self.schema,
+            session_id,
+            seq,
+            &json,
+            created_at_ms,
+        )?;
+        Ok(())
+    }
+
+    fn record_json(&self, session_id: &str, seq: u64, event: &Event, json: String) -> Result<()> {
         let now_ms = crate::time::Timestamp::now().as_millis();
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let inserted = events::insert_event(&tx, &self.schema, session_id, seq, &json, now_ms)?;
         if inserted != 0 {
             rate_limit::update_rate_limit_budget(&tx, &self.schema, session_id, seq, event);
+            if let Event::WorkflowRunProgress { run_id, .. } = event {
+                replace_run_progress(&tx, &self.schema, session_id, run_id)?;
+            }
         }
         tx.commit()?;
+        self.bump_revision();
         trace!(
             target: "acp.event_store",
             session = %session_id,
@@ -377,6 +443,7 @@ impl EventStore {
             )?;
         }
         tx.commit()?;
+        self.bump_revision();
         Ok(())
     }
 
@@ -402,6 +469,7 @@ impl EventStore {
     /// Drop every event for a session, cascading to its attachment blobs.
     pub fn delete_session(&self, session_id: &str) {
         let deleted = events::delete_topic(&self.conn(), &self.schema, session_id);
+        self.bump_revision();
         debug!(
             target: "acp.event_store",
             session = %session_id,
@@ -409,6 +477,30 @@ impl EventStore {
             "deleted session events"
         );
     }
+}
+
+/// Keeps only the run's highest-seq progress row, so the pinned progress stays
+/// one row per run even when a lower seq lands late.
+fn replace_run_progress(
+    conn: &Connection,
+    schema: &events::Schema,
+    session_id: &str,
+    run_id: &str,
+) -> Result<()> {
+    conn.execute(
+        &format!(
+            "DELETE FROM {t} WHERE session_id = ?1
+               AND discriminant = 'WorkflowRunProgress'
+               AND json_extract(event_json, '$.WorkflowRunProgress.run_id') = ?2
+               AND seq < (SELECT MAX(seq) FROM {t} WHERE session_id = ?1
+                 AND discriminant = 'WorkflowRunProgress'
+                 AND json_extract(event_json, '$.WorkflowRunProgress.run_id') = ?2)",
+            t = schema.events_table()
+        ),
+        rusqlite::params![session_id, run_id],
+    )
+    .with_context(|| format!("replace progress of {run_id} for {session_id}"))?;
+    Ok(())
 }
 
 /// Deletes background work that has ended and fell past the retention cutoff,
@@ -436,6 +528,22 @@ fn prune_completed_background_work(
     let Some(cutoff) = cutoff else {
         return;
     };
+    // Pinned progress of an ended run goes before its end can be deleted.
+    let delete_progress = format!(
+        "DELETE FROM {events} AS progress
+         WHERE progress.session_id = ?1 AND progress.seq <= ?2
+           AND progress.discriminant = 'WorkflowRunProgress'
+           AND EXISTS (
+               SELECT 1 FROM {events} AS ended
+               WHERE ended.session_id = ?1 AND ended.discriminant = 'WorkflowRunFinished'
+                 AND ended.seq > progress.seq
+                 AND json_extract(ended.event_json, '$.WorkflowRunFinished.run_id') =
+                     json_extract(progress.event_json, '$.WorkflowRunProgress.run_id'))"
+    );
+    if let Err(e) = conn.execute(&delete_progress, rusqlite::params![session_id, cutoff]) {
+        warn!(target: "acp.event_store", "prune run progress {session_id}: {e}");
+        return;
+    }
     for (start, end, id, kept_groups) in BACKGROUND_WORK_EVENTS {
         // An end closes only the starts before it: ids may be reused.
         let closed = |started: &str| {
@@ -490,6 +598,31 @@ fn prune_completed_background_work(
             }
         }
     }
+}
+
+/// A `RateLimit`'s JSON stamped as inheriting its reset, see `record_inherited_rate_limit`.
+fn inherited_json(
+    session_id: &str,
+    seq: u64,
+    event: &Event,
+    observed_at_ms: i64,
+    source_window: &str,
+) -> Result<String> {
+    let mut value = serde_json::to_value(event)
+        .with_context(|| format!("serialise event for {session_id}@{seq}"))?;
+    let object = value
+        .get_mut("RateLimit")
+        .and_then(serde_json::Value::as_object_mut)
+        .context("inherited reset on an event that is not a RateLimit")?;
+    object.insert(
+        rate_limit::INHERITED_OBSERVATION_KEY.into(),
+        observed_at_ms.into(),
+    );
+    object.insert(
+        rate_limit::INHERITED_WINDOW_KEY.into(),
+        source_window.into(),
+    );
+    Ok(value.to_string())
 }
 
 fn decode(json: &str) -> Option<Event> {
@@ -654,6 +787,45 @@ mod tests {
     }
 
     #[test]
+    fn retention_keeps_every_pinned_event_in_both_serde_shapes() {
+        let schema = events::Schema::new("acp").unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = events::open(&tmp.path().join("acp.db"), &schema).unwrap();
+        for name in RETENTION_PINNED_EVENT_DISCRIMINANTS {
+            for (shape, json) in [
+                ("unit", format!("\"{name}\"")),
+                ("struct", format!("{{\"{name}\":{{}}}}")),
+            ] {
+                let topic = format!("{name}-{shape}");
+                events::insert_event(&conn, &schema, &topic, 1, &json, 1).unwrap();
+                for seq in 2..=5u64 {
+                    let filler = "{\"AgentMessageChunk\":{}}";
+                    events::insert_event(&conn, &schema, &topic, seq, filler, 1).unwrap();
+                }
+                events::prune_retention(
+                    &conn,
+                    &schema,
+                    &topic,
+                    2,
+                    RETENTION_PINNED_EVENT_DISCRIMINANTS,
+                );
+                let kept: Vec<u64> = events::scan(
+                    &conn,
+                    &schema,
+                    &topic,
+                    events::SeqBound::After(0),
+                    events::Order::Asc,
+                    None,
+                )
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect();
+                assert_eq!(kept, vec![1, 4, 5], "{name} ({shape})");
+            }
+        }
+    }
+
+    #[test]
     fn record_is_idempotent_and_persisted_shapes_stay_readable() {
         let (tmp, store) = open_store(1000);
         store.record("s-1", 1, &user_prompt("hi")).unwrap();
@@ -782,5 +954,156 @@ mod tests {
             let json = serde_json::to_string(&event).unwrap();
             assert!(json.starts_with(&format!("{{\"{name}\":")), "{json}");
         }
+    }
+
+    fn pinned_event(name: &str) -> Event {
+        use crate::acp::state::{
+            AuthStatus, AuthStatusKind, BackgroundAgentStatus, SubagentRecord, WorkflowProgress,
+        };
+        let now = crate::time::Timestamp::now;
+        match name {
+            "AvailableCommandsUpdated" => Event::AvailableCommandsUpdated { commands: vec![] },
+            "ModesAvailable" => Event::ModesAvailable {
+                current_mode_id: "default".into(),
+                modes: vec![],
+            },
+            "CurrentModeChanged" => Event::CurrentModeChanged {
+                current_mode_id: "default".into(),
+            },
+            "AcpSessionAssigned" => Event::AcpSessionAssigned {
+                acp_session_id: "acp-xyz".into(),
+            },
+            "SessionContextReset" => Event::SessionContextReset {
+                reason: "lost".into(),
+            },
+            "SessionCleared" => Event::SessionCleared,
+            "PromptCapabilities" => Event::PromptCapabilities {
+                image: false,
+                audio: false,
+                embedded_context: false,
+                load_session: None,
+                steering: false,
+            },
+            "AuthStatusUpdated" => Event::AuthStatusUpdated {
+                status: Some(AuthStatus {
+                    kind: AuthStatusKind::ApiKey,
+                    label: "API key".into(),
+                    detail: None,
+                    account: None,
+                }),
+            },
+            "BackgroundAgentLaunched" => Event::BackgroundAgentLaunched {
+                agent_id: "a-1".into(),
+                tool_call_id: "t-1".into(),
+                description: "d".into(),
+                prompt: "p".into(),
+                model: "m".into(),
+                output_file: String::new(),
+                workflow: None,
+                started_at: now(),
+            },
+            "BackgroundAgentCompleted" => Event::BackgroundAgentCompleted {
+                agent_id: "a-1".into(),
+                status: BackgroundAgentStatus::Completed,
+                tools: vec![],
+                result: None,
+                warning: None,
+                ended_at: now(),
+            },
+            "BackgroundTaskStarted" => Event::BackgroundTaskStarted {
+                task_id: "b-1".into(),
+                tool_call_id: None,
+                description: None,
+                workflow: None,
+                started_at: None,
+            },
+            "BackgroundTaskFinished" => Event::BackgroundTaskFinished {
+                task_id: "b-1".into(),
+                ended_at: None,
+            },
+            "WorkflowRunStarted" => Event::WorkflowRunStarted {
+                run_id: "w-1".into(),
+                started_at: None,
+            },
+            "WorkflowRunFinished" => Event::WorkflowRunFinished {
+                run_id: "w-1".into(),
+            },
+            "WorkflowRunProgress" => Event::WorkflowRunProgress {
+                run_id: "w-1".into(),
+                progress: WorkflowProgress {
+                    label: None,
+                    completed: Some(1),
+                    total: Some(2),
+                },
+            },
+            "SubagentUpdated" => Event::SubagentUpdated {
+                subagent: SubagentRecord {
+                    session_id: "child".into(),
+                    parent_session_id: "parent".into(),
+                    parent_tool_call_id: None,
+                    title: None,
+                    description: None,
+                    state: Default::default(),
+                    stop_reason: None,
+                    error: None,
+                    cancel_capable: false,
+                    model: None,
+                    background: false,
+                    runs: 0,
+                },
+                at: now(),
+            },
+            other => panic!("no factory for pinned discriminant {other}"),
+        }
+    }
+
+    #[test]
+    fn every_pinned_discriminant_survives_retention() {
+        for name in RETENTION_PINNED_EVENT_DISCRIMINANTS {
+            let (_tmp, store) = open_store(3);
+            let event = pinned_event(name);
+            assert_eq!(event_kind(&serde_json::to_string(&event).unwrap()), *name);
+
+            store.record("s-1", 1, &event).unwrap();
+            record_from(&store, "s-1", 2, (2..=10).map(|_| Event::ThinkingStarted));
+            let kept = seqs(&store.replay_from("s-1", 0));
+            assert!(kept.contains(&1), "{name} was pruned: {kept:?}");
+            assert!(!kept.contains(&2), "{name}: retention never ran: {kept:?}");
+        }
+    }
+
+    #[test]
+    fn legacy_rows_without_discriminant_keep_pinned_events_through_retention() {
+        let (_tmp, store) = open_store(3);
+        let table = store.schema.events_table().to_owned();
+        let modes = serde_json::to_string(&pinned_event("ModesAvailable")).unwrap();
+        let cleared = serde_json::to_string(&Event::SessionCleared).unwrap();
+        let thinking = serde_json::to_string(&Event::ThinkingStarted).unwrap();
+        {
+            let conn = store.conn();
+            let insert = |seq: i64, json: &str| {
+                conn.execute(
+                    &format!(
+                        "INSERT INTO {table} (session_id, seq, event_json, created_at, discriminant)
+                         VALUES ('s-1', ?1, ?2, 0, NULL)"
+                    ),
+                    rusqlite::params![seq, json],
+                )
+                .unwrap();
+            };
+            insert(1, &modes);
+            insert(2, &cleared);
+            for seq in 3..=10 {
+                insert(seq, &thinking);
+            }
+        }
+        store.record("s-1", 11, &Event::ThinkingStarted).unwrap();
+        let kept = seqs(&store.replay_from("s-1", 0));
+        assert!(kept.contains(&1), "ModesAvailable was pruned: {kept:?}");
+        assert!(kept.contains(&2), "SessionCleared was pruned: {kept:?}");
+        assert!(
+            !kept.contains(&3),
+            "non-pinned NULL rows survived: {kept:?}"
+        );
     }
 }

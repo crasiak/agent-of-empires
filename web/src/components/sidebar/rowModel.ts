@@ -1,7 +1,7 @@
 import type { CSSProperties } from "react";
 import type { SessionStatus, Workspace } from "../../lib/types";
 import { getStatusTextClass, isSessionActive } from "../../lib/session";
-import { workspaceAttentionCount } from "../../lib/sidebarSort";
+import { workspaceAttentionCount, workspaceLabel, workspaceWaitingCount } from "../../lib/sidebarSort";
 import {
   effectiveArchivedOf,
   effectivePinnedOf,
@@ -92,8 +92,7 @@ export function deriveRowModel(
   const runningSession = sessions.find((s) => isSessionActive(s, idleDecayWindowMs));
   const sessionTitle = firstSession?.title.trim() ?? "";
   const branchLabel = workspace.branch ?? null;
-  const label =
-    sessions.length === 1 ? sessionTitle || branchLabel || "default" : branchLabel || sessionTitle || "default";
+  const label = workspaceLabel(workspace);
   const sessionColor = workspaceHighlight(workspace);
   const isPinned = sessions.some((s) => s.pinned_at != null);
   const isArchived = sessions.some((s) => s.archived_at != null);
@@ -129,7 +128,6 @@ export function deriveRowModel(
       { status, idle_entered_at: best.idleEnteredAt, dormant: best.dormant },
       idleDecayWindowMs,
     ),
-    isFavorited: sessions.some((s) => s.favorited),
     sessionColor,
     sessionColorDot: sessionColorDotClass(sessionColor),
     isPinned,
@@ -142,9 +140,11 @@ export function deriveRowModel(
     // The unread dot replaces only a resting glyph; live status outranks it.
     showUnreadGlyph: isUnread && (status === "Idle" || status === "Unknown"),
     needsAttention,
+    // Any of its Sessions, as the group's waiting count has it; `status` names only one.
+    hasWaiting: workspaceWaitingCount(workspace) > 0,
     attentionHint:
       status === "Waiting"
-        ? "waiting for your input"
+        ? "waiting for you"
         : status === "Error"
           ? "needs attention (error)"
           : "needs your attention",

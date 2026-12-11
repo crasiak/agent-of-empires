@@ -29,7 +29,7 @@ use crate::acp::acp_client::rate_limit::{
     take_rate_limit_from_captured_rejection,
 };
 use crate::acp::acp_client::reset::ResetSessionOutcome;
-use crate::acp::acp_client::steer::{first_text_block, SteerOutcome, SteerRequest};
+use crate::acp::acp_client::steer::{SteerOutcome, SteerRequest};
 use crate::acp::acp_client::watchdog::{
     silent_orphan_check_interval, silent_orphan_fast_grace, silent_orphan_grace,
     terminal_stop_reason, SilentOrphanWatchdog, SilentOrphanWatchdogConfig,
@@ -163,9 +163,11 @@ impl Session {
     /// Runs one turn and always emits its terminal `Stopped`. Returns whether
     /// the connection should shut down.
     pub(super) async fn run_prompt(&mut self, prompt: PromptInput) -> AcpResult<bool> {
+        let prompt_text = prompt.text();
         let PromptInput {
             blocks,
             attachments,
+            ..
         } = prompt;
         let shared = self.shared.clone();
         if let Some(control) = self.control.as_ref() {
@@ -209,6 +211,11 @@ impl Session {
         shared.terminal_claim.begin_turn();
         shared.between_prompt.reset_for_prompt();
         clear_captured_rejections(&shared.rate_limit_rejections);
+        shared
+            .agent_turn_text
+            .lock()
+            .expect("agent turn text mutex poisoned")
+            .disqualify();
         *shared.cancel_deadline.lock().unwrap() = None;
         info!(target: "acp.protocol", "sending prompt ({} content blocks)", blocks.len());
         // Bump the epoch before sending so envelopes from a handler parked on
@@ -220,7 +227,7 @@ impl Session {
         let orphan_check_period = silent_orphan_check_interval();
         let mut turn = Turn {
             epoch,
-            prompt_text: first_text_block(&blocks),
+            prompt_text,
             prompt_attachments: attachments,
             flags: TurnFlags::default(),
             watchdog: SilentOrphanWatchdog::default(),
@@ -441,14 +448,13 @@ impl Session {
         let shared = &self.shared;
         match result {
             Err(error) => {
-                let captured = captured_rate_limit_reset(
-                    &shared.rate_limit_rejections,
-                    crate::time::Timestamp::now(),
-                );
+                let now = crate::time::Timestamp::now();
+                let captured = captured_rate_limit_reset(&shared.rate_limit_rejections, now);
                 // A marker only in the text used to park through the
                 // connection error path, which a rejection no longer takes.
-                return classify_rate_limit_error(error, captured.clone())
-                    .or_else(|| classify_rate_limit_from_message(&error.to_string(), captured));
+                return classify_rate_limit_error(error, captured.clone(), now).or_else(|| {
+                    classify_rate_limit_from_message(&error.to_string(), captured, now)
+                });
             }
             Ok(response) if matches!(response.stop_reason, StopReason::Cancelled) => return None,
             Ok(_) => {}

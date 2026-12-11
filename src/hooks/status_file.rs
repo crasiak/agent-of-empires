@@ -53,6 +53,19 @@ pub fn read_hook_status(instance_id: &str) -> Option<Status> {
     parse_status(&bytes)
 }
 
+/// The hook status and its file mtime from one directory open. The mtime is
+/// `None` when it cannot be read.
+pub fn read_hook_observation(instance_id: &str) -> Option<(Status, Option<std::time::SystemTime>)> {
+    let dir = dir_guard::open_instance_dir_read_only(instance_id).ok()??;
+    let bytes = dir_guard::read_file_at(dir.as_fd(), "status", STATUS_FILE_READ_CAP).ok()??;
+    let status = parse_status(&bytes)?;
+    let modified = dir_guard::metadata_at(dir.as_fd(), "status")
+        .ok()
+        .flatten()
+        .and_then(|meta| meta.modified().ok());
+    Some((status, modified))
+}
+
 /// Time since the hook status file was last written, i.e. how long the current
 /// value has been standing.
 ///
@@ -70,7 +83,7 @@ pub fn read_hook_status_age(instance_id: &str) -> Option<std::time::Duration> {
     meta.modified().ok()?.elapsed().ok()
 }
 
-fn parse_status(bytes: &[u8]) -> Option<Status> {
+pub(crate) fn parse_status(bytes: &[u8]) -> Option<Status> {
     let trimmed = std::str::from_utf8(bytes).ok()?.trim();
     match trimmed {
         "running" => Some(Status::Running),
@@ -193,6 +206,15 @@ pub(crate) fn read_hook_observation_from(
 ) -> Option<(Status, Option<Duration>)> {
     let (bytes, modified) = source.read_prefix(instance_id, "status", STATUS_FILE_READ_CAP)?;
     Some((parse_status(&bytes)?, modified.elapsed().ok()))
+}
+
+/// [`read_hook_observation`] from an instance's recorded hook directory, with the write time.
+pub(crate) fn read_hook_stamp_from(
+    source: &crate::session::SessionSidecarSource,
+    instance_id: &str,
+) -> Option<(Status, std::time::SystemTime)> {
+    let (bytes, modified) = source.read_prefix(instance_id, "status", STATUS_FILE_READ_CAP)?;
+    Some((parse_status(&bytes)?, modified))
 }
 
 /// [`read_hook_attention`] from an instance's recorded hook directory.
@@ -350,6 +372,14 @@ pub fn clear_hook_status(instance_id: &str) {
 /// Remove the hook status directory for a given instance (cleanup on stop/delete).
 /// Symlink-safe via `dir_guard::remove_instance_dir` (`unlinkat` walk).
 pub fn cleanup_hook_status_dir(instance_id: &str) {
+    if let Ok(staged) = super::declared_sandbox_dir(instance_id) {
+        if let Err(e) = std::fs::remove_dir_all(&staged) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(target: "hooks.status",
+                    "Failed to remove staged sandbox config {}: {}", staged.display(), e);
+            }
+        }
+    }
     if let Err(e) = dir_guard::remove_instance_dir(instance_id) {
         tracing::warn!(target: "hooks.status",
             "Failed to cleanup hook status dir for {}: {}", instance_id, e);

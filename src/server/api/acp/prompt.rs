@@ -10,7 +10,9 @@ use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::protocol::{
     ApprovalDecisionWire, DiffCommentsPromptRequest, PromptRequest, ResolveApprovalRequest,
 };
-use crate::server::session_service::{PromptTouch, SendTurnError, SendTurnRequest, SessionCaller};
+use crate::server::session_service::{
+    PromptTouch, QueueSender, SendTurnError, SendTurnRequest, SessionCaller,
+};
 
 use super::*;
 use crate::server::api::sessions::cityhall_block_non_structured;
@@ -251,8 +253,8 @@ pub(crate) enum PromptSubmitError {
     QueuedPromptGone,
     QueuedPromptChanged,
     QueuedAttachmentsMissing,
-    /// A foreground prompt's start was refused because a newer stop won (409); the prompt
-    /// was neither sent nor queued.
+    /// A foreground prompt's start was refused, or its launch cancelled after admission,
+    /// because a newer stop won (409); the prompt was neither sent nor queued.
     StopFenced,
     /// The dispatch chose the queue, or the prompt was held for the login or a failed hook,
     /// and the enqueue was refused, e.g. a full queue (429).
@@ -282,13 +284,14 @@ pub(crate) async fn submit_prompt(
     id: &str,
     req: PromptSubmission<'_>,
 ) -> Result<PromptSubmitted, PromptSubmitError> {
-    let Some(_submission) = state
+    let Some(submission) = state
         .session_service
         .prompt_submission_for_session(id)
         .await
     else {
         return Err(PromptSubmitError::SessionNotFound);
     };
+    let submission = Arc::new(submission);
     let touch = if req.refuse_if_ignored {
         state
             .session_service
@@ -340,6 +343,10 @@ pub(crate) async fn submit_prompt(
         }
     }
     let origin_plugin = queued_row.as_ref().and_then(|r| r.origin_plugin.clone());
+    let origin_session = match &queued_row {
+        Some(row) => row.origin_session.clone(),
+        None => caller.origin_session().map(str::to_string),
+    };
     let origin = queued_row.as_ref().map_or(req.origin, |r| r.origin);
     // Decided under the guard so the decision and its dispatch are atomic
     // (#3621). The wake already cleared the dormant marker, hence the flag.
@@ -350,15 +357,16 @@ pub(crate) async fn submit_prompt(
     // A prompt typed on a foreground surface to a stop-fenced session starts it like an
     // idle wake. The resume admits against this observed intent, so a newer stop wins and
     // refuses the prompt. MCP, plugin and automated prompts keep waiting behind the fence.
-    let mut observed_stop = None;
-    let dispatch = if !req.no_revive
+    let foreground_start = !req.no_revive
         && req.queued_prompt_id.is_none()
         && matches!(
             req.origin,
             crate::daemon::PromptOrigin::Dashboard
                 | crate::daemon::PromptOrigin::Tui
                 | crate::daemon::PromptOrigin::Cli
-        )
+        );
+    let mut observed_stop = None;
+    let dispatch = if foreground_start
         && matches!(
             dispatch,
             PromptDispatch::Queued {
@@ -417,6 +425,7 @@ pub(crate) async fn submit_prompt(
                 blobs: &attachments,
                 origin_device: None,
                 origin_plugin: origin_plugin.clone(),
+                origin_session: origin_session.clone(),
                 origin,
                 supersede_pending_turn: true,
             },
@@ -475,6 +484,16 @@ pub(crate) async fn submit_prompt(
         }
         None => caller,
     };
+    // A foreground start also treats a stop landing after admission as newer than the
+    // stop it saw, even when none was in force at the send.
+    let stop_baseline = match &observed_stop {
+        Some(observed) => Some(observed.clone()),
+        None if foreground_start => {
+            Some(crate::process::worker_registry::stop_intent(id).unwrap_or(None))
+        }
+        None => None,
+    };
+    let stops_before = state.acp_supervisor.launch_cancelling_stops(id);
     let outcome = state
         .session_service
         .send_turn_observing(
@@ -497,8 +516,10 @@ pub(crate) async fn submit_prompt(
                 synthesized: false,
                 origin,
                 no_revive: req.no_revive,
+                origin_session: origin_session.clone(),
             },
             observed_stop.clone(),
+            Some(Arc::clone(&submission)),
         )
         .await;
     // A fresh prompt supersedes a queued rate-limit continuation (#3028),
@@ -519,8 +540,11 @@ pub(crate) async fn submit_prompt(
                 &req,
                 queued_row,
                 &attachments,
-                origin_plugin,
-                origin,
+                QueueSender {
+                    plugin: origin_plugin,
+                    session: origin_session,
+                    origin,
+                },
             )
             .await?;
             return Err(PromptSubmitError::LoginRequired { blocked, queued_id });
@@ -536,14 +560,28 @@ pub(crate) async fn submit_prompt(
                 &req,
                 queued_row,
                 &attachments,
-                origin_plugin,
-                origin,
+                QueueSender {
+                    plugin: origin_plugin,
+                    session: origin_session,
+                    origin,
+                },
             )
             .await?;
             return Err(PromptSubmitError::HookFailed { message, queued_id });
         }
         // Admission refused the start because a newer stop won the race.
         Err(SendTurnError::ResumeFailed(SupervisorError::StopSuperseded(_))) => {
+            return Err(PromptSubmitError::StopFenced);
+        }
+        // A stop landing after admission cancelled the launch; it is not a transient failure.
+        Err(
+            SendTurnError::WorkerNotReady
+            | SendTurnError::ResumeFailed(SupervisorError::SpawnCancelled(_)),
+        ) if stop_baseline.is_some()
+            && (state.acp_supervisor.launch_cancelling_stops(id) != stops_before
+                || state.acp_supervisor.stop_in_flight(id)
+                || stop_moved_past(id, stop_baseline.as_ref())) =>
+        {
             return Err(PromptSubmitError::StopFenced);
         }
         Err(e) => return Err(PromptSubmitError::Turn(e)),
@@ -556,6 +594,7 @@ pub(crate) async fn submit_prompt(
         attachments = attachments.len(),
         send_now = queued_row.is_some(),
         ?origin_plugin,
+        ?origin_session,
         ?origin,
         "prompt sent"
     );
@@ -596,8 +635,7 @@ async fn keep_held_prompt(
     req: &PromptSubmission<'_>,
     queued_row: Option<crate::daemon::QueuedPromptEntry>,
     attachments: &[crate::acp::event_store::AttachmentBlob],
-    origin_plugin: Option<String>,
-    origin: crate::daemon::PromptOrigin,
+    sender: QueueSender,
 ) -> Result<String, PromptSubmitError> {
     if let Some(row) = queued_row {
         return Ok(row.id);
@@ -614,8 +652,9 @@ async fn keep_held_prompt(
             text: req.text.to_string(),
             blobs: attachments,
             origin_device: None,
-            origin_plugin,
-            origin,
+            origin_plugin: sender.plugin,
+            origin_session: sender.session,
+            origin: sender.origin,
             supersede_pending_turn: false,
         },
     )
@@ -672,13 +711,14 @@ pub async fn acp_prompt_diff_comments(
         Ok(j) => j,
         Err(rej) => return rej.into_response(),
     };
-    let Some(_submission) = state
+    let Some(submission) = state
         .session_service
         .prompt_submission_for_session(&id)
         .await
     else {
         return session_not_found();
     };
+    let submission = Arc::new(submission);
     let woke_idle_dormant = match state
         .session_service
         .touch_and_wake_on_prompt(&id, false)
@@ -726,7 +766,7 @@ pub async fn acp_prompt_diff_comments(
         )
             .into_response();
     }
-    state
+    let journaled = state
         .acp_supervisor
         .publish_user_diff_comments_prompt(
             &id,
@@ -737,12 +777,46 @@ pub async fn acp_prompt_diff_comments(
             req.assembled_markdown.clone(),
         )
         .await;
+    let text = if journaled {
+        let eligible = crate::server::session_service::takes_default_instructions(
+            &req.assembled_markdown,
+            false,
+            crate::daemon::PromptOrigin::Dashboard,
+        );
+        // Spawned before any await and holding the submission, so a dropped
+        // request can neither skip the claim nor be overtaken by a later one.
+        let claim = tokio::spawn({
+            let service = Arc::clone(&state.session_service);
+            let (id, markdown) = (id.clone(), req.assembled_markdown.clone());
+            let submission = Arc::clone(&submission);
+            async move {
+                let _submission = submission;
+                service
+                    .with_default_instructions(&id, &markdown, eligible)
+                    .await
+            }
+        });
+        // Only a panic in the claim task fails the join; send the raw text.
+        claim
+            .await
+            .unwrap_or_else(|_| req.assembled_markdown.clone())
+    } else {
+        req.assembled_markdown.clone()
+    };
     match state
         .acp_supervisor
-        .send_prompt(&id, &req.assembled_markdown, &[])
+        .send_prompt(&id, &text, &req.assembled_markdown, &[])
         .await
     {
-        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Ok(()) => {
+            if !journaled {
+                state
+                    .session_service
+                    .consume_default_instructions_after_acceptance(&id, Some(submission))
+                    .await;
+            }
+            StatusCode::ACCEPTED.into_response()
+        }
         Err(SupervisorError::UnknownSession(_)) if needs_resume => worker_not_ready(),
         Err(e) => supervisor_error_response("prompt failed", &e),
     }

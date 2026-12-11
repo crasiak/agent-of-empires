@@ -12,8 +12,9 @@ mod dialogs;
 mod file_watch_tests;
 mod highlight_ops;
 pub(crate) use icons::get_indent;
-mod icons;
+pub(in crate::tui) mod icons;
 mod input;
+pub(crate) mod keybinds;
 mod last_prompt;
 mod layout;
 mod lifecycle;
@@ -32,14 +33,16 @@ mod quick_launch;
 pub(crate) mod render;
 mod reorder;
 mod rows;
+mod sandbox_login;
 mod selection;
 mod send;
 mod session_search;
 mod status;
 mod store_move;
+mod suggested;
 mod tailored;
 #[cfg(test)]
-mod tests;
+pub(in crate::tui) mod tests;
 pub(crate) mod update_bar;
 mod user_action;
 mod watchers;
@@ -53,8 +56,8 @@ use tui_input::Input;
 use crate::session::{
     append_archived_section, append_archived_section_by_project, append_trash_section,
     config::{load_config, update_app_state, update_config, GroupByMode, SortOrder},
-    flatten_sessions_by_attention, flatten_tree, flatten_tree_all_profiles, resolve_config_or_warn,
-    DefaultTerminalMode, Group, GroupTree, Instance, Item, Storage,
+    flatten_tree, flatten_tree_all_profiles, resolve_config_or_warn, DefaultTerminalMode, Group,
+    GroupTree, Instance, Item, Storage,
 };
 use crate::tmux::AvailableTools;
 
@@ -72,14 +75,14 @@ use super::settings::SettingsView;
 
 use self::icons::{
     ICON_ARCHIVED_SECTION, ICON_BREAKOUT, ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR,
-    ICON_EXPANDED, ICON_FAVORITE, ICON_IDLE, ICON_MARK, ICON_PINNED, ICON_STOPPED, ICON_TERMINAL,
+    ICON_EXPANDED, ICON_IDLE, ICON_MARK, ICON_PINNED, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL,
     ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD, UNREAD_DWELL,
 };
 use self::preview::{PreviewCache, PreviewSelection, PreviewTextView, PreviewTimings};
-use self::rows::project_group_key;
+use self::rows::{project_group_key, project_view_path};
 pub(super) use self::watchers::{
-    log_legacy_duplicates_once, tips_unseen_count, ConfigRefreshOrigin, ConfigWatchState,
-    DiskWatchState, ReloadFailureState,
+    log_legacy_duplicates_once, ConfigRefreshOrigin, ConfigWatchState, DiskWatchState,
+    ReloadFailureState,
 };
 use self::watchers::{RELOAD_FAILED_TITLE, WATCHER_WARNING_TITLE};
 
@@ -156,7 +159,7 @@ pub(super) struct CreatingHookProgress {
 pub(super) struct PendingArchiveCursor {
     pub(super) id: String,
     pub(super) archived: bool,
-    /// Where the cursor lands when the row sinks (non-Attention sorts).
+    /// Where the cursor lands when the row sinks.
     pub(super) successor: Option<String>,
 }
 
@@ -190,20 +193,29 @@ pub(super) enum NamespaceIntent {
     Plain,
     ProfileCreated(String),
     ProfileDeleted(String),
+    /// `switch` turns the sort to Custom once a move under Name or Newest first commits
+    /// the order on screen with it.
     ReorderSession {
         id: String,
-        profile: String,
-        source_group: String,
-        delta: isize,
-        crossing: bool,
-        continuation_destination: Option<String>,
+        switch: Option<reorder::OrderChange>,
     },
-    ReorderGroup,
+    ReorderGroup {
+        switch: Option<reorder::OrderChange>,
+    },
 }
 
 pub(super) enum CreationConfirmation {
     Receipt(crate::daemon::MutationReceipt<crate::daemon::SessionResponse>),
     Canonical(crate::daemon::SessionResponse),
+}
+
+/// One wizard save the Daemon has not answered yet, and the agent the first
+/// session is seeded with once it does.
+pub(super) struct IntroAcpSave {
+    pub(super) agent: String,
+    /// The task's result, filled in when it finishes so the tick loop can read it
+    /// without awaiting.
+    pub(super) outcome: std::sync::Arc<std::sync::Mutex<Option<Result<(), String>>>>,
 }
 
 /// What the wizard submitted, kept so a creation refused by its `on_create` hook can be sent
@@ -270,6 +282,7 @@ impl PendingStructuredInput {
         (self.completed, self.draft)
     }
 
+    #[cfg(test)]
     pub(super) fn from_parts(completed: Vec<String>, draft: String) -> Self {
         Self { completed, draft }
     }
@@ -305,6 +318,22 @@ pub struct HomeView {
     /// The runtime publishes a merged view of it (unknown workspaces
     /// appended), so this is what detects a peer's reorder.
     observed_workspace_ordering: Vec<String>,
+    /// Repository paths in the shared Custom order of the Repository headers.
+    repository_order: Vec<String>,
+    /// The Daemon's grouping and sort as of the last applied snapshot. Cleared on reconnect,
+    /// so the new connection's first value is adopted.
+    pub(in crate::tui) observed_sidebar_view: Option<crate::session::config::SidebarView>,
+    /// A web dashboard applies a plugin sort in place of the shared one.
+    pub(super) web_plugin_sort: bool,
+    /// An order write that offers Undo once it commits.
+    pending_order_change: Option<reorder::OrderChange>,
+    /// What "Undo switch to Custom" writes back.
+    order_undo: Option<reorder::UndoPoint>,
+    /// The sort an Undo is writing back, kept until that write settles.
+    sort_restore: Option<reorder::SortRestore>,
+    /// Bumped by each sort shown or picked, so a move can tell a sort picked since it began
+    /// even when the value came back.
+    sort_changes: u64,
     session_feed_reload_retry_at: Option<std::time::Instant>,
     session_feed_failed_cursor: Option<crate::daemon::RuntimeCursor>,
     canonical_metadata_lag: Option<CanonicalMetadataLagState>,
@@ -355,9 +384,6 @@ pub struct HomeView {
     /// All-profiles Manual collapse is local to this view, not a profile's group metadata.
     pub(super) unified_group_collapsed: HashMap<String, bool>,
     pub(super) project_group_collapsed: HashMap<String, bool>,
-    pub(super) org_group_collapsed: HashMap<String, bool>,
-    pub(super) status_group_collapsed: HashMap<String, bool>,
-    pub(super) remote_owner_cache: std::cell::RefCell<HashMap<String, Option<(String, String)>>>,
     pub(super) registered_projects: Vec<crate::session::Project>,
 
     pub(super) show_help: bool,
@@ -373,6 +399,7 @@ pub struct HomeView {
     pub(super) group_delete_options_dialog: Option<GroupDeleteOptionsDialog>,
     pub(super) rename_dialog: Option<RenameDialog>,
     pub(super) worktree_name_dialog: Option<WorktreeNameDialog>,
+    pub(super) new_group_dialog: Option<crate::tui::dialogs::NewGroupDialog>,
     pub(super) restart_dialog: Option<RestartDialog>,
     pub(super) context_menu: Option<ContextMenuDialog>,
     pub(super) highlight_filters: crate::tui::highlight::HighlightFilters,
@@ -398,6 +425,13 @@ pub struct HomeView {
     pub(super) pending_volume_ignores_glob_data: Option<NewSessionData>,
     pub(super) intro_dialog: Option<IntroDialog>,
     pub(super) pending_intro_theme: Option<String>,
+    /// Agent the first-run wizard chose for the first Structured session. No
+    /// terminal tool maps to the bundled agent, so the wizard's choice has to
+    /// reach the session explicitly; the next creation consumes it.
+    pub(super) first_session_agent: Option<String>,
+    /// The wizard's ACP default while the Daemon write is still unanswered. It
+    /// seeds `first_session_agent` only once that write landed.
+    pub(super) intro_acp_save: Option<IntroAcpSave>,
     pub(super) no_agents_dialog: Option<NoAgentsDialog>,
     pub(super) changelog_dialog: Option<ChangelogDialog>,
     pub(super) info_dialog: Option<InfoDialog>,
@@ -421,6 +455,15 @@ pub struct HomeView {
     pub(super) projects_dialog: Option<ProjectsDialog>,
     pub(super) plugin_manager_dialog: Option<crate::tui::dialogs::PluginManagerDialog>,
     pub(super) skills_manager_dialog: Option<crate::tui::dialogs::SkillsManagerDialog>,
+    pub(super) sandbox_login_dialog: Option<super::dialogs::SandboxLoginDialog>,
+    /// The login the dialog shows; dropped (and so cancelled) with it.
+    pub(super) sandbox_login_poller: Option<super::sandbox_login_poller::SandboxLoginPoller>,
+    /// Cancelled logins whose helpers are still being cleaned up: quitting waits for them,
+    /// within one deadline shared with the live login.
+    pub(super) sandbox_login_retiring: Vec<super::sandbox_login_poller::Retiring>,
+    pub(super) sandbox_login_clock: super::sandbox_login_poller::QuitClock,
+    /// What the open dialog logs in, resolved once when it opened.
+    pub(super) sandbox_login_selection: Option<sandbox_login::LoginSelection>,
     pub(super) command_palette: Option<CommandPaletteDialog>,
     pub(super) session_search: Option<super::dialogs::SessionSearchDialog>,
     pub(super) serve_view: Option<ServeView>,
@@ -482,6 +525,12 @@ pub struct HomeView {
     /// Input for a row whose mount is still connecting, split at each Enter.
     pub(super) pending_paste_for_structured_view: HashMap<String, PendingStructuredInput>,
     pub(super) pending_attach_after_warning: Option<String>,
+    /// A send refused at delivery, reopened with its text once its refusal is dismissed:
+    /// the session, target, title and message.
+    pub(super) refused_send: Option<(String, live_send::LiveSendTarget, String, String, String)>,
+    /// Text of a send the person's own action superseded, by session and target, until the
+    /// next send for it is submitted or the row is gone or trashed.
+    pub(super) send_drafts: HashMap<(String, live_send::LiveSendTarget), String>,
     pub(super) pending_stop_session: Option<String>,
     /// Target captured when the auxiliary stop confirmation opens.
     pub(super) pending_stop_auxiliary: Option<(String, crate::daemon::StopAuxiliaryBody)>,
@@ -536,6 +585,12 @@ pub struct HomeView {
     pub(super) search_match_index: usize,
 
     pub(super) available_tools: AvailableTools,
+    /// The bundled adapter could start a turn here, as the detection worker last
+    /// found it. Cached because the check spawns a node process.
+    pub(super) bundled_ready: bool,
+    /// What the detection worker found, for the first-run wizard. Cached for the
+    /// same reason as `bundled_ready`.
+    pub(super) detection: crate::acp::quickstart::Detection,
 
     pub(super) plugin_ui: crate::tui::plugin_ui_poller::PluginUiState,
     pub(super) show_diagnostics: bool,
@@ -622,7 +677,9 @@ pub struct HomeView {
     pub(super) footer_buttons: Vec<(crossterm::event::KeyEvent, Rect)>,
     pub(super) footer_hover: Option<crossterm::event::KeyEvent>,
     pub(super) mouse_pos: Option<(u16, u16)>,
-    pub(super) last_click: Option<(std::time::Instant, u16, u16)>,
+    /// The last list click and the session it hit, so a double-click needs the same session
+    /// under the pointer, not just the same screen row.
+    pub(super) last_click: Option<(std::time::Instant, u16, u16, Option<String>)>,
 
     pub(super) last_preview_click: Option<(std::time::Instant, u16, u16)>,
 
@@ -632,8 +689,6 @@ pub struct HomeView {
 
     pub(super) terminal_modes: HashMap<String, TerminalMode>,
     pub(super) default_terminal_mode: TerminalMode,
-
-    pub(super) sound_config: crate::sound::SoundConfig,
 
     pub(super) idle_decay_window: std::time::Duration,
 
@@ -652,6 +707,7 @@ pub struct HomeView {
     pub(super) settings_close_confirm: bool,
 
     pub(super) diff_view: Option<DiffView>,
+    pub(super) suggestions_view: Option<super::suggestions::SuggestionsView>,
 
     pub(super) list_width: u16,
     pub(super) list_height: Option<u16>,
@@ -694,17 +750,41 @@ pub struct HomeView {
     /// Stopped sessions inside groups are left out of the sidebar, for this run only.
     pub(super) hide_stopped_in_groups: bool,
     pub(super) hide_empty_groups: bool,
+    /// `session.hide_snoozed_with_stopped`: count snoozed Sessions as hidden too.
+    pub(super) hide_snoozed_with_stopped: bool,
+    /// Show only the sessions that need you, in their usual places.
+    pub(super) needs_you_only: bool,
+    /// The selected session the needs-you filter keeps listed after it stops needing you,
+    /// until the selection leaves it.
+    pub(super) needs_you_kept: Option<String>,
     /// While stopped sessions are hidden, each group header's full count, keyed by path and
     /// profile, so the header can show `visible/total`.
     pub(super) group_totals: HashMap<(String, Option<String>), usize>,
 
     pub(super) trashed_section_collapsed: bool,
+    /// The keys go to the suggestions list in the preview pane.
+    pub(super) suggestions_focused: bool,
+    /// Sessions whose undelivered first prompt was already announced.
+    pub(super) prompt_failures_announced: std::collections::HashSet<String>,
+    /// False until the first snapshot: failures it already carries are not announced.
+    pub(super) prompt_failures_seeded: bool,
+    /// Announced failures waiting for the tick path: session id and message.
+    pub(super) prompt_failure_queue: Vec<(String, String)>,
+    /// The suggested-sessions tip queues once the first suggestions snapshot loads.
+    pub(super) suggested_sessions_tip_armed: bool,
+    /// The prompt the "Prompt not delivered" dialog's Copy button puts on the clipboard.
+    pub(super) undelivered_prompt: Option<String>,
+    /// A suggestion to start again once its blocked Session, by id, is in Trash.
+    pub(super) start_after_trash: Option<RetryAfterTrash>,
+    pub(super) suggestions_feed: super::suggestions::SuggestionsFeed,
 
     /// Non-web links handed to the system opener until their exit status arrives.
     pub(super) opener_exits: Vec<(String, std::sync::mpsc::Receiver<std::process::ExitStatus>)>,
     pub(super) restart_cooldown_at: std::collections::HashMap<String, std::time::Instant>,
 
     pub(super) tool_configs: HashMap<String, crate::session::config::ToolSessionConfig>,
+    /// Live mode's exit and leader, applied alongside the keymap.
+    live_send_chords: live_send::LiveSendChords,
     pub(super) tool_hotkey_cache: Vec<(
         String,
         crossterm::event::KeyCode,
@@ -718,4 +798,14 @@ pub struct HomeView {
     pub(super) watcher_config_refresh_count: std::sync::atomic::AtomicU64,
     pub(super) reload_failure_state: ReloadFailureState,
     pub(super) pending_watcher_theme: Option<String>,
+}
+
+/// A one-click start to repeat once the runtime accepts its blocked Session's Trash.
+pub(super) struct RetryAfterTrash {
+    pub(super) session_id: String,
+    pub(super) key: (String, String),
+    /// The runtime the Trash request went to.
+    pub(super) epoch: String,
+    /// The suggestions daemon and profile the retry was asked from.
+    pub(super) origin: Option<crate::tui::suggestions::Origin>,
 }

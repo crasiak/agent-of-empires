@@ -126,13 +126,12 @@ export async function mockTerminalApis(
         sessions: [
           sessionResponse({
             id: "pinch-test",
-            group_path: "/tmp",
             tool: opts.tool ?? "claude",
             status: "Running",
             ...opts.sessionFields,
           }),
           ...(opts.extraSessions ?? []).map((session) =>
-            sessionResponse({ ...session, group_path: "/tmp", tool: opts.tool ?? "claude", status: "Running" }),
+            sessionResponse({ ...session, tool: opts.tool ?? "claude", status: "Running" }),
           ),
         ],
         workspace_ordering: [],
@@ -152,6 +151,7 @@ export async function mockTerminalApis(
     });
   }
   await page.route("**/api/sessions/*/terminal*", (r) => r.fulfill({ status: 200, body: "" }));
+  await page.route("**/api/sessions/*/acp/files", (r) => r.fulfill({ json: { files: [] } }));
   await page.route("**/api/sessions/*/container-terminal*", (r) => r.fulfill({ status: 200, body: "" }));
   await page.route("**/api/sessions/*/diff/files", (r) =>
     r.fulfill({ json: { files: [], per_repo_bases: [], warning: null } }),

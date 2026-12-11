@@ -18,7 +18,7 @@ use tracing::info;
 use super::access::{authority_from_url, resolve_access_policy};
 use super::acp_events::{acp_event_listener, seed_acp_statuses};
 use super::disk_watch::{disk_watcher_consumer, init_disk_watch_subscriptions};
-use super::ip_discovery::{local_published_hosts, IpKind};
+use super::ip_discovery::{classify_host, local_published_hosts, IpKind};
 use super::reload::load_all_instances;
 use super::router::build_router;
 use super::serve_snapshot::{
@@ -65,14 +65,20 @@ enum PublishStep {
     Url,
 }
 
-/// Back to ours, the public URL goes first and the old marker still says it isn't; any other
-/// change marks first and then drops the public URL.
-fn publish_order(reach: FunnelReach) -> [PublishStep; 2] {
-    if reach == FunnelReach::Ours {
+/// Back to `healthy`, the public URL goes first and the old marker still says it isn't; any
+/// other change marks first and then drops the public URL.
+fn publish_order(reach: FunnelReach, healthy: FunnelReach) -> [PublishStep; 2] {
+    if reach == healthy {
         [PublishStep::Url, PublishStep::Marker]
     } else {
         [PublishStep::Marker, PublishStep::Url]
     }
+}
+
+/// Whether the `.ts.net` URL is written: it works on the tailnet even when the Funnel is off.
+/// `Public` is a `--tailnet` route that Funnel exposed to the internet, so its URL is withdrawn.
+fn advertises_url(reach: FunnelReach) -> bool {
+    matches!(reach, FunnelReach::Ours | FunnelReach::Tailnet)
 }
 
 /// The remote daemon's `serve.url`. Token rotation and a Funnel takeover both rewrite it, one at a
@@ -80,8 +86,11 @@ fn publish_order(reach: FunnelReach) -> [PublishStep; 2] {
 pub(super) struct RemoteServeUrl {
     base_url: String,
     local_port: u16,
-    /// Tailscale only: anything but `Ours` drops the public URL.
+    /// Tailscale and Tailnet: any reach but the healthy one drops the public URL.
     reach: Option<tokio::sync::watch::Receiver<FunnelReach>>,
+    /// The reach of a healthy route, and of a daemon nothing watches: `Tailnet` for `--tailnet`,
+    /// `Ours` otherwise.
+    healthy: FunnelReach,
     write: tokio::sync::Mutex<()>,
 }
 
@@ -90,11 +99,13 @@ impl RemoteServeUrl {
         base_url: String,
         local_port: u16,
         reach: Option<tokio::sync::watch::Receiver<FunnelReach>>,
+        healthy: FunnelReach,
     ) -> Self {
         Self {
             base_url,
             local_port,
             reach,
+            healthy,
             write: tokio::sync::Mutex::new(()),
         }
     }
@@ -102,11 +113,11 @@ impl RemoteServeUrl {
     fn reach(&self) -> FunnelReach {
         self.reach
             .as_ref()
-            .map_or(FunnelReach::Ours, |reach| *reach.borrow())
+            .map_or(self.healthy, |reach| *reach.borrow())
     }
 
     fn contents(&self, reach: FunnelReach, token: Option<&str>) -> String {
-        if reach == FunnelReach::Ours {
+        if advertises_url(reach) {
             return remote_serve_url_contents(&self.base_url, self.local_port, token);
         }
         let base = format!("http://127.0.0.1:{}", self.local_port);
@@ -126,7 +137,7 @@ impl RemoteServeUrl {
         let Ok(app_dir) = crate::session::get_app_dir() else {
             return;
         };
-        for step in publish_order(reach) {
+        for step in publish_order(reach, self.healthy) {
             match step {
                 PublishStep::Marker => {
                     let marker = app_dir.join("serve.funnel");
@@ -306,6 +317,8 @@ pub(crate) struct ServerConfig<'a> {
     pub no_tailscale: bool,
     /// The public HTTPS port a Tailscale Funnel listens on.
     pub funnel_port: u16,
+    /// Serve through a private `tailscale serve` route instead of a public tunnel.
+    pub tailnet: bool,
     pub is_daemon: bool,
     pub passphrase: Option<&'a str>,
     /// True when the server sits behind an external reverse proxy
@@ -507,6 +520,7 @@ pub(crate) async fn start_server(
         tunnel_url,
         no_tailscale,
         funnel_port,
+        tailnet,
         is_daemon,
         passphrase,
         behind_proxy,
@@ -590,7 +604,7 @@ pub(crate) async fn start_server(
     }
 
     let token_lifetime = test_token_lifetime_override().unwrap_or_else(|| {
-        if remote {
+        if remote || tailnet {
             Duration::from_secs(4 * 60 * 60) // 4 hours
         } else {
             Duration::from_secs(24 * 60 * 60) // 24 hours (existing behavior)
@@ -607,7 +621,6 @@ pub(crate) async fn start_server(
     let config = crate::session::config::profile_config::resolve_config_or_warn(profile);
     // Feed the unread-feature gate from this daemon's resolved config.
     crate::session::set_unread_enabled(config.session.unread_indicator);
-    crate::session::set_favorites_first(config.session.favorites_first);
 
     // Login sessions persist across daemon restarts by default so signed-in devices are not
     // re-prompted for the passphrase on every bounce.
@@ -677,32 +690,10 @@ pub(crate) async fn start_server(
         None
     };
 
-    // Session-scoped `/mcp` credential secret. Only generated when `/mcp` is actually
-    // mounted, so a daemon that never enables it never gets this file on disk.
-    let mcp_session_secret = if config.web.mcp_enabled {
-        match crate::session::get_app_dir() {
-            Ok(dir) => {
-                match crate::server::session_credential::McpSessionSecret::load_or_generate(
-                    &dir.join("mcp_session_secret"),
-                ) {
-                    Ok(secret) => Some(Arc::new(secret)),
-                    Err(e) => {
-                        tracing::warn!(target: "http.middleware",
-                            error = %e,
-                            "/mcp session credentials disabled: failed to load secret"
-                        );
-                        None
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::warn!(target: "http.middleware", error = %e, "/mcp session credentials disabled: app_dir unavailable");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let mcp_session_secret = mcp_session_secret(
+        crate::session::get_app_dir(),
+        mcp_endpoints_wanted(config.mcp.enabled, crate::plugin::registry().all()),
+    );
 
     let acp_events_tx = broadcast::channel(ACP_CHANNEL_CAPACITY).0;
     let acp_event_store = {
@@ -826,7 +817,7 @@ pub(crate) async fn start_server(
         .map(|listener| listener.local_addr().map(|addr| addr.port()))
         .transpose()?
         .unwrap_or(0);
-    let socket_path = crate::daemon::transport::local_socket_path()?;
+    let socket_path = crate::daemon::host_transport::local_socket_path()?;
     let (unix_listener, _socket_lease) = super::peer::bind_private(&socket_path).await?;
 
     {
@@ -835,9 +826,13 @@ pub(crate) async fn start_server(
     }
 
     let mut remote_serve_url: Option<Arc<RemoteServeUrl>> = None;
-    let tunnel_handle = if remote {
+    let tunnel_handle = if remote || tailnet {
         // Choosing and starting the tunnel is the part that can hang, so it shares one deadline.
         let handle = until_terminated(&terminated, within_tunnel_deadline(tunnel_deadline, async {
+            if tailnet {
+                info!("Serving privately inside the tailnet with `tailscale serve`");
+                return tunnel::TunnelHandle::spawn_tailnet(local_port).await;
+            }
             let tailscale_ok = if tunnel::skips_tailscale(no_tailscale, tunnel_name, tunnel_url) {
                 tracing::debug!(target: "http.middleware", "tunnel: --no-tailscale or a named tunnel, skipping Tailscale auto-detection");
                 false
@@ -889,6 +884,7 @@ pub(crate) async fn start_server(
                 "Remote access via {} (URL is {}).",
                 match handle.mode_label() {
                     "tailscale" => "Tailscale Funnel",
+                    "tailnet" => "Tailscale Serve (tailnet only)",
                     "tunnel" => "Cloudflare tunnel",
                     other => other,
                 },
@@ -910,17 +906,8 @@ pub(crate) async fn start_server(
             }
         }
 
-        // Keep the public tunnel URL first for backwards-compatible consumers,
-        // plus a loopback alternate so same-host clients do not round-trip
-        // through the tunnel and hit the passphrase wall.
-        let serve_url = Arc::new(RemoteServeUrl::new(
-            handle.url.clone(),
-            local_port,
-            handle.funnel_reach(),
-        ));
-        serve_url.publish(&token_manager).await;
-        remote_serve_url = Some(serve_url);
         if let Ok(app_dir) = crate::session::get_app_dir() {
+            // Written before the first publish so `--status` words its notice for this mode.
             // serve.mode lets the TUI reattach to a running daemon and render the right
             // transport label.
             let mode = format!("{}\n", handle.mode_label());
@@ -928,6 +915,22 @@ pub(crate) async fn start_server(
                 tracing::debug!(target: "http.middleware", "Failed to write serve.mode: {e}");
             }
         }
+
+        // Keep the public tunnel URL first for backwards-compatible consumers,
+        // plus a loopback alternate so same-host clients do not round-trip
+        // through the tunnel and hit the passphrase wall.
+        let serve_url = Arc::new(RemoteServeUrl::new(
+            handle.url.clone(),
+            local_port,
+            handle.funnel_reach(),
+            if handle.mode_label() == "tailnet" {
+                FunnelReach::Tailnet
+            } else {
+                FunnelReach::Ours
+            },
+        ));
+        serve_url.publish(&token_manager).await;
+        remote_serve_url = Some(serve_url);
 
         // Start health monitor (uses CancellationToken internally)
         handle.spawn_health_monitor();
@@ -944,13 +947,7 @@ pub(crate) async fn start_server(
         }
         None
     } else {
-        let make_url = |h: &str| {
-            if let Some(ref token) = auth_token {
-                format!("http://{}:{}/?token={}", h, port, token)
-            } else {
-                format!("http://{}:{}/", h, port)
-            }
-        };
+        let make_url = |h: &str| dashboard_url(h, local_port, auth_token.as_deref());
 
         // Collect labeled URLs in preference order (Tailscale > LAN > localhost).
         // When bound to 0.0.0.0 we're reachable on all three; on a specific
@@ -961,7 +958,7 @@ pub(crate) async fn start_server(
                 .map(|(kind, host)| (kind, make_url(&host)))
                 .collect()
         } else {
-            vec![(IpKind::Loopback, make_url(host))]
+            vec![(classify_host(host), make_url(host))]
         };
 
         // The daemon child's stdout is the log file, which must never hold the token.
@@ -990,23 +987,20 @@ pub(crate) async fn start_server(
             }
         }
 
-        if open_browser && !is_daemon {
-            if cfg!(feature = "web") {
-                // The gate refuses plaintext LAN and tailnet URLs, so open the loopback one.
-                let openable = if allow_plaintext_remote {
-                    labeled_urls.first()
-                } else {
-                    labeled_urls
-                        .iter()
-                        .find(|(kind, _)| *kind == IpKind::Loopback)
-                };
-                if let Some((_, url)) = openable {
-                    maybe_open_browser(url);
+        let gates = OpenGates {
+            requested: open_browser,
+            is_daemon,
+            has_dashboard: cfg!(feature = "web"),
+        };
+        if let Some(url) = browser_url(gates, allow_plaintext_remote, &labeled_urls) {
+            // A text browser from `BROWSER` blocks until it exits, and its request
+            // waits on the serve loop started below.
+            let url = url.to_owned();
+            std::thread::spawn(move || {
+                if let Err(e) = crate::util::open_url::open_url(&url) {
+                    tracing::info!(target: "http.middleware", "browser open skipped: {e}");
                 }
-            } else {
-                // Opening a browser on an API-only daemon lands on a 404.
-                eprintln!("--open ignored: this build has no dashboard bundle");
-            }
+            });
         }
 
         // serve.url: primary URL on line 1 (unlabeled, backward-compatible with any `head
@@ -1068,6 +1062,21 @@ pub(crate) async fn start_server(
             "plaintext HTTP from non-loopback peers is rejected with 426"
         );
     }
+    // A core-only daemon has no TCP listener, so no endpoint plugin entries could point at.
+    // CityHall denies plugin endpoints, so sessions get no entries for them.
+    let plugin_listener = listener.as_ref().filter(|_| !cityhall_mode);
+    let plugin_socket =
+        bind_plugin_socket(mcp_session_secret.is_some() && plugin_listener.is_some());
+    if let Some(listener) = plugin_listener {
+        record_daemon_endpoint(
+            listener.local_addr()?,
+            &allowed_hosts,
+            allow_plaintext_remote,
+            plugin_socket_probe(plugin_socket.is_some()),
+            config.mcp.enabled,
+            mcp_session_secret.clone(),
+        );
+    }
 
     let runtime_namespace = socket_path
         .parent()
@@ -1093,6 +1102,8 @@ pub(crate) async fn start_server(
         profile_namespace: Arc::new(RwLock::new(())),
         publication: Arc::new(RwLock::new(())),
         reload_lane: tokio::sync::Mutex::new(()),
+        sidebar_view_lane: Arc::new(tokio::sync::Mutex::new(())),
+        web_plugin_sort: std::sync::Mutex::new(None),
         canonical_metadata: RwLock::new(canonical_metadata),
         canonical_health: RwLock::new(canonical_health),
         canonical_diagnostics: std::sync::RwLock::new(canonical_diagnostics),
@@ -1108,7 +1119,7 @@ pub(crate) async fn start_server(
         mcp_session_secret,
         passkey_manager,
         rate_limiter: Arc::clone(&rate_limiter),
-        behind_tunnel: remote || behind_proxy,
+        behind_tunnel: remote || tailnet || behind_proxy,
         trust_cf_header: tunnel_handle
             .as_ref()
             .is_some_and(tunnel::TunnelHandle::sets_cf_connecting_ip),
@@ -1128,6 +1139,7 @@ pub(crate) async fn start_server(
             crate::session::smart_rename::MAX_CONCURRENT,
         ),
         summary_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
+        retry_starting: std::sync::Mutex::new(std::collections::HashMap::new()),
         summary_semaphore: tokio::sync::Semaphore::new(
             crate::session::conversation_summary::MAX_CONCURRENT,
         ),
@@ -1157,6 +1169,7 @@ pub(crate) async fn start_server(
         push: push_state,
         push_enabled,
         web_config: config.web.clone(),
+        mcp_config: config.mcp.clone(),
         web_presence: std::sync::Mutex::new(std::collections::HashMap::new()),
         sleep_inhibit_snapshot: std::sync::atomic::AtomicU8::new(0),
         telemetry_usage_seen: crate::telemetry::usage_signals::UsageSeenCounters::new(),
@@ -1211,6 +1224,7 @@ pub(crate) async fn start_server(
     }
 
     spawn_serve_snapshot_loop(state.clone()).await;
+    let plugin_socket = serve_plugin_socket(&state, plugin_socket);
 
     // GC the recently_restarted suppression map periodically; the TTL check on read filters
     // but does not remove entries.
@@ -1388,6 +1402,7 @@ pub(crate) async fn start_server(
             });
     }
     callback::spawn_consumer(state.clone()).await;
+    super::sound_cues::spawn_host_player(state.clone());
 
     // Report this process's own session commits exactly; the disk consumer covers the rest.
     // Held for the server's lifetime, and only worth running when a plugin host consumes it.
@@ -1416,6 +1431,7 @@ pub(crate) async fn start_server(
         // forwarder to carry it.
         plugin_status::spawn_forwarder(state.clone(), host.clone());
         host.start(&crate::plugin::registry()).await;
+        api::spawn_auto_start(&state);
     }
 
     // Opt-in clean-only plugin auto-update sweep (off by default).
@@ -1437,7 +1453,7 @@ pub(crate) async fn start_server(
     rate_limiter.spawn_cleanup_task(state.shutdown.clone());
     login_manager.spawn_cleanup_task(state.shutdown.clone());
 
-    if remote {
+    if remote || tailnet {
         if let Some(serve_url) = remote_serve_url.clone() {
             state.runtime.work.spawn(
                 "server.funnel_reach",
@@ -1458,6 +1474,8 @@ pub(crate) async fn start_server(
         token_manager.spawn_rotation_task();
     }
 
+    let tunnel_handle = Arc::new(tokio::sync::Mutex::new(tunnel_handle));
+    let signal_tunnel = Arc::clone(&tunnel_handle);
     // Both listeners drain on the same cancellation signal and deadline.
     let shutdown_state = state.clone();
     let shutdown_signal = async move {
@@ -1467,13 +1485,27 @@ pub(crate) async fn start_server(
         }
         notify_stopping().await;
         let plugin_host = shutdown_state.plugin_host.clone();
+        let sandbox_login = shutdown_state.session_service.sandbox_login.clone();
         run_shutdown_sequence(
             &shutdown_state.shutdown,
             SHUTDOWN_GRACE,
             async move {
-                if let Some(host) = plugin_host {
-                    host.shutdown().await;
-                }
+                let reap_plugins = async {
+                    if let Some(host) = plugin_host {
+                        host.shutdown().await;
+                    }
+                };
+                // The route is persistent, so remove it inside the grace window, before a
+                // forced exit can skip the final cleanup.
+                let remove_tailnet_route = async {
+                    let mut slot = signal_tunnel.lock().await;
+                    if slot.as_ref().is_some_and(tunnel::TunnelHandle::is_tailnet) {
+                        if let Some(handle) = slot.take() {
+                            handle.shutdown().await;
+                        }
+                    }
+                };
+                tokio::join!(reap_plugins, sandbox_login.shutdown(), remove_tailnet_route);
             },
             || std::process::exit(0),
         )
@@ -1528,12 +1560,16 @@ pub(crate) async fn start_server(
         tracing::error!(target: "serve.shutdown", %error, "shutdown task failed");
     }
     state.runtime.work.drain().await;
+    // Removes the plugin socket; its directory stays mounted in sandboxes.
+    if let Some(plugin_socket) = plugin_socket {
+        let _ = plugin_socket.await;
+    }
 
     // ACP runners outlive the daemon; detach only their control sockets.
     acp_supervisor.detach_all().await;
 
     // Clean up tunnel (cancels health monitor, then sends SIGTERM to cloudflared)
-    if let Some(handle) = tunnel_handle {
+    if let Some(handle) = tunnel_handle.lock().await.take() {
         handle.shutdown().await;
     }
 
@@ -1549,15 +1585,107 @@ pub(crate) async fn start_server(
     serve_result.map(|_| ()).map_err(Into::into)
 }
 
-/// Best-effort launch of `url` in the user's default browser. Goes through the
-/// same seam as every other open, so the reachability rules are decided in one
-/// place: this used to carry its own copy that refused every SSH session and
-/// ignored `BROWSER`, which disagreed with the preview's link handling on the
-/// same host. Failures are logged but never propagate; the server keeps running.
-pub(super) fn maybe_open_browser(url: &str) {
-    if let Err(e) = crate::tui::open_url::open_url(url) {
-        tracing::info!(target: "http.middleware", "--open skipped: {e}");
+/// The sandbox plugin socket, bound before the endpoint is recorded so launches see it.
+#[cfg(target_os = "linux")]
+fn bind_plugin_socket(served: bool) -> Option<super::plugin_mcp_socket::PluginSocket> {
+    if !served {
+        return None;
     }
+    match super::plugin_mcp_socket::bind() {
+        Ok(Some(socket)) => Some(socket),
+        Ok(None) => {
+            tracing::warn!(target: "plugin.mcp",
+                "another process answers on the plugin MCP socket; sandboxes use the fallback route");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(target: "plugin.mcp", error = %format_args!("{error:#}"),
+                "plugin MCP socket not bound; sandboxes use the fallback route");
+            None
+        }
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn bind_plugin_socket(_: bool) -> Option<std::convert::Infallible> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn plugin_socket_probe(
+    bound: bool,
+) -> Option<fn(&str) -> crate::server::daemon_endpoint::SandboxSocket> {
+    bound.then_some(
+        super::plugin_mcp_socket::sandbox_socket
+            as fn(&str) -> crate::server::daemon_endpoint::SandboxSocket,
+    )
+}
+#[cfg(not(target_os = "linux"))]
+fn plugin_socket_probe(
+    _: bool,
+) -> Option<fn(&str) -> crate::server::daemon_endpoint::SandboxSocket> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn serve_plugin_socket(
+    state: &Arc<AppState>,
+    socket: Option<super::plugin_mcp_socket::PluginSocket>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let socket = socket?;
+    let state = state.clone();
+    Some(crate::task_util::spawn_supervised(
+        "plugin.mcp.socket",
+        crate::task_util::PanicPolicy::Log,
+        super::plugin_mcp_socket::serve(state, socket),
+    ))
+}
+#[cfg(not(target_os = "linux"))]
+fn serve_plugin_socket(
+    _: &Arc<AppState>,
+    _: Option<std::convert::Infallible>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    None
+}
+
+/// A dashboard URL on the bound port, bracketing an IPv6 literal host.
+fn dashboard_url(host: &str, port: u16, token: Option<&str>) -> String {
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    match token {
+        Some(token) => format!("http://{host}:{port}/?token={token}"),
+        None => format!("http://{host}:{port}/"),
+    }
+}
+
+/// Whether this startup may open a browser at all.
+#[derive(Clone, Copy)]
+struct OpenGates {
+    requested: bool,
+    is_daemon: bool,
+    has_dashboard: bool,
+}
+
+/// The startup URL to open, if any. An API-only build would land on a 404,
+/// and the gate refuses plaintext LAN and tailnet URLs, so only loopback opens
+/// unless plaintext remote is allowed.
+fn browser_url(
+    gates: OpenGates,
+    allow_plaintext_remote: bool,
+    urls: &[(IpKind, String)],
+) -> Option<&str> {
+    if !gates.requested || gates.is_daemon || !gates.has_dashboard {
+        return None;
+    }
+    let mut candidates = urls.iter();
+    let chosen = if allow_plaintext_remote {
+        candidates.next()
+    } else {
+        candidates.find(|(kind, _)| *kind == IpKind::Loopback)
+    };
+    chosen.map(|(_, url)| url.as_str())
 }
 
 /// The `--remote` token rotation loop: wait one lifetime, rotate, then wait out
@@ -1651,9 +1779,128 @@ fn install_mcp_rewriter(plugin_host: Option<std::sync::Arc<crate::plugin::host::
     )));
 }
 
+/// Whether the daemon needs the session credential secret: for `/mcp`, or for the plugin
+/// endpoints when any installed plugin, active or not, holds `mcp.serve`.
+fn mcp_endpoints_wanted(mcp_enabled: bool, plugins: &[crate::plugin::LoadedPlugin]) -> bool {
+    mcp_enabled
+        || plugins.iter().any(|p| {
+            p.manifest
+                .capabilities
+                .iter()
+                .any(|c| c.as_str() == aoe_plugin_api::MCP_SERVE_CAPABILITY)
+        })
+}
+
+/// The session credential secret, loaded or generated only when `wanted`, so a daemon that
+/// serves no MCP endpoint never gets this file on disk.
+fn mcp_session_secret(
+    app_dir: anyhow::Result<std::path::PathBuf>,
+    wanted: bool,
+) -> Option<Arc<crate::server::session_credential::McpSessionSecret>> {
+    if !wanted {
+        return None;
+    }
+    let loaded = app_dir.and_then(|dir| {
+        crate::server::session_credential::McpSessionSecret::load_or_generate(
+            &dir.join("mcp_session_secret"),
+        )
+    });
+    match loaded {
+        Ok(secret) => Some(Arc::new(secret)),
+        Err(e) => {
+            tracing::warn!(target: "http.middleware",
+                error = format!("{e:#}"),
+                "MCP session credentials disabled: failed to load the secret");
+            None
+        }
+    }
+}
+
+/// Plugin entries need session credentials; none without the secret. Sandboxes use the plugin
+/// socket when bound, else the sandbox URL, which needs a wildcard bind,
+/// `host.containers.internal` in `allowed_hosts` (the list the DNS-rebinding gate enforces)
+/// and `allow_plaintext_remote`: a URL the plaintext gate would reject is not published.
+fn record_daemon_endpoint(
+    addr: SocketAddr,
+    allowed_hosts: &[String],
+    allow_plaintext_remote: bool,
+    sandbox_socket: Option<fn(&str) -> crate::server::daemon_endpoint::SandboxSocket>,
+    mcp: bool,
+    secret: Option<Arc<crate::server::session_credential::McpSessionSecret>>,
+) {
+    use crate::server::daemon_endpoint::{
+        host_url_for, sandbox_url_for, set_daemon_endpoint, DaemonEndpoint,
+    };
+    set_daemon_endpoint(secret.map(|secret| DaemonEndpoint {
+        host_url: host_url_for(addr, allow_plaintext_remote),
+        sandbox_url: sandbox_url_for(addr, allowed_hosts, allow_plaintext_remote),
+        sandbox_socket,
+        mcp,
+        secret,
+    }));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dashboard_url_brackets_ipv6_hosts() {
+        for (host, token, want) in [
+            ("127.0.0.1", Some("t"), "http://127.0.0.1:9/?token=t"),
+            ("localhost", None, "http://localhost:9/"),
+            ("::1", Some("t"), "http://[::1]:9/?token=t"),
+            ("fd00::1", None, "http://[fd00::1]:9/"),
+        ] {
+            assert_eq!(dashboard_url(host, 9, token), want, "{host}");
+        }
+    }
+
+    #[test]
+    fn browser_url_opens_only_a_reachable_dashboard_url() {
+        let all = [
+            (IpKind::Tailscale, "http://ts/".to_string()),
+            (IpKind::Lan, "http://lan/".to_string()),
+            (IpKind::Loopback, "http://lo/".to_string()),
+        ];
+        let lan = [(IpKind::Lan, "http://lan/".to_string())];
+        let on = OpenGates {
+            requested: true,
+            is_daemon: false,
+            has_dashboard: true,
+        };
+        let no_open = OpenGates {
+            requested: false,
+            ..on
+        };
+        let daemon = OpenGates {
+            is_daemon: true,
+            ..on
+        };
+        let no_bundle = OpenGates {
+            has_dashboard: false,
+            ..on
+        };
+        type Case<'a> = (
+            &'a str,
+            OpenGates,
+            bool,
+            &'a [(IpKind, String)],
+            Option<&'a str>,
+        );
+        let cases: [Case; 7] = [
+            ("loopback", on, false, &all, Some("http://lo/")),
+            ("plaintext remote", on, true, &all, Some("http://ts/")),
+            ("--no-open", no_open, false, &all, None),
+            ("daemon child", daemon, false, &all, None),
+            ("no bundle", no_bundle, false, &all, None),
+            ("no loopback url", on, false, &lan, None),
+            ("no urls", on, true, &[], None),
+        ];
+        for (case, gates, plaintext, urls, want) in cases {
+            assert_eq!(browser_url(gates, plaintext, urls), want, "{case}");
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_tunnel_start_is_bounded_from_the_daemon_start_not_from_the_wait() {
@@ -1702,6 +1949,122 @@ mod tests {
         terminated.cancel();
         assert!(start.await.unwrap().is_err());
         dropped.await.expect("the guard must drop on the signal");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn daemon_endpoint_is_recorded_only_with_a_session_secret() {
+        use crate::server::daemon_endpoint::{daemon_endpoint, test_support::EndpointGuard};
+
+        let _guard = EndpointGuard::clear_on_drop();
+        let dir = tempfile::tempdir().unwrap();
+        let secret = Arc::new(
+            crate::server::session_credential::McpSessionSecret::load_or_generate(
+                &dir.path().join("secret"),
+            )
+            .unwrap(),
+        );
+        let allowed = vec!["host.containers.internal".to_string()];
+        record_daemon_endpoint(
+            "0.0.0.0:8123".parse().unwrap(),
+            &allowed,
+            true,
+            None,
+            true,
+            Some(secret.clone()),
+        );
+        let endpoint = daemon_endpoint().expect("recorded");
+        assert_eq!(endpoint.host_url.as_deref(), Some("http://127.0.0.1:8123"));
+        assert_eq!(
+            endpoint.sandbox_url.as_deref(),
+            Some("http://host.containers.internal:8123")
+        );
+
+        // Plaintext remote access off: the gate would answer a sandbox with 426, so no
+        // sandbox URL is published; a specific-interface bind has no host URL either.
+        record_daemon_endpoint(
+            "0.0.0.0:8123".parse().unwrap(),
+            &allowed,
+            false,
+            None,
+            true,
+            Some(secret.clone()),
+        );
+        let endpoint = daemon_endpoint().expect("recorded");
+        assert_eq!(endpoint.host_url.as_deref(), Some("http://127.0.0.1:8123"));
+        assert_eq!(endpoint.sandbox_url, None);
+        record_daemon_endpoint(
+            "192.0.2.7:8123".parse().unwrap(),
+            &allowed,
+            false,
+            None,
+            true,
+            Some(secret),
+        );
+        let endpoint = daemon_endpoint().expect("recorded");
+        assert_eq!(endpoint.host_url, None);
+        assert_eq!(endpoint.sandbox_url, None);
+
+        record_daemon_endpoint(
+            "127.0.0.1:8123".parse().unwrap(),
+            &allowed,
+            true,
+            None,
+            true,
+            None,
+        );
+        assert!(daemon_endpoint().is_none(), "no secret clears the endpoint");
+    }
+
+    /// The secret exists only when `/mcp` is on or an installed plugin serves MCP servers.
+    #[test]
+    fn the_session_secret_is_created_only_when_an_mcp_endpoint_is_served() {
+        let manifest = |caps: &str| {
+            aoe_plugin_api::PluginManifest::from_toml_str(&format!(
+                "id = \"acme.p\"\nname = \"N\"\nversion = \"1.0.0\"\napi_version = 26\ncapabilities = [{caps}]\n\n[runtime]\nkind = \"command\"\ncommand = [\"bin/w\"]\n"
+            ))
+            .unwrap()
+        };
+        let plugin = |caps: &str, enabled: bool| crate::plugin::LoadedPlugin {
+            manifest: manifest(caps),
+            enabled,
+            trust: aoe_plugin_api::TrustLevel::Builtin,
+            validation: crate::plugin::registry::ValidationState::Builtin,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: false,
+        };
+        let serving = || plugin("\"runtime.worker\", \"mcp.serve\"", false);
+        let plain = || plugin("\"runtime.worker\"", true);
+        // (case, mcp_enabled, installed plugins, wanted)
+        let cases = [
+            ("nothing", false, vec![plain()], false),
+            ("mcp enabled", true, vec![plain()], true),
+            (
+                "an installed serving plugin",
+                false,
+                vec![plain(), serving()],
+                true,
+            ),
+        ];
+        for (case, mcp_enabled, plugins, wanted) in cases {
+            assert_eq!(
+                mcp_endpoints_wanted(mcp_enabled, &plugins),
+                wanted,
+                "{case}"
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let secret = mcp_session_secret(Ok(dir.path().to_path_buf()), wanted);
+            let file = dir.path().join("mcp_session_secret");
+            assert_eq!(secret.is_some(), wanted, "{case}");
+            assert_eq!(file.exists(), wanted, "{case}: no file unless wanted");
+            if wanted {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{case}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1849,18 +2212,37 @@ mod tests {
     /// no marker, the pair Remote Access can only show as unknown.
     #[test]
     fn no_write_order_leaves_a_loopback_url_without_its_marker() {
-        let all = [FunnelReach::Ours, FunnelReach::Lost, FunnelReach::Unknown];
+        let funnel = [
+            FunnelReach::Ours,
+            FunnelReach::Tailnet,
+            FunnelReach::Lost,
+            FunnelReach::Unknown,
+        ];
+        let tailnet = [
+            FunnelReach::Tailnet,
+            FunnelReach::Public,
+            FunnelReach::Lost,
+            FunnelReach::Unknown,
+        ];
         // (marker present, URL public) once `step` of a publish for `to` has landed.
         let after = |(marker, public): (bool, bool), to: FunnelReach, step| match step {
             PublishStep::Marker => (to.marker().is_some(), public),
-            PublishStep::Url => (marker, to == FunnelReach::Ours),
+            PublishStep::Url => (marker, advertises_url(to)),
         };
-        for from in all {
-            for to in all {
-                let mut files = (from.marker().is_some(), from == FunnelReach::Ours);
-                for step in publish_order(to) {
-                    files = after(files, to, step);
-                    assert_ne!(files, (false, false), "{from:?} -> {to:?} after {step:?}");
+        // A Funnel is healthy as `Ours`, a `--tailnet` route as `Tailnet`, and each has
+        // states the other never reports.
+        for (healthy, all) in [(FunnelReach::Ours, funnel), (FunnelReach::Tailnet, tailnet)] {
+            for from in all {
+                for to in all {
+                    let mut files = (from.marker().is_some(), advertises_url(from));
+                    for step in publish_order(to, healthy) {
+                        files = after(files, to, step);
+                        assert_ne!(
+                            files,
+                            (false, false),
+                            "{healthy:?}: {from:?} -> {to:?} after {step:?}"
+                        );
+                    }
                 }
             }
         }
@@ -1894,6 +2276,7 @@ mod tests {
             "https://node.ts.net".to_string(),
             8080,
             Some(rx),
+            FunnelReach::Ours,
         ));
         url.publish(&tokens).await;
         assert_eq!(
@@ -1924,6 +2307,10 @@ mod tests {
         let rotated = tokens.current_token().await.unwrap();
         assert_eq!(read(), format!("http://127.0.0.1:8080/?token={rotated}\n"));
 
+        reach.send_replace(FunnelReach::Tailnet);
+        wait_for("https://node.ts.net/?token=").await;
+        assert_eq!(marker().as_deref(), Some("tailnet\n"));
+
         reach.send_replace(FunnelReach::Unknown);
         tokio::time::timeout(Duration::from_secs(10), async {
             while marker().as_deref() != Some("unknown\n") {
@@ -1932,6 +2319,8 @@ mod tests {
         })
         .await
         .expect("an unanswered status is marked");
+        // The marker lands before the URL for a reach that is not ours (`publish_order`).
+        wait_for("http://127.0.0.1:8080/?token=").await;
         assert!(!read().contains("ts.net"), "{}", read());
 
         reach.send_replace(FunnelReach::Ours);
@@ -1948,6 +2337,29 @@ mod tests {
 
         shutdown.cancel();
         follow.await.unwrap();
+    }
+
+    /// `--tailnet` has no watcher, yet its URL is labeled tailnet-only from the first publish.
+    #[tokio::test]
+    async fn an_unwatched_tailnet_route_publishes_its_url_with_the_tailnet_marker() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let tokens = TokenManager::new(Some("t1".to_string()), Duration::from_secs(3600));
+        let url = RemoteServeUrl::new(
+            "https://node.ts.net".to_string(),
+            8080,
+            None,
+            FunnelReach::Tailnet,
+        );
+        url.publish(&tokens).await;
+        let app_dir = crate::session::get_app_dir().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(app_dir.join("serve.url")).unwrap(),
+            "https://node.ts.net/?token=t1\nlocalhost\thttp://127.0.0.1:8080/?token=t1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(app_dir.join("serve.funnel")).unwrap(),
+            "tailnet\n"
+        );
     }
 
     #[tokio::test]

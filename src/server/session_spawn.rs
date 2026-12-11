@@ -73,6 +73,8 @@ pub(crate) struct StructuredSessionSpec {
     /// Plugin create-idempotency record to persist with the instance,
     /// stamped alongside `created_by_plugin`.
     pub plugin_create_idempotency: Option<crate::session::PluginCreateIdempotency>,
+    /// Suggestion the session was started from, persisted onto the instance.
+    pub suggestion: Option<crate::session::SuggestionOrigin>,
     /// Initial prompt and its origin, persisted with the instance and delivered once
     /// the ACP worker is live. Stamped by `SessionService::create_structured_session`.
     pub pending_initial_turn: Option<(String, crate::daemon::PromptOrigin)>,
@@ -89,6 +91,8 @@ pub(crate) struct StructuredSessionSpec {
     pub import_acp_session_id: Option<String>,
     pub import_binding: Option<crate::session::ConversationBinding>,
     pub fork_seed: Option<crate::session::ForkSeed>,
+    /// Id the new Session takes, when the caller named it before creating.
+    pub session_id: Option<String>,
     /// Where the web wizard polls this create's stage and hook output.
     pub progress: Option<Arc<crate::server::create_progress::CreateProgress>>,
     pub cli: Option<crate::daemon::CliCreationOptions>,
@@ -258,6 +262,7 @@ pub(crate) async fn spawn_structured_session(
             profile,
             created_by_plugin,
             plugin_create_idempotency,
+            suggestion,
             pending_initial_turn,
             parent_session_id,
             acp_mode_id,
@@ -268,6 +273,7 @@ pub(crate) async fn spawn_structured_session(
             import_acp_session_id,
             import_binding,
             fork_seed,
+            session_id,
             progress,
             cli,
         } = spec;
@@ -350,6 +356,7 @@ pub(crate) async fn spawn_structured_session(
             no_submodules: cli.as_ref().is_some_and(|options| options.no_submodules),
             tie_workdir_to_name: cli.is_some(),
             worktree_path_id: cli.as_ref().and_then(|options| options.worktree_path_id.clone()),
+            session_id,
         };
 
         let namespace = runtime.block_on(worker_state.profile_namespace.read());
@@ -397,6 +404,7 @@ pub(crate) async fn spawn_structured_session(
         native.set_status_id(instance.id.clone());
         instance.created_by_plugin = created_by_plugin;
         instance.plugin_create_idempotency = plugin_create_idempotency;
+        instance.suggestion = suggestion;
         instance.pending_initial_turn =
             pending_initial_turn.map(|(text, origin)| crate::session::PendingInitialTurn {
                 text,
@@ -1112,6 +1120,7 @@ pub(crate) async fn spawn_structured_session(
                                     agent_command_override: command_override,
                                     seed_history_replay,
                                     claude_store_pin,
+                                    proxy: None,
                                     prior_conversation: false,
                                 },
                                 reservation,
@@ -1179,13 +1188,16 @@ fn report_failed_auto_spawn(
         tracing::warn!(target: "acp.supervisor", session = %id,
             "auto-spawn after create held: {blocked}");
         service.sandbox_login.hold(id, origin, blocked);
-    } else {
-        tracing::warn!(target: "acp.supervisor", session = %id,
-            "auto-spawn after create failed: {error}");
+        service.acp_supervisor.publish_login_required(id, blocked);
+        return;
     }
-    service
-        .acp_supervisor
-        .publish_startup_error(id, error.to_string());
+    tracing::warn!(target: "acp.supervisor", session = %id,
+        "auto-spawn after create failed: {error}");
+    service.acp_supervisor.publish_startup_error_with_cause(
+        id,
+        error.to_string(),
+        crate::session::SandboxLoginUnsupported::cause_of(error),
+    );
 }
 
 /// The sandbox login admission of the auto-spawn after a create, on the row the create
@@ -1411,6 +1423,7 @@ mod tests {
             profile: profile.into(),
             created_by_plugin: None,
             plugin_create_idempotency: None,
+            suggestion: None,
             pending_initial_turn: None,
             parent_session_id: None,
             acp_mode_id: None,
@@ -1421,6 +1434,7 @@ mod tests {
             import_acp_session_id: None,
             import_binding: None,
             fork_seed: None,
+            session_id: None,
             progress: None,
             cli: None,
         };
@@ -1564,6 +1578,8 @@ mod tests {
                 created_by_plugin: None,
                 plugin_create_idempotency: None,
                 document: None,
+                suggestion: None,
+                session_id: None,
                 pending_initial_turn: None,
                 parent_session_id: None,
                 acp_mode_id: None,
@@ -1654,6 +1670,17 @@ mod tests {
     async fn sandboxed_cli_create_runs_on_create_and_rolls_back_only_itself() {
         use crate::session::{LifecycleOperation, LifecycleReservationError, Storage};
         use std::os::unix::fs::PermissionsExt;
+        /// Waits for `marker` with no deadline: the create ending first fails instead.
+        async fn until_marked(
+            marker: &std::path::Path,
+            create: &tokio::task::JoinHandle<anyhow::Result<()>>,
+            what: &str,
+        ) {
+            while !marker.exists() {
+                assert!(!create.is_finished(), "{what}: the create ended first");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
         // The fake runtime's answer to `pull`: None when the create asks for none.
         for (label, hook, skip, pull) in [
             ("no hook", None, false, None),
@@ -1724,15 +1751,17 @@ mod tests {
                 Some("finish") => {
                     nix::unistd::mkfifo(&pull_gate, nix::sys::stat::Mode::S_IRWXU).unwrap();
                     format!(
-                        "echo $$ > '{}'; read _ < '{}'; touch '{}'; exit 0",
+                        "echo $$ > '{}'; read _ < '{}'; : > '{}'; exit 0",
                         pulling.display(),
                         pull_gate.display(),
                         pull_exited.display()
                     )
                 }
                 Some("block") => format!(
-                    "echo $$ > '{}'; i=0; until [ $i -ge 1200 ]; do sleep 0.05; i=$((i+1)); done",
-                    pulling.display()
+                    "echo $$ > '{}'; i=0; until [ $i -ge 1200 ]; do sleep 0.05; i=$((i+1)); done; \
+                     : > '{}'",
+                    pulling.display(),
+                    pull_exited.display()
                 ),
                 Some(answer) => answer.to_string(),
                 None => "exit 0".to_string(),
@@ -1801,6 +1830,7 @@ mod tests {
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
             let spec = StructuredSessionSpec {
                 document: None,
+                suggestion: None,
                 title: Some("hooked".into()),
                 title_typed: true,
                 size: None,
@@ -1842,6 +1872,7 @@ mod tests {
                 import_acp_session_id: None,
                 import_binding: None,
                 fork_seed: None,
+                session_id: None,
                 progress: Some(Arc::clone(&progress)),
                 cli: Some(crate::daemon::CliCreationOptions {
                     parent: None,
@@ -1859,14 +1890,7 @@ mod tests {
                 async move { spawn_structured_session(&service, spec).await.map(|_| ()) }
             });
             if label == "slow hook" {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                while !started.exists() {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "the hook never started"
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
+                until_marked(&started, &create, "the hook never started").await;
                 let peer = Storage::open_unwatched(profile).unwrap().update(|rows, _| {
                     rows.iter_mut()
                         .find(|row| row.title == "hooked")
@@ -1887,14 +1911,7 @@ mod tests {
             }
             let mut pull_pid = None;
             if matches!(label, "cancelled pull" | "pull finishes as it is cancelled") {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                while !pulling.exists() {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "the pull never started"
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
+                until_marked(&pulling, &create, "the pull never started").await;
                 assert_eq!(
                     progress.stage(),
                     crate::server::create_progress::CreateStage::PullingImage
@@ -1909,6 +1926,7 @@ mod tests {
                     .id;
                 assert!(state.session_service.cancel_creation(&id));
                 if pull == Some("finish") {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                     // A blocking open would hang forever if the grace kill already took the reader.
                     use std::io::Write as _;
                     use std::os::unix::fs::OpenOptionsExt as _;
@@ -1938,10 +1956,9 @@ mod tests {
                         .to_string(),
                 );
             }
-            let result = tokio::time::timeout(std::time::Duration::from_secs(30), create)
-                .await
-                .expect("a cancel stops the pull well before its own 60 s loop ends")
-                .unwrap();
+            // Unbounded: every fake command ends on its own, and an ignored cancel lets the
+            // blocking pull run out, which the cancelled case asserts against.
+            let result = create.await.unwrap();
             let log = std::fs::read_to_string(&calls).unwrap_or_default();
             let rows = Storage::open_unwatched(profile).unwrap().load().unwrap();
             for peer in &peers {
@@ -2022,6 +2039,10 @@ mod tests {
                             .unwrap()
                             .success();
                         assert!(!alive, "the cancelled pull is still running");
+                        assert!(
+                            !pull_exited.exists(),
+                            "the pull ran out its own loop: the cancel never stopped it"
+                        );
                     }
                 }
                 if label != "failing hook" {
