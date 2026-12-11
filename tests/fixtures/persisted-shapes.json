@@ -1,5 +1,5 @@
 {
-  "current_version": 72,
+  "current_version": 86,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -39,6 +39,7 @@
       "sidebar_view_changed_by": "string",
       "sort_order": "string",
       "system_health_tip_earned": "boolean",
+      "tailored_hidden_sessions": {},
       "tips_seen": [
         "string"
       ],
@@ -100,6 +101,10 @@
       },
       "auth": {
         "persist_sessions": "boolean"
+      },
+      "breakout": {
+        "agent_hosts": [],
+        "layout": "string"
       },
       "default_profile": "string",
       "diff": {
@@ -254,6 +259,7 @@
         "default_attach_mode": "string",
         "default_tool": "string",
         "delete_to_trash": "boolean",
+        "hide_empty_groups": "boolean",
         "hide_snoozed_with_stopped": "boolean",
         "host_tab_title": "boolean",
         "inherit_host_environment": "boolean",
@@ -267,6 +273,7 @@
         "narrow_layout": "string",
         "new_session_mode": "string",
         "opencode_preassign_session_id": "boolean",
+        "pi_integration": "string",
         "plugin_staging_sandbox": "boolean",
         "pre_trust_agent_folders": "boolean",
         "prevent_sleep_idle_grace_minutes": "number",
@@ -274,14 +281,21 @@
         "preview_link_prefixes": [
           "string"
         ],
+        "quick_launch": {},
+        "restart_wake_message": "string",
         "row_tag": "string",
         "scratch_smart_rename": "string",
         "session_id_poller_max_threads": "number",
+        "session_search_supervise": "boolean",
         "show_activity_age": "boolean",
         "show_diagnostics_pane": "boolean",
+        "show_headroom_overlay": "boolean",
+        "show_ledger_overlay": "boolean",
+        "show_session_colors": "boolean",
         "show_shortcut_bar": "boolean",
         "show_structured_badge": "boolean",
         "show_tips": "boolean",
+        "show_usage_overlay": "boolean",
         "sidebar_position": "string",
         "smart_rename": "boolean",
         "smart_rename_agent": "string",
@@ -292,14 +306,17 @@
         "split_terminal_height_percent": "number",
         "split_terminal_min_height": "number",
         "split_terminal_min_width": "number",
+        "startup_recovery_wake": "boolean",
         "strict_hotkeys": "boolean",
         "tie_workdir_to_name": "boolean",
         "trash_retention_minutes": "number",
         "unread_indicator": "boolean",
+        "usage_tracking": "boolean",
         "yolo_mode_default": "boolean"
       },
       "skills": {
-        "auto_propagate": "boolean"
+        "auto_propagate": "boolean",
+        "workshop_repository": "null"
       },
       "sound": {
         "browser_approval_enabled": "boolean",
@@ -1374,6 +1391,16 @@
       "trashed_at": "string",
       "unread": "boolean",
       "view": "string",
+      "work_arc": {
+        "attempts": [],
+        "cleared": "boolean",
+        "consent_version": "number",
+        "cost": "string",
+        "epoch": "number",
+        "failed": "boolean",
+        "pending": "null",
+        "unavailable": "boolean"
+      },
       "workspace_info": {
         "branch": "string",
         "cleanup_on_delete": "boolean",
