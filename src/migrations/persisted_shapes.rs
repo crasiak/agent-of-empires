@@ -18,10 +18,12 @@ fn persisted_shapes_match_the_snapshot() {
     let actual = json!({
         "current_version": super::CURRENT_VERSION,
         "types": {
-            // Fork: capture-history visibility is a map keyed by profile; empty in the sample.
             "AppStateConfig": shape_skeleton(
                 &crate::session::config::persisted_sample::app_state(),
-                &["tailored_hidden_sessions"],
+                &[(
+                    "tailored_hidden_sessions",
+                    "Fork: capture-history visibility is a map keyed by profile, empty in the sample",
+                )],
             ),
             "Config": shape_skeleton(&config, &[]),
             "Instance": shape_skeleton(&crate::session::persisted_instance_sample(), &[]),
