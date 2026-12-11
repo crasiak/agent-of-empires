@@ -7,6 +7,8 @@ for (const width of [1440, 390]) {
     await page.clock.install();
     await mockTerminalApis(page, { sessionFields: { title: "CityHall agent", view: "structured" } });
     await page.route("**/api/about", (route) => route.fulfill({ json: { cityhall_mode: true } }));
+    // The structured view replays its transcript; this test is about Session info only.
+    await page.route("**/api/sessions/*/acp/replay", (route) => route.fulfill({ status: 404, json: {} }));
     const requests: string[] = [];
     await page.route(/\/api\/(system\/health|sessions\/[^/]+\/(usage|ledger-run))$/, (route) => {
       requests.push(new URL(route.request().url()).pathname);

@@ -80,7 +80,7 @@ test.describe("mobile highlight filters", () => {
     await setup(page);
     await openMobileSidebar(page);
     await openFilter(page, true);
-    const sidebar = page.locator('[data-tour="sidebar"]');
+    const sidebar = page.locator('[role="navigation"][aria-label="Sessions sidebar"]');
     const none = sidebar.getByRole("button", { name: "Filter sessions with no highlight" });
     await none.tap();
     await expect(page.getByTestId("sidebar-session-row")).toHaveCount(1);
