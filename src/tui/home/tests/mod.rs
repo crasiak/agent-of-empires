@@ -1,7 +1,7 @@
 //! Tests for HomeView
 
 use super::watchers::ConfigWatchKey;
-use super::{ConfigRefreshOrigin, HomeView, PreviewSelection, ViewMode};
+use super::{ConfigRefreshOrigin, HomeView, IntroAcpSave, PreviewSelection, ViewMode};
 use crate::session::test_support::{isolate_app_dir_at, AppDirGuard};
 use crate::session::{
     Group, GroupTree, Instance, Item, LifecycleOperation, LifecycleReservation, Status, Storage,
@@ -220,6 +220,7 @@ mod local_write_guard;
 mod marks;
 mod permission_response_dialog;
 mod pickers_groups_sort;
+pub(in crate::tui::home) use pickers_groups_sort::receipt_cursor;
 mod post_create_attach_mode;
 mod preview_drag_select;
 mod preview_links;
@@ -227,6 +228,7 @@ mod profile_duplicate_reconciliation;
 mod quick_launch;
 mod render_and_save;
 mod right_click_context_menu;
+mod sandbox_login_dialog;
 mod save_field_merge;
 mod scroll_pane_isolation;
 mod search;
@@ -240,6 +242,7 @@ mod split_terminal;
 mod stacked_divider_drag;
 mod stacked_single_seam;
 mod status_rows_menu;
+mod suggested_group;
 mod work_arc;
 
 fn setup_test_home(temp: &TempDir) -> AppDirGuard {
@@ -277,7 +280,7 @@ pub(super) fn fixture_profiles() -> Vec<crate::daemon::ProfileSnapshot> {
         .collect()
 }
 
-pub(super) fn fixture_snapshot(
+pub(in crate::tui) fn fixture_snapshot(
     sessions: Vec<crate::daemon::SessionResponse>,
     default_profile: &str,
     epoch: &str,
@@ -298,11 +301,18 @@ pub(super) fn fixture_snapshot(
             sessions,
             profiles: fixture_profiles(),
             workspace_ordering: crate::session::load_workspace_ordering().unwrap().order,
+            placed_workspaces: crate::session::load_workspace_ordering().unwrap().order,
+            repository_order: crate::session::load_workspace_ordering()
+                .unwrap()
+                .repositories,
             global_projects: crate::session::projects::load_global()
                 .unwrap()
                 .into_iter()
                 .map(crate::daemon::ProjectResponse::from)
                 .collect(),
+            sidebar_view: crate::session::Config::load()
+                .map(|config| config.app_state.sidebar_view())
+                .unwrap_or_default(),
         },
     }
 }
@@ -356,7 +366,7 @@ fn seeded_env(
     seed_profile("test", instances);
     let mut view = test_view(Some("test"));
     if manual {
-        view.group_by = GroupByMode::Manual;
+        view.group_by = GroupByMode::Group;
         view.flat_items = view.build_flat_items();
         view.update_selected();
     }
@@ -394,7 +404,7 @@ fn create_test_env_empty() -> TestEnv {
         crate::file_watch::FileWatchService::noop(),
     )
     .unwrap();
-    view.group_by = GroupByMode::Manual;
+    view.group_by = GroupByMode::Group;
     view.flat_items = view.build_flat_items();
     view.update_selected();
     TestEnv {
@@ -492,7 +502,7 @@ fn create_test_env_with_sessions(count: usize) -> TestEnv {
         crate::file_watch::FileWatchService::noop(),
     )
     .unwrap();
-    view.group_by = GroupByMode::Manual;
+    view.group_by = GroupByMode::Group;
     view.flat_items = view.build_flat_items();
     view.update_selected();
     TestEnv {
@@ -558,7 +568,7 @@ fn create_test_env_with_groups() -> TestEnv {
         crate::file_watch::FileWatchService::noop(),
     )
     .unwrap();
-    view.group_by = GroupByMode::Manual;
+    view.group_by = GroupByMode::Group;
     view.flat_items = view.build_flat_items();
     view.update_selected();
     TestEnv {
@@ -607,7 +617,7 @@ fn create_test_env_with_mixed_sessions() -> TestEnv {
         crate::file_watch::FileWatchService::noop(),
     )
     .unwrap();
-    view.group_by = crate::session::config::GroupByMode::Manual;
+    view.group_by = crate::session::config::GroupByMode::Group;
     view.flat_items = view.build_flat_items();
     view.update_selected();
     TestEnv {
@@ -628,7 +638,7 @@ fn earn_tip(env: &mut TestEnv) {
     let config = crate::session::config::load_config()
         .unwrap()
         .unwrap_or_default();
-    env.view.tips_unseen = crate::tui::home::tips_unseen_count(&config);
+    env.view.tips_unseen = env.view.tips_unseen_count(&config);
 }
 
 // Group deletion tests
@@ -688,7 +698,7 @@ fn create_test_env_with_group_sessions() -> TestEnv {
         crate::file_watch::FileWatchService::noop(),
     )
     .unwrap();
-    view.group_by = crate::session::config::GroupByMode::Manual;
+    view.group_by = crate::session::config::GroupByMode::Group;
     view.flat_items = view.build_flat_items();
     view.update_selected();
     TestEnv {
@@ -702,8 +712,8 @@ fn create_test_env_with_group_sessions() -> TestEnv {
 /// Returns the env plus the flat index of each so callers can park the cursor.
 /// Statuses are seeded in storage before construction so `instances` and
 /// what `get_instance`/`jump_to_next_waiting` read agree.
-fn attention_env_running_then_waiting() -> (TestEnv, usize, usize) {
-    use crate::session::config::{GroupByMode, SortOrder};
+fn env_running_then_waiting() -> (TestEnv, usize, usize) {
+    use crate::session::config::GroupByMode;
     use crate::session::Status;
 
     let temp = TempDir::new().unwrap();
@@ -731,8 +741,7 @@ fn attention_env_running_then_waiting() -> (TestEnv, usize, usize) {
     )
     .unwrap();
     view.strict_hotkeys = false;
-    view.group_by = GroupByMode::Manual;
-    view.sort_order = SortOrder::Attention;
+    view.group_by = GroupByMode::Group;
     view.flat_items = view.build_flat_items();
     view.update_selected();
     let env = TestEnv {
@@ -754,8 +763,8 @@ fn attention_env_running_then_waiting() -> (TestEnv, usize, usize) {
     (env, running, waiting)
 }
 
-fn attention_env_running_then_idle() -> (TestEnv, usize, usize) {
-    use crate::session::config::{GroupByMode, SortOrder};
+fn env_running_then_idle() -> (TestEnv, usize, usize) {
+    use crate::session::config::GroupByMode;
     use crate::session::Status;
 
     let temp = TempDir::new().unwrap();
@@ -783,8 +792,7 @@ fn attention_env_running_then_idle() -> (TestEnv, usize, usize) {
     )
     .unwrap();
     view.strict_hotkeys = false;
-    view.group_by = GroupByMode::Manual;
-    view.sort_order = SortOrder::Attention;
+    view.group_by = GroupByMode::Group;
     view.flat_items = view.build_flat_items();
     view.update_selected();
     let env = TestEnv {
@@ -810,7 +818,7 @@ fn attention_env_running_then_idle() -> (TestEnv, usize, usize) {
 fn rendered_row_text(view: &HomeView, item: &Item) -> String {
     use crate::tui::styles::Theme;
     let theme = Theme::default();
-    view.render_item_line(item, false, false, &theme, 200, view.favorite_gutter())
+    view.render_item_line(item, false, false, &theme, 200, view.pin_gutter())
         .spans
         .iter()
         .map(|s| s.content.as_ref())
@@ -838,7 +846,7 @@ fn rendered_single_session_text(
     let tools = AvailableTools::with_tools(&["claude"]);
     let mut view =
         HomeView::new_for_test(None, tools, crate::file_watch::FileWatchService::noop()).unwrap();
-    view.group_by = crate::session::config::GroupByMode::Manual;
+    view.group_by = crate::session::config::GroupByMode::Group;
     view.row_tag_mode = row_tag_mode;
     view.flat_items = view.build_flat_items();
     view.update_selected();
@@ -895,7 +903,7 @@ fn setup_creation_test_env() -> CreationTestEnv {
         crate::file_watch::FileWatchService::noop(),
     )
     .unwrap();
-    view.group_by = crate::session::config::GroupByMode::Manual;
+    view.group_by = crate::session::config::GroupByMode::Group;
     view.flat_items = view.build_flat_items();
     view.update_selected();
 
@@ -905,6 +913,69 @@ fn setup_creation_test_env() -> CreationTestEnv {
         _guard,
         _temp: temp,
     }
+}
+
+/// A native agent chosen in the wizard reaches the new-session dialog too. Only
+/// the bundled agent used to survive, so a wizard choice of `claude` was dropped
+/// and the dialog opened on whatever the config defaulted to.
+#[test]
+#[serial]
+fn the_wizard_keeps_a_native_agent_for_the_new_session_dialog() {
+    let CreationTestEnv { mut view, .. } = setup_creation_test_env();
+    let outcome = |agent: &str| crate::tui::dialogs::IntroOutcome {
+        final_theme: None,
+        final_attach_mode: None,
+        telemetry_opt_in: None,
+        acp_default_agent: Some(agent.to_string()),
+        acp_gateway_credential: None,
+    };
+
+    let chosen = outcome("claude");
+    view.remember_first_session_agent(chosen.acp_default_agent.as_deref());
+    assert_eq!(view.first_session_agent.as_deref(), Some("claude"));
+
+    // A wizard skipped before the Structured page seeds nothing.
+    view.remember_first_session_agent(None);
+    assert_eq!(view.first_session_agent, None);
+}
+
+/// The first session waits for the wizard's ACP save. Admitted while that write
+/// is pending, it would submit no model override and resolve the defaults the
+/// write replaces, launching the bundled adapter on its direct provider.
+#[test]
+#[serial]
+fn the_first_session_waits_for_the_wizard_acp_save() {
+    let bundle = crate::acp::quickstart::BUNDLED_AGENT;
+    let mut env = create_test_env_with_sessions(1);
+    let outcome = Arc::new(std::sync::Mutex::new(None));
+    env.view.intro_acp_save = Some(IntroAcpSave {
+        agent: bundle.to_string(),
+        outcome: Arc::clone(&outcome),
+    });
+
+    for open in [KeyCode::Char('n'), KeyCode::Char('N')] {
+        env.view.info_dialog = None;
+        env.view.handle_key(key(open), None);
+        assert!(env.view.new_dialog.is_none(), "{open:?} waits for the save");
+        assert!(env.view.info_dialog.is_some(), "{open:?} says why");
+        assert!(
+            env.view.first_session_agent.is_none(),
+            "nothing seeds before the save lands"
+        );
+    }
+
+    // The Daemon's answer seeds the agent, and the dialog then opens on it.
+    *outcome.lock().unwrap() = Some(Ok(()));
+    assert!(env.view.take_intro_acp_save());
+    env.view.info_dialog = None;
+    let tools = env.view.dialog_tools_with_bundle(true);
+    env.view.open_new_session_dialog_with(tools);
+    let dialog = env
+        .view
+        .new_dialog
+        .as_ref()
+        .expect("the dialog opens once the save settled");
+    assert_eq!(dialog.selected_tool(), bundle);
 }
 
 /// Base new-session data targeting the shared repo. Callers tweak the
@@ -934,6 +1005,9 @@ fn creation_data(project_dir: &std::path::Path, title: &str, group: &str) -> New
         fork_seed: None,
         structured: false,
         intake: false,
+        initial_prompt: None,
+        issue_text: None,
+        suggestion: None,
     }
 }
 
@@ -964,8 +1038,7 @@ fn render_home_to_string(view: &mut HomeView, width: u16, height: u16) -> String
 }
 
 /// Build a HomeView seeded with two distinct projects, each containing
-/// sessions with different attention statuses. Helper for the Project +
-/// Attention combination tests below.
+/// sessions with different statuses. Helper for the Project grouping tests.
 fn create_test_env_two_projects_mixed_attention() -> TestEnv {
     use crate::session::Status;
     let temp = TempDir::new().unwrap();
@@ -983,115 +1056,6 @@ fn create_test_env_two_projects_mixed_attention() -> TestEnv {
     beta_error.status = Status::Error;
 
     let instances = vec![alpha_waiting, alpha_running, beta_running, beta_error];
-    storage
-        .update(|i, g| {
-            *i = instances.to_vec();
-            *g = GroupTree::new_with_groups(&instances, &[]).get_all_groups();
-            Ok(())
-        })
-        .unwrap();
-
-    let tools = AvailableTools::with_tools(&["claude"]);
-    let view = HomeView::new_for_test(
-        Some("test".to_string()),
-        tools,
-        crate::file_watch::FileWatchService::noop(),
-    )
-    .unwrap();
-    TestEnv {
-        view,
-        _guard,
-        _temp: temp,
-    }
-}
-
-/// Build a HomeView seeded with three sessions: two live in real git repos
-/// with distinct hosted `origin` remotes on different hosts entirely
-/// (GitHub, GitLab) to prove owner resolution isn't GitHub-specific, and one
-/// live in a real git repo with no `origin` remote at all. Helper for
-/// `build_flat_items_by_org` grouping tests, which (unlike project mode)
-/// need an actual `.git` directory since `get_remote_owner` reads the
-/// on-disk remote configuration rather than parsing the path string.
-fn create_test_env_two_orgs() -> TestEnv {
-    let temp = TempDir::new().unwrap();
-    let _guard = setup_test_home(&temp);
-    let storage = Storage::new_unwatched("test").unwrap();
-
-    let repo_a = temp.path().join("repo-a");
-    std::fs::create_dir_all(&repo_a).unwrap();
-    git2::Repository::init(&repo_a)
-        .unwrap()
-        .remote("origin", "git@github.com:org-a/repo-a.git")
-        .unwrap();
-
-    let repo_b = temp.path().join("repo-b");
-    std::fs::create_dir_all(&repo_b).unwrap();
-    git2::Repository::init(&repo_b)
-        .unwrap()
-        .remote("origin", "git@gitlab.com:org-b/repo-b.git")
-        .unwrap();
-
-    let repo_no_remote = temp.path().join("repo-no-remote");
-    std::fs::create_dir_all(&repo_no_remote).unwrap();
-    git2::Repository::init(&repo_no_remote).unwrap();
-
-    let inst_a = Instance::new("a-session", repo_a.to_str().unwrap());
-    let inst_b = Instance::new("b-session", repo_b.to_str().unwrap());
-    let inst_no_remote = Instance::new("no-remote-session", repo_no_remote.to_str().unwrap());
-
-    let instances = vec![inst_a, inst_b, inst_no_remote];
-    storage
-        .update(|i, g| {
-            *i = instances.to_vec();
-            *g = GroupTree::new_with_groups(&instances, &[]).get_all_groups();
-            Ok(())
-        })
-        .unwrap();
-
-    let tools = AvailableTools::with_tools(&["claude"]);
-    let view = HomeView::new_for_test(
-        Some("test".to_string()),
-        tools,
-        crate::file_watch::FileWatchService::noop(),
-    )
-    .unwrap();
-    TestEnv {
-        view,
-        _guard,
-        _temp: temp,
-    }
-}
-
-mod highlights;
-/// Build a HomeView seeded with two sessions whose repos share the same
-/// owner login ("acme") but live on different hosts (GitHub, GitLab).
-/// Regression fixture for the Required #1 review fix: before it,
-/// `org_group_key` returned the bare owner, so these two repos merged into
-/// one org bucket and one bulk-archive scope despite having nothing to do
-/// with each other.
-fn create_test_env_same_owner_two_hosts() -> TestEnv {
-    let temp = TempDir::new().unwrap();
-    let _guard = setup_test_home(&temp);
-    let storage = Storage::new_unwatched("test").unwrap();
-
-    let repo_gh = temp.path().join("repo-gh");
-    std::fs::create_dir_all(&repo_gh).unwrap();
-    git2::Repository::init(&repo_gh)
-        .unwrap()
-        .remote("origin", "git@github.com:acme/repo-gh.git")
-        .unwrap();
-
-    let repo_gl = temp.path().join("repo-gl");
-    std::fs::create_dir_all(&repo_gl).unwrap();
-    git2::Repository::init(&repo_gl)
-        .unwrap()
-        .remote("origin", "git@gitlab.com:acme/repo-gl.git")
-        .unwrap();
-
-    let inst_gh = Instance::new("gh-session", repo_gh.to_str().unwrap());
-    let inst_gl = Instance::new("gl-session", repo_gl.to_str().unwrap());
-
-    let instances = vec![inst_gh, inst_gl];
     storage
         .update(|i, g| {
             *i = instances.to_vec();
@@ -1171,9 +1135,7 @@ fn publish_stored_rows(env: &mut TestEnv, revision: u64) {
         .unwrap()
         .into_iter()
         .flat_map(|profile| Storage::new_unwatched(&profile).unwrap().load().unwrap())
-        .map(|instance| {
-            crate::server::api::sessions::session_response_from_instance(&instance, false)
-        })
+        .map(|instance| crate::server::api::sessions::session_response_from_instance(&instance))
         .collect();
     let snapshot = fixture_snapshot(sessions, "test", "test", revision);
     env.view
@@ -1190,8 +1152,7 @@ fn publish_canonical_rows(env: &mut TestEnv, stamps: &[(String, bool)], revision
         .view
         .instances()
         .map(|instance| {
-            let mut row =
-                crate::server::api::sessions::session_response_from_instance(instance, false);
+            let mut row = crate::server::api::sessions::session_response_from_instance(instance);
             if let Some((_, archived)) = stamps.iter().find(|(id, _)| id == &instance.id) {
                 row.archived_at = archived.then(|| now.clone());
             }

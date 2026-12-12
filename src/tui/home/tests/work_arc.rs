@@ -1570,8 +1570,7 @@ fn a_reload_onto_another_conversation_never_shows_the_old_arc() {
             .view
             .instances()
             .map(|row| {
-                let mut wire =
-                    crate::server::api::sessions::session_response_from_instance(row, false);
+                let mut wire = crate::server::api::sessions::session_response_from_instance(row);
                 if row.id == id {
                     wire.agent_session_id = Some("successor".into());
                 }
@@ -1663,7 +1662,7 @@ fn the_first_snapshot_settles_every_band_before_the_first_draw() {
     let sessions = env
         .view
         .instances()
-        .map(|row| crate::server::api::sessions::session_response_from_instance(row, false))
+        .map(crate::server::api::sessions::session_response_from_instance)
         .collect();
     env.view
         .apply_canonical_projection(&fixture_snapshot(sessions, "test", "test", 3), false)

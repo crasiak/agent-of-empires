@@ -107,6 +107,9 @@ impl TailoredStart {
             ),
         };
         Ok(crate::tui::dialogs::NewSessionData {
+            initial_prompt: None,
+            issue_text: None,
+            suggestion: None,
             profile,
             title: title.into(),
             title_typed: false,
@@ -1634,7 +1637,7 @@ impl HomeView {
         capture.set_capture_lines(40);
         let lease = self
             .session_feed
-            .native_input_lease()
+            .native_live_lease()
             .ok_or_else(|| anyhow::anyhow!("Native terminal input is unavailable"))?;
         let send = live_send::LiveSendWorker::spawn(name, Some(capture.waker()), lease);
         Ok(CaptureTerminal {
@@ -1774,7 +1777,6 @@ mod tests {
                         vec![
                             crate::server::api::sessions::session_response_from_instance(
                                 &foreground,
-                                false,
                             ),
                         ]
                     } else {
@@ -2004,9 +2006,7 @@ mod tests {
             window.hidden = true;
             let instance = storage.load().unwrap().pop().unwrap();
             let snapshot = super::super::tests::fixture_snapshot(
-                vec![
-                    crate::server::api::sessions::session_response_from_instance(&instance, false),
-                ],
+                vec![crate::server::api::sessions::session_response_from_instance(&instance)],
                 owner,
                 "quick",
                 2,

@@ -115,7 +115,7 @@ impl HomeView {
                 run.waiting.push_front((id, title));
                 break;
             }
-            match self.restart_session_by_id(&id, None, None, None, None, false) {
+            match self.restart_session_by_id(&id, None, None, None, None) {
                 RestartSubmit::Submitted => {
                     run.in_flight.insert(id, title);
                 }

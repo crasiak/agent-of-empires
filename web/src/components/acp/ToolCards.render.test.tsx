@@ -39,6 +39,7 @@ import {
 import { writeClipboard } from "../../lib/clipboard";
 import { highlightSnippet, peekHighlight } from "../../lib/snippetHighlighter";
 import { AgentProfileProvider } from "../../lib/agentProfileContext";
+import { profileFor } from "../../lib/__tests__/agentProfileFixtures";
 import type { FileRef, FileRefSession } from "../../lib/fileRef";
 import { buildSkillIndex, type SkillIndex } from "../../lib/skillProvenance";
 import { AcpFileRefContext } from "./AcpFileRefContext";
@@ -65,7 +66,7 @@ interface RenderOpts {
 function wrap(node: React.ReactNode, { toolKey = null, session = null, onOpenFileRef }: RenderOpts = {}) {
   return (
     <AcpFileRefContext.Provider value={{ fileRefSession: session, onOpenFileRef }}>
-      <AgentProfileProvider toolKey={toolKey}>{node}</AgentProfileProvider>
+      <AgentProfileProvider profile={profileFor(toolKey)}>{node}</AgentProfileProvider>
     </AcpFileRefContext.Provider>
   );
 }
@@ -160,7 +161,7 @@ describe("ToolCard headers", () => {
       "memory file",
       makeToolCall({ kind: "read", args_preview: args({ path: `${MEMORY_DIR}/feedback_x.md` }) }),
       makeCompletion({ text: "body" }),
-      {},
+      { toolKey: "claude" },
       ["Memory", "recalled", "feedback_x.md"],
       [],
     ],
@@ -168,7 +169,7 @@ describe("ToolCard headers", () => {
       "memory index",
       makeToolCall({ kind: "read", args_preview: args({ path: `${MEMORY_DIR}/MEMORY.md` }) }),
       makeCompletion({ text: "index body" }),
-      {},
+      { toolKey: "claude" },
       ["Memory index", "read index"],
       [],
     ],
@@ -402,6 +403,8 @@ describe("ToolCard expanded bodies", () => {
           { path, old_text: "---\nname: x\n---\nold line", new_text: "---\nname: x\n---\nnew line", created_at: "" },
         ],
       }),
+      undefined,
+      { toolKey: "claude" },
     );
     expect(text()).toContain("updated");
     expect(text()).toContain("+1");
@@ -425,6 +428,8 @@ describe("ToolCard expanded bodies", () => {
           { path, old_text: oldText, new_text: "new line", created_at: "" },
         ],
       }),
+      undefined,
+      { toolKey: "claude" },
     );
     toggle();
     expect(container.querySelectorAll('[data-testid="string-diff"]').length).toBe(expectedDiffs);
@@ -443,6 +448,8 @@ describe("ToolCard expanded bodies", () => {
           { path, old_text: null, new_text: "---\nname: y\ndescription: a note\n---\nfresh body", created_at: "" },
         ],
       }),
+      undefined,
+      { toolKey: "claude" },
     );
     toggle();
     expect(text()).toContain("saved");
@@ -1378,6 +1385,44 @@ describe("HighlightedBlock stale-content transitions (#3974)", () => {
       expect(container.textContent).toContain("theme B");
     });
     expect(container.textContent).not.toContain("theme A");
+  });
+
+  it("keeps the second cached highlight while a third theme is pending", async () => {
+    const code = "fn main() {}";
+    const highlighted = (theme: string) => `<pre class="shiki" data-theme="${theme}">${code}</pre>`;
+    const cached = new Map([
+      ["dark-plus", highlighted("dark-plus")],
+      ["light-plus", highlighted("light-plus")],
+    ]);
+    vi.mocked(peekHighlight).mockImplementation((_code, { theme }) => cached.get(theme));
+
+    const { container, rerender } = render(readCard("/tmp/a.rs", code));
+    fireEvent.click(container.querySelector("button")!);
+    const renderedTheme = () => container.querySelector("pre.shiki")?.getAttribute("data-theme");
+    expect(renderedTheme()).toBe("dark-plus");
+
+    shikiThemeRef.current = { theme: "light-plus", appearance: "light" };
+    rerender(readCard("/tmp/a.rs", code));
+    expect(renderedTheme()).toBe("light-plus");
+
+    const pending = Promise.withResolvers<string | null>();
+    const started = Promise.withResolvers<void>();
+    vi.mocked(highlightSnippet).mockImplementationOnce(() => {
+      started.resolve();
+      return pending.promise;
+    });
+    shikiThemeRef.current = { theme: "github-dark", appearance: "dark" };
+    rerender(readCard("/tmp/a.rs", code));
+    await started.promise;
+    expect(highlightSnippet).toHaveBeenLastCalledWith(code, {
+      langHint: "rs",
+      theme: "github-dark",
+      appearance: "dark",
+    });
+    expect(renderedTheme()).toBe("light-plus");
+
+    pending.resolve(highlighted("github-dark"));
+    await waitFor(() => expect(renderedTheme()).toBe("github-dark"));
   });
 
   it("clears highlighted output when a reused read card's file becomes extensionless", async () => {

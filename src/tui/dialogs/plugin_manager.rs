@@ -1520,7 +1520,7 @@ impl PluginManagerDialog {
                 Style::default().fg(theme.waiting),
             )));
             for agent in &consent.agent_integrations {
-                for line in crate::plugin::agent_integration::consent_lines(agent) {
+                for line in crate::plugin::agent_integration::consent_lines(&consent.id, agent) {
                     lines.push(Line::from(Span::styled(
                         format!("  {line}"),
                         Style::default().fg(theme.dimmed),
@@ -1635,7 +1635,7 @@ impl PluginManagerDialog {
                 Style::default().fg(theme.waiting),
             )));
             for agent in &consent.agent_integrations {
-                for line in crate::plugin::agent_integration::consent_lines(agent) {
+                for line in crate::plugin::agent_integration::consent_lines(&consent.id, agent) {
                     lines.push(Line::from(Span::styled(
                         format!("  {line}"),
                         Style::default().fg(theme.dimmed),
@@ -1720,7 +1720,7 @@ impl PluginManagerDialog {
                 Style::default().fg(theme.waiting),
             )));
             for agent in &consent.agent_integrations {
-                for line in crate::plugin::agent_integration::consent_lines(agent) {
+                for line in crate::plugin::agent_integration::consent_lines(&consent.id, agent) {
                     lines.push(Line::from(Span::styled(
                         format!("  {line}"),
                         Style::default().fg(theme.dimmed),
@@ -2223,7 +2223,7 @@ impl PluginManagerDialog {
             .discover_rows
             .iter()
             .map(|r| {
-                let spans = vec![
+                let mut spans = vec![
                     Span::styled(
                         format!("{:<10}", r.badge.as_str()),
                         Style::default().fg(theme.accent),
@@ -2233,11 +2233,15 @@ impl PluginManagerDialog {
                         Style::default().fg(theme.dimmed),
                     ),
                     Span::styled(format!("{:<30}", r.slug), Style::default().fg(theme.text)),
-                    Span::styled(
-                        r.description.clone().unwrap_or_default(),
-                        Style::default().fg(theme.dimmed),
-                    ),
                 ];
+                spans.push(Span::styled(
+                    format!("{:<14}", if r.suggestions { "✦ Suggestions" } else { "" }),
+                    Style::default().fg(theme.accent),
+                ));
+                spans.push(Span::styled(
+                    r.description.clone().unwrap_or_default(),
+                    Style::default().fg(theme.dimmed),
+                ));
                 ListItem::new(Line::from(spans))
             })
             .collect();
@@ -2364,6 +2368,7 @@ mod mouse_tests {
             stars: 0,
             badge: DiscoveryBadge::Unvetted,
             featured: false,
+            suggestions: false,
             install_command: String::new(),
             source_avatar_url: String::new(),
         }
@@ -2390,6 +2395,7 @@ mod mouse_tests {
                         ui: vec![],
                         build_steps: vec![],
                         agent_integrations: vec![],
+                        sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.into(),
                         runtime_change: None,
                         trust_downgrade: false,
                         fingerprint: "reviewed".into(),
@@ -2407,12 +2413,11 @@ mod mouse_tests {
                     notice: notice.clone(),
                 }
             };
-            let client =
-                crate::acp::client::HttpClient::new(crate::daemon::DaemonEndpoint::local_unix(
-                    PathBuf::from("/unused-preview-fixture"),
-                    None,
-                ))
-                .unwrap();
+            let client = crate::acp::client::HttpClient::new(crate::daemon::local_unix_endpoint(
+                PathBuf::from("/unused-preview-fixture"),
+                None,
+            ))
+            .unwrap();
             let (tx, rx) = oneshot::channel();
             dialog.pending_plugin = Some("acme.notice".into());
             dialog.pending = Some(Pending::Preview(rx));
@@ -2472,6 +2477,23 @@ mod mouse_tests {
             &buffer,
             "Full log on Daemon host: /daemon/logs/actual-file.log",
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn discover_rows_mark_only_suggestions_plugins() {
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(temp.path());
+        let mut d = PluginManagerDialog::new();
+        d.mode = Mode::Discover;
+        let mut flagged = result("owner/flagged");
+        flagged.suggestions = true;
+        d.discover_rows = vec![result("owner/plain"), flagged];
+
+        let buf = draw(120, 30, |f, theme| d.render(f, f.area(), theme));
+        let (_, marked) = find(&buf, "✦ Suggestions");
+        assert_eq!(marked, find(&buf, "owner/flagged").1);
+        assert_ne!(marked, find(&buf, "owner/plain").1);
     }
 
     #[test]
@@ -2537,6 +2559,7 @@ mod mouse_tests {
                         ..Default::default()
                     },
                 ],
+                sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.into(),
                 fingerprint: "fingerprint".into(),
             },
         )));
@@ -2650,10 +2673,9 @@ mod daemon_update_tests {
             submissions.clone(),
         )
         .await;
-        let client = crate::acp::client::HttpClient::new(
-            crate::daemon::DaemonEndpoint::local_unix(socket, None),
-        )
-        .unwrap();
+        let client =
+            crate::acp::client::HttpClient::new(crate::daemon::local_unix_endpoint(socket, None))
+                .unwrap();
         let outcome = std::panic::AssertUnwindSafe(async {
             for (index, phase) in ["build", "restart"].into_iter().enumerate() {
                 tokio::time::timeout(Duration::from_secs(10), async {

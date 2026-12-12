@@ -25,6 +25,7 @@ import { BulkTriageMenuItems, SingleRowMenuItems, type SingleRowActions } from "
 import type { SessionAction } from "./sessionActionTargets";
 import { RecreateContainerDialog } from "./RecreateContainerDialog";
 import { SnoozeModal } from "./SnoozeModal";
+import { SwitchToolDialog } from "./SwitchToolDialog";
 import type { RowBulkApi, RowContextScope } from "./types";
 import { WorkdirNameModal } from "./WorkdirNameModal";
 import { useSessionActions } from "./usePendingSetting";
@@ -38,7 +39,6 @@ export interface SessionActionHandlers {
   onDelete?: (sessionIds: string[]) => void;
   onStop?: (sessionId: string) => void;
   onStart?: (sessionId: string) => void;
-  onRestartForUpdate?: (sessionId: string) => void;
   onSwitchView?: (sessionId: string, toStructured: boolean) => void;
   /** Opens the wizard prefilled from this row's project, like the group header's "+". */
   onCreateSession?: (repoPath: string) => void;
@@ -85,15 +85,25 @@ export function SessionActionsMenu({
 }) {
   const [modal, setModal] = useState<Modal>(null);
   const [recreating, setRecreating] = useState<SessionResponse | null>(null);
+  const [switchingTool, setSwitchingTool] = useState<SessionResponse | null>(null);
   const owner = useSessionActions();
   const colorsEnabled = useSessionColorsEnabled();
   const unreadEnabled = useUnreadIndicatorEnabled();
   // An installed dashboard on a phone cannot open a second window.
   const canOpenWindows = !useIsCoarsePointer();
   const { label } = model;
-  const rowActions = buildRowActions(workspace, handlers, model, closeMenu, setModal, setRecreating, () => {
-    if (model.firstSession) owner.openAttach(model.firstSession);
-  });
+  const rowActions = buildRowActions(
+    workspace,
+    handlers,
+    model,
+    closeMenu,
+    setModal,
+    setRecreating,
+    setSwitchingTool,
+    () => {
+      if (model.firstSession) owner.openAttach(model.firstSession);
+    },
+  );
   const actions = {
     ...rowActions,
     openOwnWindow: canOpenWindows ? rowActions.openOwnWindow : undefined,
@@ -181,6 +191,23 @@ export function SessionActionsMenu({
           />,
           document.body,
         )}
+      {switchingTool &&
+        createPortal(
+          <SwitchToolDialog
+            sessionId={switchingTool.id}
+            sessionTitle={switchingTool.title}
+            currentTool={switchingTool.tool}
+            isSandboxed={switchingTool.is_sandboxed}
+            hasWorktree={
+              switchingTool.has_worktree ??
+              (switchingTool.has_managed_worktree || !!switchingTool.has_cleanable_worktree)
+            }
+            profile={switchingTool.profile}
+            onClose={() => setSwitchingTool(null)}
+            returnFocusTo={returnFocusTo}
+          />,
+          document.body,
+        )}
     </>
   );
 }
@@ -194,6 +221,7 @@ function buildRowActions(
   closeMenu: () => void,
   setModal: (m: Modal) => void,
   setRecreating: (session: SessionResponse) => void,
+  setSwitchingTool: (session: SessionResponse) => void,
   openAttach: () => void,
 ): Omit<SingleRowActions, "rename" | "notify" | "color"> {
   const after = (fn: () => unknown) => () => {
@@ -221,6 +249,7 @@ function buildRowActions(
     switchView: afterTarget("switchView", (s) => props.onSwitchView?.(s.id, s.view !== "structured")),
     // The dialog lives in the session's Composer, so navigate first; a pending latch opens it on mount.
     switchAgent: afterTarget("switchAgent", (s) => {
+      if (s.view !== "structured") return setSwitchingTool(s);
       requestOpenSession(s.id);
       requestSwitchAgent(s.id);
     }),
@@ -261,7 +290,6 @@ function buildRowActions(
     }),
     stop: afterTarget("stop", (s) => props.onStop?.(s.id)),
     start: afterTarget("start", (s) => props.onStart?.(s.id)),
-    restartUpdate: afterTarget("restartUpdate", (s) => props.onRestartForUpdate?.(s.id)),
     recreateContainer: afterTarget("recreateContainer", setRecreating),
     pin: () => props.onPinToggle(workspace, !model.effectivePinned),
     archive: after(() => props.onArchiveToggle(workspace, !model.effectiveArchived)),

@@ -173,9 +173,9 @@ impl HomeView {
             })
             .collect();
         plan_bulk(
-            action,
-            candidates,
-            self.sort_order == crate::session::config::SortOrder::Attention,
+            action, candidates,
+            // No sort reacts to session state any more, so snoozed rows are never skipped for it.
+            false,
         )
     }
 

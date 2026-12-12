@@ -20,7 +20,7 @@ pub(crate) mod vt;
 pub(crate) mod wraps;
 
 pub use composite::PaneGeom;
-pub use detect::{HookObservation, Observation, ObservationKey};
+pub use detect::{HookObservation, InputLine, Observation, ObservationKey};
 pub(crate) use session::{peel_trailing_semicolons, submit_text, SubmitText};
 pub use session::{
     PaneCursor, PaneEnvMutation, Session, SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL, VT_OWNER_TTL,
@@ -33,6 +33,20 @@ pub(crate) use tool_session::{LegacyToolScope, LegacyToolUnavailable};
 pub use utils::{attach_return_hint, first_pane_id, tmux_prefix_display};
 
 pub(crate) use session_kind::{append_session_kind_args, SessionKind};
+
+#[doc(hidden)]
+#[cfg(feature = "e2e-tests")]
+pub fn tmux_pipe_input_version_supported(version: &str) -> bool {
+    #[cfg(unix)]
+    {
+        vt::parse_tmux_pipe_input_support(version) == Some(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = version;
+        false
+    }
+}
 
 #[cfg(any(test, debug_assertions))]
 #[doc(hidden)]
@@ -416,6 +430,16 @@ impl TmuxCommandDeadline {
             budget: None,
         }
     }
+
+    /// [`Self::new`] cut short at `at`, for a command inside a caller's own polling budget.
+    pub(crate) fn until(at: Instant) -> Self {
+        Self {
+            deadline: at.min(Instant::now() + TMUX_COMMAND_TIMEOUT),
+            #[cfg(test)]
+            budget: None,
+        }
+    }
+
     #[cfg(test)]
     fn with_timeout(timeout: Duration) -> Self {
         Self {
@@ -3207,6 +3231,8 @@ fn plugin_command_available(
         plugin: "availability-test",
         tool: binary,
         command,
+        display_name: binary,
+        icon: None,
     };
     plugin_agents_available(&[agent], login_shell, cancel, false).contains(binary)
 }
@@ -3499,10 +3525,7 @@ pub struct AvailableTools {
 impl AvailableTools {
     /// Startup's local snapshot. Login shells and executable probes run later.
     pub(crate) fn detect_on_path() -> Self {
-        let refs: Vec<_> = crate::agents::AGENTS
-            .iter()
-            .chain(crate::plugin::bundled_agents::available())
-            .collect();
+        let refs: Vec<_> = crate::agents::listed_agents().collect();
         let session = crate::session::config::Config::load()
             .ok()
             .map(load_session);
@@ -3516,10 +3539,7 @@ impl AvailableTools {
     }
 
     pub fn detect() -> Self {
-        let refs: Vec<_> = crate::agents::AGENTS
-            .iter()
-            .chain(crate::plugin::bundled_agents::available())
-            .collect();
+        let refs: Vec<_> = crate::agents::listed_agents().collect();
         let found = probe_agents_available(&refs);
         let session = crate::session::config::Config::load()
             .ok()
@@ -3531,10 +3551,7 @@ impl AvailableTools {
         session: &crate::session::config::SessionConfig,
     ) -> Self {
         session.warn_custom_agent_issues();
-        let refs: Vec<_> = crate::agents::AGENTS
-            .iter()
-            .chain(crate::plugin::bundled_agents::available())
-            .collect();
+        let refs: Vec<_> = crate::agents::listed_agents().collect();
         let found = probe_agents_available(&refs);
         Self::from_detected(found, true, None, false, Some(session))
     }
@@ -3543,10 +3560,7 @@ impl AvailableTools {
         cancel: &tokio_util::sync::CancellationToken,
         force: bool,
     ) -> Self {
-        let refs: Vec<_> = crate::agents::AGENTS
-            .iter()
-            .chain(crate::plugin::bundled_agents::available())
-            .collect();
+        let refs: Vec<_> = crate::agents::listed_agents().collect();
         let found = probe_agents_available_inner(&refs, Some(cancel), force);
         let session = crate::session::config::Config::load()
             .ok()
@@ -3561,10 +3575,7 @@ impl AvailableTools {
         force: bool,
         session_config: Option<&crate::session::config::SessionConfig>,
     ) -> Self {
-        let agents = crate::agents::AGENTS;
-        let mut available: Vec<String> = agents
-            .iter()
-            .chain(crate::plugin::bundled_agents::available())
+        let mut available: Vec<String> = crate::agents::listed_agents()
             .filter(|agent| found.contains(agent.name))
             .map(|agent| agent.name.to_string())
             .collect();
@@ -3587,7 +3598,7 @@ impl AvailableTools {
         let registry = crate::plugin::registry();
         let plugin_agents = crate::plugin::agent_integration::catalog(
             &registry,
-            agents.iter().map(|agent| agent.name),
+            crate::agents::builtin_tool_names(),
             custom_agents
                 .iter()
                 .filter(|(_, command)| !command.trim().is_empty())
@@ -3613,6 +3624,16 @@ impl AvailableTools {
 
     pub fn any_available(&self) -> bool {
         !self.available.is_empty()
+    }
+
+    /// This set plus `tool`, for a surface that has another way to start a
+    /// session besides a terminal command.
+    pub(crate) fn with_tool(&self, tool: &str) -> Self {
+        let mut available = self.available.clone();
+        if !available.iter().any(|name| name == tool) {
+            available.push(tool.to_string());
+        }
+        Self { available }
     }
 
     #[cfg(test)]
@@ -3641,7 +3662,7 @@ mod tests {
     #[serial_test::serial]
     fn invalidate_agent_availability_waits_for_an_in_flight_probe() {
         let memo = AgentAvailabilityGuard::capture();
-        memo.seed(crate::agents::AGENTS[0].name, false);
+        memo.seed(crate::agents::native_agents().next().unwrap().name, false);
         let (contended_tx, contended_rx) = std::sync::mpsc::channel();
         let (returned_tx, returned_rx) = std::sync::mpsc::channel();
         let mut worker = BlockedProbeWorker::new(
@@ -3962,11 +3983,15 @@ mod tests {
                 plugin: "plugin-a",
                 tool: "session-agent",
                 command: "TOKEN=local login-agent",
+                display_name: "session-agent",
+                icon: None,
             },
             crate::plugin::agent_integration::PluginAgent {
                 plugin: "plugin-b",
                 tool: "worker-agent",
                 command: "TOKEN=other login-agent --ignored",
+                display_name: "worker-agent",
+                icon: None,
             },
         ];
         std::fs::remove_file(home.path().join("probes")).ok();
@@ -4022,11 +4047,15 @@ mod tests {
                 plugin: "plugin",
                 tool: "direct-agent",
                 command: "direct-agent",
+                display_name: "direct-agent",
+                icon: None,
             },
             crate::plugin::agent_integration::PluginAgent {
                 plugin: "plugin",
                 tool: "login-agent",
                 command: "login-agent",
+                display_name: "login-agent",
+                icon: None,
             },
         ];
         let expected = HashSet::from(["direct-agent".to_owned()]);
@@ -4361,6 +4390,13 @@ mod tests {
             memo.clear();
             let release = home.path().join("release");
             let ready = home.path().join("ready");
+            let _diag = crate::test_diag::on_panic("agent probe timeouts", || {
+                format!(
+                    "{executable}: ready file {:?}, probe log {:?}",
+                    std::fs::read_to_string(&ready).ok(),
+                    std::fs::read_to_string(home.path().join("probes")).ok(),
+                )
+            });
             let wait = format!(
                 "while [ ! -e {} ]; do /bin/sleep 0.02; done",
                 shell_words::quote(release.to_str().unwrap())
@@ -4371,12 +4407,19 @@ mod tests {
                     shell_words::quote(&wait), shell_words::quote(ready.to_str().unwrap()),
                 )
             };
-            std::fs::write(home.path().join("bin").join(executable), script(&ready)).unwrap();
+            let program = home.path().join("bin").join(executable);
+            std::fs::write(&program, script(&ready)).unwrap();
             let fallback_ready = home.path().join("fallback-ready");
             if executable == "vibe" {
                 std::fs::write(home.path().join("bin/login-shell"), script(&fallback_ready))
                     .unwrap();
             }
+            // The first exec of a fresh script can outlast the shortened probe timeout on a
+            // loaded macOS runner; run it once, already released, so the probe's exec is warm.
+            std::fs::write(&release, "release").unwrap();
+            Command::new(&program).status().unwrap();
+            std::fs::remove_file(&ready).unwrap();
+            std::fs::remove_file(&release).unwrap();
             std::thread::scope(|scope| {
                 let _release = ReleaseProbe(release);
                 let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -5565,6 +5608,7 @@ mod tests {
     #[serial_test::serial]
     fn session_exists_does_not_accept_a_sibling_name_prefix() {
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let guard = SessionCacheGuard::capture();
@@ -5988,7 +6032,7 @@ mod tests {
         // fork per row per frame (~1.7ms each), which is what stalled the
         // Terminal-view list at ~19fps.
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let guard = SessionCacheGuard::capture();
@@ -6022,7 +6066,7 @@ mod tests {
     #[serial_test::serial]
     fn rekey_session_adopts_peer_renamed_pane() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let start_name = Session::generate_name(ID, "Fix login bug");
@@ -6055,7 +6099,7 @@ mod tests {
     #[serial_test::serial]
     fn rekey_session_refreshes_the_status_bar_title() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let start_name = Session::generate_name(ID, "Britons");
@@ -6094,7 +6138,7 @@ mod tests {
     #[serial_test::serial]
     fn rekey_session_reports_false_for_vanished_pane() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         // Keep the isolated tmux server alive after the target is killed, so

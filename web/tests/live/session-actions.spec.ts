@@ -108,10 +108,10 @@ test.describe("group edit (#1726)", () => {
     }
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto(`${serve.baseUrl}/`);
-    const toggle = page.getByTestId("sidebar-axis-toggle");
+    const toggle = page.getByTestId("sidebar-view-toggle");
     await toggle.click();
-    await page.getByTestId("sidebar-axis-option-group").click();
-    await expect(toggle).toHaveAttribute("data-axis", "group");
+    await page.getByTestId("sidebar-view-group-group").click();
+    await expect(toggle).toHaveAttribute("data-group-by", "group");
     const headers = page.getByTestId("sidebar-group-header");
     await expect(headers).toHaveCount(2);
     await page.getByTestId("sidebar-session-row").filter({ hasText: "Alpha" }).click({ button: "right" });

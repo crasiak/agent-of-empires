@@ -136,10 +136,18 @@ impl HomeView {
         }
         self.new_dialog = None;
 
+        // The dialog owns the tool, so the ACP agent is the one it submitted.
+        // The wizard's agent only seeded that dialog's initial default.
+        let agent_name = request
+            .data
+            .structured
+            .then(|| request.data.tool.clone())
+            .filter(|tool| tool == crate::acp::quickstart::BUNDLED_AGENT);
         let mut body = wizard_create_body(
             &request.data,
             request.trust_hooks,
             request.trust_review.clone(),
+            agent_name,
         );
         body.idempotency_key = Some(stub_id.clone());
         body.skip_on_create = request.skip_on_create;
@@ -152,6 +160,9 @@ impl HomeView {
             ));
             return Err(Box::new(request));
         }
+        // Consumed: later sessions follow the tool, which is what an explicit
+        // choice on the dialog means.
+        self.first_session_agent = None;
         self.pending_creation = Some(PendingCreation {
             request,
             daemon_id: None,
@@ -462,6 +473,60 @@ impl HomeView {
         self.creating_hook_progress.remove(stub_id);
     }
 
+    /// Queues a notice, once per failure, when a session was created but its
+    /// first prompt was not delivered. The tick path opens it.
+    pub(super) fn announce_prompt_failure(&mut self, row: &crate::daemon::SessionResponse) {
+        let Some(error) = &row.initial_prompt_error else {
+            self.prompt_failures_announced.remove(&row.id);
+            self.prompt_failure_queue.retain(|(id, _)| *id != row.id);
+            return;
+        };
+        if !self.prompt_failures_announced.insert(row.id.clone()) || !self.prompt_failures_seeded {
+            return;
+        }
+        let message = format!(
+            "{} was created, but its first prompt was not delivered: {error}",
+            row.title
+        );
+        self.prompt_failure_queue.push((row.id.clone(), message));
+    }
+
+    /// Opens the oldest queued prompt failure when no other dialog is open,
+    /// offering to copy the retained prompt. True when one opened.
+    pub(super) fn promote_prompt_failure(&mut self) -> bool {
+        if self.prompt_failure_queue.is_empty()
+            || self.info_dialog.is_some()
+            || self.confirm_dialog.is_some()
+            || self.has_non_live_send_overlay()
+        {
+            return false;
+        }
+        let (id, mut message) = self.prompt_failure_queue.remove(0);
+        // A Session started from a suggestion holds no turn locally, so the
+        // prompt comes from the item's link, the same one the web dashboard copies.
+        let prompt = self
+            .get_instance(&id)
+            .and_then(|i| i.pending_initial_turn.as_ref())
+            .map(|turn| turn.text.clone())
+            .or_else(|| self.suggestions_feed.started_prompt(&id));
+        match prompt {
+            Some(text) => {
+                message.push_str("\n\nCopy the prompt, then attach the session and paste it.");
+                self.undelivered_prompt = Some(text);
+                self.confirm_dialog = Some(
+                    ConfirmDialog::new("Prompt not delivered", &message, "copy_undelivered_prompt")
+                        .neutral()
+                        .buttons("Copy prompt", "Close"),
+                );
+            }
+            None => {
+                message.push_str("\n\nAttach the session and type the prompt again.");
+                self.info_dialog = Some(InfoDialog::sized_to_fit("Prompt not delivered", &message));
+            }
+        }
+        true
+    }
+
     fn commit_created_session(&mut self) -> Option<String> {
         // During the synchronous load the committed row must not be hidden as a reservation.
         let mut pending = self.pending_creation.take()?;
@@ -495,6 +560,13 @@ impl HomeView {
                 Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
             self.pending_creation = Some(pending);
             return None;
+        }
+        if let Some(origin) = self
+            .get_instance(&row.id)
+            .and_then(|i| i.suggestion.clone())
+        {
+            self.suggestions_feed
+                .link_started(&(origin.provider_id, origin.id), &row.id);
         }
         self.clear_creation_tracking(&pending.request_key);
         self.rebuild_group_trees();
@@ -666,6 +738,7 @@ fn wizard_create_body(
     data: &NewSessionData,
     trust_hooks: Option<bool>,
     trust_review: Option<crate::daemon::CreationTrustFingerprint>,
+    agent_name: Option<String>,
 ) -> crate::daemon::CreateSessionBody {
     crate::daemon::CreateSessionBody {
         title: Some(data.title.clone()),
@@ -692,14 +765,16 @@ fn wizard_create_body(
         repo_bases: Vec::new(),
         command_override: data.command_override.clone(),
         custom_instruction: None,
-        initial_prompt: None,
+        initial_prompt: data.initial_prompt.clone(),
+        issue_text: data.issue_text.clone(),
+        suggestion: data.suggestion.clone(),
         profile: Some(data.profile.clone()),
         view: if data.structured {
             crate::session::View::Structured
         } else {
             crate::session::View::Terminal
         },
-        agent_name: None,
+        agent_name,
         agent_model: None,
         agent_effort: None,
         scratch: data.scratch,
@@ -765,15 +840,6 @@ impl HomeView {
                 // snapshot so the preview follows the row back.
                 self.pending_archive_cursor = Some(pending);
                 return false;
-            }
-            return true;
-        }
-        if self.sort_order == crate::session::config::SortOrder::Attention {
-            // Attention sort is a triage flow: the cursor advances to the next
-            // item that needs attention.
-            self.select_top_attention(None);
-            if self.selected_session.as_deref() == Some(pending.id.as_str()) {
-                self.clear_selection_off_archived_row();
             }
             return true;
         }

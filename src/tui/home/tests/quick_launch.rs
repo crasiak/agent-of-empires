@@ -90,7 +90,7 @@ fn quick_launch_uses_group_context_without_inheriting_a_scratch_directory() {
     seed_profile("test", &[source.clone()]);
     assign("1", "test", None, None);
     let mut view = test_view(Some("test"));
-    view.group_by = crate::session::config::GroupByMode::Manual;
+    view.group_by = crate::session::config::GroupByMode::Group;
     view.selected_session = None;
     view.selected_group = Some("team".into());
     view.open_quick_launch('1');

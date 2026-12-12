@@ -48,7 +48,10 @@ fn ledger_profile_is_visible_editable_and_tracks_the_selected_agent() {
             );
             assert!(!data.structured);
         }
-        _ => panic!("edited Ledger profile must submit"),
+        _ => panic!(
+            "edited Ledger profile must submit: error={:?} confirm_dir={:?} focused={}",
+            dialog.error_message, dialog.confirm_create_dir, dialog.focused_field,
+        ),
     }
 
     dialog.set_tool("gemini");

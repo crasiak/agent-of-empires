@@ -113,6 +113,9 @@ pub enum SessionCaptureBackend {
     OpenCode,
     Codex,
     Gemini,
+    /// The agent's own plugin-installed extension publishes the conversation
+    /// id into the hook sidecar; no core provider adapter is involved.
+    ExtensionSidecar,
     HookSidecar,
     Pi,
     Hermes,
@@ -129,7 +132,7 @@ pub(crate) enum SessionIdentityPublisher {
 impl SessionCaptureBackend {
     pub(crate) const fn identity_publisher(self) -> Option<SessionIdentityPublisher> {
         match self {
-            Self::Pi => Some(SessionIdentityPublisher::Extension),
+            Self::Pi | Self::ExtensionSidecar => Some(SessionIdentityPublisher::Extension),
             _ => None,
         }
     }
@@ -169,7 +172,9 @@ impl SessionCaptureSpec {
     /// managed-store scan, so they read the sidecar only when `PaneScoped`.
     pub(crate) fn reads_hook_sidecar(&self, context: SessionCaptureContext) -> bool {
         match self.backend {
-            SessionCaptureBackend::Claude | SessionCaptureBackend::HookSidecar => true,
+            SessionCaptureBackend::Claude
+            | SessionCaptureBackend::HookSidecar
+            | SessionCaptureBackend::ExtensionSidecar => true,
             SessionCaptureBackend::Codex | SessionCaptureBackend::Hermes => {
                 context == SessionCaptureContext::PaneScoped
             }
@@ -230,7 +235,7 @@ impl ForkStrategy {
 }
 
 /// Data-only lifecycle state. A new variant needs an arm in `AgentDef::lifecycle_label`
-/// and in the TS mirrors (`web/src/lib/types.ts`, `web/src/lib/agentProfiles.ts`).
+/// and in the TS mirror (`web/src/lib/types.ts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum AgentLifecycle {
@@ -286,14 +291,34 @@ pub enum HookIdentityField {
     HermesForegroundSessionId,
 }
 
+/// Tool names borrowed from a built-in table or from a plugin declaration.
+#[derive(Debug, Clone, Copy)]
+pub enum ToolNames<'a> {
+    Static(&'a [&'a str]),
+    Declared(&'a [String]),
+}
+
+impl<'a> ToolNames<'a> {
+    pub fn iter(&self) -> impl Iterator<Item = &'a str> {
+        let (builtin, declared): (&'a [&'a str], &'a [String]) = match *self {
+            ToolNames::Static(names) => (names, &[]),
+            ToolNames::Declared(names) => (&[], names),
+        };
+        builtin
+            .iter()
+            .copied()
+            .chain(declared.iter().map(String::as_str))
+    }
+}
+
 #[derive(Debug)]
-pub struct HookEvent {
-    pub name: &'static str,
-    pub matcher: Option<&'static str>,
+pub struct HookEvent<'a> {
+    pub name: &'a str,
+    pub matcher: Option<&'a str>,
     pub status: Option<HookStatus>,
     pub identity_field: Option<HookIdentityField>,
     /// Tools that block on the user for their whole run; the hook writes `waiting` for them.
-    pub waiting_tools: &'static [&'static str],
+    pub waiting_tools: ToolNames<'a>,
     /// Also record the event in the usage log (`crate::usage`).
     pub usage: bool,
     /// Also record what the agent asks, via `aoe __hook-attention` (host only).
@@ -312,7 +337,7 @@ pub struct ResolvedHookEvent {
     /// Binary of the agent whose config declares this event. The identity publisher carries it
     /// so a nested agent of another kind cannot publish into the pane's sidecar, and Claude's
     /// status writers use it to bind to the pane's `session_id`.
-    pub publisher: Option<&'static str>,
+    pub publisher: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,11 +354,14 @@ pub enum HookFormat {
 }
 
 #[derive(Debug)]
-pub struct AgentHookConfig {
-    pub settings_rel_path: &'static str,
-    pub config_dir_env_var: Option<&'static str>,
-    pub events: &'static [HookEvent],
+pub struct AgentHookConfig<'a> {
+    pub settings_rel_path: &'a str,
+    pub config_dir_env_var: Option<&'a str>,
+    pub events: &'a [HookEvent<'a>],
     pub format: HookFormat,
+    /// Plugin-declared: the installer refuses a settings file that is not a JSON object
+    /// instead of replacing it.
+    pub strict: bool,
 }
 
 /// An agent has at most one of `hook_config` or `sidecar_hooks`.
@@ -385,6 +413,8 @@ pub enum SidecarFormat {
 
 pub struct AgentDef<'a> {
     pub name: &'a str,
+    /// How copy names the agent; `name` is the tool id.
+    pub display_name: &'a str,
     pub binary: &'a str,
     /// Must not be combined with `ResumeStrategy::Subcommand`, which inserts after the binary.
     pub launch_subcommand: Option<&'a str>,
@@ -402,10 +432,15 @@ pub struct AgentDef<'a> {
     pub set_default_command: bool,
     pub detect_status: fn(&str) -> Status,
     pub container_env: &'a [(&'a str, &'a str)],
-    pub hook_config: Option<AgentHookConfig>,
+    pub hook_config: Option<AgentHookConfig<'a>>,
+    /// Declared folder trust, written for plugin declarations only; native agents, the
+    /// bundled Claude fallback included, write theirs through `trust_host_project`.
+    pub trust: Option<&'a aoe_plugin_api::agent_integration::AgentTrustDeclaration>,
     pub sidecar_hooks: Option<SidecarHooks>,
     pub session_support: Option<SessionSupport<'a>>,
     pub fork_strategy: ForkStrategy,
+    /// The fork reads the parent's transcript on the host, so a sandboxed parent cannot fork.
+    pub fork_host_only: bool,
     pub host_only: bool,
     /// Delay before Enter, for agents whose paste-burst detection swallows a fast Enter.
     pub send_keys_enter_delay_ms: u64,
@@ -430,19 +465,23 @@ pub struct PermissionResponse<'a> {
     pub deny: &'a [KeyToken<'a>],
 }
 
-const fn hook(name: &'static str, status: HookStatus) -> HookEvent {
+const fn hook(name: &'static str, status: HookStatus) -> HookEvent<'static> {
     HookEvent {
         name,
         matcher: None,
         status: Some(status),
         identity_field: None,
-        waiting_tools: &[],
+        waiting_tools: ToolNames::Static(&[]),
         usage: false,
         attention: false,
     }
 }
 
-const fn matched_hook(name: &'static str, matcher: &'static str, status: HookStatus) -> HookEvent {
+const fn matched_hook(
+    name: &'static str,
+    matcher: &'static str,
+    status: HookStatus,
+) -> HookEvent<'static> {
     HookEvent {
         matcher: Some(matcher),
         ..hook(name, status)
@@ -450,7 +489,7 @@ const fn matched_hook(name: &'static str, matcher: &'static str, status: HookSta
 }
 
 /// An event recorded in the usage log, with or without a status.
-const fn usage_hook(name: &'static str, status: Option<HookStatus>) -> HookEvent {
+const fn usage_hook(name: &'static str, status: Option<HookStatus>) -> HookEvent<'static> {
     HookEvent {
         status,
         usage: true,
@@ -466,55 +505,6 @@ const fn sidecar(name: &'static str, status: HookStatus) -> SidecarHookEvent {
     }
 }
 
-/// `Notification`/`idle_prompt` and `StopFailure` backstop `Stop`, which misses API-error and
-/// interrupted turn ends. `waiting_tools` marks `AskUserQuestion` as waiting until `PostToolUse`.
-/// Attention text rides matched entries only, so no process is spawned per tool call.
-const CLAUDE_HOOK_EVENTS: &[HookEvent] = &[
-    HookEvent {
-        status: None,
-        identity_field: Some(HookIdentityField::SessionId),
-        usage: true,
-        ..hook("SessionStart", HookStatus::Idle)
-    },
-    HookEvent {
-        waiting_tools: &["AskUserQuestion"],
-        ..hook("PreToolUse", HookStatus::Running)
-    },
-    HookEvent {
-        status: None,
-        attention: true,
-        ..matched_hook("PreToolUse", "AskUserQuestion", HookStatus::Waiting)
-    },
-    matched_hook("PostToolUse", "AskUserQuestion", HookStatus::Running),
-    HookEvent {
-        identity_field: Some(HookIdentityField::SessionId),
-        usage: true,
-        ..hook("UserPromptSubmit", HookStatus::Running)
-    },
-    usage_hook("Stop", Some(HookStatus::Idle)),
-    usage_hook("StopFailure", Some(HookStatus::Idle)),
-    HookEvent {
-        attention: true,
-        ..matched_hook(
-            "Notification",
-            "permission_prompt|elicitation_dialog|agent_needs_input",
-            HookStatus::Waiting,
-        )
-    },
-    matched_hook(
-        "Notification",
-        "idle_prompt|agent_completed",
-        HookStatus::Idle,
-    ),
-    HookEvent {
-        attention: true,
-        ..hook("PermissionRequest", HookStatus::Waiting)
-    },
-    hook("ElicitationResult", HookStatus::Running),
-    usage_hook("PostCompact", None),
-    usage_hook("SessionEnd", None),
-];
-
 /// generation_id is turn-scoped and must never be used as resume identity.
 const CURSOR_HOOK_EVENTS: &[SidecarHookEvent] = &[
     SidecarHookEvent {
@@ -524,7 +514,7 @@ const CURSOR_HOOK_EVENTS: &[SidecarHookEvent] = &[
     sidecar("stop", HookStatus::Idle),
 ];
 
-const QWEN_HOOK_EVENTS: &[HookEvent] = &[
+const QWEN_HOOK_EVENTS: &[HookEvent<'static>] = &[
     hook("PreToolUse", HookStatus::Running),
     hook("UserPromptSubmit", HookStatus::Running),
     hook("PostToolUse", HookStatus::Running),
@@ -536,7 +526,7 @@ const QWEN_HOOK_EVENTS: &[HookEvent] = &[
     ),
 ];
 
-const CODEX_HOOK_EVENTS: &[HookEvent] = &[
+const CODEX_HOOK_EVENTS: &[HookEvent<'static>] = &[
     // Codex's SessionStart payload carries a top-level string `session_id`
     // (alongside `transcript_path`, `cwd`, `hook_event_name`), so the pane can
     // publish its own conversation the way Claude's does instead of leaving
@@ -556,7 +546,7 @@ const CODEX_HOOK_EVENTS: &[HookEvent] = &[
     usage_hook("PostCompact", None),
 ];
 
-const GEMINI_HOOK_EVENTS: &[HookEvent] = &[
+const GEMINI_HOOK_EVENTS: &[HookEvent<'static>] = &[
     hook("BeforeTool", HookStatus::Running),
     hook("BeforeAgent", HookStatus::Running),
     hook("AfterAgent", HookStatus::Idle),
@@ -623,14 +613,15 @@ const fn resume_only(resume: ResumeStrategy<'static>) -> Option<SessionSupport<'
 
 const fn json_hooks(
     settings_rel_path: &'static str,
-    events: &'static [HookEvent],
+    events: &'static [HookEvent<'static>],
     format: HookFormat,
-) -> Option<AgentHookConfig> {
+) -> Option<AgentHookConfig<'static>> {
     Some(AgentHookConfig {
         settings_rel_path,
         config_dir_env_var: None,
         events,
         format,
+        strict: false,
     })
 }
 
@@ -642,6 +633,7 @@ pub(crate) const fn agent(
 ) -> AgentDef<'static> {
     AgentDef {
         name,
+        display_name: name,
         binary,
         launch_subcommand: None,
         aliases: &[],
@@ -655,9 +647,11 @@ pub(crate) const fn agent(
         detect_status: status_detection::detect_hook_only_status,
         container_env: &[],
         hook_config: None,
+        trust: None,
         sidecar_hooks: None,
         session_support: None,
         fork_strategy: ForkStrategy::Unsupported,
+        fork_host_only: false,
         host_only: false,
         send_keys_enter_delay_ms: 0,
         ready_markers: &[],
@@ -667,45 +661,7 @@ pub(crate) const fn agent(
     }
 }
 
-pub const AGENTS: &[AgentDef<'static>] = &[
-    AgentDef {
-        oneshot_flag: Some("-p"),
-        yolo: Some(YoloMode::CliFlag("--dangerously-skip-permissions")),
-        instruction_flag: Some("--append-system-prompt {}"),
-        detect_status: status_detection::detect_claude_status,
-        container_env: &[("CLAUDE_CONFIG_DIR", "/root/.claude")],
-        hook_config: Some(AgentHookConfig {
-            settings_rel_path: ".claude/settings.json",
-            config_dir_env_var: Some("CLAUDE_CONFIG_DIR"),
-            events: CLAUDE_HOOK_EVENTS,
-            format: HookFormat::JsonSettings,
-        }),
-        session_support: session_support(
-            ResumeStrategy::FlagPair {
-                existing: "--resume",
-                new_session: "--session-id",
-            },
-            SessionCaptureBackend::Claude,
-            SessionCaptureContext::PaneScoped,
-            SessionCaptureContext::PaneScoped,
-        ),
-        fork_strategy: ForkStrategy::ClaudeFork,
-        // The mode line under the input box, which varies with the permission
-        // mode and the build. The trust dialog shows none of these.
-        ready_markers: &["shift+tab to cycle", "manual mode on", "for shortcuts", "for agents"],
-        // Claude's 100ms paste completion window swallows an earlier Enter.
-        send_keys_enter_delay_ms: 150,
-        permission_response: Some(PermissionResponse {
-            allow: &[KeyToken::Literal("1")],
-            allow_always: Some(&[KeyToken::Literal("2")]),
-            deny: &[KeyToken::Literal("3")],
-        }),
-        ..agent(
-            "claude",
-            "claude",
-            "npm install -g @anthropic-ai/claude-code",
-        )
-    },
+pub static AGENTS: &[AgentDef<'static>] = &[
     AgentDef {
         oneshot_flag: Some("run"),
         aliases: &["open-code"],
@@ -744,6 +700,7 @@ pub const AGENTS: &[AgentDef<'static>] = &[
                 KeyToken::Named("Enter"),
             ],
         }),
+        display_name: "OpenCode",
         ..agent(
             "opencode",
             "opencode",
@@ -757,6 +714,7 @@ pub const AGENTS: &[AgentDef<'static>] = &[
         yolo: Some(YoloMode::CliFlag("--agent auto-approve")),
         detect_status: status_detection::detect_vibe_status,
         session_support: resume_only(ResumeStrategy::Flag("--resume")),
+        display_name: "Mistral Vibe",
         ..agent("vibe", "vibe", "pip install mistral-vibe")
     },
     AgentDef {
@@ -788,6 +746,7 @@ pub const AGENTS: &[AgentDef<'static>] = &[
             allow_always: Some(&[KeyToken::Literal("a")]),
             deny: &[KeyToken::Literal("d")],
         }),
+        display_name: "Codex",
         ..agent("codex", "codex", "npm install -g @openai/codex")
     },
     AgentDef {
@@ -810,6 +769,7 @@ pub const AGENTS: &[AgentDef<'static>] = &[
             note: "consumer accounts cut off by Google; enterprise/API-key remain valid",
             replacement: Some("antigravity"),
         },
+        display_name: "Gemini CLI",
         ..agent("gemini", "gemini", "npm install -g @google/gemini-cli")
     },
     AgentDef {
@@ -835,6 +795,7 @@ pub const AGENTS: &[AgentDef<'static>] = &[
             SessionCaptureContext::PaneScoped,
             SessionCaptureContext::PaneScoped,
         ),
+        display_name: "Cursor",
         ..agent("cursor", "agent", "see https://docs.cursor.com/cli")
     },
     AgentDef {
@@ -844,6 +805,7 @@ pub const AGENTS: &[AgentDef<'static>] = &[
         detect_status: status_detection::detect_copilot_status,
         container_env: &[("COPILOT_CONFIG_DIR", "/root/.copilot")],
         session_support: resume_only(ResumeStrategy::Flag("--session-id")),
+        display_name: "Copilot CLI",
         ..agent(
             "copilot",
             "copilot",
@@ -865,6 +827,7 @@ pub const AGENTS: &[AgentDef<'static>] = &[
             SessionCaptureContext::PaneScoped,
         ),
         fork_strategy: ForkStrategy::PiFork,
+        display_name: "Pi",
         ..agent(
             "pi",
             "pi",
@@ -875,6 +838,7 @@ pub const AGENTS: &[AgentDef<'static>] = &[
         aliases: &["factory-droid"],
         yolo: Some(YoloMode::CliFlag("--skip-permissions-unsafe")),
         detect_status: status_detection::detect_droid_status,
+        display_name: "Factory Droid",
         ..agent("droid", "droid", "npm install -g droid")
     },
     AgentDef {
@@ -893,6 +857,7 @@ pub const AGENTS: &[AgentDef<'static>] = &[
             post_install_note: None,
         }),
         host_only: true,
+        display_name: "Settl",
         ..agent(
             "settl",
             "settl",
@@ -924,6 +889,7 @@ pub const AGENTS: &[AgentDef<'static>] = &[
             SessionCaptureContext::PaneScoped,
             SessionCaptureContext::ManagedExclusiveStore,
         ),
+        display_name: "Hermes",
         ..agent(
             "hermes",
             "hermes",
@@ -950,6 +916,7 @@ pub const AGENTS: &[AgentDef<'static>] = &[
             sibling_settings: &[],
             post_install_note: Some(crate::hooks::KIRO_DEFAULT_AGENT_NOTE),
         }),
+        display_name: "Kiro CLI",
         ..agent(
             "kiro",
             "kiro-cli",
@@ -965,12 +932,14 @@ pub const AGENTS: &[AgentDef<'static>] = &[
             QWEN_HOOK_EVENTS,
             HookFormat::JsonSettings,
         ),
+        display_name: "Qwen Code",
         ..agent("qwen", "qwen", "npm install -g @qwen-code/qwen-code")
     },
     AgentDef {
         aliases: &["agy"],
         yolo: Some(YoloMode::CliFlag("--dangerously-skip-permissions")),
         detect_status: status_detection::detect_antigravity_status,
+        display_name: "Antigravity CLI",
         ..agent(
             "antigravity",
             "agy",
@@ -1000,6 +969,7 @@ pub const AGENTS: &[AgentDef<'static>] = &[
             SessionCaptureContext::Unsupported,
             SessionCaptureContext::ManagedExclusiveStore,
         ),
+        display_name: "Kimi Code",
         ..agent(
             "kimi",
             "kimi",
@@ -1022,6 +992,7 @@ pub const AGENTS: &[AgentDef<'static>] = &[
             SessionCaptureContext::ManagedExclusiveStore,
         ),
         fork_strategy: ForkStrategy::ValueFlag("--fork"),
+        display_name: "Prime Agent",
         ..agent(
             "prime-agent",
             "prime-agent",
@@ -1032,17 +1003,28 @@ pub const AGENTS: &[AgentDef<'static>] = &[
     #[cfg(feature = "e2e-tests")]
     AgentDef {
         host_only: true,
+        display_name: "Fake Agent",
         ..agent("fake-agent", "fake-agent", "test-only agent, nothing to install")
     },
 ];
 
 impl AgentDef<'_> {
-    /// Whether a fork can run in this context. A `ValueFlag` fork leaves the
-    /// child id to the agent, so it needs a capture context that can read it.
+    /// Whether a fork can run in this context. A host-only fork needs a host
+    /// parent, and a `ValueFlag` fork leaves the child id to the agent, so it
+    /// needs a capture context that can read it.
     pub fn can_fork_in(&self, sandboxed: bool) -> bool {
+        if sandboxed && self.fork_host_only {
+            return false;
+        }
         if !matches!(self.fork_strategy, ForkStrategy::ValueFlag(_)) {
             return true;
         }
+        self.captures_minted_child_in(sandboxed)
+    }
+
+    /// Whether a child id this agent mints after launch can be captured in
+    /// this context.
+    pub fn captures_minted_child_in(&self, sandboxed: bool) -> bool {
         self.session_support
             .and_then(|support| support.capture)
             .is_some_and(|capture| {
@@ -1622,21 +1604,72 @@ const HELP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5
 const HELP_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 pub(crate) const HELP_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Every native definition, whether or not a plugin has taken it over. Bundled
+/// Claude leads so pickers and defaults keep their order; the other bundled
+/// fallbacks trail the table.
+pub(crate) fn native_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
+    let mut bundled = crate::plugin::bundled_agents::definitions();
+    bundled.next().into_iter().chain(AGENTS).chain(bundled)
+}
+
+/// Whether `agent` is a native definition, not one built from a plugin declaration.
+pub(crate) fn is_native(agent: &AgentDef<'_>) -> bool {
+    native_agents().any(|native| std::ptr::eq(native, agent))
+}
+
+/// The trust table a plugin declaration writes. Native agents, the bundled Claude
+/// fallback included, write theirs by name through `trust_host_project`.
+pub(crate) fn declared_trust<'a>(
+    agent: &AgentDef<'a>,
+) -> Option<&'a aoe_plugin_api::agent_integration::AgentTrustDeclaration> {
+    agent.trust.filter(|_| !is_native(agent))
+}
+
+/// Names of the built-in tools. Bundled fallbacks are deliberately excluded: a
+/// reserved takeover would otherwise be dropped as a builtin collision.
+pub(crate) fn builtin_tool_names() -> impl Iterator<Item = &'static str> {
+    AGENTS.iter().map(|agent| agent.name)
+}
+
+/// `native_agents` minus the bundled fallbacks an active plugin has taken over.
+pub(crate) fn listed_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
+    let registry = crate::plugin::registry();
+    native_agents()
+        .filter(move |agent| !crate::plugin::bundled_agents::taken_over(&registry, agent.name))
+}
+
+/// Display name and install hint of `tool`: the listed native agent, else the
+/// approved plugin declaration that provides it.
+pub(crate) fn labels_for(tool: &str) -> Option<(String, String)> {
+    if let Some(agent) = get_agent(tool) {
+        return Some((agent.display_name.to_owned(), agent.install_hint.to_owned()));
+    }
+    crate::plugin::agent_integration::declared_agent(
+        crate::plugin::registry(),
+        tool,
+        std::iter::empty(),
+    )?
+    .with_definition(|agent| (agent.display_name.to_owned(), agent.install_hint.to_owned()))
+}
+
 pub fn get_agent(name: &str) -> Option<&'static AgentDef<'static>> {
-    AGENTS
-        .iter()
-        .chain(crate::plugin::bundled_agents::available())
-        .find(|a| a.name == name)
+    listed_agents().find(|a| a.name == name)
 }
 
 /// The native identity for `name`, whether or not a declaration supersedes it
 /// in listings. A tool keeps the identity its own contract names, so mounts,
 /// stores and recovery do not depend on which plugin currently provides it.
 pub(crate) fn native_definition(name: &str) -> Option<&'static AgentDef<'static>> {
-    AGENTS
-        .iter()
-        .chain(crate::plugin::bundled_agents::definitions())
-        .find(|agent| agent.name == name)
+    native_agents().find(|agent| agent.name == name)
+}
+
+/// The native definition a stored command runs, even while a declaration hides it.
+pub(crate) fn execution_definition(
+    tool: &str,
+    command: &str,
+) -> Option<&'static AgentDef<'static>> {
+    get_agent(tool)
+        .or_else(|| native_definition(tool).filter(|a| command.is_empty() || command == a.binary))
 }
 
 pub(crate) fn registry_lifecycle(name: &str) -> AgentLifecycle {
@@ -1656,8 +1689,9 @@ pub fn terminal_tool_for_acp_agent(agent: &str) -> Option<&'static str> {
 }
 
 /// Only claude qualifies: claude-agent-acp's session id is the id `claude --resume` reads.
-pub fn acp_transcript_cli_resumable(tool: &str, acp_agent: &str) -> bool {
-    tool == "claude" && matches!(acp_agent, "claude" | "claude-code")
+/// `execution_agent` is the native identity the session runs as, not its tool name.
+pub fn acp_transcript_cli_resumable(execution_agent: &str, acp_agent: &str) -> bool {
+    execution_agent == "claude" && matches!(acp_agent, "claude" | "claude-code")
 }
 
 fn configured_status_map<'a>(
@@ -1721,7 +1755,7 @@ pub fn effective_status_map(
     agent_name: &str,
 ) -> anyhow::Result<BTreeMap<String, HookStatus>> {
     let overrides = configured_status_map(config, agent_name);
-    let Some(agent) = get_agent(agent_name) else {
+    let Some(agent) = get_agent(agent_name).or_else(|| native_definition(agent_name)) else {
         if let Some(map) = overrides {
             return Ok(map.clone());
         }
@@ -1747,7 +1781,7 @@ pub fn effective_status_map(
 fn append_configured_status_events(
     events: &mut Vec<ResolvedHookEvent>,
     overrides: Option<&BTreeMap<String, HookStatus>>,
-    publisher: &'static str,
+    publisher: &str,
 ) {
     let Some(overrides) = overrides else {
         return;
@@ -1763,7 +1797,7 @@ fn append_configured_status_events(
                 waiting_tools: Vec::new(),
                 usage: false,
                 attention: false,
-                publisher: Some(publisher),
+                publisher: Some(publisher.to_string()),
             });
         }
     }
@@ -1786,7 +1820,7 @@ pub(crate) fn hook_install_required(agent: &AgentDef, status_hooks_enabled: bool
 }
 
 pub fn resolved_hook_events(
-    agent: &AgentDef<'static>,
+    agent: &AgentDef,
     config: &crate::session::config::Config,
 ) -> anyhow::Result<Vec<ResolvedHookEvent>> {
     let Some(hook_cfg) = &agent.hook_config else {
@@ -1809,10 +1843,10 @@ pub fn resolved_hook_events(
                     .or(event.status)
             },
             identity_field: event.identity_field,
-            waiting_tools: event.waiting_tools.iter().map(|t| t.to_string()).collect(),
+            waiting_tools: event.waiting_tools.iter().map(str::to_string).collect(),
             usage: event.usage && config.session.usage_tracking,
             attention: event.attention,
-            publisher: Some(agent.binary),
+            publisher: Some(agent.binary.to_string()),
         })
         .collect();
     append_configured_status_events(&mut events, overrides, agent.binary);
@@ -1820,7 +1854,7 @@ pub fn resolved_hook_events(
 }
 
 pub fn resolved_sidecar_hook_events(
-    agent: &AgentDef<'static>,
+    agent: &AgentDef,
     config: &crate::session::config::Config,
 ) -> anyhow::Result<Vec<ResolvedHookEvent>> {
     let Some(sidecar) = &agent.sidecar_hooks else {
@@ -1842,7 +1876,7 @@ pub fn resolved_sidecar_hook_events(
             waiting_tools: Vec::new(),
             usage: false,
             attention: false,
-            publisher: Some(agent.binary),
+            publisher: Some(agent.binary.to_string()),
         })
         .collect();
     append_configured_status_events(&mut events, overrides, agent.binary);
@@ -1881,33 +1915,36 @@ fn is_safe_agent_name(name: &str) -> bool {
 /// A declared integration paces through `Instance::send_keys_enter_delay`,
 /// which keeps this table as the fallback for every program it does not own.
 pub fn send_keys_enter_delay(tool: &str) -> u64 {
-    get_agent(tool)
+    native_definition(tool)
         .map(|a| a.send_keys_enter_delay_ms)
         .unwrap_or(0)
 }
 
 pub fn ready_markers(tool: &str) -> &'static [&'static str] {
-    get_agent(tool).map_or(&[], |a| a.ready_markers)
+    native_definition(tool).map_or(&[], |a| a.ready_markers)
 }
 
 pub fn agent_names() -> Vec<&'static str> {
-    AGENTS
-        .iter()
-        .chain(crate::plugin::bundled_agents::available())
-        .map(|a| a.name)
-        .collect()
+    listed_agents().map(|a| a.name).collect()
 }
 
 /// The longest matching token wins: `prime-agent` contains cursor's `agent` alias.
+/// OMP, unlike the rest, matches only its exact name: `prompt-helper` is not OMP.
 pub(crate) fn resolve_builtin_tool_name(cmd: &str) -> Option<&'static str> {
     let cmd_lower = cmd.to_lowercase();
     if cmd_lower.is_empty() {
         return Some("claude");
     }
     let mut best: Option<(usize, &'static str)> = None;
-    for agent in AGENTS {
+    for agent in native_agents() {
+        let exact_only = agent.name == "omp";
         for token in std::iter::once(agent.name).chain(agent.aliases.iter().copied()) {
-            if cmd_lower.contains(token) && best.is_none_or(|(len, _)| token.len() > len) {
+            let matches = if exact_only {
+                cmd_lower == token
+            } else {
+                cmd_lower.contains(token)
+            };
+            if matches && best.is_none_or(|(len, _)| token.len() > len) {
                 best = Some((token.len(), agent.name));
             }
         }
@@ -1921,10 +1958,7 @@ pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
         return Some("claude");
     }
     let mut best: Option<(usize, &'static str)> = None;
-    for agent in AGENTS
-        .iter()
-        .chain(crate::plugin::bundled_agents::available())
-    {
+    for agent in listed_agents() {
         for token in std::iter::once(agent.name).chain(agent.aliases.iter().copied()) {
             if lower.contains(token) && best.is_none_or(|(len, _)| token.len() > len) {
                 best = Some((token.len(), agent.name));
@@ -1938,34 +1972,8 @@ pub fn install_hint(name: &str) -> Option<&'static str> {
     get_agent(name).map(|a| a.install_hint)
 }
 
-pub fn settings_index_from_name(name: Option<&str>) -> usize {
-    match name {
-        Some(n) => AGENTS
-            .iter()
-            .chain(crate::plugin::bundled_agents::available())
-            .position(|a| a.name == n)
-            .map(|i| i + 1)
-            .unwrap_or(0),
-        None => 0,
-    }
-}
-
-pub fn name_from_settings_index(index: usize) -> Option<&'static str> {
-    if index == 0 {
-        None
-    } else {
-        AGENTS
-            .iter()
-            .chain(crate::plugin::bundled_agents::available())
-            .nth(index - 1)
-            .map(|a| a.name)
-    }
-}
-
 pub fn oneshot_capable_names() -> Vec<&'static str> {
-    AGENTS
-        .iter()
-        .chain(crate::plugin::bundled_agents::available())
+    listed_agents()
         .filter(|a| a.oneshot_flag.is_some())
         .map(|a| a.name)
         .collect()
@@ -2027,6 +2035,38 @@ mod tests {
         assert!(get_agent("omp").is_none());
         assert_eq!(terminal_tool_for_acp_agent("omp"), Some("omp"));
         assert_eq!(terminal_tool_for_acp_agent("not-a-tool"), None);
+    }
+
+    /// The native defaults and user overrides survive a plugin taking `claude` over.
+    #[test]
+    #[serial_test::serial]
+    fn effective_status_map_keeps_native_defaults_after_takeover() {
+        let dir = tempfile::tempdir().unwrap();
+        // Declared first so it reloads after the app directory is restored.
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
+             api_version = 28\n[[agent_integrations]]\ntool = \"claude\"\n\
+             command = \"claude-next\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
+        );
+        assert!(get_agent("claude").is_none());
+
+        let defaults = default_status_map_for_agent(native_definition("claude").unwrap());
+        let mut config = crate::session::config::Config::default();
+        assert_eq!(effective_status_map(&config, "claude").unwrap(), defaults);
+
+        let event = defaults.keys().next().unwrap().clone();
+        config
+            .agents
+            .entry("claude".to_string())
+            .or_default()
+            .status_map
+            .insert(event.clone(), HookStatus::Waiting);
+        let merged = effective_status_map(&config, "claude").unwrap();
+        assert_eq!(merged[&event], HookStatus::Waiting);
+        assert_eq!(merged.len(), defaults.len());
     }
 
     #[cfg(unix)]
@@ -2117,7 +2157,7 @@ mod tests {
 
     #[test]
     fn always_yolo_follows_each_agents_declaration() {
-        for agent in AGENTS {
+        for agent in native_agents() {
             let declared = agent.yolo.as_ref().is_some_and(YoloMode::always_on);
             assert_eq!(is_always_yolo(agent.name), declared, "{}", agent.name);
         }
@@ -2140,7 +2180,8 @@ mod tests {
 
     #[test]
     fn registry_invariants() {
-        for agent in AGENTS {
+        // OMP left this table, so its checks stay out.
+        for agent in native_agents().filter(|agent| agent.name != "omp") {
             let name = agent.name;
             assert!(
                 !(agent.hook_config.is_some() && agent.sidecar_hooks.is_some()),
@@ -2692,9 +2733,7 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
 
     #[test]
     fn lifecycle_notice_label_and_wire_shape() {
-        assert!(AGENTS
-            .iter()
-            .all(|a| a.lifecycle.is_active() == (a.name != "gemini")));
+        assert!(native_agents().all(|a| a.lifecycle.is_active() == (a.name != "gemini")));
         let claude = get_agent("claude").unwrap();
         assert_eq!(claude.lifecycle_label(), None);
         assert_eq!(claude.lifecycle_notice(), None);
@@ -2730,34 +2769,6 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
                 r#""replacement":"antigravity"}"#
             )
         );
-    }
-
-    #[test]
-    fn lifecycle_facts_stay_synced_with_ts_mirror() {
-        let mirror_path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web/src/lib/agentProfiles.ts");
-        let Ok(mirror) = std::fs::read_to_string(&mirror_path) else {
-            // Nix-filtered sources omit web/.
-            eprintln!(
-                "skipping TS lifecycle mirror check: {} is absent",
-                mirror_path.display()
-            );
-            return;
-        };
-        let AgentLifecycle::Deprecated {
-            since,
-            note,
-            replacement: Some(replacement),
-        } = get_agent("gemini").unwrap().lifecycle
-        else {
-            panic!("gemini must stay Deprecated with a replacement");
-        };
-        for fact in [since, note, replacement] {
-            assert!(
-                mirror.contains(fact),
-                "web/src/lib/agentProfiles.ts is missing {fact:?}"
-            );
-        }
     }
 
     fn config_with_status(
@@ -2859,7 +2870,7 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
             .unwrap();
         assert_eq!(custom.status, Some(HookStatus::Running));
         assert!(custom.matcher.is_none() && custom.identity_field.is_none());
-        assert_eq!(custom.publisher, Some("claude"));
+        assert_eq!(custom.publisher.as_deref(), Some("claude"));
 
         let config = config_with_status("vertex", "session.idle", HookStatus::Idle);
         let map = effective_status_map(&config, "vertex").unwrap();
@@ -2983,15 +2994,18 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
     }
 
     #[test]
-    fn test_settings_index_roundtrip() {
-        assert_eq!(settings_index_from_name(None), 0);
-        assert_eq!(settings_index_from_name(Some("unknown")), 0);
-        assert_eq!(name_from_settings_index(0), None);
-        assert_eq!(name_from_settings_index(agent_names().len() + 1), None);
-        for (i, agent) in AGENTS.iter().enumerate() {
-            assert_eq!(settings_index_from_name(Some(agent.name)), i + 1);
-            assert_eq!(name_from_settings_index(i + 1), Some(agent.name));
-        }
+    #[serial_test::serial]
+    fn native_agents_keep_claude_first_and_the_bundled_fallbacks_around_the_table() {
+        let names: Vec<_> = native_agents().map(|agent| agent.name).collect();
+        assert_eq!(names.first(), Some(&"claude"));
+        assert_eq!(names.last(), Some(&"omp"));
+        assert_eq!(names.len(), AGENTS.len() + 2);
+        assert_eq!(names.iter().filter(|name| **name == "claude").count(), 1);
+        assert!(AGENTS.iter().all(|agent| agent.name != "claude"));
+        assert_eq!(
+            AGENTS.iter().map(|agent| agent.name).collect::<Vec<_>>(),
+            names[1..names.len() - 1]
+        );
     }
 
     #[test]

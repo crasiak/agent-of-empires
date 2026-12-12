@@ -18,6 +18,19 @@ pub(crate) struct RuntimeExecutionSnapshot {
     pub(crate) global_arguments: Vec<String>,
 }
 
+#[cfg(test)]
+pub(crate) fn persisted_sample() -> Value {
+    serde_json::json!({
+        "kind": "docker",
+        "program": "/usr/bin/docker",
+        "cwd": "/work",
+        "endpoint": "unix:///var/run/docker.sock",
+        "local_mounts": true,
+        "routing": [["DOCKER_HOST", "unix:///var/run/docker.sock"]],
+        "global_arguments": ["--debug"],
+    })
+}
+
 const RUNTIME_ROUTING_KEYS: &[&str] = &[
     "HOME",
     "PATH",
@@ -354,6 +367,21 @@ impl RuntimeExecutionSnapshot {
     pub(crate) fn exec(&self, name: &str, cwd: &str, args: &[String]) -> std::process::Command {
         let argv = self.runtime().build_exec_argv(name, cwd, args);
         self.command(&argv[1..])
+    }
+
+    /// Runs `args` in container `name` with stdin closed, killing it after `timeout`.
+    pub(crate) fn exec_output(
+        &self,
+        name: &str,
+        args: &[String],
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<std::process::Output> {
+        use anyhow::Context as _;
+
+        let mut command = self.exec(name, "", args);
+        command.stdin(std::process::Stdio::null());
+        crate::process::run_with_timeout(&mut command, timeout)?
+            .with_context(|| format!("container exec timed out after {}s", timeout.as_secs()))
     }
 
     pub(crate) fn exec_with_env_file(

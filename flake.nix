@@ -60,6 +60,7 @@
             # permission-gate dialog fixture the AFK answer tests embed (the
             # aoe-test and aoe-clippy checks compile test code, so they need
             # these even though the packages do not).
+            # bundled_sounds holds the built-in sounds src/sound embeds.
             # `scripts/check-nix-embedded-assets.py` fails CI if a new embedded
             # asset lands without being added here.
             src = pkgs.lib.fileset.toSource {
@@ -72,11 +73,16 @@
                 ./acp-worker/aoe-agent/src
                 ./acp-worker/test-shim/shim.mjs
                 ./assets
+                ./bundled_sounds
                 ./docker
                 ./src/session/afk/answer/testdata
                 ./src/session_search/testdata
+                ./tests/fixtures/acp-events.jsonl
+                ./tests/fixtures/app-dirs
                 ./tests/fixtures/cli-read
                 ./tests/fixtures/workshop
+                ./tests/fixtures/input-line
+                ./tests/fixtures/persisted-shapes.json
                 ./tests/fixtures/pull-progress
                 ./tests/fixtures/pull-stderr
                 ./web/tests/helpers/fakeAcpAgent.mjs
@@ -223,7 +229,7 @@
               # e2e-tests keeps the gated e2e target inside the --all-targets
               # sweep; without it the required-features gate would silently drop
               # e2e from clippy's --deny warnings coverage.
-              cargoClippyExtraArgs = "--package agent-of-empires --all-targets --features e2e-tests -- --deny warnings";
+              cargoClippyExtraArgs = "--package agent-of-empires --package aoe-daemon-client --all-targets --features e2e-tests -- --deny warnings";
             });
 
             aoe-fmt = craneLib.cargoFmt {
@@ -232,7 +238,7 @@
 
             aoe-test = craneLib.cargoTest (commonArgs // {
               inherit cargoArtifacts;
-              cargoTestExtraArgs = "--package agent-of-empires";
+              cargoTestExtraArgs = "--package agent-of-empires --package aoe-daemon-client";
               nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.git pkgs.curl ];
             });
           };

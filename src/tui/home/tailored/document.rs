@@ -232,6 +232,9 @@ impl DocumentWindow {
             let result = (|| -> anyhow::Result<_> {
                 request.verify_profile()?;
                 let params = InstanceParams::from(NewSessionData {
+                    initial_prompt: None,
+                    issue_text: None,
+                    suggestion: None,
                     profile: profile.clone(),
                     title: format!("Document chat {}", &uuid::Uuid::new_v4().to_string()[..8]),
                     title_typed: false,

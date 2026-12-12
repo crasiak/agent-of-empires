@@ -33,13 +33,12 @@ pub async fn list_tailored_sessions(
         }
     };
     let instances = state.instances.read().await;
-    let fullscreen = crate::claude_settings::read_tui_fullscreen();
     let mut entries: Vec<_> = instances
         .iter()
         .filter_map(|instance| {
             history::entry(instance, &hidden).map(|entry| HistorySession {
                 entry,
-                session: Some(super::session_response_from_instance(instance, fullscreen)),
+                session: Some(super::session_response_from_instance(instance)),
                 research: None,
                 workshop: None,
             })

@@ -96,7 +96,7 @@ See [File Locations](configuration.md#file-locations) for `<app_dir>`. `aoe proj
 
 Registered Projects appear in pickers even without sessions. **Pinning** keeps a project header visible when empty groups are shown; unpinning leaves the registration intact. Empty group headers are hidden by default on both the TUI and web dashboard (`session.hide_empty_groups = true`; **Settings > Session > Hide empty groups**). Only **Remove** or `aoe project remove` deletes the entry.
 
-Pin from the TUI project view (`g`, Project grouping, then `p` on a header or its context menu), or the web project header's actions menu. Pinning registers an unregistered repo globally and marks it with `◆`. When empty groups are shown, empty pinned web projects sort below active repositories and retain their **New session** action. Pins live in the registry and appear on the other surface when refreshed.
+Pin from the TUI project view (`g`, Repository grouping, then `p` on a header or its context menu), or the web project header's actions menu. Pinning registers an unregistered repo globally and marks it with `◆`. When empty groups are shown, empty pinned web projects sort below active repositories and retain their **New session** action. Pins live in the registry and appear on the other surface when refreshed.
 
 ## CLI
 

@@ -13,6 +13,7 @@ import {
 } from "../lib/pendingCreates";
 import type { CreateSessionRequest, SessionResponse } from "../lib/types";
 import type { CaptureAccount } from "./TailoredSessionsOverlay";
+import { newRandomId } from "../lib/randomId";
 
 interface Props {
   account: CaptureAccount;
@@ -106,7 +107,7 @@ export function TailoredCaptureForm({
         group: "Tailored",
         profile,
         tailored,
-        idempotency_key: crypto.randomUUID(),
+        idempotency_key: newRandomId(),
       },
       tool: "pi",
       since: Date.now(),

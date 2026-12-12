@@ -8,6 +8,7 @@ import { TailoredCaptureForm } from "./TailoredCaptureForm";
 import { TerminalView } from "./TerminalView";
 import { TailoredHistoryPanel } from "./TailoredHistoryPanel";
 import { setPendingTerminalFocus } from "../lib/terminalFocus";
+import { newRandomId } from "../lib/randomId";
 
 export type CaptureAccount = "personal" | "work";
 interface Props {
@@ -69,7 +70,7 @@ export function TailoredSessionsOverlay({
     const retained = editors.find(
       (e) => e.scope === scope && e.kind === kind && e.account === nextAccount && e.newSlot,
     );
-    choose(retained ?? { scope, key: crypto.randomUUID(), kind, account: nextAccount, newSlot: true });
+    choose(retained ?? { scope, key: newRandomId(), kind, account: nextAccount, newSlot: true });
   };
   const showHistory = () => {
     setSelected(null);

@@ -77,7 +77,8 @@ impl HomeView {
         }
         match self.flat_items.get(self.cursor) {
             Some(Item::Group { path, name, .. })
-                if !crate::session::is_synthetic_project_header(path)
+                if !path.contains('/')
+                    && !crate::session::is_synthetic_project_header(path)
                     && path != crate::session::repo_appearance::MULTI_REPO_ID =>
             {
                 Some(name.clone())

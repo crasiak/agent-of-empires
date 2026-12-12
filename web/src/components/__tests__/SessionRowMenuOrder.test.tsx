@@ -52,22 +52,14 @@ describe("Session menu tiers", () => {
         [{ status: "Idle" }],
         {},
         "Idle · Terminal view",
-        `${quick} | rename | stop | ${more} edit-group add-project | ${tail}`,
+        `${quick} | rename | stop | ${more} switch-agent | edit-group add-project | ${tail}`,
       ],
       [
         "stopped",
         [{ status: "Stopped" }],
         {},
         "Stopped · Terminal view",
-        `${quick} | rename | start | ${more} edit-group add-project | ${tail}`,
-      ],
-      // Restart to update leads the Run tier.
-      [
-        "update waiting",
-        [{ status: "Idle", update_restart: true }],
-        {},
-        "Idle · Terminal view",
-        `${quick} | rename | restart-update stop | ${more} edit-group add-project | ${tail}`,
+        `${quick} | rename | start | ${more} switch-agent | edit-group add-project | ${tail}`,
       ],
       // Recreate container sits last in More, after its own separator.
       [
@@ -75,7 +67,7 @@ describe("Session menu tiers", () => {
         [{ status: "Running", is_sandboxed: true }],
         {},
         "Running · Terminal view",
-        `${quick} | rename | stop | ${more} edit-group add-project | recreate-container | ${tail}`,
+        `${quick} | rename | stop | ${more} switch-agent | edit-group add-project | recreate-container | ${tail}`,
       ],
       [
         "structured, can fork",
@@ -93,7 +85,7 @@ describe("Session menu tiers", () => {
         ],
         {},
         "2 Sessions",
-        `${quick} | rename | stop | ${more} edit-group add-project | ${tail}`,
+        `${quick} | rename | stop | ${more} switch-agent | edit-group add-project | ${tail}`,
       ],
       // Read-only hides every write action and leaves no stray separator; the window entries stay.
       ["read-only", [{ status: "Idle" }], { readOnly: true }, "Idle · Terminal view", `${more} notify`],
@@ -126,13 +118,8 @@ describe("Session menu tiers", () => {
     // (Session, [name, description] it offers)
     const cases: [Partial<SessionResponse>, [string, string?][]][] = [
       [
-        { status: "Running", update_restart: true, is_sandboxed: true },
-        [
-          ["Restart to update", "Keeps the conversation"],
-          ["Recreate container", "Resets anything installed inside it"],
-          ["Move to another group"],
-          ["Move to Trash…"],
-        ],
+        { status: "Running", is_sandboxed: true },
+        [["Recreate container", "Resets anything installed inside it"], ["Move to another group"], ["Move to Trash…"]],
       ],
       [{ status: "Stopped", has_managed_worktree: true }, [["Rename workdir"]]],
     ];
@@ -141,7 +128,7 @@ describe("Session menu tiers", () => {
       for (const [name, description] of items) {
         expect(screen.getByRole("button", { name, ...(description ? { description } : {}) }), name).toBeTruthy();
       }
-      for (const old of ["Restart to apply update (keeps conversation)", "Edit group", "Edit workdir name", "Delete"]) {
+      for (const old of ["Edit group", "Edit workdir name", "Delete"]) {
         expect(screen.queryByRole("button", { name: old }), old).toBeNull();
       }
       cleanup();

@@ -9,6 +9,7 @@ mod client_log;
 mod file_provenance;
 mod git;
 mod groups;
+pub(crate) use groups::place_at_entering_edge;
 mod log_level;
 mod logs;
 mod mcp;
@@ -18,9 +19,13 @@ pub mod plugins;
 mod projects;
 mod queue;
 mod sandbox_image;
+mod sandbox_login;
 pub(crate) mod sessions;
 mod setup;
 mod skills;
+mod suggestions;
+#[cfg(test)]
+pub(crate) mod suggestions_tests;
 pub(crate) mod system;
 mod telemetry;
 
@@ -29,12 +34,13 @@ pub use acp::{
     acp_attachment, acp_cancel, acp_cancel_subagent, acp_context_primer, acp_disable, acp_enable,
     acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments, acp_replay,
     acp_set_config_option, acp_set_mode, acp_task_output, acp_terminal_check, acp_worker_log,
-    agent_install_info, get_option_catalog, install_agent, list_acp_agents,
+    agent_install_info, apply_quickstart, get_option_catalog, install_agent, list_acp_agents,
     list_importable_sessions, resolve_approval, resolve_elicitation, restart_acp, shutdown_acp,
     spawn_acp, switch_acp_agent, switch_acp_provider,
 };
 pub(crate) use acp::{
-    publish_startup_error_if_current, recover_pending_terminal_handoffs, HandoffRecovery,
+    publish_startup_error_if_current, publish_startup_error_with_cause_if_current,
+    recover_pending_terminal_handoffs, HandoffRecovery,
 };
 
 pub use queue::{queue_clear, queue_edit, queue_enqueue, queue_list, queue_remove};
@@ -51,10 +57,11 @@ pub use mcp::{
 pub use plugin_settings::resolve_options;
 pub use plugins::{
     apply_plugin_update, dismiss_plugin_update, invoke_plugin_action, invoke_plugin_command,
-    list_plugins, mint_plugin_page_ticket, plugin_commands, plugin_details, plugin_discover,
-    plugin_job_status, plugin_sessions, plugin_ui_state, plugin_update_preview, plugin_updates,
-    preview_plugin_install, restart_plugin_worker, serve_plugin_icon, serve_plugin_page,
-    set_plugin_enabled, start_plugin_install, start_plugin_uninstall,
+    invoke_plugin_provider_call, list_plugins, mint_plugin_page_ticket, plugin_commands,
+    plugin_details, plugin_discover, plugin_job_status, plugin_pane, plugin_sessions,
+    plugin_ui_state, plugin_update_preview, plugin_updates, preview_plugin_install,
+    restart_plugin_worker, serve_plugin_icon, serve_plugin_page, set_plugin_enabled,
+    start_plugin_install, start_plugin_uninstall,
 };
 pub use projects::{create_project, delete_project, list_projects, update_project};
 #[cfg(test)]
@@ -65,6 +72,11 @@ pub(crate) use sandbox_image::{
 pub use sandbox_image::{
     sandbox_image_cancel, sandbox_image_dismiss, sandbox_image_pull, sandbox_image_status,
 };
+pub(crate) use sandbox_login::CODE_BODY_LIMIT as SANDBOX_LOGIN_CODE_BODY_LIMIT;
+pub use sandbox_login::{
+    cancel_sandbox_login, get_sandbox_login, get_sandbox_login_outcome, leave_sandbox_login,
+    start_sandbox_login, submit_sandbox_login_code,
+};
 pub use sessions::{
     abandon_purge, attach_session_project, cancel_creation, create_session,
     create_session_progress, delete_session, delete_workspace, empty_trash,
@@ -72,14 +84,14 @@ pub use sessions::{
     get_recent_projects, kill_terminal, list_sessions, list_tailored_sessions, paste_image,
     preview_volume_ignores_globs, read_output, reclaim_session_ownership, recreate_container,
     rename_session, research_get, research_operation, research_output, research_reply,
-    restart_for_update, restart_session, restore_session, review_creation_trust, save_session_file,
-    search_sessions, send_message, serve_session_artifact, session_account_targets,
+    restart_session, restore_session, review_creation_trust, save_session_file, search_sessions,
+    select_session_diff_base, send_message, serve_session_artifact, session_account_targets,
     session_diff_file, session_diff_file_raw, session_diff_files, session_file, session_file_raw,
-    session_ledger_run, session_usage, set_worktree_name, start_session, stop_auxiliary,
-    stop_session, summarize_session, touch_session_access, trash_session, update_session_archive,
-    update_session_color, update_session_diff_base, update_session_favorite, update_session_group,
+    session_ledger_run, session_usage, set_session_diff_base, set_worktree_name, start_session,
+    stop_auxiliary, stop_session, summarize_session, touch_session_access, trash_session,
+    update_session_archive, update_session_color, update_session_diff_base, update_session_group,
     update_session_ignored, update_session_notifications, update_session_pin,
-    update_session_snooze, update_session_unread, update_tailored_visibility,
+    update_session_snooze, update_session_unread, update_sidebar_view, update_tailored_visibility,
     update_workspace_ordering, workshop_defaults, workshop_get, workshop_operation, OutputQuery,
     SendMessageRequest,
 };
@@ -91,6 +103,15 @@ pub use setup::{get_setup, get_setup_runtimes, patch_setup};
 pub use skills::{
     adopt_skill, create_skill, delete_skill, edit_skill, list_skills, read_skill, sync_skills,
 };
+pub use suggestions::{
+    delete_suggestion_mapping, delete_suggestion_preset, dismiss_suggestion,
+    get_suggestion_presets, get_suggestions, list_suggestion_mappings, list_suggestion_projects,
+    patch_suggestion_prefs, prepare_suggestion, push_suggestion, put_suggestion_auto_start,
+    put_suggestion_mapping, put_suggestion_preset, refresh_suggestions, run_suggestion_checks,
+    run_suggestion_fix, start_suggestion, start_suggestions, undismiss_suggestion,
+    update_suggestion_source, StartBody,
+};
+pub(crate) use suggestions::{push_agent_suggestion, spawn_auto_start};
 
 pub use system::{
     apply_cityhall_bundle, browse_filesystem, create_profile, default_profile, delete_profile,
@@ -98,9 +119,9 @@ pub use system::{
     get_cityhall_bundle, get_current_theme, get_profile_settings, get_repo_appearances,
     get_resolved_theme, get_session_agent_default_model, get_settings, get_settings_resolved,
     get_settings_schema, get_tips, get_update_status, get_web_ui_state, import_repo_appearances,
-    list_agents, list_groups, list_profiles, list_sounds, list_themes, mark_tip_seen,
+    list_agents, list_groups, list_profiles, list_themes, mark_tip_seen,
     mark_volume_ignores_globs_acknowledged, mark_web_tour_seen, patch_repo_appearance,
-    patch_web_ui_state, post_dashboard_presence, rename_profile, serve_sound_file,
+    patch_web_ui_state, post_dashboard_presence, rename_profile, serve_sound,
     set_agent_default_model, set_show_tips, system_health, update_profile_settings,
     update_settings, update_theme,
 };
@@ -568,6 +589,7 @@ mod tests {
             "sessions/update.rs",
             include_str!("sessions/update.rs"),
             &[
+                "set_session_diff_base",
                 "update_session_diff_base",
                 "update_session_group",
                 "update_session_notifications",
@@ -579,7 +601,6 @@ mod tests {
             &[
                 "force_smart_rename",
                 "recreate_container",
-                "restart_for_update",
                 "restart_session",
                 "restore_session",
                 "start_session",
@@ -589,7 +610,6 @@ mod tests {
                 "trash_session",
                 "update_session_archive",
                 "update_session_color",
-                "update_session_favorite",
                 "update_session_ignored",
                 "update_session_pin",
                 "update_session_snooze",
@@ -605,7 +625,7 @@ mod tests {
         (
             "sessions/list.rs",
             include_str!("sessions/list.rs"),
-            &["update_workspace_ordering"],
+            &["update_sidebar_view", "update_workspace_ordering"],
         ),
         (
             "sessions/research.rs",
@@ -655,6 +675,16 @@ mod tests {
             ],
         ),
         ("setup.rs", include_str!("setup.rs"), &["patch_setup"]),
+        (
+            "sandbox_login.rs",
+            include_str!("sandbox_login.rs"),
+            &[
+                "cancel_sandbox_login",
+                "leave_sandbox_login",
+                "start_sandbox_login",
+                "submit_sandbox_login_code",
+            ],
+        ),
         (
             "system.rs",
             include_str!("system.rs"),
@@ -713,6 +743,11 @@ mod tests {
             &["acp_set_config_option", "acp_set_mode"],
         ),
         (
+            "acp/quickstart.rs",
+            include_str!("acp/quickstart.rs"),
+            &["apply_quickstart"],
+        ),
+        (
             "push.rs",
             include_str!("../push.rs"),
             &["push::subscribe", "push::test", "push::unsubscribe"],
@@ -736,11 +771,33 @@ mod tests {
                 "dismiss_plugin_update",
                 "invoke_plugin_action",
                 "invoke_plugin_command",
+                "invoke_plugin_provider_call",
                 "preview_plugin_install",
                 "restart_plugin_worker",
                 "set_plugin_enabled",
                 "start_plugin_install",
                 "start_plugin_uninstall",
+            ],
+        ),
+        (
+            "suggestions.rs",
+            include_str!("suggestions.rs"),
+            &[
+                "delete_suggestion_mapping",
+                "delete_suggestion_preset",
+                "dismiss_suggestion",
+                "patch_suggestion_prefs",
+                "put_suggestion_auto_start",
+                "put_suggestion_mapping",
+                "push_suggestion",
+                "put_suggestion_preset",
+                "refresh_suggestions",
+                "run_suggestion_checks",
+                "run_suggestion_fix",
+                "start_suggestion",
+                "start_suggestions",
+                "undismiss_suggestion",
+                "update_suggestion_source",
             ],
         ),
         (
@@ -816,6 +873,12 @@ mod tests {
             "/api/plugins/{id}/settings/options/resolve",
             "api::resolve_options",
             "UI option discovery may run capability probes and populate the shared catalog.",
+        ),
+        (
+            "POST",
+            "/api/suggestions/prepare",
+            "api::prepare_suggestion",
+            "Resolves a wizard prefill; mutates nothing.",
         ),
         (
             "POST",
@@ -901,7 +964,70 @@ mod tests {
             "super::mcp::service(state.clone())",
             "Read-only tools pinned by server::mcp::tests::tools_list_advertises_both_tools; revisit this exemption when adding a tool.",
         ),
+        (
+            "POST",
+            "/mcp/plugins/{plugin}/{server}",
+            "super::mcp_plugins::service(state.clone())",
+            "Read-only daemons run no plugin host, so the endpoint forwards nothing there.",
+        ),
+        (
+            "PUT",
+            "/mcp/plugins/{plugin}/{server}",
+            "super::mcp_plugins::service(state.clone())",
+            "Read-only daemons run no plugin host, so the endpoint forwards nothing there.",
+        ),
+        (
+            "PATCH",
+            "/mcp/plugins/{plugin}/{server}",
+            "super::mcp_plugins::service(state.clone())",
+            "Read-only daemons run no plugin host, so the endpoint forwards nothing there.",
+        ),
+        (
+            "DELETE",
+            "/mcp/plugins/{plugin}/{server}",
+            "super::mcp_plugins::service(state.clone())",
+            "Read-only daemons run no plugin host, so the endpoint forwards nothing there.",
+        ),
     ];
+
+    // Audited writes that take a body but can't refuse read-only before it.
+    const BODY_LAYER_EXEMPTIONS: &[(&str, &str, &str, &str)] = &[(
+        "POST",
+        "/api/sessions/{id}/ensure",
+        "api::ensure_session",
+        "Read-only Ensure answers the existing agent target, so it isn't refused.",
+    )];
+
+    /// Whether a handler argument extracts the request body.
+    fn body_extractor(ty: &syn::Type) -> bool {
+        let syn::Type::Path(path) = ty else {
+            return false;
+        };
+        let Some(segment) = path.path.segments.last() else {
+            return false;
+        };
+        if [
+            "Json",
+            "Bytes",
+            "String",
+            "Body",
+            "Multipart",
+            "Request",
+            "Form",
+        ]
+        .iter()
+        .any(|name| segment.ident == name)
+        {
+            return true;
+        }
+        if segment.ident != "Option" && segment.ident != "Result" {
+            return false;
+        }
+        let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+            return false;
+        };
+        matches!(arguments.args.first(), Some(syn::GenericArgument::Type(ty)) if body_extractor(ty))
+    }
 
     fn audited_handler(identity: &str, audited: &[&str]) -> bool {
         audited.iter().any(|name| {
@@ -1848,6 +1974,45 @@ mod tests {
                         "{file}: `{name}` can reject deferred JSON before its read-only guard"
                     ));
                 }
+                // A handler guard runs only once the body is read, so a body-taking write
+                // refuses read-only through the route layer or an `ElevatedMutationGuard`.
+                let takes_body = syn::parse_str::<syn::Signature>(signature)
+                    .expect("audited function signature")
+                    .inputs
+                    .iter()
+                    .any(|argument| {
+                        matches!(argument, syn::FnArg::Typed(argument) if body_extractor(&argument.ty))
+                    });
+                if takes_body && parts_guard.is_none() {
+                    for route in routes
+                        .iter()
+                        .filter(|route| audited_handler(route.handler, &[*name]))
+                    {
+                        let exempt =
+                            BODY_LAYER_EXEMPTIONS
+                                .iter()
+                                .any(|(method, path, handler, _)| {
+                                    (route.method, route.path, route.handler)
+                                        == (*method, *path, *handler)
+                                });
+                        if !route.read_only_layer && !exempt {
+                            failures.push(format!(
+                                "{file}: {} {} reads `{name}`'s body before refusing read-only",
+                                route.method, route.path
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for (method, path, handler, _) in BODY_LAYER_EXEMPTIONS {
+            if !routes.iter().any(|route| {
+                (route.method, route.path, route.handler) == (*method, *path, *handler)
+                    && !route.read_only_layer
+            }) {
+                failures.push(format!(
+                    "stale body-layer exemption: {method} {path} {handler}"
+                ));
             }
         }
         assert!(
@@ -1855,6 +2020,270 @@ mod tests {
             "{classification_failures:#?}\n{}",
             failures.join("\n")
         );
+    }
+
+    /// A read-only Daemon refuses every body-taking write before reading its body. The other
+    /// methods on those routes keep their own answers, and a route's own body limit still holds.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn read_only_writes_refuse_before_reading_the_body() {
+        use axum::body::{Body, Bytes};
+        use axum::http::{Method, Request};
+        use axum::response::IntoResponse as _;
+        use tower::ServiceExt;
+
+        const WRITES: &[(&str, &str)] = &[
+            ("POST", "/api/sessions"),
+            ("PUT", "/api/workspace-ordering"),
+            ("PATCH", "/api/sidebar-view"),
+            ("POST", "/api/mcp/servers/work/resolve"),
+            ("POST", "/api/mcp/servers/work/keep"),
+            ("POST", "/api/mcp/servers/work/drop"),
+            ("PATCH", "/api/sessions/missing/group"),
+            ("PUT", "/api/sessions/missing/file"),
+            ("POST", "/api/sessions/missing/send"),
+            ("POST", "/api/sessions/missing/paste-image"),
+            ("PATCH", "/api/sessions/missing/notifications"),
+            ("PATCH", "/api/sessions/missing/diff-base"),
+            ("POST", "/api/sessions/missing/diff-base"),
+            ("PATCH", "/api/sessions/missing/worktree-name"),
+            ("POST", "/api/sessions/missing/projects"),
+            ("PATCH", "/api/sessions/missing/pin"),
+            ("PATCH", "/api/sessions/missing/archive"),
+            ("PATCH", "/api/sessions/missing/snooze"),
+            ("PATCH", "/api/sessions/missing/unread"),
+            ("POST", "/api/sessions/missing/start"),
+            ("POST", "/api/sessions/missing/terminal"),
+            ("POST", "/api/sessions/missing/container-terminal"),
+            ("POST", "/api/profiles"),
+            ("PATCH", "/api/profiles/work/settings"),
+            ("PATCH", "/api/profiles/work/rename"),
+            ("PATCH", "/api/default-profile"),
+            ("POST", "/api/git/clone"),
+            ("POST", "/api/projects"),
+            ("PATCH", "/api/projects/work"),
+            ("PATCH", "/api/settings"),
+            ("POST", "/api/tips/show"),
+            ("POST", "/api/app-state/tip-seen"),
+            ("POST", "/api/suggestions/refresh"),
+            ("POST", "/api/suggestions/checks/run"),
+            ("POST", "/api/suggestions/fix"),
+            ("POST", "/api/suggestions/dismiss"),
+            ("POST", "/api/suggestions/undismiss"),
+            ("PATCH", "/api/suggestions/sources"),
+            ("PATCH", "/api/suggestions/prefs"),
+            ("PUT", "/api/suggestions/presets"),
+            ("POST", "/api/suggestions/start"),
+            ("POST", "/api/suggestions/start-batch"),
+            ("POST", "/api/suggestions/push"),
+            ("PUT", "/api/suggestions/auto-start"),
+            ("PUT", "/api/suggestions/mappings"),
+            ("POST", "/api/plugins/missing/action"),
+            ("POST", "/api/plugins/missing/provider-calls/x"),
+            ("PATCH", "/api/setup"),
+            ("POST", "/api/app-state/dismiss-update"),
+            ("PATCH", "/api/app-state/web-ui-state"),
+            ("PATCH", "/api/theme"),
+            ("POST", "/api/push/subscribe"),
+            ("POST", "/api/push/unsubscribe"),
+            ("POST", "/api/push/test"),
+            ("PATCH", "/api/log-level"),
+            ("POST", "/api/telemetry/consent"),
+            ("POST", "/api/telemetry/seen"),
+            ("POST", "/api/telemetry/feature-use"),
+            ("POST", "/api/telemetry/structured-interaction"),
+            ("POST", "/api/sessions/missing/acp/spawn"),
+            ("POST", "/api/sessions/missing/acp/restart"),
+            ("POST", "/api/sessions/missing/acp/switch-provider"),
+            ("POST", "/api/sessions/missing/acp/prompt"),
+            ("POST", "/api/sessions/missing/acp/prompt/diff-comments"),
+            ("POST", "/api/sessions/missing/acp/mode"),
+            ("POST", "/api/sessions/missing/acp/config-option"),
+            ("POST", "/api/sessions/missing/acp/disable"),
+            ("POST", "/api/sessions/missing/queue"),
+            ("PATCH", "/api/sessions/missing/queue/p1"),
+            ("POST", "/api/sessions/missing/acp/approvals/n1"),
+            ("POST", "/api/sessions/missing/acp/elicitations/n1"),
+        ];
+        // Body-less writes sharing those routes, which already refuse in the handler.
+        const BODYLESS: &[(&str, &str)] = &[
+            ("DELETE", "/api/sessions/missing/terminal"),
+            ("DELETE", "/api/projects/work"),
+            ("DELETE", "/api/suggestions/presets"),
+            ("DELETE", "/api/suggestions/mappings"),
+            ("DELETE", "/api/sessions/missing/queue"),
+            ("DELETE", "/api/sessions/missing/queue/p1"),
+        ];
+        const READS: &[&str] = &[
+            "/api/sessions",
+            "/api/sessions/missing/file",
+            "/api/profiles",
+            "/api/profiles/work/settings",
+            "/api/projects",
+            "/api/settings",
+            "/api/suggestions/presets",
+            "/api/suggestions/mappings",
+            "/api/setup",
+            "/api/app-state/web-ui-state",
+            "/api/log-level",
+            "/api/sessions/missing/queue",
+        ];
+
+        async fn send(
+            app: &axum::Router,
+            method: &str,
+            path: &str,
+            body: Body,
+        ) -> Option<(StatusCode, Option<String>, Bytes)> {
+            let mut request = Request::builder()
+                .method(Method::from_bytes(method.as_bytes()).unwrap())
+                .uri(path)
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .body(body)
+                .unwrap();
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                crate::server::peer::ConnectionPeer::UnixOwner {
+                    uid: nix::unistd::geteuid().as_raw(),
+                },
+            ));
+            // Bounds a write that waits for its body; a refusal answers at once.
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let response = app.clone().oneshot(request).await.unwrap();
+                split(response).await
+            })
+            .await
+            .ok()
+        }
+        async fn split(response: Response) -> (StatusCode, Option<String>, Bytes) {
+            let status = response.status();
+            let code = response
+                .headers()
+                .get(crate::daemon::ERROR_CODE_HEADER)
+                .map(|code| code.to_str().unwrap().to_string());
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, code, body)
+        }
+        let never_ends =
+            || Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
+
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let build = |read_only: bool| {
+            let state = crate::server::test_support::build_test_app_state_with_policy_configured(
+                Vec::new(),
+                vec!["localhost".into()],
+                Vec::new(),
+                None,
+                |state| state.read_only = read_only,
+            );
+            (
+                state.clone(),
+                crate::server::test_support::build_router_for_test(state),
+            )
+        };
+        let (read_only_state, read_only) = build(true);
+        let (_, writable) = build(false);
+        let refusal = split(read_only_response()).await;
+
+        let mut unrefused = Vec::new();
+        for (method, path) in WRITES {
+            if send(&read_only, method, path, never_ends()).await.as_ref() != Some(&refusal) {
+                unrefused.push(format!("{method} {path}"));
+            }
+        }
+        assert!(
+            unrefused.is_empty(),
+            "read-only writes that read their body first: {unrefused:?}"
+        );
+        for (method, path) in BODYLESS {
+            let answer = send(&read_only, method, path, Body::empty()).await;
+            assert_eq!(answer.as_ref(), Some(&refusal), "{method} {path}");
+        }
+        for path in READS {
+            let (status, code, _) = send(&read_only, "GET", path, Body::empty())
+                .await
+                .unwrap_or_else(|| panic!("GET {path} didn't answer"));
+            assert_ne!(code.as_deref(), Some("read_only"), "GET {path}: {status}");
+        }
+        // Read-only Ensure answers the existing agent target, and prepare mutates nothing.
+        for (path, body) in [
+            ("/api/sessions/missing/ensure", "{}"),
+            (
+                "/api/suggestions/prepare",
+                r#"{"provider_id":"p","id":"i"}"#,
+            ),
+        ] {
+            let (status, code, _) = send(&read_only, "POST", path, Body::from(body))
+                .await
+                .unwrap_or_else(|| panic!("POST {path} didn't answer"));
+            assert_ne!(
+                code.as_deref(),
+                Some("read_only"),
+                "POST {path}: refused on a read-only Daemon ({status})"
+            );
+        }
+
+        // The layer's refusal is the one the handler gave, byte for byte. Before the layer a
+        // malformed body already got it, since the handler checked read-only before unwrapping
+        // the body; a writable Daemon parses it.
+        let prefs = "/api/suggestions/prefs";
+        let handler_refusal = split(
+            patch_suggestion_prefs(
+                axum::extract::State(read_only_state),
+                Ok(axum::Json(Default::default())),
+            )
+            .await
+            .into_response(),
+        )
+        .await;
+        for body in ["{}", "{"] {
+            assert_eq!(
+                send(&read_only, "PATCH", prefs, Body::from(body)).await,
+                Some(handler_refusal.clone()),
+                "PATCH {prefs} with {body}: not the handler's refusal"
+            );
+        }
+        let (status, code, _) = send(&writable, "PATCH", prefs, Body::from("{"))
+            .await
+            .unwrap();
+        assert!(
+            status.is_client_error() && code.as_deref() != Some("read_only"),
+            "PATCH {prefs}: a writable Daemon didn't parse the body ({status})"
+        );
+
+        // Off read-only the layer passes the request on, and the route's own limit answers: a
+        // body past the global 1 MiB but within it gets through, and one past it doesn't.
+        for (method, path, limit) in [
+            ("PUT", "/api/sessions/missing/file", 32 << 20),
+            ("POST", "/api/sessions/missing/paste-image", 8 << 20),
+            ("POST", "/api/sessions/missing/acp/prompt", 28 << 20),
+        ] {
+            let (status, _, _) = send(
+                &writable,
+                method,
+                path,
+                Body::from(vec![b' '; (1 << 20) + 1]),
+            )
+            .await
+            .unwrap_or_else(|| panic!("{method} {path} didn't answer"));
+            assert_ne!(
+                status,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "{method} {path}: the global limit applied over its own"
+            );
+            let oversize = Body::from(vec![b' '; limit + 1]);
+            let (status, _, _) = send(&writable, method, path, oversize)
+                .await
+                .unwrap_or_else(|| panic!("{method} {path} didn't answer"));
+            assert_eq!(
+                status,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "{method} {path}: its own body limit"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1877,11 +2306,10 @@ mod tests {
         for (method, path) in [
             (Method::POST, "/api/sessions/creation-trust"),
             (Method::POST, "/api/sessions/missing/creation/cancel"),
-            (Method::PATCH, "/api/sessions/missing/favorite"),
+            (Method::PATCH, "/api/sessions/missing/ignored"),
             (Method::PATCH, "/api/sessions/missing/access"),
             (Method::POST, "/api/sessions/missing/purge/abandon"),
             (Method::POST, "/api/sessions/missing/restart"),
-            (Method::POST, "/api/sessions/missing/restart-for-update"),
             (Method::POST, "/api/sessions/missing/tools/ensure"),
             (Method::POST, "/api/sessions/missing/auxiliary/stop"),
             (Method::POST, "/api/sessions/missing/acp/switch-agent"),
@@ -1904,6 +2332,21 @@ mod tests {
             (Method::POST, "/api/plugins/missing/update/apply"),
             (Method::POST, "/api/plugins/missing/update/dismiss"),
             (Method::PATCH, "/api/theme"),
+            (Method::POST, "/api/suggestions/refresh"),
+            (Method::POST, "/api/suggestions/checks/run"),
+            (Method::POST, "/api/suggestions/fix"),
+            (Method::POST, "/api/suggestions/start"),
+            (Method::POST, "/api/suggestions/start-batch"),
+            (Method::POST, "/api/suggestions/push"),
+            (Method::POST, "/api/suggestions/dismiss"),
+            (Method::POST, "/api/suggestions/undismiss"),
+            (Method::PATCH, "/api/suggestions/sources"),
+            (Method::PUT, "/api/suggestions/auto-start"),
+            (Method::PATCH, "/api/suggestions/prefs"),
+            (Method::PUT, "/api/suggestions/presets"),
+            (Method::DELETE, "/api/suggestions/presets"),
+            (Method::PUT, "/api/suggestions/mappings"),
+            (Method::DELETE, "/api/suggestions/mappings"),
             (Method::POST, "/api/sandbox/image-pull"),
             (Method::POST, "/api/sandbox/image-pull/cancel"),
             (Method::POST, "/api/sandbox/image-dismiss"),
@@ -2105,5 +2548,257 @@ mod tests {
         assert!(validate_profile_name("my-profile").is_ok());
         assert!(validate_profile_name("profile_2").is_ok());
         assert!(validate_profile_name("A").is_ok());
+    }
+
+    /// Blocking work on the served profile keeps the profile namespace until it returns, even when
+    /// its request is cancelled, so a rename can't move the profile mid-read or write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn served_profile_work_holds_the_namespace_until_it_ends() -> anyhow::Result<()> {
+        use crate::server::state::{PauseStop, ServedProfilePause, SERVED_PROFILE_PAUSE};
+        use crate::session::config::settings_schema::OptionSource;
+        use axum::extract::{Path, Query, State};
+        use axum::response::IntoResponse;
+        use axum::Json;
+        use futures_util::future::BoxFuture;
+        use futures_util::FutureExt;
+        use std::sync::Arc;
+        use tokio::task::JoinHandle;
+        use tower::ServiceExt;
+
+        type Call = fn(Arc<AppState>) -> BoxFuture<'static, Response>;
+
+        /// A row's tasks, kept outside its body so cleanup can wait for them after a failure.
+        struct Tasks {
+            stops: tokio::sync::mpsc::UnboundedReceiver<PauseStop>,
+            resume: Option<std::sync::mpsc::Sender<()>>,
+            op: Option<JoinHandle<Response>>,
+            rename: Option<JoinHandle<Result<Response, std::convert::Infallible>>>,
+        }
+
+        fn deadline() -> tokio::time::Instant {
+            tokio::time::Instant::now() + std::time::Duration::from_secs(10)
+        }
+
+        async fn join<T>(task: &mut Option<JoinHandle<T>>) -> anyhow::Result<T> {
+            let joined = tokio::time::timeout_at(deadline(), task.as_mut().expect("spawned")).await;
+            let joined = joined.map_err(|_| anyhow::anyhow!("did not finish"))?;
+            *task = None;
+            Ok(joined?)
+        }
+
+        async fn options(
+            state: &Arc<AppState>,
+            source: OptionSource,
+            depends: &[String],
+        ) -> Response {
+            match plugin_settings::resolve_option_source(state, source, depends).await {
+                Ok(_) => StatusCode::OK.into_response(),
+                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+            }
+        }
+
+        async fn run_row(
+            row: &str,
+            state: &Arc<AppState>,
+            (call, status, cancelled): (Call, StatusCode, bool),
+            tasks: &mut Tasks,
+        ) -> anyhow::Result<()> {
+            tasks.op = Some(tokio::spawn(call(state.clone())));
+            tokio::select! {
+                stop = tasks.stops.recv() => {
+                    assert_eq!(stop, Some(PauseStop::Start), "{row} dropped its pause");
+                }
+                answer = tasks.op.as_mut().unwrap() => {
+                    tasks.op = None;
+                    panic!("{row} answered before its pause: {:?}", answer.map(|r| r.status()));
+                }
+                () = tokio::time::sleep_until(deadline()) => panic!("{row} never reached its pause"),
+            }
+            if cancelled {
+                let op = tasks.op.take().unwrap();
+                op.abort();
+                assert!(op.await.unwrap_err().is_cancelled(), "{row}");
+            }
+            assert!(
+                state.profile_namespace.try_write().is_err(),
+                "{row}: the namespace must stay held while the blocking work runs"
+            );
+
+            tasks.resume.as_ref().unwrap().send(())?;
+            let end = tokio::time::timeout_at(deadline(), tasks.stops.recv()).await;
+            assert_eq!(
+                end.ok().flatten(),
+                Some(PauseStop::End),
+                "{row}: the work never returned"
+            );
+            assert!(
+                state.profile_namespace.try_write().is_err(),
+                "{row}: the namespace must stay held until the blocking work returns"
+            );
+
+            tasks.rename = Some(tokio::spawn(
+                axum::Router::new()
+                    .route(
+                        "/api/profiles/{name}/rename",
+                        axum::routing::patch(rename_profile),
+                    )
+                    .with_state(state.clone())
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("PATCH")
+                            .uri("/api/profiles/held/rename")
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(r#"{"new_name":"renamed"}"#))?,
+                    ),
+            ));
+            // With the namespace held, a failed read means the rename is queued for it.
+            let queued = deadline();
+            while state.profile_namespace.try_read().is_ok() {
+                assert!(
+                    tokio::time::Instant::now() < queued,
+                    "{row}: the rename never queued"
+                );
+                tokio::task::yield_now().await;
+            }
+            assert!(!tasks.rename.as_ref().unwrap().is_finished(), "{row}");
+
+            tasks.resume.as_ref().unwrap().send(())?;
+            if tasks.op.is_some() {
+                assert_eq!(join(&mut tasks.op).await?.status(), status, "{row}");
+            }
+            let renamed = join(&mut tasks.rename).await?;
+            assert_eq!(renamed?.status(), StatusCode::OK, "{row}");
+            assert_eq!(*state.served_profile(), "renamed", "{row}");
+            Ok(())
+        }
+
+        /// Releases the work and waits, with a deadline, for it, the request and the rename.
+        async fn settle(tasks: &mut Tasks) -> bool {
+            SERVED_PROFILE_PAUSE.lock().unwrap().take();
+            tasks.resume = None;
+            let settled = async {
+                // The stops close once the work has returned or its unreached pause is cleared.
+                while tasks.stops.recv().await.is_some() {}
+                if let Some(op) = tasks.op.as_mut() {
+                    let _ = op.await;
+                }
+                if let Some(rename) = tasks.rename.as_mut() {
+                    let _ = rename.await;
+                }
+            };
+            tokio::time::timeout_at(deadline(), settled).await.is_ok()
+        }
+
+        let rows: [(&str, Call, StatusCode); 6] = [
+            (
+                "get_mcp_servers",
+                |state| {
+                    async move {
+                        let query =
+                            Query::try_from_uri(&"/?agent=claude".parse().unwrap()).unwrap();
+                        mcp::get_mcp_servers(State(state), query)
+                            .await
+                            .into_response()
+                    }
+                    .boxed()
+                },
+                StatusCode::OK,
+            ),
+            (
+                "resolve_mcp_conflict",
+                |state| {
+                    async move {
+                        let body = serde_json::from_value(serde_json::json!({
+                            "agent": "claude", "winner": "aoe", "fingerprint": "f",
+                        }))
+                        .unwrap();
+                        mcp::resolve_mcp_conflict(State(state), Path("srv".into()), Ok(Json(body)))
+                            .await
+                            .into_response()
+                    }
+                    .boxed()
+                },
+                // No conflict in the fixture, so the resolution is stale once the work ends.
+                StatusCode::CONFLICT,
+            ),
+            (
+                "run_write (delete_mcp_server)",
+                |state| {
+                    async move {
+                        mcp::delete_mcp_server(
+                            State(state),
+                            mutation_guard::ElevatedMutationGuard,
+                            Path("missing".into()),
+                        )
+                        .await
+                        .into_response()
+                    }
+                    .boxed()
+                },
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "acp_agents options",
+                |state| async move { options(&state, OptionSource::AcpAgents, &[]).await }.boxed(),
+                StatusCode::OK,
+            ),
+            (
+                "acp_models pin check",
+                |state| {
+                    // An unknown agent, so no capability probe is spawned after the pin check.
+                    let depends = ["definitely-not-an-agent-xyz".to_string()];
+                    async move { options(&state, OptionSource::AcpModels, &depends).await }.boxed()
+                },
+                StatusCode::OK,
+            ),
+            (
+                "projects options",
+                |state| async move { options(&state, OptionSource::Projects, &[]).await }.boxed(),
+                StatusCode::OK,
+            ),
+        ];
+        for (handler, call, status) in rows {
+            for cancelled in [false, true] {
+                let row = format!("{handler}{}", if cancelled { ", cancelled" } else { "" });
+                // A fresh app dir per row: the rename moves the served profile.
+                let home = crate::session::test_support::isolate_app_dir();
+                crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
+                crate::session::create_profile("held")?;
+                let state = crate::server::test_support::build_test_app_state_configured(
+                    Vec::new(),
+                    |state| state.profile = std::sync::RwLock::new("held".into()),
+                );
+                crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+                let (stops_tx, stops) = tokio::sync::mpsc::unbounded_channel();
+                let (resume, paused) = std::sync::mpsc::channel();
+                *SERVED_PROFILE_PAUSE.lock().unwrap() = Some(ServedProfilePause {
+                    profile: "held".into(),
+                    stops: stops_tx,
+                    resume: paused,
+                });
+                let mut tasks = Tasks {
+                    stops,
+                    resume: Some(resume),
+                    op: None,
+                    rename: None,
+                };
+                let body = run_row(&row, &state, (call, status, cancelled), &mut tasks);
+                let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+                if !settle(&mut tasks).await {
+                    // Work may still run in the sandbox, so keep it rather than restore HOME.
+                    std::mem::forget(home);
+                    panic!("{row}: its work outlived cleanup");
+                }
+                drop(state);
+                drop(home);
+                match outcome {
+                    Ok(result) => result?,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+        }
+        Ok(())
     }
 }

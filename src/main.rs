@@ -86,6 +86,7 @@ fn take_afk_inspection(command: &mut Option<Commands>) -> Option<cli::afk::AfkAr
 }
 
 fn main() -> Result<()> {
+    agent_of_empires::build_info::build_version();
     let mut args = std::env::args();
     let _ = args.next();
     let helper = args.next();
@@ -424,7 +425,12 @@ async fn run(
                 TmuxCommands::Status(args) => cli::tmux::run_status(args),
             });
         }
-        Some(Commands::Agents) => return exit_zero(cli::agents::run()),
+        Some(Commands::Agents { command }) => {
+            return exit_zero(match command {
+                None => cli::agents::run(),
+                Some(cli::agents::AgentsCommand::Detect(args)) => cli::agents::run_detect(args),
+            })
+        }
         Some(Commands::BreakoutAgent(args)) => return exit_zero(cli::breakout_agent::run(args)),
         Some(Commands::Logs(args)) => return exit_zero(cli::logs::run(args).await),
         Some(Commands::LogLevel(args)) => return exit_zero(cli::log_level::run(args).await),
@@ -459,6 +465,17 @@ async fn run(
             let profile = cli.profile.as_deref().unwrap_or_default();
             return exit_zero(cli::add::run(profile, *args).await);
         }
+        Some(Commands::Setup(args)) => return exit_zero(cli::setup::run(args).await),
+        Some(Commands::Session {
+            command:
+                command @ (cli::session::SessionCommands::Pin(_)
+                | cli::session::SessionCommands::Unpin(_)
+                | cli::session::SessionCommands::SetBase(_)),
+        }) => {
+            return exit_zero(
+                cli::session::run(cli.profile.as_deref().unwrap_or_default(), command).await,
+            )
+        }
         Some(Commands::Stop { .. }) => return exit_zero(cli::killall::stop_trap()),
         // Before the startup lock and migrations: see `cli::serve::run_control`.
         Some(Commands::Serve(ref args)) => {
@@ -473,7 +490,10 @@ async fn run(
     let profile = cli.profile.unwrap_or_default();
 
     let serve_lock = match &mut cli.command {
-        Some(Commands::Serve(args)) => cli::serve::lock_for_startup(&profile, args, true).await?,
+        Some(Commands::Serve(args)) => {
+            args.take_cli_secrets()?;
+            cli::serve::lock_for_startup(&profile, args, true).await?
+        }
         _ => None,
     };
 
@@ -507,6 +527,9 @@ async fn run(
         Some(Commands::Remove(args)) => cli::remove::run(&profile, args).await,
         Some(Commands::Send(args)) => cli::send::run(&profile, args).await,
         Some(Commands::Usage(args)) => cli::usage::run(args).await,
+        Some(Commands::Suggest(args)) => {
+            cli::suggest::run(args, profile_explicit.then_some(profile.as_str())).await
+        }
         Some(Commands::Killall(args)) => cli::killall::run(args).await,
         Some(Commands::Session { command }) => cli::session::run(&profile, command).await,
         Some(Commands::Group { command }) => cli::group::run(&profile, command).await,

@@ -41,6 +41,7 @@ import { ToolGroupCard } from "./GroupToolCards";
 import { TodoGroupCard } from "./TodoCards";
 import { ToolExpansionProvider } from "./ToolExpansion";
 import { AgentProfileProvider } from "../../lib/agentProfileContext";
+import { profileFor } from "../../lib/__tests__/agentProfileFixtures";
 import { fixtures, makeCompletion, makeError, makeToolCall } from "./__fixtures__/toolCalls";
 
 const STORAGE_KEY = "aoe.acp.toolDensity.v1";
@@ -57,7 +58,7 @@ function Wrap({
   children: ReactNode;
 }) {
   return (
-    <AgentProfileProvider toolKey={toolKey ?? null}>
+    <AgentProfileProvider profile={profileFor(toolKey)}>
       <ToolDisplayModeProvider density={density} fold={fold}>
         <ToolExpansionProvider>{children}</ToolExpansionProvider>
       </ToolDisplayModeProvider>
