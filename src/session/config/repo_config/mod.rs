@@ -621,6 +621,7 @@ mod tests {
             ("tmux", "clipboard", false),
             ("tmux", "socket_name", false),
             ("tmux", "vt_live", false),
+            ("tmux", "stop_grace_secs", false),
             ("sound", "enabled", false),
             ("sound", "on_start", false),
             // `hooks` has no schema section, so its keys have no descriptors.

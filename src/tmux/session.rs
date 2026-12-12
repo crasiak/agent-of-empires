@@ -408,6 +408,13 @@ fn capture_pane_in_session(
     Ok(owned.then(|| capture.to_owned()))
 }
 
+/// How long an agent pane's processes get to exit after SIGTERM (`tmux.stop_grace_secs`).
+fn pane_stop_grace() -> Duration {
+    crate::session::config::Config::load()
+        .map(|config| config.tmux.stop_grace())
+        .unwrap_or(process::DEFAULT_PANE_STOP_GRACE)
+}
+
 impl Session {
     pub fn new(id: &str, title: &str) -> Result<Self> {
         Ok(Self {
@@ -734,7 +741,7 @@ impl Session {
         }
         // Descendants may survive the SIGHUP sent by tmux.
         if let Some(pane_pid) = self.get_pane_pid() {
-            process::kill_process_tree(pane_pid);
+            process::kill_process_tree_with_grace(pane_pid, pane_stop_grace());
         }
 
         super::utils::kill_session_if_present(&self.name)?;
