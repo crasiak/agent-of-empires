@@ -2601,15 +2601,29 @@ fn sleep_inhibit_child_held_alive(child: &mut Option<Child>, exit_reason: &str) 
 /// pane does, every process still in that session is killed too, including ones reparented out
 /// of the tree (`(cmd &)` or `nohup cmd & exit` without `setsid`).
 pub fn kill_process_tree(pid: u32) {
+    kill_process_tree_with_grace(pid, TREE_TERM_GRACE);
+}
+
+/// [`kill_process_tree`] that waits up to `grace` after SIGTERM for the tree to exit before
+/// any SIGKILL, returning as soon as every SIGTERMed process has exited.
+pub fn kill_process_tree_with_grace(pid: u32, grace: Duration) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    kill_with_fallback(pid);
+    kill_with_fallback(pid, grace);
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = pid;
+        let _ = (pid, grace);
         // No-op on unsupported platforms, fall back to tmux kill-session only
     }
 }
+
+/// The SIGTERM grace of [`kill_process_tree`].
+const TREE_TERM_GRACE: Duration = Duration::from_millis(100);
+
+/// Default for `tmux.stop_grace_secs`, the SIGTERM grace of an agent pane's stop. A
+/// `ledger run` supervisor waits up to 2 s for its harness and 3 s for its proxy before it
+/// records the run's finish, so anything shorter kills it mid-cleanup.
+pub const DEFAULT_PANE_STOP_GRACE: Duration = Duration::from_secs(10);
 
 /// The most SIGKILL rounds after the SIGTERM pass. A killed process cannot fork, so a round
 /// that finds nothing new ends the stop; a fork between a round's read and its kill needs one
@@ -2617,11 +2631,11 @@ pub fn kill_process_tree(pid: u32) {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const KILL_ROUNDS: usize = 3;
 
-/// SIGTERM the tree children first, wait briefly for graceful shutdown, then SIGKILL in rounds,
-/// each reading the process table again for what the survivors forked. A pid that exits and is
-/// reused within the wait is walked like a survivor; nothing here can tell them apart.
+/// SIGTERM the tree children first, wait up to `grace` for them to exit, then SIGKILL in rounds,
+/// each reading the process table again for what the survivors forked. Only pids still running
+/// when the wait ends are walked, so a pid seen to exit and then reused is left alone.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn kill_with_fallback(root: u32) {
+fn kill_with_fallback(root: u32, grace: Duration) {
     let first = platform::collect_pid_tree(root);
     // Neither Linux nor XNU reuses a pid while it is a live session's id, so a process whose
     // session is `root` is in the session `root` started.
@@ -2641,12 +2655,11 @@ fn kill_with_fallback(root: u32) {
         let _ = kill(Pid::from_raw(p as i32), Signal::SIGTERM);
     }
 
-    std::thread::sleep(Duration::from_millis(100));
+    let mut walked = await_tree_exit(&first, grace);
     #[cfg(test)]
     tree_stop_test_hook::run(root);
 
     let snapshot: std::collections::HashSet<u32> = first.iter().copied().collect();
-    let mut walked = first;
     let mut sent = std::collections::HashSet::new();
     for _ in 0..KILL_ROUNDS {
         let members = tree_members(&walked, session, &platform::build_children_map());
@@ -2663,7 +2676,8 @@ fn kill_with_fallback(root: u32) {
                 tracing::warn!(
                     target: "process.reap",
                     pid = p,
-                    "pid survived SIGTERM after 100ms; sending SIGKILL"
+                    grace_ms = grace.as_millis() as u64,
+                    "pid survived the SIGTERM grace; sending SIGKILL"
                 );
             } else {
                 tracing::warn!(
@@ -2676,6 +2690,22 @@ fn kill_with_fallback(root: u32) {
             let _ = kill(Pid::from_raw(p as i32), Signal::SIGKILL);
         }
         walked.extend(found);
+    }
+}
+
+/// Polls `pids` until none is running or `grace` has elapsed, and returns those still running.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn await_tree_exit(pids: &[u32], grace: Duration) -> Vec<u32> {
+    let deadline = Instant::now() + grace;
+    let mut running = pids.to_vec();
+    loop {
+        // An unreaped zombie has exited; `kill(pid, 0)` alone would keep waiting on it.
+        running.retain(|&p| process_executing(p).unwrap_or_else(|_| process_exists(p)));
+        let now = Instant::now();
+        if running.is_empty() || now >= deadline {
+            return running;
+        }
+        std::thread::sleep(WAIT_POLL_INTERVAL.min(deadline - now));
     }
 }
 
@@ -3599,6 +3629,62 @@ finally:
 
         // SAFETY: restoring the pre-test disposition for tests after this one.
         unsafe { sigaction(Signal::SIGINT, &baseline) }.expect("restore SIGINT");
+    }
+
+    /// CRA-2001: a graced tree stop lets a root whose TERM trap needs longer than the default
+    /// 100 ms finish its cleanup, and returns once the tree has exited rather than at the grace.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_graced_tree_stop_waits_for_cleanup_and_returns_on_exit() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = dir.path();
+        std::fs::write(
+            dir.join("root.sh"),
+            "trap 'sleep 0.5; : > finished; exit 0' TERM\n: > ready\n\
+             while :; do sleep 1 & wait $!; done\n",
+        )
+        .unwrap();
+        let mut command = Command::new("sh");
+        command.arg("root.sh").current_dir(dir);
+        // SAFETY: setsid() is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                nix::unistd::setsid()
+                    .map(drop)
+                    .map_err(std::io::Error::other)
+            });
+        }
+        struct Spawned(Child);
+        impl Drop for Spawned {
+            fn drop(&mut self) {
+                let _ =
+                    nix::sys::signal::killpg(Pid::from_raw(self.0.id() as i32), Signal::SIGKILL);
+                let _ = self.0.wait();
+            }
+        }
+        let mut spawned = Spawned(command.spawn().expect("spawn the root"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dir.join("ready").exists() {
+            assert!(Instant::now() < deadline, "the root is ready");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let grace = Duration::from_secs(30);
+        let started = Instant::now();
+        kill_process_tree_with_grace(spawned.0.id(), grace);
+        let elapsed = started.elapsed();
+
+        assert!(
+            dir.join("finished").exists(),
+            "the TERM trap ran to completion before any SIGKILL"
+        );
+        let status = spawned.0.wait().expect("reap the root");
+        assert_eq!(status.code(), Some(0), "the root exited on its own");
+        assert!(
+            elapsed < grace / 2,
+            "the stop returned on exit, not at the grace: {elapsed:?}"
+        );
     }
 
     /// #5995: a tree stop also kills what a TERM trap forks after the tree's snapshot: under a

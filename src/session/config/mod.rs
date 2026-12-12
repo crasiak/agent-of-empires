@@ -4065,6 +4065,35 @@ pub struct TmuxConfig {
         summary = "Faster terminal updates, and faster typing on tmux 3.8+. Turn off if a terminal glitches; applies to the next one you open."
     )]
     pub vt_live: bool,
+
+    /// Seconds a stopped Agent's processes get to exit after SIGTERM before
+    /// they are killed. Stop returns as soon as they exit, so this only bounds
+    /// an Agent that does not. The default covers a `ledger run` supervisor,
+    /// which waits up to 5 s for its harness and proxy before it records the
+    /// run's finish. 0 kills at once.
+    #[serde(default = "default_stop_grace_secs")]
+    #[setting(
+        label = "Stop grace period",
+        widget = "number",
+        min = 0,
+        max = 60,
+        validate = "range:0:60",
+        advanced,
+        global_only,
+        summary = "Seconds an Agent gets to shut down cleanly when its Session stops, before it is killed."
+    )]
+    pub stop_grace_secs: u64,
+}
+
+fn default_stop_grace_secs() -> u64 {
+    crate::process::DEFAULT_PANE_STOP_GRACE.as_secs()
+}
+
+impl TmuxConfig {
+    /// The SIGTERM grace of an Agent pane's stop, capped at the setting's maximum.
+    pub fn stop_grace(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stop_grace_secs.min(60))
+    }
 }
 
 pub fn default_systemd_slice() -> String {
@@ -4157,6 +4186,7 @@ impl Default for TmuxConfig {
             clipboard: TmuxSettingMode::Auto,
             socket_name: None,
             vt_live: true,
+            stop_grace_secs: default_stop_grace_secs(),
         }
     }
 }
@@ -5522,6 +5552,27 @@ mod tests {
     }
 
     // Tests for TmuxConfig
+
+    /// CRA-2001: an absent `stop_grace_secs` gives a Ledger supervisor its
+    /// full cleanup window, and the setting is bounded at 60 s.
+    #[test]
+    fn test_tmux_stop_grace() {
+        use std::time::Duration;
+        let cases = [
+            ("", Duration::from_secs(10)),
+            ("stop_grace_secs = 0", Duration::ZERO),
+            ("stop_grace_secs = 3", Duration::from_secs(3)),
+            ("stop_grace_secs = 600", Duration::from_secs(60)),
+        ];
+        for (toml, expected) in cases {
+            let tmux: TmuxConfig = toml::from_str(toml).unwrap();
+            assert_eq!(tmux.stop_grace(), expected, "{toml:?}");
+        }
+        assert_eq!(
+            TmuxConfig::default().stop_grace(),
+            crate::process::DEFAULT_PANE_STOP_GRACE
+        );
+    }
 
     /// The three `[tmux]` mode fields share one `TmuxSettingMode`, so this is
     /// the compatibility contract for that: every field still accepts each
