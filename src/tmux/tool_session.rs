@@ -927,7 +927,19 @@ impl ToolSession {
         for (key, value) in [("AOE_SESSION_ID", instance_id), ("AOE_PROFILE", profile)] {
             args.extend(["-e".to_owned(), format!("{key}={value}")]);
         }
-        args.push(command.to_string());
+        // The launch script clears Claude Code's child environment that the
+        // pane would otherwise inherit from the tmux server, then execs a
+        // shell for the command, so the pane process is what a plain
+        // `<shell> -c <command>` pane would have run.
+        let mut env_file = super::session::EphemeralEnvFile::create(&[], &[])?;
+        let launch = format!(
+            "exec {} -c {}",
+            crate::session::environment::shell_escape_script_word(
+                &crate::session::environment::user_posix_shell()
+            ),
+            crate::session::environment::shell_escape_script_word(command)
+        );
+        args.push(env_file.wrap_command(Some(&launch), None)?);
 
         let target = format!("={}:", self.name);
         append_session_setup_args(&mut args, &target, &config, None);
@@ -948,6 +960,16 @@ impl ToolSession {
             bail!("Failed to create tool session '{}': {}", self.name, stderr);
         }
 
+        // The pane unlinking the file acknowledges it; tmux `-d` can return first.
+        if !env_file.wait_until_consumed(std::time::Duration::from_secs(5)) {
+            refresh_session_cache();
+            let _ = super::utils::kill_session_if_present(&self.name);
+            bail!(
+                "Tool session '{}' did not consume its launch script",
+                self.name
+            );
+        }
+        env_file.disarm();
         refresh_session_cache();
         Ok(())
     }

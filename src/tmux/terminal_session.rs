@@ -266,7 +266,10 @@ impl PairedTerminal {
         };
         env_pairs.extend(pinned_pairs);
 
-        let (mut env_file, pane_command) = if env_pairs.is_empty() {
+        // A host pane always runs the launch script, whose first lines clear
+        // Claude Code's child environment inherited from the tmux server.
+        let host = matches!(self.kind, TerminalKind::Host);
+        let (mut env_file, pane_command) = if env_pairs.is_empty() && !host {
             (None, effective_cmd)
         } else {
             let file = EphemeralEnvFile::create(&launch_script_env(env_pairs), &[])?;

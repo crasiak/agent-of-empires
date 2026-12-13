@@ -133,11 +133,70 @@ pub(crate) const CLAUDE_NESTING_MARKERS: &[&str] = &[
     "CLAUDE_PID",
 ];
 
-/// Clears [`CLAUDE_NESTING_MARKERS`] from a command aoe spawns.
-pub(crate) fn remove_claude_nesting_markers(cmd: &mut std::process::Command) {
-    for key in CLAUDE_NESTING_MARKERS {
+/// Values Claude Code's Bash tool exports to its children that a user may also
+/// set on purpose, so they are cleared only when the value is Claude's own.
+const CLAUDE_AI_AGENT_PREFIX: &str = "claude-code_";
+const CLAUDE_GIT_EDITOR: &str = "true";
+
+/// Claude exports these to its children too, but they are ordinary settings
+/// elsewhere, so they are cleared only next to a nesting marker.
+const CLAUDE_CHILD_SETTINGS: &[&str] = &["CLAUDE_EFFORT", "TRACEPARENT"];
+
+/// The names to remove from `env` so it no longer reads as a Claude Code
+/// child: every nesting marker, `AI_AGENT` and `GIT_EDITOR` when they hold
+/// Claude's values, and [`CLAUDE_CHILD_SETTINGS`] when a marker is present.
+/// The markers are returned whether or not `env` holds them.
+pub(crate) fn claude_child_env_removals<'a, I>(env: I) -> Vec<&'static str>
+where
+    I: IntoIterator<Item = (&'a std::ffi::OsStr, &'a std::ffi::OsStr)>,
+{
+    let mut removals: Vec<&'static str> = CLAUDE_NESTING_MARKERS.to_vec();
+    let mut nested = false;
+    for (key, value) in env {
+        let Some(key) = key.to_str() else { continue };
+        if CLAUDE_NESTING_MARKERS.contains(&key) {
+            nested = true;
+        } else if key == "AI_AGENT"
+            && value
+                .as_encoded_bytes()
+                .starts_with(CLAUDE_AI_AGENT_PREFIX.as_bytes())
+        {
+            removals.push("AI_AGENT");
+        } else if key == "GIT_EDITOR" && value == CLAUDE_GIT_EDITOR {
+            removals.push("GIT_EDITOR");
+        }
+    }
+    if nested {
+        removals.extend(CLAUDE_CHILD_SETTINGS);
+    }
+    removals
+}
+
+/// Clears the Claude Code child environment of this process (see
+/// [`claude_child_env_removals`]) from a command aoe spawns.
+pub(crate) fn remove_claude_child_env(cmd: &mut std::process::Command) {
+    let env: Vec<_> = std::env::vars_os().collect();
+    for key in claude_child_env_removals(env.iter().map(|(k, v)| (k.as_os_str(), v.as_os_str()))) {
         cmd.env_remove(key);
     }
+}
+
+/// The same clearing as [`claude_child_env_removals`] in plain POSIX `sh`, for
+/// the top of a pane launch script: the pane shell starts from the tmux
+/// server's global environment, which aoe cannot know in advance.
+pub(crate) fn claude_child_env_clear_script() -> String {
+    let marker_set: String = CLAUDE_NESTING_MARKERS
+        .iter()
+        .map(|key| format!("${{{key}+x}}"))
+        .collect();
+    format!(
+        "case \"${{AI_AGENT-}}\" in {CLAUDE_AI_AGENT_PREFIX}*) unset AI_AGENT ;; esac\n\
+         if [ \"${{GIT_EDITOR-}}\" = {CLAUDE_GIT_EDITOR} ]; then unset GIT_EDITOR; fi\n\
+         if [ -n \"{marker_set}\" ]; then unset {}; fi\n\
+         unset {}\n",
+        CLAUDE_CHILD_SETTINGS.join(" "),
+        CLAUDE_NESTING_MARKERS.join(" "),
+    )
 }
 
 pub(crate) fn host_env_key_inherited(key: &std::ffi::OsStr, passthrough: bool) -> bool {
@@ -260,9 +319,18 @@ where
             host_env_key_inherited(std::ffi::OsStr::new(key), false)
         }
     };
+    let vars: Vec<(String, String)> = vars.into_iter().collect();
+    // The launch script clears these before it exports, so forwarding them
+    // would put Claude's child values straight back.
+    let claude_child = claude_child_env_removals(
+        vars.iter()
+            .map(|(k, v)| (std::ffi::OsStr::new(k), std::ffi::OsStr::new(v))),
+    );
     let mut pairs: Vec<(String, String)> = vars
         .into_iter()
-        .filter(|(key, value)| !value.is_empty() && keep(key))
+        .filter(|(key, value)| {
+            !value.is_empty() && keep(key) && !claude_child.contains(&key.as_str())
+        })
         .collect();
     pairs.sort();
     pairs
@@ -1004,6 +1072,10 @@ mod tests {
                 ("CLAUDECODE", "1"),
                 ("CLAUDE_CODE_CHILD_SESSION", "1"),
                 ("CLAUDE_PID", "4242"),
+                // Claude's own values for these, next to a marker.
+                ("AI_AGENT", "claude-code_2-1-328_agent"),
+                ("GIT_EDITOR", "true"),
+                ("CLAUDE_EFFORT", "max"),
                 // Claude configuration is the operator's and still passes.
                 ("CLAUDE_CONFIG_DIR", "/home/me/.claude-work"),
             ]),
@@ -1018,6 +1090,91 @@ mod tests {
                 ("PATH", "/usr/bin"),
             ])
         );
+    }
+
+    /// Markers always go; the other Claude child variables go only when they
+    /// hold Claude's value or sit next to a marker.
+    #[test]
+    fn test_claude_child_env_removals() {
+        let markers = CLAUDE_NESTING_MARKERS.to_vec();
+        let with = |extra: &[&'static str]| [markers.as_slice(), extra].concat();
+        let cases: [(&str, &[(&str, &str)], Vec<&str>); 5] = [
+            ("empty", &[], with(&[])),
+            (
+                "claude values without a marker",
+                &[
+                    ("AI_AGENT", "claude-code_2-1-328_agent"),
+                    ("GIT_EDITOR", "true"),
+                    ("CLAUDE_EFFORT", "max"),
+                    ("TRACEPARENT", "00-a-b-01"),
+                ],
+                with(&["AI_AGENT", "GIT_EDITOR"]),
+            ),
+            (
+                "user values without a marker",
+                &[
+                    ("AI_AGENT", "pi"),
+                    ("GIT_EDITOR", "vim"),
+                    ("CLAUDE_EFFORT", "high"),
+                ],
+                with(&[]),
+            ),
+            (
+                "a marker brings the settings along",
+                &[("CLAUDE_CODE_CHILD_SESSION", "1"), ("AI_AGENT", "pi")],
+                with(&["CLAUDE_EFFORT", "TRACEPARENT"]),
+            ),
+            (
+                "only names, never prefixes",
+                &[("CLAUDE_CODE_CHILD_SESSIONS", "1"), ("GIT_EDITOR", "true ")],
+                with(&[]),
+            ),
+        ];
+        for (case, env, want) in cases {
+            let got = claude_child_env_removals(
+                env.iter()
+                    .map(|(k, v)| (std::ffi::OsStr::new(k), std::ffi::OsStr::new(v))),
+            );
+            assert_eq!(got, want, "{case}");
+        }
+    }
+
+    /// The launch-script block clears exactly what the resolver would.
+    #[test]
+    fn test_claude_child_env_clear_script_matches_the_resolver() {
+        let script = claude_child_env_clear_script();
+        for (key, value, nested) in [
+            ("AI_AGENT", "claude-code_x", false),
+            ("AI_AGENT", "pi", false),
+            ("GIT_EDITOR", "true", false),
+            ("GIT_EDITOR", "vim", false),
+            ("CLAUDE_EFFORT", "max", true),
+            ("CLAUDE_EFFORT", "max", false),
+            ("TRACEPARENT", "00-a-b-01", true),
+        ] {
+            let mut env = vec![("PATH", "/usr/bin:/bin"), (key, value)];
+            if nested {
+                env.push(("CLAUDECODE", "1"));
+            }
+            let want_gone = claude_child_env_removals(
+                env.iter()
+                    .map(|(k, v)| (std::ffi::OsStr::new(k), std::ffi::OsStr::new(v))),
+            )
+            .contains(&key);
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{script}printf '%s' \"${{{key}+set}}\""))
+                .env_clear()
+                .envs(env)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{key}={value}");
+            assert_eq!(
+                out.stdout.is_empty(),
+                want_gone,
+                "{key}={value} nested={nested}"
+            );
+        }
     }
 
     #[test]

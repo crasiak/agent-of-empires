@@ -2202,8 +2202,8 @@ async fn connect_owned_dashboard(
 }
 
 /// The daemon child process, minus stdio and session setup. It inherits the caller's
-/// environment except Claude Code's nesting markers: a daemon restarted from a Claude
-/// Bash tool would otherwise pass them to every session and tmux server it starts.
+/// environment except Claude Code's child environment: a daemon restarted from a Claude
+/// Bash tool would otherwise pass it to every session and tmux server it starts.
 fn daemon_child_command(
     exe: std::path::PathBuf,
     instance_id: &str,
@@ -2214,7 +2214,7 @@ fn daemon_child_command(
     cmd.env(SERVE_INSTANCE_ENV, instance_id);
     cmd.env_remove("AOE_CITYHALL_MODE")
         .env_remove("AOE_SERVE_PASSPHRASE");
-    crate::session::environment::remove_claude_nesting_markers(&mut cmd);
+    crate::session::environment::remove_claude_child_env(&mut cmd);
     cmd.args(daemon_child_args(args, profile));
     if let Some(ref passphrase) = args.passphrase {
         // Pass via env var to avoid exposing the passphrase in the process list
