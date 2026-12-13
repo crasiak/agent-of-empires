@@ -113,11 +113,41 @@ const FORWARDED_DESKTOP_VARS: &[&str] = &[
     "COLORFGBG",
 ];
 
+/// Variables Claude Code sets on the processes it starts (its Bash tool, hooks)
+/// to say "I am a child of Claude session X" or to point at that session's own
+/// sockets. A daemon or tmux server started from such a shell hands them to
+/// every session aoe launches, and Claude then treats a top-level session as
+/// nested and may switch its transcript saving off. None of them configures
+/// Claude: settings such as `CLAUDE_CONFIG_DIR`, model and provider variables
+/// are not listed and still pass.
+pub(crate) const CLAUDE_NESTING_MARKERS: &[&str] = &[
+    "CLAUDECODE",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_PID",
+];
+
+/// Clears [`CLAUDE_NESTING_MARKERS`] from a command aoe spawns.
+pub(crate) fn remove_claude_nesting_markers(cmd: &mut std::process::Command) {
+    for key in CLAUDE_NESTING_MARKERS {
+        cmd.env_remove(key);
+    }
+}
+
 pub(crate) fn host_env_key_inherited(key: &std::ffi::OsStr, passthrough: bool) -> bool {
     let bytes = key.as_encoded_bytes();
     if bytes.starts_with(b"AOE_")
         || bytes.starts_with(b"AGENT_OF_EMPIRES_")
         || key == std::ffi::OsStr::new("TERM")
+        || CLAUDE_NESTING_MARKERS
+            .iter()
+            .any(|marker| key == std::ffi::OsStr::new(marker))
     {
         return false;
     }
@@ -151,6 +181,8 @@ fn passthrough_denyreason(key: &str) -> Option<&'static str> {
     if !host_env_key_inherited(std::ffi::OsStr::new(key), true) {
         return Some(if key == "TERM" {
             "terminal type is owned by tmux and the spawn allowlists"
+        } else if CLAUDE_NESTING_MARKERS.contains(&key) {
+            "Claude Code nesting marker of another session"
         } else {
             "aoe-internal wiring or credential"
         });
@@ -968,12 +1000,19 @@ mod tests {
                 // tmux owns the pane's terminal type; a daemon's TERM is
                 // routinely absent or `dumb`.
                 ("TERM", "dumb"),
+                // A daemon started from a Claude Bash tool carries these.
+                ("CLAUDECODE", "1"),
+                ("CLAUDE_CODE_CHILD_SESSION", "1"),
+                ("CLAUDE_PID", "4242"),
+                // Claude configuration is the operator's and still passes.
+                ("CLAUDE_CONFIG_DIR", "/home/me/.claude-work"),
             ]),
             true,
         );
         assert_eq!(
             result,
             owned(&[
+                ("CLAUDE_CONFIG_DIR", "/home/me/.claude-work"),
                 ("DISPLAY", ":0"),
                 ("GOPATH", "/home/me/go"),
                 ("PATH", "/usr/bin"),
@@ -983,7 +1022,15 @@ mod tests {
 
     #[test]
     fn test_passthrough_denyreason() {
-        for key in ["GOPATH", "DISPLAY", "PATH", "HOME", "MY_CUSTOM_VAR"] {
+        for key in [
+            "GOPATH",
+            "DISPLAY",
+            "PATH",
+            "HOME",
+            "MY_CUSTOM_VAR",
+            "CLAUDE_CONFIG_DIR",
+            "ANTHROPIC_MODEL",
+        ] {
             assert!(
                 passthrough_denyreason(key).is_none(),
                 "{key} should pass through"
@@ -1002,6 +1049,13 @@ mod tests {
             assert!(
                 passthrough_denyreason(key).is_some(),
                 "{key:?} should be refused"
+            );
+        }
+        for key in CLAUDE_NESTING_MARKERS {
+            assert_eq!(
+                passthrough_denyreason(key),
+                Some("Claude Code nesting marker of another session"),
+                "{key}"
             );
         }
     }

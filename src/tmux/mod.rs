@@ -189,10 +189,15 @@ fn socket_from_config_name(name: Option<String>) -> Option<TmuxSocket> {
 /// go through this so all commands hit the same server; a raw
 /// `Command::new("tmux")` would fall back to the default socket and split state
 /// across two servers.
+///
+/// A command that finds no server starts one, and the new server copies this
+/// process's environment into its global environment for every later pane, so
+/// Claude Code's nesting markers are cleared here.
 pub(crate) fn tmux_command() -> Command {
     #[cfg(test)]
     fork_probe::record();
     let mut cmd = Command::new("tmux");
+    crate::session::environment::remove_claude_nesting_markers(&mut cmd);
     match tmux_socket() {
         Some(TmuxSocket::Path(path)) => {
             cmd.arg("-S").arg(path);
@@ -3801,6 +3806,27 @@ mod tests {
 
     use super::test_helpers::{tmux_available, TmuxTestSession};
     use super::*;
+
+    /// Any tmux command may start the server, so none may hand it the markers.
+    #[test]
+    fn tmux_commands_clear_claude_nesting_markers() {
+        for (name, cmd) in [
+            ("tmux_command", tmux_command()),
+            ("tmux_query_command", tmux_query_command()),
+        ] {
+            let removed: Vec<_> = cmd
+                .get_envs()
+                .filter(|(_, value)| value.is_none())
+                .map(|(key, _)| key.to_owned())
+                .collect();
+            for marker in crate::session::environment::CLAUDE_NESTING_MARKERS {
+                assert!(
+                    removed.iter().any(|key| key == marker),
+                    "{name} must clear {marker}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn any_owned_live_pane_covers_every_kind_trash_stops() {

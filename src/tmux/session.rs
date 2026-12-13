@@ -2877,11 +2877,18 @@ const PANE_OWNED_ENV_KEYS: &[&str] = &[
 
 /// Host env pairs as launch-script exports. Values stay off tmux's argv, which
 /// `ps` shows to other users and which macOS keeps as the tmux server's title.
+/// The script first unsets Claude Code's nesting markers, which a tmux server
+/// born inside a Claude session keeps in its global environment for every pane.
 pub(super) fn launch_script_env(pairs: Vec<(String, String)>) -> Vec<PaneEnvMutation> {
-    pairs
-        .into_iter()
-        .filter(|(key, _)| !PANE_OWNED_ENV_KEYS.contains(&key.as_str()))
-        .map(|(key, value)| PaneEnvMutation::set(key, value))
+    crate::session::environment::CLAUDE_NESTING_MARKERS
+        .iter()
+        .map(|key| PaneEnvMutation::unset(key.to_string()))
+        .chain(
+            pairs
+                .into_iter()
+                .filter(|(key, _)| !PANE_OWNED_ENV_KEYS.contains(&key.as_str()))
+                .map(|(key, value)| PaneEnvMutation::set(key, value)),
+        )
         .collect()
 }
 
@@ -6115,20 +6122,68 @@ mod tests {
     #[test]
     fn test_launch_script_env_skips_variables_the_pane_owns() {
         let pair = |key: &str| (key.to_string(), "host-value".to_string());
+        let env = launch_script_env(vec![
+            pair("PWD"),
+            pair("UID"),
+            pair("DISPLAY"),
+            pair("_"),
+            pair("TMUX"),
+            pair("TMUX_PANE"),
+            pair("TERM_PROGRAM"),
+            pair("COLORTERM"),
+        ]);
+        let markers = crate::session::environment::CLAUDE_NESTING_MARKERS.len();
         assert_eq!(
-            launch_script_env(vec![
-                pair("PWD"),
-                pair("UID"),
-                pair("DISPLAY"),
-                pair("_"),
-                pair("TMUX"),
-                pair("TMUX_PANE"),
-                pair("TERM_PROGRAM"),
-                pair("COLORTERM"),
-            ]),
+            env[markers..],
             ["DISPLAY", "COLORTERM"]
                 .map(|key| PaneEnvMutation::set(key.to_string(), "host-value".to_string()))
         );
+    }
+
+    /// A pane is clean even when the tmux server's global environment, which
+    /// the pane shell starts with, still carries the markers.
+    #[test]
+    fn test_launch_script_clears_claude_nesting_markers_from_the_pane() {
+        let _env = crate::session::test_support::EnvGuard::set(&[("SHELL", "/bin/sh")]);
+        let markers = crate::session::environment::CLAUDE_NESTING_MARKERS;
+        let env = launch_script_env(vec![(
+            "CLAUDE_CONFIG_DIR".to_string(),
+            "/home/me/.claude-work".to_string(),
+        )]);
+        let unsets: Vec<_> = markers
+            .iter()
+            .map(|key| PaneEnvMutation::unset(key.to_string()))
+            .collect();
+        assert_eq!(env[..markers.len()], unsets[..]);
+
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("seen");
+        let mut file = EphemeralEnvFile::create(&env, &[]).unwrap();
+        let command = format!(
+            "env > {}",
+            shell_escape_script_word(&output.to_string_lossy())
+        );
+        let wrapper = file.wrap_command(Some(&command), None).unwrap();
+        let status = std::process::Command::new("sh")
+            .args(["-c", &wrapper])
+            .envs(markers.iter().map(|key| (key, "from-tmux-global")))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let seen = std::fs::read_to_string(&output).unwrap();
+        for marker in markers {
+            assert!(
+                !seen
+                    .lines()
+                    .any(|line| line.starts_with(&format!("{marker}="))),
+                "{marker} reached the agent"
+            );
+        }
+        assert!(seen
+            .lines()
+            .any(|line| line == "CLAUDE_CONFIG_DIR=/home/me/.claude-work"));
+        assert!(file.wait_until_consumed(Duration::ZERO));
+        file.disarm();
     }
 
     #[test]
