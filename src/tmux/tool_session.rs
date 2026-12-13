@@ -927,7 +927,11 @@ impl ToolSession {
         for (key, value) in [("AOE_SESSION_ID", instance_id), ("AOE_PROFILE", profile)] {
             args.extend(["-e".to_owned(), format!("{key}={value}")]);
         }
-        args.push(command.to_string());
+        // The launch script clears Claude Code's child environment that the
+        // pane would otherwise inherit from the tmux server.
+        let mut env_file = super::session::EphemeralEnvFile::create(&[], &[])?;
+        let launch = tool_launch(&crate::session::environment::user_shell(), command);
+        args.push(env_file.wrap_command(Some(&launch), None)?);
 
         let target = format!("={}:", self.name);
         append_session_setup_args(&mut args, &target, &config, None);
@@ -948,6 +952,16 @@ impl ToolSession {
             bail!("Failed to create tool session '{}': {}", self.name, stderr);
         }
 
+        // The pane unlinking the file acknowledges it; tmux `-d` can return first.
+        if !env_file.wait_until_consumed(std::time::Duration::from_secs(5)) {
+            refresh_session_cache();
+            let _ = super::utils::kill_session_if_present(&self.name);
+            bail!(
+                "Tool session '{}' did not consume its launch script",
+                self.name
+            );
+        }
+        env_file.disarm();
         refresh_session_cache();
         Ok(())
     }
@@ -989,8 +1003,34 @@ impl ToolSession {
     }
 }
 
+/// The launch script's last line for a tool pane: exec the user's own shell
+/// (fish and nu included, like a background tool) on the command, so the
+/// pane process is what `default-shell -c <command>` would have run. Only the
+/// script around it must be POSIX.
+fn tool_launch(shell: &str, command: &str) -> String {
+    format!(
+        "exec {} -c {}",
+        crate::session::environment::shell_escape_script_word(shell),
+        crate::session::environment::shell_escape_script_word(command)
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    /// A tool pane runs its command under the user's own shell, not the POSIX
+    /// fallback, so fish and nu syntax and config keep working.
+    #[test]
+    fn tool_launch_uses_the_users_own_shell() {
+        let _env = crate::session::test_support::EnvGuard::set(&[("SHELL", "/usr/bin/fish")]);
+        assert_eq!(
+            super::tool_launch(
+                &crate::session::environment::user_shell(),
+                "lazygit; and echo done"
+            ),
+            "exec '/usr/bin/fish' -c 'lazygit; and echo done'"
+        );
+    }
+
     use super::super::test_helpers::TmuxTestSession;
     use super::*;
 

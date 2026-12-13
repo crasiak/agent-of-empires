@@ -2922,6 +2922,13 @@ impl EphemeralEnvFile {
             file.as_file()
                 .set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
+        // The pane shell starts from the tmux server's global environment, which
+        // keeps Claude Code's child markers when the server was born inside Claude.
+        write!(
+            file,
+            "{}",
+            crate::session::environment::claude_child_env_clear_script()
+        )?;
         for mutation in env {
             let key = mutation.key();
             if !crate::session::environment::is_valid_env_key(key) {
@@ -6131,6 +6138,93 @@ mod tests {
         );
     }
 
+    /// A pane is clean even when the tmux server's global environment, which
+    /// the pane shell starts with, still holds Claude Code's child
+    /// environment; values a user set on purpose survive.
+    #[test]
+    fn test_launch_script_clears_claude_child_env_from_the_pane() {
+        let markers = crate::session::environment::CLAUDE_NESTING_MARKERS;
+        let nested: Vec<(&str, &str)> = markers
+            .iter()
+            .map(|key| (*key, "from-tmux-global"))
+            .chain([
+                ("AI_AGENT", "claude-code_2-1-328_agent"),
+                ("GIT_EDITOR", "true"),
+                ("CLAUDE_EFFORT", "max"),
+                ("TRACEPARENT", "00-trace-span-01"),
+            ])
+            .collect();
+        let users_own = [
+            ("AI_AGENT", "pi"),
+            ("GIT_EDITOR", "vim"),
+            ("CLAUDE_EFFORT", "high"),
+            ("TRACEPARENT", "00-mine-01"),
+        ];
+        // (inherited env, names that must be gone, NAME=value lines that must stay)
+        let cases: [(&[(&str, &str)], Vec<&str>, Vec<String>); 2] = [
+            (
+                &nested,
+                nested.iter().map(|(key, _)| *key).collect(),
+                vec!["CLAUDE_CONFIG_DIR=/home/me/.claude-work".to_string()],
+            ),
+            (
+                &users_own,
+                Vec::new(),
+                users_own
+                    .iter()
+                    .map(|(key, value)| format!("{key}={value}"))
+                    .collect(),
+            ),
+        ];
+        let temp = tempfile::tempdir().unwrap();
+        for shell in ["sh", "dash", "bash", "zsh"] {
+            let Ok(shell) = which::which(shell) else {
+                continue;
+            };
+            let shell = shell.to_string_lossy().into_owned();
+            let _env = crate::session::test_support::EnvGuard::set(&[("SHELL", shell.as_str())]);
+            for (case, (inherited, gone, kept)) in cases.iter().enumerate() {
+                let output = temp.path().join(format!("seen-{case}"));
+                let mut file = EphemeralEnvFile::create(
+                    &launch_script_env(vec![(
+                        "CLAUDE_CONFIG_DIR".to_string(),
+                        "/home/me/.claude-work".to_string(),
+                    )]),
+                    &[],
+                )
+                .unwrap();
+                let command = format!(
+                    "env > {}",
+                    shell_escape_script_word(&output.to_string_lossy())
+                );
+                let wrapper = file.wrap_command(Some(&command), None).unwrap();
+                let status = std::process::Command::new("sh")
+                    .args(["-c", &wrapper])
+                    .envs(inherited.iter().copied())
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "{shell} case {case}");
+                let seen = std::fs::read_to_string(&output).unwrap();
+                for key in gone {
+                    assert!(
+                        !seen
+                            .lines()
+                            .any(|line| line.starts_with(&format!("{key}="))),
+                        "{shell} case {case}: {key} reached the agent"
+                    );
+                }
+                for line in kept {
+                    assert!(
+                        seen.lines().any(|seen| seen == line),
+                        "{shell} case {case}: {line} was lost"
+                    );
+                }
+                assert!(file.wait_until_consumed(Duration::ZERO));
+                file.disarm();
+            }
+        }
+    }
+
     #[test]
     fn test_protected_env_file_keeps_secret_out_of_pane_argv_and_rejects_invalid_keys() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
@@ -6350,7 +6444,8 @@ mod tests {
         assert_eq!(
             script,
             format!(
-                "rm -f -- {}\necho hi\n",
+                "{}rm -f -- {}\necho hi\n",
+                crate::session::environment::claude_child_env_clear_script(),
                 shell_escape_script_word(&path.to_string_lossy())
             )
         );
@@ -6386,7 +6481,8 @@ mod tests {
             assert_eq!(
                 script,
                 format!(
-                    "rm -f -- {}\n{scoped_line}'{delimiter}'\nexec 4<&-\n{launch}\n{delimiter}\n",
+                    "{}rm -f -- {}\n{scoped_line}'{delimiter}'\nexec 4<&-\n{launch}\n{delimiter}\n",
+                    crate::session::environment::claude_child_env_clear_script(),
                     shell_escape_script_word(&path.to_string_lossy()),
                 ),
                 "scoped launch must follow the rm line and must not be exec'd"

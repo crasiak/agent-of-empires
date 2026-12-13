@@ -189,10 +189,15 @@ fn socket_from_config_name(name: Option<String>) -> Option<TmuxSocket> {
 /// go through this so all commands hit the same server; a raw
 /// `Command::new("tmux")` would fall back to the default socket and split state
 /// across two servers.
+///
+/// A command that finds no server starts one, and the new server copies this
+/// process's environment into its global environment for every later pane, so
+/// Claude Code's child environment is cleared here.
 pub(crate) fn tmux_command() -> Command {
     #[cfg(test)]
     fork_probe::record();
     let mut cmd = Command::new("tmux");
+    crate::session::environment::remove_claude_child_env(&mut cmd);
     match tmux_socket() {
         Some(TmuxSocket::Path(path)) => {
             cmd.arg("-S").arg(path);
@@ -3801,6 +3806,148 @@ mod tests {
 
     use super::test_helpers::{tmux_available, TmuxTestSession};
     use super::*;
+
+    /// Any tmux command may start the server, so none may hand it the markers.
+    #[test]
+    fn tmux_commands_clear_claude_nesting_markers() {
+        for (name, cmd) in [
+            ("tmux_command", tmux_command()),
+            ("tmux_query_command", tmux_query_command()),
+        ] {
+            let removed: Vec<_> = cmd
+                .get_envs()
+                .filter(|(_, value)| value.is_none())
+                .map(|(key, _)| key.to_owned())
+                .collect();
+            for marker in crate::session::environment::CLAUDE_NESTING_MARKERS {
+                assert!(
+                    removed.iter().any(|key| key == marker),
+                    "{name} must clear {marker}"
+                );
+            }
+        }
+    }
+
+    /// Against real private tmux servers: a server aoe starts is born without
+    /// Claude Code's child environment, and a pane aoe creates on a server
+    /// whose global environment holds it comes out clean.
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn real_tmux_servers_and_panes_lack_claude_child_env() {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        struct Server(std::path::PathBuf);
+        impl Server {
+            fn raw(&self) -> Command {
+                let mut cmd = Command::new("tmux");
+                cmd.arg("-S").arg(&self.0).args(["-f", "/dev/null"]);
+                cmd
+            }
+            fn global_env(&self) -> String {
+                let out = self
+                    .raw()
+                    .args(["show-environment", "-g"])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{out:?}");
+                String::from_utf8(out.stdout).unwrap()
+            }
+        }
+        impl Drop for Server {
+            fn drop(&mut self) {
+                let _ = self.raw().arg("kill-server").output();
+            }
+        }
+        let names = [
+            "CLAUDECODE",
+            "CLAUDE_CODE_CHILD_SESSION",
+            "AI_AGENT",
+            "GIT_EDITOR",
+        ];
+        let child_env = [
+            ("CLAUDECODE", "1"),
+            ("CLAUDE_CODE_CHILD_SESSION", "1"),
+            ("AI_AGENT", "claude-code_2-1-328_agent"),
+            ("GIT_EDITOR", "true"),
+        ];
+        let has = |env: &str, name: &str| {
+            env.lines()
+                .any(|line| line.starts_with(&format!("{name}=")))
+        };
+        // Short paths: a Unix socket path is limited to about 100 bytes.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+
+        // A server born from tmux_command() while aoe holds the variables.
+        let born = Server(dir.path().join("born"));
+        {
+            let _env = crate::session::test_support::EnvGuard::set(&child_env);
+            let out = tmux_command()
+                .arg("-S")
+                .arg(&born.0)
+                .args([
+                    "-f",
+                    "/dev/null",
+                    "new-session",
+                    "-d",
+                    "-s",
+                    "t",
+                    "sleep 30",
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+        let global = born.global_env();
+        for name in names {
+            assert!(!has(&global, name), "new server's global env holds {name}");
+        }
+
+        // A pane created through the launch script on a server that holds them.
+        let poisoned = Server(dir.path().join("poisoned"));
+        let out = poisoned
+            .raw()
+            .envs(child_env)
+            .args(["new-session", "-d", "-s", "base", "sleep 30"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let global = poisoned.global_env();
+        for name in names {
+            assert!(has(&global, name), "precondition: global env lacks {name}");
+        }
+        let seen = dir.path().join("seen");
+        let mut file = super::session::EphemeralEnvFile::create(&[], &[]).unwrap();
+        let launch = format!(
+            "env > {path}.tmp && mv {path}.tmp {path}",
+            path = crate::session::environment::shell_escape(&seen.to_string_lossy())
+        );
+        let wrapper = file.wrap_command(Some(&launch), None).unwrap();
+        let out = poisoned
+            .raw()
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .args(["new-session", "-d", "-s", "pane", &wrapper])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !seen.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "pane never wrote its environment"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(file.wait_until_consumed(Duration::ZERO));
+        file.disarm();
+        let pane_env = std::fs::read_to_string(&seen).unwrap();
+        for name in names {
+            assert!(!has(&pane_env, name), "pane inherited {name}");
+        }
+    }
 
     #[test]
     fn any_owned_live_pane_covers_every_kind_trash_stops() {

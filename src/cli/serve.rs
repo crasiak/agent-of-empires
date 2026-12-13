@@ -2201,6 +2201,28 @@ async fn connect_owned_dashboard(
     }
 }
 
+/// The daemon child process, minus stdio and session setup. It inherits the caller's
+/// environment except Claude Code's child environment: a daemon restarted from a Claude
+/// Bash tool would otherwise pass it to every session and tmux server it starts.
+fn daemon_child_command(
+    exe: std::path::PathBuf,
+    instance_id: &str,
+    args: &ServeArgs,
+    profile: &str,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.env(SERVE_INSTANCE_ENV, instance_id);
+    cmd.env_remove("AOE_CITYHALL_MODE")
+        .env_remove("AOE_SERVE_PASSPHRASE");
+    crate::session::environment::remove_claude_child_env(&mut cmd);
+    cmd.args(daemon_child_args(args, profile));
+    if let Some(ref passphrase) = args.passphrase {
+        // Pass via env var to avoid exposing the passphrase in the process list
+        cmd.env("AOE_SERVE_PASSPHRASE", passphrase);
+    }
+    cmd
+}
+
 /// The `aoe serve --daemon-child` argv that replays `args`; the passphrase travels in the
 /// environment instead.
 fn daemon_child_args(args: &ServeArgs, profile: &str) -> Vec<String> {
@@ -2283,7 +2305,7 @@ async fn start_daemon(
     transaction: &crate::daemon::lifecycle::Transaction,
     announce: bool,
 ) -> Result<()> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let resolved_profile = profile
         .is_empty()
@@ -2297,17 +2319,8 @@ async fn start_daemon(
     crate::daemon::host_transport::ensure_socket_path_fits(
         &crate::daemon::host_transport::local_socket_path()?,
     )?;
-    let exe = std::env::current_exe()?;
     let instance_id = uuid::Uuid::new_v4().to_string();
-    let mut cmd = Command::new(exe);
-    cmd.env(SERVE_INSTANCE_ENV, &instance_id);
-    cmd.env_remove("AOE_CITYHALL_MODE")
-        .env_remove("AOE_SERVE_PASSPHRASE");
-    cmd.args(daemon_child_args(args, profile));
-    if let Some(ref passphrase) = args.passphrase {
-        // Pass via env var to avoid exposing the passphrase in the process list
-        cmd.env("AOE_SERVE_PASSPHRASE", passphrase);
-    }
+    let mut cmd = daemon_child_command(std::env::current_exe()?, &instance_id, args, profile);
 
     cmd.stdin(transaction.handoff()?);
 
@@ -4106,6 +4119,29 @@ mod tests {
         let mut old = serde_json::to_value(sample_launch()).unwrap();
         old.as_object_mut().unwrap().remove("tailnet");
         assert!(!serde_json::from_value::<ServeLaunch>(old).unwrap().tailnet);
+    }
+
+    /// A daemon started from a Claude Bash tool must not inherit Claude's nesting markers.
+    #[test]
+    fn the_daemon_child_clears_claude_nesting_markers() {
+        let args = sample_launch().to_serve_args(Some("pw".to_string()));
+        let cmd = daemon_child_command("/bin/aoe".into(), "instance", &args, "");
+        let envs: Vec<_> = cmd
+            .get_envs()
+            .map(|(key, value)| (key.to_owned(), value.map(|v| v.to_owned())))
+            .collect();
+        let value = |key: &str| {
+            envs.iter()
+                .find(|(k, _)| k == key)
+                .unwrap_or_else(|| panic!("{key} is neither set nor removed"))
+                .1
+                .clone()
+        };
+        for marker in crate::session::environment::CLAUDE_NESTING_MARKERS {
+            assert_eq!(value(marker), None, "{marker}");
+        }
+        assert_eq!(value(SERVE_INSTANCE_ENV), Some("instance".into()));
+        assert_eq!(value("AOE_SERVE_PASSPHRASE"), Some("pw".into()));
     }
 
     #[test]
