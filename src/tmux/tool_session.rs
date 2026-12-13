@@ -928,17 +928,9 @@ impl ToolSession {
             args.extend(["-e".to_owned(), format!("{key}={value}")]);
         }
         // The launch script clears Claude Code's child environment that the
-        // pane would otherwise inherit from the tmux server, then execs a
-        // shell for the command, so the pane process is what a plain
-        // `<shell> -c <command>` pane would have run.
+        // pane would otherwise inherit from the tmux server.
         let mut env_file = super::session::EphemeralEnvFile::create(&[], &[])?;
-        let launch = format!(
-            "exec {} -c {}",
-            crate::session::environment::shell_escape_script_word(
-                &crate::session::environment::user_posix_shell()
-            ),
-            crate::session::environment::shell_escape_script_word(command)
-        );
+        let launch = tool_launch(&crate::session::environment::user_shell(), command);
         args.push(env_file.wrap_command(Some(&launch), None)?);
 
         let target = format!("={}:", self.name);
@@ -1011,8 +1003,34 @@ impl ToolSession {
     }
 }
 
+/// The launch script's last line for a tool pane: exec the user's own shell
+/// (fish and nu included, like a background tool) on the command, so the
+/// pane process is what `default-shell -c <command>` would have run. Only the
+/// script around it must be POSIX.
+fn tool_launch(shell: &str, command: &str) -> String {
+    format!(
+        "exec {} -c {}",
+        crate::session::environment::shell_escape_script_word(shell),
+        crate::session::environment::shell_escape_script_word(command)
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    /// A tool pane runs its command under the user's own shell, not the POSIX
+    /// fallback, so fish and nu syntax and config keep working.
+    #[test]
+    fn tool_launch_uses_the_users_own_shell() {
+        let _env = crate::session::test_support::EnvGuard::set(&[("SHELL", "/usr/bin/fish")]);
+        assert_eq!(
+            super::tool_launch(
+                &crate::session::environment::user_shell(),
+                "lazygit; and echo done"
+            ),
+            "exec '/usr/bin/fish' -c 'lazygit; and echo done'"
+        );
+    }
+
     use super::super::test_helpers::TmuxTestSession;
     use super::*;
 
