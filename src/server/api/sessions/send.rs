@@ -245,7 +245,7 @@ async fn send_terminal_message_inner(
             );
             if require_idle {
                 let pane_id = verified_idle_pane(&mut instance)?;
-                crate::tmux::Session::send_text_to_pane(
+                instance.tmux_session()?.send_keys_to_pane(
                     &pane_id,
                     &message,
                     instance.send_keys_enter_delay(),

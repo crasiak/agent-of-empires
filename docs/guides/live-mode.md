@@ -57,21 +57,23 @@ until the preview target changes.
 
 ## Split windows
 
-If the session's tmux window is split, by hand or by an agent that spawns a pane per teammate, the preview composites every pane onto the window grid with borders in the gaps, so nothing is hidden. Two things change while it is split: scrolling history is unavailable, because panes keep independent scrollbacks with no coherent way to stack them, and input still goes to the first pane, so a click or wheel aimed at a neighbouring pane does nothing. Attach to the session to interact with the other panes.
+If the session's tmux window is split, by hand or by an agent that spawns a pane per teammate, the preview composites every pane onto the window grid with borders in the gaps, so nothing is hidden. Two things change while it is split: scrolling history is unavailable, because panes keep independent scrollbacks with no coherent way to stack them, and input stays with the bound agent pane, so a click or wheel aimed at a neighbouring pane does nothing. Attach to the session to interact with the other panes.
 
 ## The VT live transport
 
-The TUI's agent preview and the dashboard's agent terminal render through a persistent VT channel by default: `tmux pipe-pane` streams the agent's raw output into an in-process terminal grid, and on tmux 3.8 or newer your keystrokes travel back over the same socket (on older tmux that socket can crash the server when the agent has just exited, so keystrokes stay on `send-keys`). Compared to the polling path (`capture-pane` scrapes plus a `send-keys` fork per keystroke), echo and streaming output land with near-attach latency, agent clipboard writes (OSC 52) reach your clipboard, and a full-screen agent that brackets its repaints in synchronized output is shown only between brackets, never mid-redraw.
+Bound agent previews deliberately use guarded `capture-pane` snapshots and guarded tmux input instead of a persistent VT pipe. The pipe cannot check the stored pane identity on every output chunk. Snapshots run no faster than once per 300 ms, or the slower configured refresh, even after an input wake. A refused capture replaces the preview with its reason rather than retaining the previous output. This boundary adds echo latency and has no synchronized-repaint hold or agent OSC 52 forwarding.
 
-The channel needs tmux 3.4 or newer. A pane that cannot arm one, a grid that could not be seeded or is catching up with a resize, an older tmux, or a non-Unix host falls back to polling automatically: everything still works, with more latency and no synchronized-output hold. A split window is composited from `capture-pane` snapshots, with the TUI preview keeping pane 0 on its VT grid. The paired host and container shells always render from `capture-pane` snapshots, which avoids prompt-paint races. On Unix they arm a raw `pipe-pane` observer that wakes the capture loop on pane output and forwards OSC 52, so an idle shell is not captured repeatedly. If the observer cannot arm, dies, or the pane already has a `pipe-pane` of your own, or the window is split into several panes, they poll on a timer instead.
+Auxiliary and Breakout transports keep their existing VT pipes and raw output observers. Eligible VT channels need tmux 3.4 or newer; input over the same socket needs tmux 3.8. Paired host and container shells use rendered snapshots with a raw observer for output wakes and OSC 52, falling back to timed polling when it cannot arm.
 
 To rule the transport in or out while troubleshooting, toggle **Live terminal stream** under Settings (Tmux tab, Advanced) or set `[tmux] vt_live = false`. The TUI applies a change on its next capture cycle; web connections pick it up when they reconnect.
 
-Without native access, the TUI agent preview falls back to `capture-pane` and
-does not re-arm pane input. This also applies to output-only VT channels on
-tmux 3.4 through 3.7. After a disconnect, press `r` to reconnect. If the Daemon
-grants native access again, the TUI can arm a fresh channel. It never resumes
-a pending arm from the old connection.
+Without native access, the TUI does not re-arm pane input. After a disconnect, press `r` to reconnect. Renewed access can arm a fresh eligible auxiliary channel, never a pending arm from the old connection. Bound agents remain on guarded capture.
+
+## Agent pane identity
+
+New agent sessions record their server, session, pane and process identities in tmux runtime options. Capture and input do not follow the active pane, window order or pane index. A stale stored tuple refuses the operation and names the session; restart it to record a new binding.
+
+An unbound session adopts only a unique recorded-PID or agent-tool match. Zero or multiple matches refuse with an actionable error. Loss of the tmux server or its runtime options requires this adoption again, even for the same session name. Adoption is logged with its reason and retained as `@aoe_agent_pane_reason`. Adopt-once is limited to the runtime receipt's lifetime; it is not a durable cross-server binding.
 
 ## Configuration
 

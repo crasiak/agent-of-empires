@@ -1111,6 +1111,7 @@ fn capture_composited(
     let session = crate::tmux::Session::from_name(name);
     match session.capture_window_composited_with_cursor_with_deadline(lines, deadline) {
         Ok((content, cursor)) => (Some(content), cursor),
+        Err(error) if crate::tmux::is_agent_pane_refusal(&error) => (Some(format!("Preview refused: {error:#}")), None),
         Err(_) if forward_empty => (Some(String::new()), None),
         Err(_) => (None, None),
     }
@@ -1203,6 +1204,11 @@ fn capture_composited_over_grid(
     )
 }
 
+fn guarded_capture_wait_ms(guarded: bool, configured_ms: u64, elapsed_ms: Option<u64>) -> u64 {
+    if !guarded { return 0; }
+    elapsed_ms.map(|elapsed| configured_ms.max(crate::tmux::GUARDED_PREVIEW_INTERVAL_MS).saturating_sub(elapsed)).unwrap_or(0)
+}
+
 /// The default capture transport: one `capture-pane` fork that folds in the
 /// cursor probe. Shared by the worker's non-VT path on all platforms.
 fn capture_via_tmux(
@@ -1214,6 +1220,7 @@ fn capture_via_tmux(
     let session = crate::tmux::Session::from_name(name);
     match session.capture_pane_with_cursor_with_deadline(lines, deadline) {
         Ok((content, cur)) => (Some(content), cur),
+        Err(error) if crate::tmux::is_agent_pane_refusal(&error) => (Some(format!("Preview refused: {error:#}")), None),
         Err(_) if forward_empty => (Some(String::new()), None),
         Err(_) => (None, None),
     }
@@ -1320,6 +1327,8 @@ impl LiveCaptureWorker {
             let mut last_target = String::new();
             let mut last_generation = 0;
             let mut observed_wake = 0;
+            let mut guarded_preview = false;
+            let mut last_guarded_capture: Option<std::time::Instant> = None;
 
             #[cfg(unix)]
             let mut next_authoritative_capture: Option<std::time::Instant> = None;
@@ -1428,6 +1437,8 @@ impl LiveCaptureWorker {
                 if capture_target_changed(&last_target, last_generation, &name, generation_now) {
                     last_target = name.clone();
                     last_generation = generation_now;
+                    guarded_preview = !scripted_capture && !name.is_empty() && crate::tmux::Session::from_name(&name).is_bound_agent_preview(&command_deadline).unwrap_or(true);
+                    last_guarded_capture = None;
                     last_captured = None;
                     last_published_budget = 0;
                     last_published_cursor = None;
@@ -1522,7 +1533,11 @@ impl LiveCaptureWorker {
                     osc52_seen = 0;
                     last_osc52_arm = None;
                 }
-                if lines > 0 && !name.is_empty() {
+                let capture_floor = interval_cell.load(Ordering::Relaxed).max(crate::tmux::GUARDED_PREVIEW_INTERVAL_MS);
+                let capture_wait = guarded_capture_wait_ms(guarded_preview, interval_cell.load(Ordering::Relaxed), last_guarded_capture.map(|at| at.elapsed().as_millis() as u64));
+                if capture_wait > 0 { defer_wait_ms = Some(capture_wait); }
+                if lines > 0 && !name.is_empty() && capture_wait == 0 {
+                    if guarded_preview { last_guarded_capture = Some(std::time::Instant::now()); }
                     let forward_empty_policy = forward_empty_cell.load(Ordering::Relaxed);
                     // Keep a lazy count of the target window's panes so a hand-made split
                     // stops being invisible: one tiny fork every couple of seconds.
@@ -1782,13 +1797,14 @@ impl LiveCaptureWorker {
                             {
                                 let since =
                                     last_published_at.map(|t| t.elapsed().as_millis() as u64);
-                                let floor = publish_floor_wait_ms(since);
+                                let refused = content.starts_with("Preview refused:");
+                                let floor = if refused { 0 } else { publish_floor_wait_ms(since) };
                                 // Repaint-quiescence debounce (VT path only): hold a
                                 // changed frame while output streams back-to-back so a
                                 // multi-chunk clear-then-reprint publishes once settled
                                 // (#2903). A lone chunk reports not-streaming and never
                                 // waits, preserving the #2822 echo path.
-                                let debounce = match vt_timing {
+                                let debounce = match vt_timing.filter(|_| !refused) {
                                     Some((since_last_chunk, gap)) => {
                                         let streaming = gap < SAMPLE_QUIESCENCE_MS;
                                         let held = pending_since
@@ -1893,7 +1909,9 @@ impl LiveCaptureWorker {
                 let vt_active = vt_source.as_ref().is_some_and(|v| v.is_alive());
                 #[cfg(not(unix))]
                 let vt_active = false;
-                let ms = if vt_active {
+                let ms = if guarded_preview {
+                    capture_floor
+                } else if vt_active {
                     LIVE_CAPTURE_INTERVAL_FAST_MS
                 } else {
                     interval_cell.load(Ordering::Relaxed)
@@ -2277,8 +2295,6 @@ fn dispatch_via_fork(
     force_tmux: bool,
     resize_owner: Option<&str>,
 ) -> anyhow::Result<()> {
-    use std::process::Stdio;
-
     // Fast path (`[tmux] vt_live`): while a live input channel is armed for this pane,
     // ordinary batches send pane input through the socket, not `send-keys`. A batch
     // containing `Paste` sets `force_tmux` and sends the whole batch through tmux instead.
@@ -2313,70 +2329,22 @@ fn dispatch_via_fork(
         }
     }
 
-    let target = crate::tmux::Session::from_name(tmux_name)
-        .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
-    let mut cmd = crate::tmux::tmux_command();
-    cmd.stderr(Stdio::null());
+    let session = crate::tmux::Session::from_name(tmux_name);
     match action {
-        TmuxAction::Literal(s) => {
-            // tmux's command parser reads a trailing `;` in a `send-keys -l` payload as a
-            // command separator and drops it, even after `--`, so it never reaches the pane
-            // (#1942). Peel the trailing semicolons and send them as raw hex (`-H 3b`),
-            // which tmux passes through verbatim; embedded and leading ones survive `-l`.
-            let (head, semis) = crate::tmux::peel_trailing_semicolons(s);
-            if semis > 0 {
-                if !head.is_empty() {
-                    send_literal(&target, head)?;
-                }
-                return crate::tmux::Session::from_name(tmux_name)
-                    .send_raw_bytes(&vec![0x3b; semis]);
-            }
-            // `-l --` mirrors `send_literal_no_enter`: a literal send plus the
-            // end-of-options marker, so a payload starting with `-` isn't read as a flag.
-            cmd.args(["send-keys", "-t", &target, "-l", "--", s.as_str()]);
-        }
-        TmuxAction::Named(name) => {
-            cmd.args(["send-keys", "-t", &target, name.as_str()]);
-        }
-        TmuxAction::NamedRepeat { name, count } => {
-            // `-N <count>` repeats the key in one fork. tmux renders each press in the
-            // pane's current cursor-key mode, so wheel-forward arrows honor DECCKM.
-            let count = count.to_string();
-            cmd.args(["send-keys", "-t", &target, "-N", &count, name.as_str()]);
-        }
-        TmuxAction::HexBytes(bytes) => {
-            // `-H` sends each arg as the hex value of an ASCII character, used for control
-            // bytes (CR, TAB, ESC) and the bracketed-paste markers, none of which ride a
-            // `-l` payload safely. ARG_MAX chunking and the hex encoding live in the shared
-            // tmux layer, which the web live view's input path also uses.
-            return crate::tmux::Session::from_name(tmux_name).send_raw_bytes(bytes);
-        }
-        TmuxAction::Paste(text) => {
-            // tmux emits the bracketed-paste markers only when the program set DECSET
-            // 2004, so a raw shell gets clean text instead of literal `00~` / `01~`.
-            return crate::tmux::Session::from_name(tmux_name).paste_text(text);
-        }
+        TmuxAction::Literal(text) => session.send_raw_bytes(text.as_bytes()),
+        TmuxAction::Named(name) => session.send_named_key(name, 1),
+        TmuxAction::NamedRepeat { name, count } => session.send_named_key(name, *count),
+        TmuxAction::HexBytes(bytes) => session.send_raw_bytes(bytes),
+        TmuxAction::Paste(text) => session.paste_text(text),
         TmuxAction::Resize { cols, rows } => {
-            // tmux checks ownership in the same command queue as the resize; the worker's
-            // earlier heartbeat check only filters stale batches and cannot authorize a
-            // later subprocess.
             let owner = resize_owner
                 .ok_or_else(|| anyhow::anyhow!("live-send resize has no owner token"))?;
-            if !crate::tmux::Session::from_name(tmux_name)
-                .resize_window_if_owner(owner, *cols, *rows)
-            {
+            if !session.resize_window_if_owner(owner, *cols, *rows) {
                 anyhow::bail!("live-send resize lost ownership, failed, or timed out");
             }
-            return Ok(());
+            Ok(())
         }
     }
-    let status = cmd
-        .status()
-        .map_err(|e| anyhow::anyhow!("spawn live-send tmux subprocess: {}", e))?;
-    if !status.success() {
-        anyhow::bail!("live-send tmux subprocess exited non-zero for {:?}", action);
-    }
-    Ok(())
 }
 
 /// Encode a `TmuxAction` to raw terminal bytes for the persistent-input fast path. It
@@ -2692,25 +2660,6 @@ pub(super) fn send_key_oneshot(
     true
 }
 
-/// Send a literal string through one `tmux send-keys -l --` fork, for the head of a payload
-/// whose trailing semicolons were peeled off (see [`dispatch_via_fork`]).
-fn send_literal(target: &str, s: &str) -> anyhow::Result<()> {
-    use std::process::Stdio;
-    let mut cmd = crate::tmux::tmux_command();
-    cmd.stderr(Stdio::null());
-    cmd.args(["send-keys", "-t", target, "-l", "--", s]);
-    let status = cmd
-        .status()
-        .map_err(|e| anyhow::anyhow!("spawn live-send tmux subprocess: {}", e))?;
-    if !status.success() {
-        anyhow::bail!(
-            "live-send tmux subprocess exited non-zero for literal {:?}",
-            s
-        );
-    }
-    Ok(())
-}
-
 /// What the translator says to do with one incoming key event. The exit-chord check lives
 /// in `handle_live_send_key`, which consults the user's configured chord list, so translate
 /// is purely the key-to-tmux mapping.
@@ -2902,6 +2851,21 @@ mod tests {
 
     // translate never emits Exit (the chord check lives in handle_live_send_key); the
     // chord-list tests below cover the configurable exit path.
+
+    #[test]
+    fn guarded_capture_cannot_be_accelerated_by_input_wakes() {
+        let mut last = None;
+        let mut captured = Vec::new();
+        for now in (0..=700).step_by(25) {
+            if guarded_capture_wait_ms(true, 25, last.map(|at| now - at)) == 0 {
+                captured.push(now);
+                last = Some(now);
+            }
+        }
+        assert_eq!(captured, [0, 300, 600]);
+        assert_eq!(guarded_capture_wait_ms(true, 1_000, Some(300)), 700);
+        assert_eq!(guarded_capture_wait_ms(false, 1_000, Some(1)), 0);
+    }
 
     #[test]
     fn parse_chord_accepts_known_forms_and_rejects_garbage() {

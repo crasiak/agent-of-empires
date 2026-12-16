@@ -79,7 +79,7 @@ pub(crate) fn duplicate_session_error(title: &str) -> anyhow::Error {
 
 impl Instance {
     pub fn tmux_session(&self) -> Result<tmux::Session> {
-        tmux::Session::new(&self.id, &self.title)
+        Ok(tmux::Session::new(&self.id, &self.title)?.with_agent_tool(&self.tool))
     }
 
     pub(crate) fn tmux_env_session_name(&self) -> Option<String> {

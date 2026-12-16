@@ -1252,6 +1252,7 @@ struct SeedGuard<'a> {
 type SeedFenceSample = (Option<u64>, Option<u64>);
 
 struct SeedInstallFence<'a> {
+    binding: Option<&'a super::agent_pane::Target>,
     snapshot: Option<&'a Mutex<()>>,
     socket: Option<&'a Mutex<Option<UnixStream>>>,
     control: Option<&'a Mutex<DrainControl>>,
@@ -1285,8 +1286,9 @@ fn seed_parser(
     chunk: Option<(&AtomicU64, &AtomicU64)>,
     fence: SeedInstallFence<'_>,
 ) -> VtRefreshResult {
+    let binding = fence.binding;
     seed_parser_with(sink, guarded, size, chunk, fence, |sample| {
-        capture_seed_stream(target, size, deadline, sample)
+        capture_seed_stream(target, binding, size, deadline, sample)
     })
 }
 
@@ -1367,12 +1369,13 @@ fn install_seeded_parser(
 /// snapshot it fences.
 fn capture_seed_stream<S>(
     target: &str,
+    binding: Option<&super::agent_pane::Target>,
     size: (u16, u16),
     deadline: &crate::tmux::TmuxCommandDeadline,
     sample: impl FnMut() -> S,
 ) -> Option<(Vec<u8>, S)> {
     let (cols, rows) = size;
-    let (mut body, state, sampled) = capture_seed_snapshot(target, (cols, rows), deadline, sample)?;
+    let (mut body, state, sampled) = capture_seed_snapshot(target, binding, (cols, rows), deadline, sample)?;
     crate::tmux::wraps::relink_continuations(
         target,
         &mut body.rows,
@@ -1492,6 +1495,7 @@ const SEED_INSTALL_RETRY: Duration = Duration::from_millis(20);
 /// residue).
 fn capture_seed_snapshot<S>(
     target: &str,
+    binding: Option<&super::agent_pane::Target>,
     want: (u16, u16),
     deadline: &crate::tmux::TmuxCommandDeadline,
     mut sample: impl FnMut() -> S,
@@ -1539,12 +1543,13 @@ fn capture_seed_snapshot<S>(
         // tmux parses pane output before running a later command, so every chunk the
         // reader already holds is in this capture.
         let sampled = sample();
-        let Ok(out) = deadline.run(&mut command) else {
-            break;
+        let out = if let Some(binding) = binding {
+            let commands = args.split(|arg| *arg == ";").map(|args| args.iter().map(|arg| (*arg).to_owned()).collect()).collect::<Vec<_>>();
+            binding.run(&commands, deadline).ok()
+        } else {
+            deadline.run(&mut command).ok()
         };
-        if !out.status.success() {
-            break;
-        }
+        let Some(out) = out.filter(|out| out.status.success()) else { break; };
         let (captured, probe_line) = split_seed_capture(&out.stdout);
         // A chained invocation can exit 0 with the probe dropped.
         if !is_probe_line(probe_line) {
@@ -2362,6 +2367,7 @@ fn run_reader_with_wait(
 pub(crate) struct VtChannel {
     /// tmux session name; the registry key.
     name: String,
+    binding: Option<super::agent_pane::Target>,
     /// Armed `-IO` (keystrokes ride the socket) rather than `-O` only (input
     /// stays on `send-keys`); see `tmux_supports_pipe_pane_input`.
     input: bool,
@@ -2679,8 +2685,10 @@ impl VtChannel {
         if !tmux_supports_pipe_pane_io(deadline) {
             return Err(VtUnavailable::Other);
         }
-        let target = super::utils::first_pane_id_with_deadline(name, deadline)
-            .ok_or(VtUnavailable::Other)?;
+        let bound = super::Session::from_name(name).pane_target(None, deadline).map_err(|_| VtUnavailable::Other)?;
+        // The VT pipe is not tuple-fenced per output chunk; bound agent previews use guarded capture.
+        if bound.is_bound_agent() { return Err(VtUnavailable::Other); }
+        let target = bound.identity.pane_id.clone();
         // Arming only needs the geometry; the cursor rides along because the
         // probe is shared with `reconcile_grid` and costs one fork either way.
         let (cols, rows, _, _) = pane_size_cursor(&target, deadline).ok_or(VtUnavailable::Other)?;
@@ -2847,6 +2855,7 @@ impl VtChannel {
                 deadline,
                 Some((&chunk_seq, &settled_chunk_seq)),
                 SeedInstallFence {
+                    binding: Some(&bound),
                     snapshot: Some(&snapshot),
                     socket: Some(&stream),
                     control: Some(&drain),
@@ -2881,6 +2890,7 @@ impl VtChannel {
 
         Ok(Self {
             name: name.to_string(),
+            binding: Some(bound),
             input,
             owner_id: owner,
             target,
@@ -3051,6 +3061,7 @@ impl VtChannel {
                 deadline,
                 Some((&self.chunk_seq, &self.settled_chunk_seq)),
                 SeedInstallFence {
+                    binding: self.binding.as_ref(),
                     snapshot: Some(&self.snapshot),
                     socket: Some(&self.stream),
                     control: Some(&self.drain),
@@ -3576,7 +3587,9 @@ impl Osc52Channel {
         if !tmux_supports_pipe_pane_io(deadline) {
             return None;
         }
-        let target = super::utils::first_pane_id_with_deadline(name, deadline)?;
+        let bound = super::Session::from_name(name).pane_target(None, deadline).ok()?;
+        if bound.is_bound_agent() { return None; }
+        let target = bound.identity.pane_id;
         let session = crate::tmux::Session::from_name(name);
         let owner = new_pipe_owner_id();
         if session.claim_vt_owner_with_deadline(
@@ -3815,6 +3828,7 @@ pub(crate) fn dummy_channel_with_input(
     let lifecycle = Arc::new(AtomicU8::new(VtLifecycle::Starting as u8));
     let ch = Arc::new(VtChannel {
         name: name.to_string(),
+        binding: None,
         input,
         owner_id: new_pipe_owner_id(),
         target: format!("={name}:^"),
@@ -4507,6 +4521,7 @@ mod tests {
                 &deadline,
                 None,
                 SeedInstallFence {
+                    binding: None,
                     snapshot: None,
                     socket: None,
                     control: None,
@@ -5627,6 +5642,7 @@ mod tests {
             }
         };
         let no_fence = || SeedInstallFence {
+            binding: None,
             snapshot: None,
             socket: None,
             control: None,
@@ -5879,6 +5895,7 @@ mod tests {
                     pipe: None,
                 },
                 SeedInstallFence {
+                    binding: None,
                     snapshot: Some(&snapshot),
                     socket: Some(&seed_socket),
                     control: Some(&control),
@@ -6446,7 +6463,7 @@ mod tests {
         // Seed a grid SHORTER than the pane, the racing shape: the body's top
         // rows scroll into history and take the prompt with them.
         let rows: u16 = 24;
-        let stream = capture_seed_stream(&target, (80, rows), &deadline, || ())
+        let stream = capture_seed_stream(&target, None, (80, rows), &deadline, || ())
             .expect("capture seed stream")
             .0;
         let mut p = new_parser(rows, 80, SCROLLBACK_LINES);
@@ -6517,7 +6534,7 @@ mod tests {
         let link = |text: &str| format!("\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\");
         let mut seen = (Vec::new(), String::new());
         for _ in 0..50 {
-            let stream = capture_seed_stream(&target, (30, 8), &deadline, || ())
+            let stream = capture_seed_stream(&target, None, (30, 8), &deadline, || ())
                 .map(|(stream, ())| stream)
                 .unwrap_or_default();
             let mut grid = new_parser(8, 30, SCROLLBACK_LINES);
@@ -6594,7 +6611,7 @@ mod tests {
         ];
         let mut content = String::new();
         for _ in 0..50 {
-            let stream = capture_seed_stream(&target, (20, 6), &deadline, || ())
+            let stream = capture_seed_stream(&target, None, (20, 6), &deadline, || ())
                 .map(|(stream, ())| stream)
                 .unwrap_or_default();
             let mut grid = new_parser(6, 20, SCROLLBACK_LINES);
@@ -6697,7 +6714,7 @@ mod tests {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         let mut stream = Vec::new();
         for _ in 0..50 {
-            stream = capture_seed_stream(&target, (80, 24), &deadline, || ())
+            stream = capture_seed_stream(&target, None, (80, 24), &deadline, || ())
                 .map(|(stream, ())| stream)
                 .unwrap_or_default();
             if links_of(&stream) == expected {

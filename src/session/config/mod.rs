@@ -4049,20 +4049,16 @@ pub struct TmuxConfig {
     )]
     pub socket_name: Option<String>,
 
-    /// Render agent previews and the web dashboard's agent terminal from a
-    /// persistent VT channel (`tmux pipe-pane` into an in-process terminal
-    /// grid) instead of polling `capture-pane`. On tmux 3.8 or newer
-    /// keystrokes ride the same socket; older tmux keeps the `send-keys` fork
-    /// per keystroke. The paired host and container shells and every fallback
-    /// keep tmux's rendered capture, with OSC 52 forwarding through a raw
-    /// observer; a split window is composited from captured panes.
+    /// Enable eligible auxiliary VT channels. Bound agent previews use guarded
+    /// capture because the pipe cannot fence each output chunk. Paired shells
+    /// retain rendered snapshots and raw clipboard/output observers.
     #[serde(default = "default_true")]
     #[setting(
         label = "Live terminal stream",
         widget = "toggle",
         advanced,
         global_only,
-        summary = "Faster terminal updates, and faster typing on tmux 3.8+. Turn off if a terminal glitches; applies to the next one you open."
+        summary = "VT streaming for eligible auxiliary panes. Bound agent previews always use guarded capture. Applies to the next terminal you open."
     )]
     pub vt_live: bool,
 

@@ -237,33 +237,23 @@ fn agent_pane_in(
     instance: &Instance,
     trust_hook_status: bool,
 ) -> anyhow::Result<Option<(String, String)>> {
-    let panes = crate::tmux::batch_pane_metadata()?;
-    let Some((name, pane)) =
-        crate::tmux::agent_pane_metadata_in(&panes, &instance.id, &instance.title)?
-    else {
-        return Ok(None);
-    };
-    if pane.pane_dead {
-        return Ok(None);
-    }
+    let session = instance.tmux_session()?;
+    if !session.exists() { return Ok(None); }
+    let (pane_id, command, protected) = session.agent_pane_command()?;
     // A wrapper's pane process is unrecognisable, but a plugin launch runs the
     // program its declaration names, so the shell check still holds for it.
     if !instance.expects_shell()
         && instance.launches_agent_itself()
         && !(trust_hook_status && instance.hook_status().is_some())
     {
-        let command = pane
-            .pane_current_command
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("Agent pane command is unknown"))?;
         if crate::tmux::utils::is_pane_running_shell_command(
-            command,
-            pane.pane_start_command_is_protected,
+            &command,
+            protected,
         ) {
             return Ok(None);
         }
     }
-    Ok(Some((name.to_owned(), pane.pane_id.clone())))
+    Ok(Some((session.name().to_owned(), pane_id)))
 }
 
 #[derive(Debug, thiserror::Error)]

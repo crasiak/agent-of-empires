@@ -1,5 +1,7 @@
 //! tmux integration module
 
+mod agent_pane;
+pub(crate) use agent_pane::is_refusal as is_agent_pane_refusal;
 pub(crate) mod composite;
 pub(crate) mod detect;
 pub(crate) mod env;
@@ -21,7 +23,7 @@ pub(crate) mod wraps;
 
 pub use composite::PaneGeom;
 pub use detect::{HookObservation, InputLine, Observation, ObservationKey};
-pub(crate) use session::{peel_trailing_semicolons, submit_text, SubmitText};
+pub(crate) use session::{submit_text, SubmitText, GUARDED_PREVIEW_INTERVAL_MS};
 pub use session::{
     PaneCursor, PaneEnvMutation, Session, SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL, VT_OWNER_TTL,
 };
@@ -1493,7 +1495,7 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
     let start = Instant::now();
     // Fields that may contain `|` ride `TAIL_SEP` after `pane_pid`.
     let format = concat!(
-        "#{pane_id}|#{@aoe_launch_identity}|",
+        "#{pane_id}|#{@aoe_launch_identity}|binding=#{@aoe_agent_pane}|",
         "#{session_name}|#{session_id}|#{pane_id}|#{@aoe_kind}|#{pane_index}|#{window_index}|#{pane_dead}|#{window_width}|#{window_height}",
         "|#{pane_current_command}",
         "|#{pane_start_command}|#{pane_pid}\x1f#{window_activity}\x1f#{@aoe_tool_owner}\x1f#{pane_title}"
@@ -1506,6 +1508,16 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let mut panes = parse_pane_metadata(&stdout);
+            // A stale/corrupt binding is unknown ownership, not a missing session.
+            for line in stdout.lines() {
+                let mut fields = line.splitn(4, '|');
+                let (_, _, binding, row) = (fields.next(), fields.next(), fields.next(), fields.next());
+                if binding.is_some_and(|binding| binding.starts_with("binding=") && binding != "binding=") {
+                    if let Some(name) = row.and_then(|row| row.split('|').next()).filter(|name| name.starts_with(SESSION_PREFIX)) {
+                        anyhow::ensure!(panes.contains_key(name), "Agent-pane binding unavailable for session '{name}'; restart the session to record its binding");
+                    }
+                }
+            }
             if panes.iter().any(|(name, pane)| {
                 name.starts_with(TOOL_PREFIX)
                     && (pane.pane_dead || matches!(pane.tool_owner, ToolPaneOwner::Unmarked))
@@ -1683,9 +1695,8 @@ fn split_pane_metadata_tail(line: &str) -> (&str, Option<&str>, Option<&str>, Op
 }
 
 /// Parse the output of `tmux list-panes -a` into a map of session name to pane metadata.
-/// Filters to aoe sessions and keeps each session's first-listed pane:
-/// `list-panes -a` lists windows by index, then panes by index, so that is the
-/// lowest window's lowest pane whatever `pane-base-index` is.
+/// Bound sessions select their recorded pane. Unbound snapshots retain the first-listed
+/// row for inventory only; capture and input must resolve/adopt an agent identity separately.
 fn parse_pane_metadata(output: &str) -> HashMap<String, PaneMetadata> {
     let mut map = HashMap::new();
     // Lowest window index per session, and the window each kept pane came from.
@@ -1704,6 +1715,14 @@ fn parse_pane_metadata(output: &str) -> HashMap<String, PaneMetadata> {
         } else {
             (line, None)
         };
+        let (line, binding) = if let Some(rest) = line.strip_prefix("binding=") {
+            let Some((encoded, rest)) = rest.split_once('|') else { continue; };
+            let binding = if encoded.is_empty() { None } else {
+                let Ok(binding) = agent_pane::Identity::decode(encoded) else { continue; };
+                Some(binding)
+            };
+            (rest, binding)
+        } else { (line, None) };
         // tmux 3.4 renders TAIL_SEP in octal; newer versions emit the raw byte.
         let (line, activity, tool_owner, pane_title) = split_pane_metadata_tail(line);
         let tool_owner = match tool_owner {
@@ -1764,6 +1783,10 @@ fn parse_pane_metadata(output: &str) -> HashMap<String, PaneMetadata> {
             continue;
         };
         let pane_pid = pane_pid.trim().parse().ok();
+        if binding.as_ref().is_some_and(|binding| binding.pane_id != pane_id
+            || binding.session_id != session_id || Some(binding.pid) != pane_pid) {
+            continue;
+        }
         if !session_name.starts_with(SESSION_PREFIX) {
             continue;
         }

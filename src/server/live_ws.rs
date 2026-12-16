@@ -1106,6 +1106,10 @@ async fn handle_live_ws_inner(
         }
     }
 
+    let name = tmux_name.clone();
+    let guarded_preview = tokio::task::spawn_blocking(move || {
+        crate::tmux::Session::from_name(&name).is_bound_agent_preview(&crate::tmux::TmuxCommandDeadline::new()).unwrap_or(true)
+    }).await.unwrap_or(true);
     let settings = Arc::new(LiveSettings::new());
     // Identifies this connection in the cross-process size-owner lock (shared
     // with the web PTY attach and the native TUI via tmux user options).
@@ -1123,7 +1127,7 @@ async fn handle_live_ws_inner(
     // The agent surface renders from the shared VT grid when one arms (the native TUI
     // preview shares it).
     #[cfg(unix)]
-    let vt_acquired = if transport == LiveTransport::Grid && config.tmux.vt_live {
+    let vt_acquired = if !guarded_preview && transport == LiveTransport::Grid && config.tmux.vt_live {
         let name = tmux_name.clone();
         tokio::task::spawn_blocking(move || {
             let deadline = crate::tmux::TmuxCommandDeadline::new();
@@ -1151,7 +1155,7 @@ async fn handle_live_ws_inner(
     // Snapshot surfaces arm a raw observer that builds no grid. It carries OSC 52
     // and wakes the capture loop on pane output, so an idle pane is not polled.
     #[cfg(unix)]
-    let observer_wanted = transport == LiveTransport::Snapshot || clipboard_forward;
+    let observer_wanted = !guarded_preview && (transport == LiveTransport::Snapshot || clipboard_forward);
     #[cfg(unix)]
     let osc52 = if observer_wanted && vt.is_none() {
         let name = tmux_name.clone();
@@ -1248,9 +1252,20 @@ async fn handle_live_ws_inner(
         let mut last_heartbeat = std::time::Instant::now() - SIZE_OWNER_HEARTBEAT;
         let mut last_reclaim = std::time::Instant::now() - SIZE_OWNER_HEARTBEAT;
         let mut last_holder_check = std::time::Instant::now();
+        let mut last_guarded_sample: Option<Instant> = None;
         loop {
             if capture_cancelled.is_cancelled() {
                 break;
+            }
+            if guarded_preview {
+                let screen = (capture_settings.screen_rows.load(Ordering::Relaxed) as usize).max(DEFAULT_WINDOW_LINES);
+                let small = capture_settings.window_lines.load(Ordering::Relaxed) <= screen * 4;
+                let interval = capture_interval_ms(capture_settings.fast.load(Ordering::Relaxed), small, false).max(crate::tmux::GUARDED_PREVIEW_INTERVAL_MS);
+                let wait = last_guarded_sample.map(|at| Duration::from_millis(interval).saturating_sub(at.elapsed())).unwrap_or_default();
+                tokio::select! {
+                    _ = capture_cancelled.cancelled() => break,
+                    _ = tokio::time::sleep(wait) => {}
+                }
             }
             // Whatever demoted this socket, a re-armed grid is not its to keep.
             // Other viewers keep their own handles.
@@ -1408,6 +1423,7 @@ async fn handle_live_ws_inner(
             };
 
             let sample_started = std::time::Instant::now();
+            if guarded_preview { last_guarded_sample = Some(sample_started); }
             let lines = capture_settings.window_lines.load(Ordering::Relaxed);
 
             // Fetch tmux's authoritative rendered cells.
@@ -1527,6 +1543,11 @@ async fn handle_live_ws_inner(
                                 )
                             }
                             Ok(_) => CaptureOutcome::Dead,
+                            Err(error) if guarded_preview || crate::tmux::is_agent_pane_refusal(&error) => {
+                                last_sent = None;
+                                last_published = None;
+                                CaptureOutcome::Frame(format!("Preview refused: {error:#}"), None, Vec::new())
+                            }
                             Err(_) => break,
                         }
                     }
@@ -1554,6 +1575,11 @@ async fn handle_live_ws_inner(
                         CaptureOutcome::Frame(capture.content, capture.cursor, capture.wrapped)
                     }
                     Ok(Ok(_)) => CaptureOutcome::Dead,
+                    Ok(Err(error)) if guarded_preview || crate::tmux::is_agent_pane_refusal(&error) => {
+                        last_sent = None;
+                        last_published = None;
+                        CaptureOutcome::Frame(format!("Preview refused: {error:#}"), None, Vec::new())
+                    }
                     _ => break,
                 };
             }
