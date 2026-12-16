@@ -625,7 +625,7 @@ impl Session {
         append_session_setup_args(&mut args, &target, &config, None);
         crate::tmux::append_session_kind_args(&mut args, &target, crate::tmux::SessionKind::Agent);
 
-        let output = crate::tmux::tmux_command().args(&args).output()?;
+        let output = crate::tmux::tmux_query_command().args(&args).output()?;
 
         // Never log argv: the pane command can contain legacy credentials.
         tracing::debug!(
@@ -868,8 +868,7 @@ impl Session {
 
     /// Return the TTY device for the agent pane.
     ///
-    /// OMP uses this device to key its terminal-session breadcrumb. Target the
-    /// first window's first pane for the same reason as [`Self::capture_pane`].
+    /// OMP keys its breadcrumb by this device. Use the same identity as capture/input.
     pub fn pane_tty(&self) -> Result<String> {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         let target = self.pane_target(None, &deadline)?;
@@ -1708,6 +1707,13 @@ impl Session {
         Ok(self.pane_target(None, deadline)?.is_bound_agent())
     }
 
+    pub(crate) fn pane_format(&self, format: &str, deadline: &crate::tmux::TmuxCommandDeadline) -> Result<String> {
+        let target = self.pane_target(None, deadline)?;
+        let args = ["display-message", "-p", "-t", &target.identity.pane_id, "-F", format].map(str::to_owned).to_vec();
+        let output = target.run(&[args], deadline)?;
+        Ok(String::from_utf8_lossy(&output.stdout).trim_end_matches('\n').to_owned())
+    }
+
     pub(crate) fn agent_pane_command(&self) -> Result<(String, String, bool)> {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         let target = self.pane_target(None, &deadline)?;
@@ -1851,33 +1857,6 @@ impl Session {
         let _ = crate::tmux::run_tmux_command_with_timeout(&mut command);
     }
 
-    /// Read the live vertical chrome (status-bar rows) for pane_target from
-    /// tmux. None when the geometry cannot be read; callers then size the
-    /// window with no chrome adjustment (the pre-#2766 behavior).
-    fn pane_chrome_rows_with_deadline(
-        &self,
-        pane_target: &str,
-        deadline: &crate::tmux::TmuxCommandDeadline,
-    ) -> Option<u16> {
-        let mut command = crate::tmux::tmux_command();
-        command.args([
-            "display-message",
-            "-p",
-            "-t",
-            pane_target,
-            "-F",
-            "#{window_height} #{pane_height}",
-        ]);
-        let output = deadline.run(&mut command).ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let line = String::from_utf8_lossy(&output.stdout);
-        let mut fields = line.split_whitespace();
-        let window_height: u16 = fields.next()?.parse().ok()?;
-        let pane_height: u16 = fields.next()?.parse().ok()?;
-        Some(chrome_rows(window_height, pane_height))
-    }
     /// Try to become the sole size owner of this session. Returns true if we
     /// hold the lock afterward.
     ///
@@ -2259,43 +2238,16 @@ impl Session {
         if cols == 0 || rows == 0 {
             return None;
         }
-        let pane_target = format!("={}:^", self.name);
-        let window_rows = self
-            .pane_chrome_rows_with_deadline(&pane_target, deadline)
-            .map(|chrome| rows.saturating_add(chrome))
-            .unwrap_or(rows);
-        // if-shell -F evaluates the owner/attachment guard and inserts this
-        // branch in the same tmux command queue. No other client can replace
-        // the guarded state between the check and resize-window.
-        //
-        // Target the FIRST window (`:^`) explicitly: a bare session target
-        // resolves to the session's current window, so on a session where the
-        // user created more windows the resize would land on the wrong one
-        // while the chrome probe above and the preview capture both use the
-        // first. The observed-size reconcile also reads the first window, so
-        // resizing any other would loop forever chasing a mismatch.
-        let target = Self::tmux_command_string_literal(&format!("={}:^", self.name));
-        let resize = format!(
-            "resize-window -t {target} -x {cols} -y {window_rows} ; display-message -p aoe-resize-applied"
-        );
-        let mut command = crate::tmux::tmux_command();
-        command.args([
-            "if-shell",
-            "-t",
-            &format!("={}:", self.name),
-            "-F",
-            condition,
-            &resize,
-        ]);
-        deadline
-            .run(&mut command)
-            .is_ok_and(|output| {
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout)
-                        .lines()
-                        .any(|line| line.trim() == "aoe-resize-applied")
-            })
-            .then_some(window_rows)
+        let target = self.pane_target(None, deadline).ok()?;
+        let probe = ["display-message", "-p", "-t", &target.identity.pane_id, "-F", "#{window_height} #{pane_height}"].map(str::to_owned).to_vec();
+        let output = target.run(&[probe], deadline).ok()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut fields = text.split_whitespace();
+        let window: u16 = fields.next()?.parse().ok()?;
+        let pane: u16 = fields.next()?.parse().ok()?;
+        let window_rows = rows.saturating_add(chrome_rows(window, pane));
+        let resize = ["resize-window", "-t", &target.identity.pane_id, "-x", &cols.to_string(), "-y", &window_rows.to_string()].map(str::to_owned).to_vec();
+        target.run_if(&[resize], condition, deadline).ok().map(|_| window_rows)
     }
 
     fn release_owner_at_with_deadline(

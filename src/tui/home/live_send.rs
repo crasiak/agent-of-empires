@@ -1075,20 +1075,8 @@ const PANE_COUNT_PROBE_MS: u64 = 1_000;
 /// Use the composite preview only for an unzoomed split window.
 /// Missing or malformed observations retain the single-pane transport.
 fn probe_pane_count(name: &str, deadline: &crate::tmux::TmuxCommandDeadline) -> u16 {
-    let mut command = crate::tmux::tmux_command();
-    command.args([
-        "display-message",
-        "-p",
-        "-t",
-        &format!("={name}:^"),
-        "-F",
-        "#{window_panes} #{window_zoomed_flag}",
-    ]);
-    let out = deadline
-        .run(&mut command)
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok());
+    let out = crate::tmux::Session::from_name(name)
+        .pane_format("#{window_panes} #{window_zoomed_flag}", deadline).ok();
     let Some(out) = out else { return 1 };
     let mut fields = out.split_whitespace();
     let count: u16 = fields.next().and_then(|f| f.parse().ok()).unwrap_or(1);
@@ -1504,10 +1492,10 @@ impl LiveCaptureWorker {
                 // channel, and resetting the arm latch lets a later re-enable arm afresh for
                 // the same target instead of waiting for a retarget.
                 #[cfg(unix)]
-                let vt_enabled = !scripted_capture && vt_enabled_cell.load(Ordering::Relaxed);
+                let vt_enabled = !scripted_capture && !guarded_preview && vt_enabled_cell.load(Ordering::Relaxed);
                 #[cfg(unix)]
                 let clipboard_capture_enabled =
-                    !scripted_capture && clipboard_capture_enabled_cell.load(Ordering::Relaxed);
+                    !scripted_capture && !guarded_preview && clipboard_capture_enabled_cell.load(Ordering::Relaxed);
                 // The throttle resets even when no channel is armed (a failed
                 // arm attempt), so re-enabling always arms on the next cycle.
                 #[cfg(unix)]

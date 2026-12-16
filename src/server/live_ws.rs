@@ -2364,10 +2364,21 @@ struct LiveStats {
     sync_held: u64,
 }
 
-/// Number of panes in the session's first window, or `None` if tmux could
-/// not answer.
+/// The agent's window and geometry; auxiliaries retain their existing pane selection.
 #[cfg(unix)]
 fn window_pane_probe(tmux_name: &str) -> Option<PaneProbe> {
+    let deadline = crate::tmux::TmuxCommandDeadline::new();
+    let session = crate::tmux::Session::from_name(tmux_name);
+    if session.is_bound_agent_preview(&deadline).ok()? {
+        let text = session.pane_format("#{window_panes} #{pane_id} #{pane_width} #{pane_height} #{history_size}", &deadline).ok()?;
+        let mut fields = text.split_whitespace();
+        return Some(PaneProbe {
+            count: fields.next()?.parse().ok()?,
+            pane0: fields.next()?.to_owned(),
+            size: (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?),
+            history: fields.next()?.parse().ok()?,
+        });
+    }
     let target = format!("={tmux_name}:^");
     let mut command = crate::tmux::tmux_command();
     command.args([

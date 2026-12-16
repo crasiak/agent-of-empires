@@ -127,26 +127,42 @@ impl Target {
 
     /// Each effect gets its own server-side guard, including the final acknowledgement.
     pub fn run(&self, commands: &[Vec<String>], deadline: &TmuxCommandDeadline) -> Result<std::process::Output> {
-        self.identity.check_births().map_err(|e| unavailable(&self.name, e, self.is_bound_agent()))?;
-        let condition = self.identity.condition(self.encoded.as_deref());
-        run_guarded(&self.identity.pane_id, &condition, commands, deadline)
-            .map_err(|e| unavailable(&self.name, e, self.is_bound_agent()))
+        self.run_if(commands, "1", deadline)
     }
+
+    pub fn run_if(&self, commands: &[Vec<String>], additional: &str, deadline: &TmuxCommandDeadline) -> Result<std::process::Output> {
+        self.identity.check_births().map_err(|e| self.refusal(e))?;
+        let binding = self.identity.condition(self.encoded.as_deref());
+        let condition = format!("#{{&&:{binding},{additional}}}");
+        run_guarded(&self.identity.pane_id, &condition, commands, deadline)
+            .map_err(|e| self.refusal(e))
+    }
+}
+
+fn command_arg(value: &str) -> String {
+    // Escape the command parser, not the effect's later format expansion.
+    let mut quoted = String::from("\"");
+    for ch in value.chars() {
+        if matches!(ch, '\\' | '"' | '$') { quoted.push('\\'); }
+        quoted.push(ch);
+    }
+    quoted.push('"');
+    quoted
 }
 
 fn run_guarded(pane: &str, condition: &str, commands: &[Vec<String>], deadline: &TmuxCommandDeadline) -> Result<std::process::Output> {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let refused = format!("{nonce}:refused");
     let complete = format!("{nonce}:complete\n");
-    let mut command = super::tmux_command();
+    let mut command = super::tmux_query_command();
     for (index, effect) in commands.iter().cloned()
         .chain(std::iter::once(vec!["display-message".into(), "-p".into(), complete.trim_end().into()]))
         .enumerate()
     {
         if index > 0 { command.arg(";"); }
-        command.args(["if-shell", "-t", pane, "-F", condition, "{"])
-            .args(&effect)
-            .args(["}", "{", "display-message", "-p", &refused, "}"]);
+        let effect = effect.iter().map(|arg| command_arg(arg)).collect::<Vec<_>>().join(" ");
+        let refusal = format!("display-message -p {}", command_arg(&refused));
+        command.args(["if-shell", "-t", pane, "-F", condition, &effect, &refusal]);
     }
     let mut output = deadline.run(&mut command)?;
     let text = String::from_utf8_lossy(&output.stdout);
@@ -156,7 +172,7 @@ fn run_guarded(pane: &str, condition: &str, commands: &[Vec<String>], deadline: 
 }
 
 fn snapshot(name: &str, deadline: &TmuxCommandDeadline) -> Result<(Vec<Candidate>, String, String)> {
-    let output = deadline.run(super::tmux_command().args(["list-panes", "-s", "-t", &format!("={name}:"), "-F", SNAPSHOT_FORMAT]))?;
+    let output = deadline.run(super::tmux_query_command().args(["list-panes", "-s", "-t", &format!("={name}:"), "-F", SNAPSHOT_FORMAT]))?;
     anyhow::ensure!(output.status.success(), "cannot list session panes");
     parse_snapshot(&String::from_utf8_lossy(&output.stdout))
 }
@@ -241,11 +257,10 @@ pub(super) fn resolve(name: &str, hint: Option<&AdoptionHint>, explicit: Option<
 fn publish(name: &str, identity: &Identity, encoded: &str, reason: &str, deadline: &TmuxCommandDeadline) -> Result<()> {
     identity.check_births()?;
     let nonce = uuid::Uuid::new_v4().simple().to_string();
-    let output = deadline.run(super::tmux_command().args([
-        "if-shell", "-t", &identity.pane_id, "-F", &identity.condition(Some("")), "{",
-        "set-option", "-t", &identity.session_id, OPTION, encoded, ";",
-        "set-option", "-t", &identity.session_id, REASON_OPTION, reason, ";",
-        "display-message", "-p", &nonce, "}",
+    let session = command_arg(&identity.session_id);
+    let effect = format!("set-option -t {session} {OPTION} {} ; set-option -t {session} {REASON_OPTION} {} ; display-message -p {nonce}", command_arg(encoded), command_arg(reason));
+    let output = deadline.run(super::tmux_query_command().args([
+        "if-shell", "-t", &identity.pane_id, "-F", &identity.condition(Some("")), &effect,
     ]))?;
     anyhow::ensure!(output.status.success() && output.stderr.is_empty() && String::from_utf8_lossy(&output.stdout).trim() == nonce, "binding changed before publication for session '{name}'");
     Ok(())
@@ -375,7 +390,13 @@ mod tests {
             let client = Session::from_name(guard.name()).with_agent_tool("not-the-tool");
             assert_eq!(client.live_pane_target_with_deadline(&TmuxCommandDeadline::new()).unwrap(), agent);
             assert_eq!(pane_field(&agent, "#{@aoe_agent_pane}"), original);
+            let shell_width = pane_field(&shell, "#{window_width}");
+            assert!(session.steal_size_owner("binding-fixture"));
+            assert!(session.resize_window_if_owner("binding-fixture", 72, 20));
+            assert_eq!(pane_field(&agent, "#{window_width}"), "72");
+            assert_eq!(pane_field(&shell, "#{window_width}"), shell_width);
             tmux(&["split-window", "-h", "-b", "-t", &agent, "sh"]);
+            assert!(session.pane_format("#{window_panes} #{window_zoomed_flag}", &TmuxCommandDeadline::new()).unwrap().starts_with("2 "));
             let geom = super::super::PaneGeom::parse(&pane_field(&agent, "#{pane_left} #{pane_top} #{pane_width} #{pane_height}")).unwrap();
             let (_, cursor) = session.capture_window_composited_with_cursor(20).unwrap();
             assert_eq!(cursor.unwrap().composite_pane0, Some(geom), "the bound pane, not layout pane zero, owns the cursor/input origin");
@@ -484,6 +505,7 @@ mod tests {
         use super::super::test_helpers::{only_pane_id, pane_field, require_tmux, settle_server, TmuxTestSession};
         require_tmux!();
         let _app = crate::session::test_support::isolate_app_dir();
+        let _locale = crate::session::test_support::EnvGuard::set(&[("LC_ALL", "C"), ("LC_CTYPE", "C"), ("LANG", "C")]);
         let directory = tempfile::tempdir().unwrap();
         settle_server();
         let guard = TmuxTestSession::new("agent_binding_new");
@@ -496,6 +518,10 @@ mod tests {
         assert_eq!(identity.pane_id, pane);
         assert_eq!(identity.pid.to_string(), pane_field(&pane, "#{pane_pid}"));
         identity.check_births().unwrap();
+        super::super::test_helpers::wait_for_pane_command(&pane, "cat");
+        let (resolved, command, _) = session.agent_pane_command().unwrap();
+        assert_eq!(resolved, pane);
+        assert_eq!(command, "cat");
         assert_eq!(pane_field(&pane, "#{@aoe_agent_pane_reason}"), "recorded at session creation");
     }
 
