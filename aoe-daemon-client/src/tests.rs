@@ -652,6 +652,7 @@ async fn start_mutation_posts_json_body_to_start_route() {
 
 #[tokio::test]
 async fn restart_request_encodes_the_session_id_as_one_path_segment() {
+    for extra_args in [None, Some(""), Some("  --flag 'two words' '' '$literal'\n  ")] {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let base = serve_mutation_once(
         "/api/sessions/{id}/restart",
@@ -666,7 +667,10 @@ async fn restart_request_encodes_the_session_id_as_one_path_segment() {
     .await;
     let client = DaemonClient::new(&base, None).unwrap();
     let receipt = client
-        .restart_session("sess/a?b", &RestartSessionBody::default(), "epoch-1")
+        .restart_session("sess/a?b", &RestartSessionBody {
+            extra_args: extra_args.map(str::to_owned),
+            ..Default::default()
+        }, "epoch-1")
         .await
         .unwrap();
     assert_eq!(receipt.cursor.epoch, "epoch-1");
@@ -679,6 +683,12 @@ async fn restart_request_encodes_the_session_id_as_one_path_segment() {
     assert_eq!(target.profile, "target-profile");
     let captured = next_request(rx).await;
     assert_eq!(captured.path, "/api/sessions/sess%2Fa%3Fb/restart");
+    assert_eq!(captured.method, "POST");
+    assert_eq!(captured.epoch.as_deref(), Some("epoch-1"));
+    let body: serde_json::Value = serde_json::from_slice(&captured.body).unwrap();
+    assert_eq!(body["extra_args"], serde_json::json!(extra_args));
+    assert!(body["tool"].is_null() && body["profile"].is_null() && body["command_override"].is_null());
+    }
 }
 #[tokio::test]
 async fn conflict_lifecycle_locked_maps_without_reading_body() {
