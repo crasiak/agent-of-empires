@@ -369,6 +369,16 @@ pub(crate) fn before_continuation_repair(pane: &str) {
     for hook in take_hooks(&CONTINUATION_REPAIR_HOOKS, pane) { hook(); }
 }
 
+static VERIFIED_IDLE_CAPTURE_HOOKS: HookRegistry = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn on_verified_idle_capture(pane: &str, hook: impl FnOnce() + Send + 'static) {
+    VERIFIED_IDLE_CAPTURE_HOOKS.lock().unwrap().push((pane.to_owned(), Box::new(hook)));
+}
+
+pub(crate) fn before_verified_idle_capture(pane: &str) {
+    for hook in take_hooks(&VERIFIED_IDLE_CAPTURE_HOOKS, pane) { hook(); }
+}
+
 mod tests {
     #[test]
     fn server_state_runs_under_the_tmux_command_timeout() {

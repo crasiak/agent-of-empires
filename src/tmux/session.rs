@@ -916,6 +916,18 @@ impl Session {
             .ok_or_else(|| anyhow::anyhow!("could not capture tmux pane '{pane}'"))
     }
 
+    /// Fresh visible screen only, with strict UTF-8 and no history or failure fallback.
+    pub(crate) fn try_capture_current_screen_in_with(
+        &self,
+        pane: &str,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<String> {
+        let checked = self.pane_target(Some(pane), deadline)?;
+        let capture = ["capture-pane", "-p", "-e", "-t", &checked.identity.pane_id].map(str::to_owned).to_vec();
+        let output = checked.run(&[capture], deadline)?;
+        Ok(String::from_utf8(output.stdout)?)
+    }
+
     /// `None` when the session is gone or `capture-pane` failed; `Err` when tmux could not run.
     fn capture(&self, lines: usize) -> Result<Option<String>> {
         self.capture_with(lines, &crate::tmux::TmuxCommandDeadline::new())
