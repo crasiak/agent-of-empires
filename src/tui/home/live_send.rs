@@ -1315,7 +1315,7 @@ impl LiveCaptureWorker {
             let mut last_target = String::new();
             let mut last_generation = 0;
             let mut observed_wake = 0;
-            let mut guarded_preview = false;
+            let mut classification = crate::tmux::PreviewClassification::default();
             let mut last_guarded_capture: Option<std::time::Instant> = None;
 
             #[cfg(unix)]
@@ -1425,7 +1425,7 @@ impl LiveCaptureWorker {
                 if capture_target_changed(&last_target, last_generation, &name, generation_now) {
                     last_target = name.clone();
                     last_generation = generation_now;
-                    guarded_preview = !scripted_capture && !name.is_empty() && crate::tmux::Session::from_name(&name).is_bound_agent_preview(&command_deadline).unwrap_or(true);
+                    classification = crate::tmux::PreviewClassification::default();
                     last_guarded_capture = None;
                     last_captured = None;
                     last_published_budget = 0;
@@ -1455,6 +1455,15 @@ impl LiveCaptureWorker {
                     last_pane_probe = None;
                     composite_layout = None;
                 }
+                let now = std::time::Instant::now();
+                if !scripted_capture && !name.is_empty()
+                    && classification.retry_due(now, interval_cell.load(Ordering::Relaxed))
+                {
+                    let result = crate::tmux::Session::from_name(&name)
+                        .is_bound_agent_preview(&command_deadline).ok();
+                    classification.observe(now, result);
+                }
+                let guarded_preview = !scripted_capture && !name.is_empty() && classification.guarded();
                 // Adopt finished arms before the enable checks below so a
                 // setting toggled off meanwhile tears the channel down at once.
                 #[cfg(unix)]

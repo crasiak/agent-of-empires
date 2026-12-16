@@ -1107,9 +1107,13 @@ async fn handle_live_ws_inner(
     }
 
     let name = tmux_name.clone();
-    let guarded_preview = tokio::task::spawn_blocking(move || {
-        crate::tmux::Session::from_name(&name).is_bound_agent_preview(&crate::tmux::TmuxCommandDeadline::new()).unwrap_or(true)
-    }).await.unwrap_or(true);
+    let attempted = Instant::now();
+    let classified = tokio::task::spawn_blocking(move || {
+        crate::tmux::Session::from_name(&name).is_bound_agent_preview(&crate::tmux::TmuxCommandDeadline::new())
+    }).await.ok().and_then(Result::ok);
+    let mut classification = crate::tmux::PreviewClassification::default();
+    classification.observe(attempted, classified);
+    let guarded_preview = classification.guarded();
     let settings = Arc::new(LiveSettings::new());
     // Identifies this connection in the cross-process size-owner lock (shared
     // with the web PTY attach and the native TUI via tmux user options).
@@ -1127,7 +1131,9 @@ async fn handle_live_ws_inner(
     // The agent surface renders from the shared VT grid when one arms (the native TUI
     // preview shares it).
     #[cfg(unix)]
-    let vt_acquired = if !guarded_preview && transport == LiveTransport::Grid && config.tmux.vt_live {
+    let grid_requested = transport == LiveTransport::Grid && config.tmux.vt_live;
+    #[cfg(unix)]
+    let vt_acquired = if !guarded_preview && grid_requested {
         let name = tmux_name.clone();
         tokio::task::spawn_blocking(move || {
             let deadline = crate::tmux::TmuxCommandDeadline::new();
@@ -1155,9 +1161,9 @@ async fn handle_live_ws_inner(
     // Snapshot surfaces arm a raw observer that builds no grid. It carries OSC 52
     // and wakes the capture loop on pane output, so an idle pane is not polled.
     #[cfg(unix)]
-    let observer_wanted = !guarded_preview && (transport == LiveTransport::Snapshot || clipboard_forward);
+    let observer_wanted = transport == LiveTransport::Snapshot || clipboard_forward;
     #[cfg(unix)]
-    let osc52 = if observer_wanted && vt.is_none() {
+    let osc52 = if !guarded_preview && observer_wanted && vt.is_none() {
         let name = tmux_name.clone();
         tokio::task::spawn_blocking(move || crate::tmux::vt::Osc52Channel::acquire(&name))
             .await
@@ -1200,7 +1206,7 @@ async fn handle_live_ws_inner(
         // Opened on the fallback because another process held the pipe: taking
         // the size lock may let this socket arm the grid.
         #[cfg(unix)]
-        let rearm_eligible = vt_pipe_owned;
+        let mut rearm_eligible = vt_pipe_owned;
         #[cfg(unix)]
         let mut vt_pipe_owned = vt_pipe_owned;
         // The grid in `capture_vt` came from a re-arm, so losing the lock releases it.
@@ -1257,16 +1263,57 @@ async fn handle_live_ws_inner(
             if capture_cancelled.is_cancelled() {
                 break;
             }
-            if guarded_preview {
-                let screen = (capture_settings.screen_rows.load(Ordering::Relaxed) as usize).max(DEFAULT_WINDOW_LINES);
-                let small = capture_settings.window_lines.load(Ordering::Relaxed) <= screen * 4;
-                let interval = capture_interval_ms(capture_settings.fast.load(Ordering::Relaxed), small, false).max(crate::tmux::GUARDED_PREVIEW_INTERVAL_MS);
+            let screen = (capture_settings.screen_rows.load(Ordering::Relaxed) as usize).max(DEFAULT_WINDOW_LINES);
+            let small = capture_settings.window_lines.load(Ordering::Relaxed) <= screen * 4;
+            let interval = capture_interval_ms(capture_settings.fast.load(Ordering::Relaxed), small, false).max(crate::tmux::GUARDED_PREVIEW_INTERVAL_MS);
+            if classification.guarded() {
                 let wait = last_guarded_sample.map(|at| Duration::from_millis(interval).saturating_sub(at.elapsed())).unwrap_or_default();
                 tokio::select! {
                     _ = capture_cancelled.cancelled() => break,
                     _ = tokio::time::sleep(wait) => {}
                 }
             }
+            let now = Instant::now();
+            if classification.retry_due(now, interval) {
+                let name = capture_tmux.clone();
+                let classified = tokio::task::spawn_blocking(move || {
+                    crate::tmux::Session::from_name(&name).is_bound_agent_preview(&crate::tmux::TmuxCommandDeadline::new())
+                }).await.ok().and_then(Result::ok);
+                classification.observe(now, classified);
+                #[cfg(unix)]
+                if !classification.guarded() {
+                    // Retry the skipped initial transport choice, not a size-lock takeover.
+                    if grid_requested {
+                        let name = capture_tmux.clone();
+                        let acquired = tokio::task::spawn_blocking(move || {
+                            crate::tmux::vt::VtChannel::acquire_with_deadline(&name, &crate::tmux::TmuxCommandDeadline::new())
+                        }).await.ok();
+                        vt_pipe_owned = matches!(acquired, Some(Err(crate::tmux::vt::VtUnavailable::PipeOwned)));
+                        rearm_eligible = vt_pipe_owned;
+                        if let Some(Ok(ch)) = acquired {
+                            vt_clipboard_seen = ch.clipboard_sequence();
+                            vt_rx = Some(ch.subscribe());
+                            *capture_slot.lock().unwrap() = Some(Arc::clone(&ch));
+                            capture_vt = Some(ch);
+                        }
+                    }
+                    if observer_wanted && capture_vt.is_none() {
+                        let name = capture_tmux.clone();
+                        capture_osc52 = tokio::task::spawn_blocking(move || crate::tmux::vt::Osc52Channel::acquire(&name)).await.ok().flatten();
+                        if let Some(ch) = capture_osc52.as_ref() {
+                            osc52_seen = ch.clipboard_sequence();
+                            output_rx = Some(ch.subscribe_output());
+                        }
+                        last_observer_try = Instant::now();
+                    }
+                    dirty = true;
+                    last_published = None;
+                    last_sent = None;
+                    announced_transport = None;
+                    first_publish_wait_started = None;
+                }
+            }
+            let guarded_preview = classification.guarded();
             // Whatever demoted this socket, a re-armed grid is not its to keep.
             // Other viewers keep their own handles.
             #[cfg(unix)]
@@ -1379,7 +1426,7 @@ async fn handle_live_ws_inner(
             // A leftover pipe refuses the guarded arm until the pane next writes.
             #[cfg(unix)]
             if observer_retry_due(
-                transport == LiveTransport::Snapshot,
+                !guarded_preview && transport == LiveTransport::Snapshot,
                 capture_vt.is_none() && capture_osc52.is_none(),
                 last_observer_try.elapsed(),
             ) {

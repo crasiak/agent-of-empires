@@ -108,56 +108,65 @@ fn unlinked_continuations(rows: &[&[u8]], wraps: &[u32], history: usize) -> Vec<
 /// visible screen) one row per capture, which starts each row's escape state
 /// afresh, so the link is reopened there. A row whose text changed since
 /// `body` was taken is left as it was.
-pub(crate) fn relink_continuations(
+pub(super) fn relink_continuations(
     target: &str,
     body: &mut Vec<u8>,
     wraps: &[u32],
     pane_height: u16,
+    binding: Option<&super::agent_pane::Target>,
     deadline: &crate::tmux::TmuxCommandDeadline,
-) {
+) -> anyhow::Result<()> {
+    let target = binding.map_or(target, |checked| checked.identity.pane_id.as_str());
     let text = body.strip_suffix(b"\n").unwrap_or(body);
     let rows: Vec<&[u8]> = text.split(|&b| b == b'\n').collect();
     let Some(history) = rows.len().checked_sub(usize::from(pane_height)) else {
-        return;
+        return Ok(());
     };
     let wanted = unlinked_continuations(&rows, wraps, history);
     if wanted.is_empty() {
-        return;
+        return Ok(());
     }
     let lines: Vec<String> = wanted
         .iter()
         .map(|&i| (i as i64 - history as i64).to_string())
         .collect();
-    let mut command = crate::tmux::tmux_command();
-    for (n, line) in lines.iter().enumerate() {
-        if n > 0 {
-            command.arg(";");
+    let commands = lines.iter().map(|line| {
+        ["capture-pane", "-t", target, "-p", "-e", "-N", "-S", line, "-E", line]
+            .map(str::to_owned).to_vec()
+    }).collect::<Vec<_>>();
+    #[cfg(test)]
+    super::test_helpers::before_continuation_repair(target);
+    let read = (|| -> anyhow::Result<Vec<u8>> {
+        if let Some(binding) = binding {
+            let mut rows = Vec::new();
+            // Repeated guards include the receipt; bound argv size on macOS too.
+            for batch in commands.chunks(16) {
+                rows.extend(binding.run(batch, deadline)?.stdout);
+            }
+            Ok(rows)
+        } else {
+            let mut command = crate::tmux::tmux_command();
+            for (index, args) in commands.iter().enumerate() {
+                if index > 0 { command.arg(";"); }
+                command.args(args);
+            }
+            let output = deadline.run(&mut command)?;
+            anyhow::ensure!(output.status.success(), "continuation capture failed");
+            Ok(output.stdout)
         }
-        command.args([
-            "capture-pane",
-            "-t",
-            target,
-            "-p",
-            "-e",
-            "-N",
-            "-S",
-            line,
-            "-E",
-            line,
-        ]);
-    }
-    let Ok(out) = deadline.run(&mut command) else {
-        return;
+    })();
+    let bytes = match read {
+        Ok(bytes) => bytes,
+        Err(error) if binding.is_some_and(|target| target.is_bound_agent()) => return Err(error),
+        Err(_) => return Ok(()),
     };
-    if !out.status.success() {
-        return;
-    }
-    let fresh = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
+    let fresh = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
     let fresh: Vec<&[u8]> = fresh.split(|&b| b == b'\n').collect();
     if fresh.len() != wanted.len() {
-        return;
+        return Ok(());
     }
     *body = splice_rows(&rows, &wanted, &fresh, body.ends_with(b"\n"));
+    Ok(())
 }
 
 /// `rows` with each `at` row's leading unlinked run linked as its `fresh`

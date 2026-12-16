@@ -1,6 +1,6 @@
 //! tmux session management
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::io::Write;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -620,12 +620,17 @@ impl Session {
             Some(&wrapped_command),
             size,
         );
-        args.splice(2..2, ["-P".to_owned(), "-F".to_owned(), super::agent_pane::SNAPSHOT_FORMAT.to_owned()]);
+        let creation_nonce = uuid::Uuid::new_v4();
+        args.splice(2..2, [
+            "-P".to_owned(), "-F".to_owned(), super::agent_pane::creation_format(),
+            "-e".to_owned(), format!("{}={creation_nonce}", super::agent_pane::CREATION_KEY),
+        ]);
         let target = format!("={}:", self.name);
         append_session_setup_args(&mut args, &target, &config, None);
         crate::tmux::append_session_kind_args(&mut args, &target, crate::tmux::SessionKind::Agent);
 
-        let output = crate::tmux::tmux_query_command().args(&args).output()?;
+        let output = crate::tmux::tmux_query_command().args(&args).output()
+            .with_context(|| format!("new-session failed without an ownership receipt for '{}'; cleanup refused", self.name))?;
 
         // Never log argv: the pane command can contain legacy credentials.
         tracing::debug!(
@@ -635,23 +640,22 @@ impl Session {
             "tmux new-session completed"
         );
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!("Failed to create tmux session: {}", stderr);
-        }
-
-        super::agent_pane::record_new(&self.name, &output.stdout)?;
-
-        // The pane unlinking the file acknowledges it; tmux `-d` can return first.
-        if !env_file.wait_until_consumed(Duration::from_secs(5)) {
-            refresh_session_cache();
-            let _ = self.kill();
-            bail!("Pane did not consume its protected launch script");
-        }
-        env_file.disarm();
         super::refresh_session_cache();
-
-        Ok(())
+        let created = super::agent_pane::Newborn::from_output(&output.stdout, creation_nonce)
+            .with_context(|| format!("Cannot establish newborn ownership for session '{}'; cleanup refused (tmux status {}, stderr: {})", self.name, output.status, String::from_utf8_lossy(&output.stderr)))?;
+        let result = (|| {
+            if !output.status.success() {
+                bail!("Failed to create tmux session: {}", String::from_utf8_lossy(&output.stderr));
+            }
+            created.record(&self.name)?;
+            // The pane unlinking the file acknowledges it; tmux -d can return first.
+            anyhow::ensure!(env_file.wait_until_consumed(Duration::from_secs(5)), "Pane did not consume its protected launch script");
+            env_file.disarm();
+            Ok(())
+        })();
+        let result = created.finish(&self.name, result);
+        super::refresh_session_cache();
+        result
     }
 
     pub fn is_pane_dead(&self) -> bool {
@@ -1279,8 +1283,9 @@ impl Session {
                                 &mut rows,
                                 &wrapped,
                                 cursor.pane_height,
+                                Some(&checked),
                                 deadline,
-                            );
+                            )?;
                         }
                         (String::from_utf8_lossy(&rows).into_owned(), wrapped)
                     }
@@ -1651,7 +1656,7 @@ impl Session {
                 &String::from_utf8_lossy(&rows),
                 &String::from_utf8_lossy(joined),
             );
-            crate::tmux::wraps::relink_continuations(&target, &mut rows, &wraps, height, deadline);
+            crate::tmux::wraps::relink_continuations(&target, &mut rows, &wraps, height, Some(&checked), deadline)?;
         }
         Ok((
             String::from_utf8_lossy(&rows).into_owned(),
@@ -1833,28 +1838,17 @@ impl Session {
         Ok(())
     }
 
-    /// Restore automatic window sizing after live-send forced a manual
-    /// size. tmux's `resize-window -x -y` silently switches the window-
-    /// size option to `manual`, so without this call a later
-    /// `attach-session` from a full-size terminal would keep the window
-    /// at the small preview dimensions live-send left behind. Re-setting
-    /// the option to `latest` is the documented escape hatch and matches
-    /// the policy `append_window_size_args` installs at session create.
-    /// Best-effort: failures (session gone, tmux ENOENT) are swallowed
-    /// so a stuck pane never blocks the user's exit from live mode.
+    /// Best-effort restoration of the bound window, without overriding a live size owner.
     pub fn reset_size_to_latest_client(&self) {
-        if !self.exists() {
-            return;
-        }
-        let mut command = crate::tmux::tmux_command();
-        command.args([
-            "set-option",
-            "-t",
-            &format!("={}:", self.name),
-            "window-size",
-            "latest",
-        ]);
-        let _ = crate::tmux::run_tmux_command_with_timeout(&mut command);
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+        let Ok((owner, heartbeat)) = self.owner_snapshot_with_deadline(SIZE_OWNER_OPT, SIZE_OWNER_HB_OPT, &deadline) else { return; };
+        if !owner.is_empty() && heartbeat.parse::<u64>().ok().is_none_or(|hb| {
+            now_ms().saturating_sub(hb) <= SIZE_OWNER_TTL.as_millis() as u64
+        }) { return; }
+        let Ok(target) = self.pane_target(None, &deadline) else { return; };
+        let condition = Self::owner_pair_condition(SIZE_OWNER_OPT, SIZE_OWNER_HB_OPT, &owner, &heartbeat);
+        let restore = ["set-option", "-w", "-t", &target.identity.pane_id, "window-size", "latest"].map(str::to_owned).to_vec();
+        let _ = target.run_if(&[restore], &condition, &deadline);
     }
 
     /// Try to become the sole size owner of this session. Returns true if we
@@ -1969,24 +1963,7 @@ impl Session {
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) {
         let condition = Self::owner_pair_condition(opt, hb_opt, owner_id, &heartbeat.to_string());
-        let target = Self::tmux_command_string_literal(&format!("={}:", self.name));
-        let mut release =
-            format!("set-option -u -t {target} {opt} ; set-option -u -t {target} {hb_opt}");
-        if restore_window_size {
-            release.push_str(&format!(" ; set-option -t {target} window-size latest"));
-        }
-        let mut command = crate::tmux::tmux_command();
-        command.args([
-            "if-shell",
-            "-t",
-            &format!("={}:", self.name),
-            "-F",
-            &condition,
-            &release,
-        ]);
-        if let Err(error) = deadline.run(&mut command) {
-            tracing::debug!(target: "tmux.command", %error, "owner release failed");
-        }
+        self.release_owner_if_with_deadline(opt, hb_opt, &condition, restore_window_size, deadline);
     }
 
     fn owner_snapshot_with_deadline(
@@ -2260,21 +2237,29 @@ impl Session {
     ) {
         let owner_id = Self::tmux_format_literal(owner_id);
         let condition = format!("#{{==:#{{{opt}}},{owner_id}}}");
-        let target = Self::tmux_command_string_literal(&format!("={}:", self.name));
-        let mut release =
-            format!("set-option -u -t {target} {opt} ; set-option -u -t {target} {hb_opt}");
+        self.release_owner_if_with_deadline(opt, hb_opt, &condition, restore_window_size, deadline);
+    }
+
+    fn release_owner_if_with_deadline(
+        &self, opt: &str, hb_opt: &str, condition: &str, restore_window_size: bool,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) {
         if restore_window_size {
-            release.push_str(&format!(" ; set-option -t {target} window-size latest"));
+            let Ok(checked) = self.pane_target(None, deadline) else { return; };
+            let session = Self::tmux_command_string_literal(&checked.identity.session_id);
+            let pane = Self::tmux_command_string_literal(&checked.identity.pane_id);
+            let release = format!("set-option -w -t {pane} window-size latest ; set-option -u -t {session} {opt} ; set-option -u -t {session} {hb_opt}");
+            // Owner changes are one conditional batch; the outer receipt guard survives them.
+            let command = ["if-shell", "-t", &checked.identity.pane_id, "-F", condition, &release].map(str::to_owned).to_vec();
+            if let Err(error) = checked.run(&[command], deadline) {
+                tracing::debug!(target: "tmux.command", %error, "size owner release refused");
+            }
+            return;
         }
+        let target = Self::tmux_command_string_literal(&format!("={}:", self.name));
+        let release = format!("set-option -u -t {target} {opt} ; set-option -u -t {target} {hb_opt}");
         let mut command = crate::tmux::tmux_command();
-        command.args([
-            "if-shell",
-            "-t",
-            &format!("={}:", self.name),
-            "-F",
-            &condition,
-            &release,
-        ]);
+        command.args(["if-shell", "-t", &format!("={}:", self.name), "-F", condition, &release]);
         if let Err(error) = deadline.run(&mut command) {
             tracing::debug!(target: "tmux.command", %error, "owner release failed");
         }

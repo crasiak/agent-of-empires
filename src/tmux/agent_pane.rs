@@ -10,6 +10,28 @@ pub(super) const OPTION: &str = "@aoe_agent_pane";
 const REASON_OPTION: &str = "@aoe_agent_pane_reason";
 pub(super) const SNAPSHOT_FORMAT: &str = "#{session_id}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{pane_current_command}\t#{@aoe_agent_pane}\t#{@aoe_kind}";
 
+/// Unknown classifications stay conservative without becoming a cached agent verdict.
+#[derive(Default)]
+pub(crate) struct PreviewClassification {
+    guarded: Option<bool>,
+    attempted: Option<std::time::Instant>,
+}
+
+impl PreviewClassification {
+    pub(crate) fn guarded(&self) -> bool { self.guarded.unwrap_or(true) }
+
+    pub(crate) fn retry_due(&self, now: std::time::Instant, refresh_ms: u64) -> bool {
+        self.guarded.is_none() && self.attempted.is_none_or(|at| {
+            now.saturating_duration_since(at) >= std::time::Duration::from_millis(refresh_ms.max(super::GUARDED_PREVIEW_INTERVAL_MS))
+        })
+    }
+
+    pub(crate) fn observe(&mut self, now: std::time::Instant, result: Option<bool>) {
+        self.attempted = Some(now);
+        self.guarded = result;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct AdoptionHint {
     pub tool: String,
@@ -233,7 +255,7 @@ pub(super) fn resolve(name: &str, hint: Option<&AdoptionHint>, explicit: Option<
             let matched = if pid.is_some() { "PID" } else { "agent-tool" };
             // Adopt-once holds per tmux-server lifetime, not across server/options loss.
             let reason = format!("binding absent (legacy or lost with tmux server); re-adopted on unique {matched} match");
-            publish(name, &identity, &encoded, &reason, deadline)?;
+            publish(name, &identity, &encoded, &reason, None, deadline)?;
             tracing::warn!(target: "session.status", session = name, %reason, pane = %pane.pane_id, "agent-pane binding adopted");
             Target { identity, encoded: Some(encoded), name: name.into() }
         } else {
@@ -254,23 +276,110 @@ pub(super) fn resolve(name: &str, hint: Option<&AdoptionHint>, explicit: Option<
     })
 }
 
-fn publish(name: &str, identity: &Identity, encoded: &str, reason: &str, deadline: &TmuxCommandDeadline) -> Result<()> {
+fn publish(name: &str, identity: &Identity, encoded: &str, reason: &str, creation_nonce: Option<uuid::Uuid>, deadline: &TmuxCommandDeadline) -> Result<()> {
     identity.check_births()?;
+    let mut condition = identity.condition(Some(""));
+    if let Some(nonce) = creation_nonce {
+        condition = format!("#{{&&:{condition},#{{==:#{{{CREATION_KEY}}},{nonce}}}}}");
+    }
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let session = command_arg(&identity.session_id);
     let effect = format!("set-option -t {session} {OPTION} {} ; set-option -t {session} {REASON_OPTION} {} ; display-message -p {nonce}", command_arg(encoded), command_arg(reason));
     let output = deadline.run(super::tmux_query_command().args([
-        "if-shell", "-t", &identity.pane_id, "-F", &identity.condition(Some("")), &effect,
+        "if-shell", "-t", &identity.pane_id, "-F", &condition, &effect,
     ]))?;
     anyhow::ensure!(output.status.success() && output.stderr.is_empty() && String::from_utf8_lossy(&output.stdout).trim() == nonce, "binding changed before publication for session '{name}'");
     Ok(())
 }
 
-pub(super) fn record_new(name: &str, output: &[u8]) -> Result<()> {
-    let (panes, _, _) = parse_snapshot(&String::from_utf8_lossy(output)).context("new-session did not return its pane identity")?;
-    anyhow::ensure!(panes.len() == 1, "new-session returned ambiguous pane identity");
-    let identity = Identity::capture(&panes[0])?;
-    publish(name, &identity, &identity.encode()?, "recorded at session creation", &TmuxCommandDeadline::new())
+pub(super) const CREATION_KEY: &str = "AOE_AGENT_CREATION_ID";
+
+pub(super) fn creation_format() -> String {
+    format!("#{{pid}}\t#{{socket_path}}\t#{{session_id}}\t#{{pane_id}}\t#{{pane_pid}}\t#{{{CREATION_KEY}}}")
+}
+
+/// The session environment nonce is installed by new-session itself, not a later name lookup.
+#[derive(Clone)]
+pub(super) struct Newborn {
+    server: crate::session::TmuxServerIdentity,
+    session_id: String,
+    pane_id: String,
+    pid: u32,
+    nonce: uuid::Uuid,
+}
+
+impl Newborn {
+    pub fn from_output(output: &[u8], nonce: uuid::Uuid) -> Result<Self> {
+        anyhow::ensure!(output.len() <= 8192, "oversized newborn receipt");
+        let text = std::str::from_utf8(output)?;
+        let fields = text.trim_end_matches('\n').split('\t').collect::<Vec<_>>();
+        anyhow::ensure!(fields.len() == 6, "invalid newborn receipt");
+        let server_pid: u32 = fields[0].parse()?;
+        let pid: u32 = fields[4].parse()?;
+        anyhow::ensure!(
+            server_pid > 1 && pid > 1
+                && fields[1].starts_with('/') && !fields[1].contains('\n')
+                && fields[2].strip_prefix('$').is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()))
+                && crate::session::launch_identity::valid_pane_id(fields[3])
+                && uuid::Uuid::parse_str(fields[5])? == nonce,
+            "invalid newborn identity or creation nonce"
+        );
+        let server = crate::session::TmuxServerIdentity {
+            socket: fields[1].into(),
+            pid: server_pid,
+            birth: crate::process::process_birth_identity(server_pid)?
+                .ok_or_else(|| anyhow::anyhow!("creation server birth is unavailable"))?,
+        };
+        Ok(Self { server, session_id: fields[2].into(), pane_id: fields[3].into(), pid, nonce })
+    }
+
+    pub fn record(&self, name: &str) -> Result<()> {
+        let identity = Identity {
+            server: self.server.clone(), session_id: self.session_id.clone(),
+            pane_id: self.pane_id.clone(), pid: self.pid,
+            birth: crate::process::process_birth_identity(self.pid)?
+                .ok_or_else(|| anyhow::anyhow!("newborn pane birth is unavailable"))?,
+            nonce: self.nonce,
+        };
+        publish(name, &identity, &identity.encode()?, "recorded at session creation", Some(self.nonce), &TmuxCommandDeadline::new())
+    }
+
+    fn cleanup(&self) -> Result<()> {
+        anyhow::ensure!(crate::process::process_birth_is_live(self.server.pid, &self.server.birth)?, "creation server was replaced");
+        let mut condition = "1".to_owned();
+        for (field, value) in [
+            ("pid", self.server.pid.to_string()),
+            ("socket_path", self.server.socket.clone()),
+            ("session_id", self.session_id.clone()),
+            (CREATION_KEY, self.nonce.to_string()),
+        ] {
+            condition = format!("#{{&&:{condition},#{{==:#{{{field}}},{}}}}}", Session::tmux_format_literal(&value));
+        }
+        let effect = format!("kill-session -t {}", command_arg(&self.session_id));
+        let refused = format!("{}:cleanup-refused", self.nonce);
+        let refusal = format!("display-message -p {}", command_arg(&refused));
+        let output = TmuxCommandDeadline::new().run(super::tmux_query_command().args([
+            "if-shell", "-t", &self.session_id, "-F", &condition, &effect, &refusal,
+        ]))?;
+        // No post-kill acknowledgement: killing the last session may exit the server.
+        anyhow::ensure!(output.status.success() && output.stderr.is_empty() && output.stdout.is_empty(), "original creation session absent or cleanup fence refused");
+        Ok(())
+    }
+
+    pub fn finish<T>(&self, name: &str, result: Result<T>) -> Result<T> {
+        result.map_err(|error| {
+            let cleanup = match self.cleanup() {
+                Ok(()) => "removed the original creation session".to_owned(),
+                Err(refusal) => format!("cleanup refused or unconfirmed: {refusal:#}"),
+            };
+            tracing::warn!(target: "session.create", session = name,
+                server_pid = self.server.pid, server_socket = %self.server.socket,
+                server_birth = ?self.server.birth, session_id = %self.session_id,
+                pane_id = %self.pane_id, creation_nonce = %self.nonce, %cleanup,
+                "newborn setup failed");
+            error.context(format!("Newborn setup for session '{name}': {cleanup}"))
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -391,10 +500,23 @@ mod tests {
             assert_eq!(client.live_pane_target_with_deadline(&TmuxCommandDeadline::new()).unwrap(), agent);
             assert_eq!(pane_field(&agent, "#{@aoe_agent_pane}"), original);
             let shell_width = pane_field(&shell, "#{window_width}");
+            tmux(&["set-option", "-w", "-t", &shell, "window-size", "largest"]);
             assert!(session.steal_size_owner("binding-fixture"));
             assert!(session.resize_window_if_owner("binding-fixture", 72, 20));
             assert_eq!(pane_field(&agent, "#{window_width}"), "72");
             assert_eq!(pane_field(&shell, "#{window_width}"), shell_width);
+            tmux(&["select-window", "-t", &shell]);
+            session.reset_size_to_latest_client();
+            session.release_size_owner("not-the-owner");
+            assert_eq!(tmux(&["show-options", "-w", "-v", "-t", &agent, "window-size"]), "manual");
+            session.release_size_owner("binding-fixture");
+            assert!(session.size_owner().is_none());
+            assert_eq!(tmux(&["show-options", "-w", "-v", "-t", &agent, "window-size"]), "latest");
+            tmux(&["resize-window", "-t", &agent, "-x", "72", "-y", "20"]);
+            tmux(&["select-window", "-t", &shell]);
+            session.reset_size_to_latest_client();
+            assert_eq!(tmux(&["show-options", "-w", "-v", "-t", &agent, "window-size"]), "latest");
+            assert_eq!(tmux(&["show-options", "-w", "-v", "-t", &shell, "window-size"]), "largest");
             tmux(&["split-window", "-h", "-b", "-t", &agent, "sh"]);
             assert!(session.pane_format("#{window_panes} #{window_zoomed_flag}", &TmuxCommandDeadline::new()).unwrap().starts_with("2 "));
             let geom = super::super::PaneGeom::parse(&pane_field(&agent, "#{pane_left} #{pane_top} #{pane_width} #{pane_height}")).unwrap();
@@ -501,6 +623,39 @@ mod tests {
     }
 
     #[test]
+    fn continuation_repair_refuses_a_move_or_respawn_after_the_primary_read() {
+        use super::super::test_helpers::{on_continuation_repair, require_tmux, TmuxTestSession};
+        require_tmux!();
+        for moved in [true, false] {
+            let (guard, _, agent) = legacy_fixture("1");
+            let session = Session::from_name(guard.name()).with_agent_tool("cat");
+            let checked = session.pane_target(None, &TmuxCommandDeadline::new()).unwrap();
+            let read = ["capture-pane", "-p", "-t", &agent].map(str::to_owned).to_vec();
+            let primary = checked.run(&[read], &TmuxCommandDeadline::new()).unwrap();
+            assert!(String::from_utf8_lossy(&primary.stdout).contains("AGENT_ONLY"));
+            let foreign = TmuxTestSession::new("agent_repair_foreign");
+            let destination = tmux(&["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", foreign.name(), "cat"]);
+            let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reached = fired.clone();
+            let changed = agent.clone();
+            on_continuation_repair(&agent, move || {
+                reached.store(true, std::sync::atomic::Ordering::SeqCst);
+                if moved { tmux(&["join-pane", "-d", "-s", &changed, "-t", &destination]); }
+                else { tmux(&["respawn-pane", "-k", "-t", &changed, "cat"]); }
+            });
+            // Synthetic link rows drive repair independently of the installed tmux's OSC 8 support.
+            let mut rows = b"\x1b]8;;https://fixture.invalid\x1b\\A\x1b]8;;\x1b\\\nB\n".to_vec();
+            let original = rows.clone();
+            let error = super::super::wraps::relink_continuations(&agent, &mut rows, &[0], 2, Some(&checked), &TmuxCommandDeadline::new()).unwrap_err();
+            assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(is_refusal(&error), "{error:#}");
+            assert_eq!(rows, original, "refused repair must not publish replacement rows");
+            if moved { assert!(crate::process::process_birth_is_live(checked.identity.pid, &checked.identity.birth).unwrap()); }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn creation_records_newborn_identity_before_any_lookup() {
         use super::super::test_helpers::{only_pane_id, pane_field, require_tmux, settle_server, TmuxTestSession};
         require_tmux!();
@@ -523,6 +678,107 @@ mod tests {
         assert_eq!(resolved, pane);
         assert_eq!(command, "cat");
         assert_eq!(pane_field(&pane, "#{@aoe_agent_pane_reason}"), "recorded at session creation");
+    }
+
+    #[test]
+    fn unknown_preview_classification_retries_on_its_floor_then_recovers() {
+        let start = std::time::Instant::now();
+        for refresh in [25, 750] {
+            let floor = refresh.max(super::super::GUARDED_PREVIEW_INTERVAL_MS);
+            let at = |ms| start + std::time::Duration::from_millis(ms);
+            let mut state = PreviewClassification::default();
+            assert!(state.retry_due(start, refresh));
+            state.observe(start, None);
+            assert!(state.guarded());
+            for ms in 0..floor { assert!(!state.retry_due(at(ms), refresh)); }
+            assert!(state.retry_due(at(floor), refresh));
+            state.observe(at(floor), None);
+            assert!(state.guarded());
+            assert!(!state.retry_due(at(2 * floor - 1), refresh));
+            assert!(state.retry_due(at(2 * floor), refresh));
+            state.observe(at(2 * floor), Some(false));
+            assert!(!state.guarded(), "auxiliary transports must become eligible without retargeting");
+            assert!(!state.retry_due(at(100 * floor), refresh));
+            let mut agent = PreviewClassification::default();
+            agent.observe(start, Some(true));
+            assert!(agent.guarded());
+            assert!(!agent.retry_due(at(100 * floor), refresh));
+        }
+    }
+
+    #[test]
+    fn newborn_receipt_rejects_missing_malformed_or_foreign_creation_identity() {
+        let nonce = uuid::Uuid::new_v4();
+        let foreign = uuid::Uuid::new_v4();
+        for output in [
+            String::new(),
+            format!("11\t/tmp/socket\t$2\t%3\t22\t{foreign}\n"),
+            format!("11\t/tmp/socket\tbad-session\t%3\t22\t{nonce}\n"),
+            format!("11\t/tmp/socket\t$2\tbad-pane\t22\t{nonce}\n"),
+            format!("11\trelative/socket\t$2\t%3\t22\t{nonce}\n"),
+        ] {
+            assert!(Newborn::from_output(output.as_bytes(), nonce).is_err());
+        }
+    }
+
+    fn newborn_fixture() -> (super::super::test_helpers::TmuxTestSession, Newborn) {
+        let guard = super::super::test_helpers::TmuxTestSession::new("agent_newborn_fence");
+        let nonce = uuid::Uuid::new_v4();
+        let output = TmuxCommandDeadline::new().run(super::super::tmux_query_command().args([
+            "new-session", "-d", "-P", "-F", &creation_format(),
+            "-e", &format!("{CREATION_KEY}={nonce}"), "-s", guard.name(), "cat",
+        ])).unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let receipt = Newborn::from_output(&output.stdout, nonce).unwrap();
+        (guard, receipt)
+    }
+
+    #[test]
+    fn failed_newborn_cleanup_owns_the_session_even_after_its_pane_dies() {
+        use super::super::test_helpers::{pane_field, require_tmux, TmuxTestSession};
+        require_tmux!();
+        let sentinel = TmuxTestSession::new("agent_newborn_sentinel");
+        tmux(&["new-session", "-d", "-s", sentinel.name(), "cat"]);
+        let (guard, receipt) = newborn_fixture();
+        tmux(&["set-option", "-w", "-t", &receipt.pane_id, "remain-on-exit", "on"]);
+        tmux(&["respawn-pane", "-k", "-t", &receipt.pane_id, "true"]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pane_field(&receipt.pane_id, "#{pane_dead}") != "1" {
+            assert!(std::time::Instant::now() < deadline, "owned pane did not exit");
+            std::thread::yield_now();
+        }
+        let recording = receipt.record(guard.name());
+        assert!(recording.is_err());
+        let failure = receipt.finish(guard.name(), recording).unwrap_err();
+        assert!(failure.to_string().contains("removed the original creation session"), "{failure:#}");
+        assert!(!Session::from_name(guard.name()).exists_live());
+        assert!(Session::from_name(sentinel.name()).exists_live());
+    }
+
+    #[test]
+    fn newborn_cleanup_refuses_replacement_nonce_loss_and_wrong_server() {
+        use super::super::test_helpers::{require_tmux, TmuxTestSession};
+        require_tmux!();
+        let sentinel = TmuxTestSession::new("agent_newborn_keep_server");
+        tmux(&["new-session", "-d", "-s", sentinel.name(), "cat"]);
+        let (guard, receipt) = newborn_fixture();
+        let mut wrong_server = receipt.clone();
+        wrong_server.server.socket.push_str(".foreign");
+        assert!(wrong_server.cleanup().is_err());
+        let mut wrong_birth = receipt.clone();
+        wrong_birth.server.pid = std::process::id();
+        assert!(wrong_birth.cleanup().is_err());
+        assert!(Session::from_name(guard.name()).exists_live());
+        tmux(&["set-environment", "-u", "-t", &receipt.session_id, CREATION_KEY]);
+        assert!(receipt.record(guard.name()).is_err(), "recording must still require the creation nonce");
+        assert!(receipt.cleanup().is_err());
+        assert!(Session::from_name(guard.name()).exists_live());
+        tmux(&["kill-session", "-t", &receipt.session_id]);
+        tmux(&["new-session", "-d", "-s", guard.name(), "cat"]);
+        let failure: Result<()> = receipt.finish(guard.name(), Err(anyhow::anyhow!("forced setup failure")));
+        assert!(failure.unwrap_err().to_string().contains("cleanup refused or unconfirmed"));
+        assert!(Session::from_name(guard.name()).exists_live(), "same-name replacement must survive");
+        assert!(Session::from_name(sentinel.name()).exists_live());
     }
 
     #[test]

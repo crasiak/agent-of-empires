@@ -1381,8 +1381,9 @@ fn capture_seed_stream<S>(
         &mut body.rows,
         &body.wraps,
         state.pane_height,
+        binding,
         deadline,
-    );
+    ).ok()?;
     let stream = assemble_seed_stream(&body.rows, &body.wraps, &state, (cols, rows));
     Some((stream, sampled))
 }

@@ -347,7 +347,7 @@ impl HomeView {
         let Some(tokens) = permission_response_tokens(&response, choice) else {
             return;
         };
-        let tmux_session = match crate::tmux::Session::new(&inst.id, &inst.title) {
+        let tmux_session = match inst.tmux_session() {
             Ok(s) => s,
             Err(e) => {
                 self.info_dialog = Some(InfoDialog::new(
@@ -408,7 +408,7 @@ impl HomeView {
             ));
             return;
         }
-        let tmux = match crate::tmux::Session::new(&inst.id, &inst.title) {
+        let tmux = match inst.tmux_session() {
             Ok(session) => session,
             Err(error) => {
                 self.info_dialog = Some(InfoDialog::new("Respond Failed", &error.to_string()));
