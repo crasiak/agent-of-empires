@@ -1,0 +1,129 @@
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub fn replace_frontend(src: &Path, dst: &Path) -> io::Result<()> {
+    let src = validate_source(src, dst)?;
+    if dst.exists() {
+        std::fs::remove_dir_all(dst)?;
+    }
+    copy_dir(&src, dst)
+}
+
+fn validate_source(src: &Path, dst: &Path) -> io::Result<PathBuf> {
+    let src = src.canonicalize()?;
+    let output = match dst.canonicalize() {
+        Ok(output) => output,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let parent = dst.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "output must have a parent"))?;
+            let name = dst.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "output must have a name"))?;
+            parent.canonicalize()?.join(name)
+        }
+        Err(error) => return Err(error),
+    };
+    // Either overlap deletes the input or copies the output back into itself.
+    if src.starts_with(&output) || output.starts_with(&src) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!(
+            "AOE_WEB_DIST {} overlaps output {}", src.display(), output.display(),
+        )));
+    }
+    if !src.join("index.html").is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!(
+            "AOE_WEB_DIST {} must contain an index.html file", src.display(),
+        )));
+    }
+    Ok(src)
+}
+
+fn copy_dir(src: &Path, dst: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let dst_path = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &dst_path)?;
+        } else {
+            std::fs::copy(entry.path(), dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_prebuilt_sources_leave_existing_output_untouched() -> io::Result<()> {
+        for case in ["same", "nested", "ancestor", "missing_index", "index_directory", "missing_source"] {
+            let root = tempfile::tempdir()?;
+            let output = root.path().join("web/dist");
+            std::fs::create_dir_all(&output)?;
+            std::fs::write(output.join("index.html"), b"previous frontend")?;
+            let source = match case {
+                "same" => output.clone(),
+                "nested" => output.join("assets/prebuilt"),
+                "ancestor" => root.path().join("web"),
+                _ => root.path().join("prebuilt"),
+            };
+            if case != "missing_source" {
+                std::fs::create_dir_all(&source)?;
+                match case {
+                    "same" | "missing_index" => {}
+                    "index_directory" => std::fs::create_dir(source.join("index.html"))?,
+                    _ => std::fs::write(source.join("index.html"), b"new frontend")?,
+                }
+            }
+            let result = replace_frontend(&source, &output);
+            assert!(result.is_err(), "{case}");
+            assert_eq!(std::fs::read(output.join("index.html"))?, b"previous frontend", "{case}");
+            if matches!(case, "nested" | "ancestor") {
+                assert_eq!(std::fs::read(source.join("index.html"))?, b"new frontend", "{case}");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_aliases_cannot_hide_overlap() -> io::Result<()> {
+        for nested in [false, true] {
+            let root = tempfile::tempdir()?;
+            let output = root.path().join("web/dist");
+            std::fs::create_dir_all(&output)?;
+            std::fs::write(output.join("index.html"), b"previous frontend")?;
+            let source = if nested { output.join("nested") } else { output.clone() };
+            if nested {
+                std::fs::create_dir(&source)?;
+                std::fs::write(source.join("index.html"), b"new frontend")?;
+            }
+            let alias = root.path().join("alias");
+            std::os::unix::fs::symlink(&source, &alias)?;
+            assert!(replace_frontend(&alias, &output).is_err());
+            assert_eq!(std::fs::read(output.join("index.html"))?, b"previous frontend");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn independent_prebuilt_source_replaces_or_creates_output() -> io::Result<()> {
+        for existing_output in [false, true] {
+            let root = tempfile::tempdir()?;
+            let source = root.path().join("web/dist-prebuilt");
+            let output = root.path().join("web/dist");
+            std::fs::create_dir_all(source.join("assets"))?;
+            std::fs::create_dir_all(output.parent().unwrap())?;
+            std::fs::write(source.join("index.html"), b"new frontend")?;
+            std::fs::write(source.join("assets/bundle.js"), b"bundle\0bytes")?;
+            if existing_output {
+                std::fs::create_dir(&output)?;
+                std::fs::write(output.join("stale"), b"old frontend")?;
+            }
+            replace_frontend(&source, &output)?;
+            assert_eq!(std::fs::read(output.join("index.html"))?, b"new frontend");
+            assert_eq!(std::fs::read(output.join("assets/bundle.js"))?, b"bundle\0bytes");
+            assert!(!output.join("stale").exists());
+            assert_eq!(std::fs::read(source.join("index.html"))?, b"new frontend");
+        }
+        Ok(())
+    }
+}

@@ -1,6 +1,9 @@
 // Shared with `tests/integration/build_version_rerun.rs`.
 include!("build_git_watch.rs");
 
+#[cfg(feature = "web")]
+mod build_web_dist;
+
 fn main() {
     check_stale_build_cache();
     emit_build_version();
@@ -133,6 +136,7 @@ fn build_frontend() {
     use std::path::Path;
     use std::process::Command;
 
+    println!("cargo:rerun-if-changed=build_web_dist.rs");
     println!("cargo:rerun-if-changed=web/src");
     println!("cargo:rerun-if-changed=web/index.html");
     println!("cargo:rerun-if-changed=web/package.json");
@@ -155,12 +159,8 @@ fn build_frontend() {
 
     if let Ok(dist_src) = std::env::var("AOE_WEB_DIST") {
         eprintln!("Using pre-built web frontend from AOE_WEB_DIST={dist_src}");
-        let src = Path::new(&dist_src);
-        let dst = Path::new("web/dist");
-        if dst.exists() {
-            std::fs::remove_dir_all(dst).expect("Failed to remove existing web/dist");
-        }
-        copy_dir(src, dst);
+        build_web_dist::replace_frontend(Path::new(&dist_src), Path::new("web/dist"))
+            .unwrap_or_else(|error| panic!("Invalid AOE_WEB_DIST={dist_src}: {error}"));
         return;
     }
 
@@ -229,20 +229,6 @@ fn maybe_install_web_deps() {
             "`npm {install_cmd}` failed in web/. \
              Run `cd web && npm {install_cmd}` to see the full error."
         );
-    }
-}
-
-#[cfg(feature = "web")]
-fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
-    std::fs::create_dir_all(dst).expect("Failed to create directory");
-    for entry in std::fs::read_dir(src).expect("Failed to read directory") {
-        let entry = entry.expect("Failed to read entry");
-        let dst_path = dst.join(entry.file_name());
-        if entry.file_type().expect("Failed to get file type").is_dir() {
-            copy_dir(&entry.path(), &dst_path);
-        } else {
-            std::fs::copy(entry.path(), dst_path).expect("Failed to copy file");
-        }
     }
 }
 
