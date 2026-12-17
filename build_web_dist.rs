@@ -96,7 +96,11 @@ mod tests {
 
         for valid in [true, false] {
             let root = tempfile::tempdir()?;
-            let name = std::ffi::OsString::from_vec(b"prebuilt-\xff".to_vec());
+            let name = if valid {
+                std::ffi::OsString::from("prebuilt")
+            } else {
+                std::ffi::OsString::from_vec(b"prebuilt-\xff".to_vec())
+            };
             let source = root.path().join(name);
             let output = root.path().join("web/dist");
             std::fs::create_dir_all(&output)?;
