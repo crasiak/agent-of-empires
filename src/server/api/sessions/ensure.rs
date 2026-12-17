@@ -251,10 +251,9 @@ fn agent_pane_in(
     if !instance.expects_shell()
         && instance.launches_agent_itself()
         && !(trust_hook_status && instance.hook_status().is_some())
+        && crate::tmux::utils::is_pane_running_shell_command(&command, protected)
     {
-        if crate::tmux::utils::is_pane_running_shell_command(&command, protected) {
-            return Ok(None);
-        }
+        return Ok(None);
     }
     Ok(Some((session.name().to_owned(), pane_id)))
 }
