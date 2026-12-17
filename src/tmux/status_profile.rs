@@ -2,7 +2,7 @@
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
@@ -58,14 +58,44 @@ pub fn deserialize_rules<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<String>, D::Error> {
     let rules = Vec::<String>::deserialize(deserializer)?;
-    Ok(rules.into_iter().filter(|rule| {
-        if let Err(error) = parse_rule(rule) {
-            tracing::warn!(target: "tmux.status", %rule, %error, "ignoring invalid status profile rule");
-            false
-        } else {
-            true
-        }
-    }).collect())
+    Ok(rules
+        .into_iter()
+        .filter(|rule| {
+            if let Err(error) = parse_rule(rule) {
+                warn_invalid_rule(rule, &error);
+                false
+            } else {
+                true
+            }
+        })
+        .collect())
+}
+
+const WARNING_CACHE_LIMIT: usize = 64;
+
+fn remember_warning(recent: &mut VecDeque<String>, rule: &str) -> bool {
+    if recent.iter().any(|seen| seen == rule) {
+        return false;
+    }
+    if recent.len() == WARNING_CACHE_LIMIT {
+        recent.pop_front();
+    }
+    recent.push_back(rule.to_owned());
+    true
+}
+
+fn warn_invalid_rule(rule: &str, error: &anyhow::Error) {
+    static RECENT: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+    let warn = {
+        let mut recent = RECENT
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        remember_warning(&mut recent, rule)
+    };
+    if warn {
+        tracing::warn!(target: "tmux.status", %rule, %error, "ignoring invalid status profile rule");
+    }
 }
 
 pub fn resolve(
@@ -128,8 +158,8 @@ pub(crate) fn session_lock(name: &str) -> Arc<Mutex<()>> {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("tmux session disappeared during status profile application")]
-pub(crate) struct SessionGone;
+#[error("tmux target disappeared during status profile application")]
+pub(crate) struct TargetGone;
 
 const SAVED: &str = "@aoe_status_restore";
 const SESSION_OPTIONS: &[(&str, &str)] = &[
@@ -154,13 +184,16 @@ fn run(args: &[&str]) -> Result<String> {
     let output = crate::tmux::run_tmux_command_with_timeout(&mut command)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.contains("can't find session") || stderr.contains("no such session") {
-            return Err(SessionGone.into());
-        }
-        if args.first() == Some(&"show-options")
-            && stderr.trim() == format!("invalid option: {SAVED}")
+        if [
+            "can't find session",
+            "no such session",
+            "can't find window",
+            "no such window",
+        ]
+        .iter()
+        .any(|message| stderr.contains(message))
         {
-            return Ok(String::new());
+            return Err(TargetGone.into());
         }
         bail!("tmux status profile: {stderr}");
     }
@@ -256,7 +289,21 @@ fn apply(session_name: &str, profile: StatusProfile) -> Result<bool> {
 pub(crate) fn apply_locked(session_name: &str, profile: StatusProfile) -> Result<bool> {
     let target = format!("={session_name}:");
     let lean = profile == StatusProfile::Lean;
-    if !lean && run(&["show-options", "-v", "-t", &target, SAVED])?.is_empty() {
+    // A quiet option read also hides missing targets; the final check must still fail for those.
+    if !lean
+        && run(&[
+            "show-options",
+            "-qv",
+            "-t",
+            &target,
+            SAVED,
+            ";",
+            "has-session",
+            "-t",
+            &target,
+        ])?
+        .is_empty()
+    {
         return Ok(false);
     }
     let windows = run(&[
@@ -446,7 +493,12 @@ mod tests {
         assert_eq!(query("=profile-test:", "status-left"), "local left");
         assert!(apply("missing-session", StatusProfile::Detailed)
             .unwrap_err()
-            .is::<SessionGone>());
+            .is::<TargetGone>());
+        assert!(
+            run(&["show-options", "-w", "-t", "@999999999", "automatic-rename"])
+                .unwrap_err()
+                .is::<TargetGone>()
+        );
         run(&["link-window", "-s", &first_window, "-t", "untouched:5"]).unwrap();
         assert!(apply("profile-test", StatusProfile::Lean).is_err());
         assert_eq!(query("=profile-test:", "status-right"), "new global bar");
@@ -497,6 +549,23 @@ mod tests {
         );
         assert_eq!(query("=profile-test:", "@aoe_title"), "after");
         assert_eq!(query("=profile-test:", "@aoe_branch"), "new");
+    }
+
+    #[test]
+    fn invalid_rule_warnings_are_deduplicated_and_bounded() {
+        let mut recent = VecDeque::new();
+        assert!(remember_warning(&mut recent, "group:team=invalid"));
+        assert!(!remember_warning(&mut recent, "group:team=invalid"));
+        for index in 0..WARNING_CACHE_LIMIT {
+            assert!(remember_warning(
+                &mut recent,
+                &format!("group:team-{index}=invalid")
+            ));
+        }
+        assert_eq!(recent.len(), WARNING_CACHE_LIMIT);
+        assert!(!remember_warning(&mut recent, "group:team-63=invalid"));
+        assert!(remember_warning(&mut recent, "group:team=invalid"));
+        assert_eq!(recent.len(), WARNING_CACHE_LIMIT);
     }
 
     #[test]
