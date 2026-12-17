@@ -3999,6 +3999,29 @@ pub enum TmuxSettingMode {
 #[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]
 #[setting_section(name = "tmux", category = "Tmux")]
 pub struct TmuxConfig {
+    /// Lean uses built-in tmux formats only. Detailed keeps the existing status bar policy.
+    #[serde(default)]
+    #[setting(
+        label = "Status profile",
+        widget = "select",
+        options = "detailed:Detailed,lean:Lean",
+        summary = "Lean avoids status shell jobs. Detailed keeps your existing bar."
+    )]
+    pub status_profile: crate::tmux::status_profile::StatusProfile,
+
+    /// Overrides such as group:team=lean or session:ID=detailed. Session rules win,
+    /// then the nearest parent group; later rules break ties.
+    #[serde(
+        default,
+        deserialize_with = "crate::tmux::status_profile::deserialize_rules"
+    )]
+    #[setting(
+        label = "Status profile rules",
+        widget = "list",
+        summary = "Use group:PATH=lean or session:ID=detailed. Session rules win over groups."
+    )]
+    pub status_profile_rules: Vec<String>,
+
     /// Control tmux status bar styling (Auto respects your tmux config).
     #[serde(default)]
     #[setting(
@@ -4181,6 +4204,8 @@ impl Default for SystemdSettings {
 impl Default for TmuxConfig {
     fn default() -> Self {
         Self {
+            status_profile: Default::default(),
+            status_profile_rules: Vec::new(),
             status_bar: TmuxSettingMode::Auto,
             mouse: TmuxSettingMode::Auto,
             clipboard: TmuxSettingMode::Auto,

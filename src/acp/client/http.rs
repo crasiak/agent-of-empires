@@ -1204,6 +1204,18 @@ impl HttpClient {
         Ok(crate::daemon::decode_json::<LogFilterReply>(res).await?)
     }
 
+    pub async fn set_status_profile(
+        &self,
+        body: &crate::tmux::status_profile::StatusProfileRequest,
+    ) -> Result<serde_json::Value, HttpError> {
+        let url = format!("{}/api/tmux/status-profile", self.endpoint.base_url);
+        let response = check_global_status(
+            self.execute_elevated(|| self.http.post(&url).json(body))
+                .await?,
+        )?;
+        Ok(crate::daemon::decode_json(response).await?)
+    }
+
     /// Lightweight reachability probe used by `require_daemon` (when
     /// `AOE_DAEMON_URL` is set, we fail loud before falling into raw
     /// reqwest transport errors) and `aoe serve --status` (renders

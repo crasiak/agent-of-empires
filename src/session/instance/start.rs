@@ -1177,6 +1177,9 @@ impl Instance {
         let branch = self.worktree_info.as_ref().map(|w| w.branch.clone());
         let sandbox = self.sandbox_display();
         let options_profile = profile.to_string();
+        let options_id = self.id.clone();
+        let options_group = self.group_path.clone();
+        let options_state = format!("{:?}", self.status);
         match std::thread::Builder::new()
             .name(format!("finalize-tmux-{}", instance_id_for_log))
             .spawn(move || {
@@ -1187,7 +1190,13 @@ impl Instance {
                         branch.as_deref(),
                         sandbox.as_ref(),
                         &options_profile,
+                        (&options_id, &options_group),
                     );
+                    if crate::tmux::status_profile::configured(&options_profile, &options_id, &options_group)
+                        == crate::tmux::status_profile::StatusProfile::Lean
+                    {
+                        let _ = crate::tmux::status_profile::refresh_state(&session_name, &options_state);
+                    }
                 })) {
                     tracing::error!(target: "session.store", "finalize-tmux thread panicked: {:?}", panic);
                 }

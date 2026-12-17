@@ -168,13 +168,36 @@ pub fn apply_all_tmux_options(
     branch: Option<&str>,
     sandbox: Option<&SandboxDisplay>,
     profile: &str,
+    identity: (&str, &str),
 ) {
     use crate::session::config::{resolve_tmux_setting, TmuxSetting, TmuxSettingAction};
     use crate::tui::styles::load_theme;
 
     let config = crate::tmux::tmux_option_config(profile);
 
-    if resolve_tmux_setting(TmuxSetting::StatusBar, &config) == TmuxSettingAction::Apply {
+    let status_profile = super::status_profile::resolve(&config.tmux, identity.0, identity.1);
+    let lock = super::status_profile::session_lock(session_name);
+    let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+    let (restored, lean_applied) = match apply_selected_status_bar_locked(
+        session_name,
+        title,
+        branch,
+        sandbox,
+        &config,
+        status_profile,
+    ) {
+        Ok(restored) => (
+            restored,
+            status_profile == super::status_profile::StatusProfile::Lean,
+        ),
+        Err(error) => {
+            tracing::warn!(target: "tmux.status", %error, "failed to apply status profile; applying existing tmux settings");
+            (false, false)
+        }
+    };
+    if lean_applied || restored {
+        // The selected profile already painted or restored the bar.
+    } else if resolve_tmux_setting(TmuxSetting::StatusBar, &config) == TmuxSettingAction::Apply {
         // tmux takes hex colors itself, so palette mode does not apply here.
         let theme = load_theme(&crate::session::config::resolve_theme_name());
 
@@ -213,6 +236,30 @@ pub fn apply_all_tmux_options(
             }
         }
     }
+}
+
+pub(crate) fn apply_selected_status_bar_locked(
+    session_name: &str,
+    title: &str,
+    branch: Option<&str>,
+    sandbox: Option<&SandboxDisplay>,
+    config: &crate::session::Config,
+    selected: super::status_profile::StatusProfile,
+) -> Result<bool> {
+    use crate::session::config::{resolve_tmux_setting, TmuxSetting, TmuxSettingAction};
+    let paint = || {
+        let theme = crate::tui::styles::load_theme(&crate::session::config::resolve_theme_name());
+        apply_status_bar(session_name, title, branch, sandbox, &theme)
+    };
+    let owns_bar = resolve_tmux_setting(TmuxSetting::StatusBar, config) == TmuxSettingAction::Apply;
+    if selected == super::status_profile::StatusProfile::Lean && owns_bar {
+        paint()?;
+    }
+    let restored = super::status_profile::apply_locked(session_name, selected)?;
+    if selected == super::status_profile::StatusProfile::Detailed && restored && owns_bar {
+        paint()?;
+    }
+    Ok(restored)
 }
 
 /// Session info retrieved from tmux user options.
