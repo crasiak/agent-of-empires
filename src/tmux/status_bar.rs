@@ -176,6 +176,14 @@ pub fn apply_all_tmux_options(
     let config = crate::tmux::tmux_option_config(profile);
 
     let status_profile = super::status_profile::resolve(&config.tmux, identity.0, identity.1);
+    if status_profile == super::status_profile::StatusProfile::Lean
+        && resolve_tmux_setting(TmuxSetting::StatusBar, &config) == TmuxSettingAction::Apply
+    {
+        let theme = load_theme(&crate::session::config::resolve_theme_name());
+        if let Err(error) = apply_status_bar(session_name, title, branch, sandbox, &theme) {
+            tracing::debug!(target: "tmux.status", %error, "failed to prepare detailed bar before lean snapshot");
+        }
+    }
     let restored = match super::status_profile::apply(session_name, status_profile) {
         Ok(restored) => restored,
         Err(error) => {

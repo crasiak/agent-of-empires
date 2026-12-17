@@ -41,11 +41,19 @@ pub async fn run_profile(profile: &str, args: TmuxProfileArgs) -> Result<()> {
         ProfileSelection::Inherit => None,
     };
     let client = crate::acp::client::HttpClient::new(crate::acp::client::require_daemon().await?)?;
-    let reply = client.set_status_profile(&StatusProfileRequest {
-        profile: profile.to_owned(), session: args.session, group: args.group, selection,
-    }).await?;
+    let reply = client
+        .set_status_profile(&StatusProfileRequest {
+            profile: profile.to_owned(),
+            session: args.session,
+            group: args.group,
+            selection,
+        })
+        .await?;
     println!("{}", serde_json::to_string_pretty(&reply)?);
-    if reply["failed"].as_array().is_some_and(|failures| !failures.is_empty()) {
+    if reply["failed"]
+        .as_array()
+        .is_some_and(|failures| !failures.is_empty())
+    {
         anyhow::bail!("Saved selection, but some live sessions could not be updated");
     }
     Ok(())

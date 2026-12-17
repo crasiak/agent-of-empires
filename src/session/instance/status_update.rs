@@ -234,7 +234,10 @@ impl Instance {
                 if crate::tmux::status_profile::resolve(&config.tmux, &self.id, &self.group_path)
                     == crate::tmux::status_profile::StatusProfile::Lean
                 {
-                    if let Err(error) = crate::tmux::status_profile::refresh_state(name, &format!("{:?}", self.status)) {
+                    if let Err(error) = crate::tmux::status_profile::refresh_state(
+                        name,
+                        &format!("{:?}", self.status),
+                    ) {
                         tracing::debug!(target: "tmux.status", %error, "failed to refresh lean state");
                     }
                 }

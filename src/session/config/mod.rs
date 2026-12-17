@@ -4011,7 +4011,10 @@ pub struct TmuxConfig {
 
     /// Overrides such as group:team=lean or session:ID=detailed. Session rules win,
     /// then the nearest parent group; later rules break ties.
-    #[serde(default, deserialize_with = "crate::tmux::status_profile::deserialize_rules")]
+    #[serde(
+        default,
+        deserialize_with = "crate::tmux::status_profile::deserialize_rules"
+    )]
     #[setting(
         label = "Status profile rules",
         widget = "list",

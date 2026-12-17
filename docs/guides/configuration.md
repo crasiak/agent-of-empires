@@ -602,6 +602,8 @@ The command's environment carries:
 
 ```toml
 [tmux]
+status_profile = "detailed"
+status_profile_rules = [] # e.g. ["group:background=lean", "session:SESSION_ID=detailed"]
 status_bar = "auto"
 mouse = "auto"
 clipboard = "auto"
@@ -612,6 +614,8 @@ stop_grace_secs = 10
 
 | Option | Default | Description |
 |--------|---------|-------------|
+| `status_profile` | `"detailed"` | `"lean"` uses built-in formats for the session name and AoE state, without status shell jobs. `"detailed"` keeps the existing `status_bar` policy. |
+| `status_profile_rules` | `[]` | `session:ID=lean` or `group:PATH=detailed`. Session IDs win over group rules, then the nearest parent group wins. Later rules break ties. Profile overrides replace the rule list. |
 | `status_bar` | `"auto"` | Paint AoE's themed status bar on its sessions. `"auto"` defers whenever you have a tmux config; `"enabled"` always paints it. `"disabled"` reverts AoE's session-scoped `status*` overrides so your config governs, rather than hiding the bar. |
 | `mouse` | `"auto"` | Enable copy-mode scrolling on AoE sessions. `"auto"` defers only when your tmux config sets `mouse`, and enables it otherwise; `"enabled"` always enables it and `"disabled"` disables it. |
 | `clipboard` | `"auto"` | Forward OSC 52 clipboard writes to your terminal or dashboard using `set-clipboard on` and `allow-passthrough on`. `"auto"` defers to each option in your tmux config; `"enabled"` always sets them. Live-send forwarding stays on for both modes regardless of tmux config. `"disabled"` turns forwarding off. |
@@ -620,6 +624,19 @@ Detection for the per-option modes (`mouse`, `clipboard`) reads `~/.tmux.conf`, 
 | `socket_name` | unset | Private tmux server name (`tmux -L <name>`), separating AoE from hand-managed sessions. Leave unset to share the default server. Bare names only; `/` or `\` is ignored. Applied at the next AoE start. Global/profile only. |
 | `vt_live` | `true` | Render agent previews and the web dashboard's agent terminal from a persistent VT channel: `tmux pipe-pane` streams the pane into an in-process terminal grid, and on tmux 3.8 or newer keystrokes go back over the same socket (older tmux keeps `send-keys`). The paired host and container shells and every fallback keep tmux's rendered `capture-pane` snapshots to avoid prompt-paint races; there a raw observer retains OSC 52 clipboard forwarding and wakes the capture loop on pane output, without affecting rendering. A split window is composited from `capture-pane` snapshots, with the TUI preview keeping pane 0 on its VT grid. Disabling this setting puts every surface on the slower `capture-pane` / `send-keys` path. Applies in place on the next TUI capture cycle. |
 | `stop_grace_secs` | `10` | Seconds a stopped Agent's processes get to exit after SIGTERM before AoE sends SIGKILL. Stop returns as soon as they exit, so the wait only lasts this long for an Agent that ignores SIGTERM. The default covers a `ledger run` supervisor, which waits up to 5 s for its harness and proxy before recording the run's finish. `0` kills at once; at most `60`. Global only. |
+
+### Switch status profiles without restarting an Agent
+
+```sh
+aoe -p personal tmux profile lean                         # Profile default
+aoe -p personal tmux profile detailed --session SESSION_ID # Stable, full session ID
+aoe -p personal tmux profile lean --group background      # Group and descendants
+aoe -p personal tmux profile inherit --session SESSION_ID # Remove that rule
+```
+
+The CLI asks the Daemon to save the profile configuration and update live matching Agent sessions. Session rules still win when a group or profile changes. `inherit` without a selector removes the profile's default override. Config-file and settings-editor changes apply on the next session start; use the CLI to apply them live. After moving a session between groups or manually adding a window, run the CLI selection again to apply its current rules and cover its current windows.
+
+Lean overrides `status`, `status-left`, `status-right`, their lengths, `status-interval` and the complete `status-format` array on the selected session. It disables automatic window renaming on existing windows so a global pane-name shell helper does not run. It refuses windows linked to another session rather than changing that other session's behavior. It never edits your tmux configuration or global bar options. Switching back restores prior local values; options that were inherited follow the current globals. The reserved `@aoe_status_restore` option holds that snapshot while lean is active. State comes from AoE's observed Agent state, so it can be unknown or stale while the Daemon is not observing the Agent. User hooks and programs inside panes remain outside this status profile.
 
 ## systemd
 
