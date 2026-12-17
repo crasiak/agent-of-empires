@@ -102,7 +102,10 @@ mod tests {
             std::fs::create_dir_all(&output)?;
             std::fs::write(output.join("index.html"), b"previous frontend")?;
             assert!(!use_prebuilt_frontend(None, &output)?);
-            assert_eq!(std::fs::read(output.join("index.html"))?, b"previous frontend");
+            assert_eq!(
+                std::fs::read(output.join("index.html"))?,
+                b"previous frontend"
+            );
             if valid {
                 std::fs::create_dir(&source)?;
                 std::fs::write(source.join("index.html"), b"new frontend")?;
