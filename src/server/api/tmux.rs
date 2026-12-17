@@ -15,6 +15,7 @@ static SELECTION_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new((
 
 pub async fn set_status_profile(
     State(state): State<Arc<AppState>>,
+    _guard: super::mutation_guard::ElevatedMutationGuard,
     Json(mut body): Json<StatusProfileRequest>,
 ) -> Response {
     if state.read_only {
@@ -23,6 +24,9 @@ pub async fn set_status_profile(
     if state.cityhall_mode {
         return super::cityhall_response();
     }
+    body.group = body
+        .group
+        .map(|group| group.trim_end_matches('/').to_owned());
     if body.session.is_some() && body.group.is_some() {
         return (StatusCode::BAD_REQUEST, "Choose session or group, not both").into_response();
     }
@@ -76,6 +80,7 @@ pub async fn set_status_profile(
         let config = crate::tmux::tmux_option_config(&body.profile);
         let mut applied = Vec::new();
         let mut failed = Vec::new();
+        let mut skipped = Vec::new();
         for row in rows {
             let matches = body.session.as_ref().is_none_or(|id| *id == row.id)
                 && body.group.as_ref().is_none_or(|group| {
@@ -89,20 +94,31 @@ pub async fn set_status_profile(
                 continue;
             }
             let Some(name) = row.tmux_env_session_name() else {
+                skipped.push(row.id);
                 continue;
             };
             let selected =
                 crate::tmux::status_profile::resolve(&config.tmux, &row.id, &row.group_path);
-            match crate::tmux::status_profile::apply(&name, selected).and_then(|_| {
-                crate::tmux::status_profile::refresh_state(&name, &format!("{:?}", row.status))
+            let lock = crate::tmux::status_profile::session_lock(&name);
+            let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+            let branch = row.worktree_info.as_ref().map(|worktree| worktree.branch.as_str())
+                .or_else(|| row.workspace_info.as_ref().map(|workspace| workspace.branch.as_str()));
+            let sandbox = row.sandbox_info.as_ref().filter(|info| info.enabled)
+                .map(|info| crate::tmux::status_bar::SandboxDisplay { container_name: info.container_name.clone() });
+            match crate::tmux::status_bar::apply_selected_status_bar_locked(&name, &row.title, branch, sandbox.as_ref(), &config, selected).and_then(|_| {
+                if selected == crate::tmux::status_profile::StatusProfile::Lean {
+                    crate::tmux::status_profile::refresh_state(&name, &format!("{:?}", row.status))?;
+                }
+                Ok(())
             }) {
                 Ok(()) => applied.push(row.id),
+                Err(error) if error.is::<crate::tmux::status_profile::SessionGone>() => skipped.push(row.id),
                 Err(error) => {
                     failed.push(serde_json::json!({"id": row.id, "error": error.to_string()}))
                 }
             }
         }
-        Ok(serde_json::json!({"saved": true, "applied": applied, "failed": failed}))
+        Ok(serde_json::json!({"saved": true, "applied": applied, "skipped": skipped, "failed": failed}))
     })
     .await;
     match result {
@@ -138,7 +154,10 @@ fn update_selection(
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()?
             .unwrap_or_else(|| global_rules.to_vec());
-        rules.retain(|rule| rule.rsplit_once('=').is_none_or(|(key, _)| key != selector));
+        rules.retain(|rule| {
+            crate::tmux::status_profile::parse_rule(rule)
+                .is_ok_and(|(scope, key, _)| format!("{scope}:{key}") != selector)
+        });
         if let Some(selection) = body.selection {
             let rule = format!("{selector}={}", selection.as_str());
             crate::tmux::status_profile::parse_rule(&rule)?;

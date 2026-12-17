@@ -2134,7 +2134,7 @@ mod tests {
         ("POST", "/api/groups", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/groups/collapse", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/log-level", Elevation::NotElevated, "{}"),
-        ("POST", "/api/tmux/status-profile", Elevation::NotElevated, "{}"),
+        ("POST", "/api/tmux/status-profile", Elevation::Elevated, "{}"),
         ("POST", "/api/login", Elevation::NotElevated, "{}"),
         ("POST", "/api/login/elevate", Elevation::NotElevated, "{}"),
         ("POST", "/api/login/logout-all", Elevation::Elevated, "{}"),

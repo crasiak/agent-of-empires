@@ -2,6 +2,8 @@
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -36,6 +38,11 @@ pub fn parse_rule(rule: &str) -> Result<(&str, &str, StatusProfile)> {
     let (scope, key) = selector
         .split_once(':')
         .context("Expected session:ID or group:PATH")?;
+    let key = if scope == "group" {
+        key.trim_end_matches('/')
+    } else {
+        key
+    };
     if !matches!(scope, "session" | "group") || key.is_empty() || key.contains('\n') {
         bail!("Expected a non-empty session:ID or group:PATH selector");
     }
@@ -51,10 +58,14 @@ pub fn deserialize_rules<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<String>, D::Error> {
     let rules = Vec::<String>::deserialize(deserializer)?;
-    for rule in &rules {
-        parse_rule(rule).map_err(serde::de::Error::custom)?;
-    }
-    Ok(rules)
+    Ok(rules.into_iter().filter(|rule| {
+        if let Err(error) = parse_rule(rule) {
+            tracing::warn!(target: "tmux.status", %rule, %error, "ignoring invalid status profile rule");
+            false
+        } else {
+            true
+        }
+    }).collect())
 }
 
 pub fn resolve(
@@ -88,6 +99,38 @@ pub fn resolve(
     selected
 }
 
+pub(crate) fn configured(profile: &str, id: &str, group: &str) -> StatusProfile {
+    // Polling must not reinstall the pane-detection registry and invalidate its observations.
+    let global = crate::session::Config::load_or_warn();
+    let overrides = crate::session::config::profile_config::load_profile_config(profile)
+        .unwrap_or_else(|error| {
+            tracing::warn!(target: "tmux.status", %error, "ignoring invalid profile override");
+            Default::default()
+        });
+    let config = crate::session::config::profile_config::merge_configs(global, &overrides);
+    resolve(&config.tmux, id, group)
+}
+
+pub(crate) fn session_lock(name: &str) -> Arc<Mutex<()>> {
+    type LockMap = Mutex<HashMap<String, Weak<Mutex<()>>>>;
+    static LOCKS: OnceLock<LockMap> = OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(name).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(name.to_owned(), Arc::downgrade(&lock));
+    lock
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("tmux session disappeared during status profile application")]
+pub(crate) struct SessionGone;
+
 const SAVED: &str = "@aoe_status_restore";
 const SESSION_OPTIONS: &[(&str, &str)] = &[
     ("status", "on"),
@@ -110,10 +153,16 @@ fn run(args: &[&str]) -> Result<String> {
     command.args(args);
     let output = crate::tmux::run_tmux_command_with_timeout(&mut command)?;
     if !output.status.success() {
-        bail!(
-            "tmux status profile: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("can't find session") || stderr.contains("no such session") {
+            return Err(SessionGone.into());
+        }
+        if args.first() == Some(&"show-options")
+            && stderr.trim() == format!("invalid option: {SAVED}")
+        {
+            return Ok(String::new());
+        }
+        bail!("tmux status profile: {stderr}");
     }
     Ok(String::from_utf8_lossy(&output.stdout)
         .trim_end_matches('\n')
@@ -197,9 +246,19 @@ fn apply_options(target: &str, window: bool, lean: bool, options: &[(&str, &str)
     Ok(marker)
 }
 
-pub fn apply(session_name: &str, profile: StatusProfile) -> Result<bool> {
+#[cfg(test)]
+fn apply(session_name: &str, profile: StatusProfile) -> Result<bool> {
+    let lock = session_lock(session_name);
+    let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+    apply_locked(session_name, profile)
+}
+
+pub(crate) fn apply_locked(session_name: &str, profile: StatusProfile) -> Result<bool> {
     let target = format!("={session_name}:");
     let lean = profile == StatusProfile::Lean;
+    if !lean && run(&["show-options", "-v", "-t", &target, SAVED])?.is_empty() {
+        return Ok(false);
+    }
     let windows = run(&[
         "list-windows",
         "-t",
@@ -241,13 +300,7 @@ mod tests {
 
     #[test]
     fn isolated_tmux_switch_restores_local_values_and_inheritance() {
-        if std::process::Command::new("tmux")
-            .arg("-V")
-            .output()
-            .is_err()
-        {
-            return;
-        }
+        crate::tmux::test_helpers::require_tmux!();
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("tmux.sock");
         let _env = crate::session::test_support::EnvGuard::set(&[(
@@ -275,6 +328,31 @@ mod tests {
         run(&["new-window", "-d", "-t", "=profile-test:", "sleep 120"]).unwrap();
         run(&["set-option", "-g", "status-right", "#(printf expensive)"]).unwrap();
         run(&["set-option", "-g", "status-interval", "10"]).unwrap();
+        let first_window = run(&["list-windows", "-t", "=profile-test:", "-F", "#{window_id}"])
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_owned();
+        run(&[
+            "set-option",
+            "-w",
+            "-t",
+            &first_window,
+            "automatic-rename",
+            "off",
+        ])
+        .unwrap();
+        let before = run(&["show-options", "-t", "=profile-test:"]).unwrap();
+        let _ = crate::tmux::fork_probe::take();
+        let probe = crate::tmux::fork_probe::arm();
+        assert!(!apply("profile-test", StatusProfile::Detailed).unwrap());
+        assert_eq!(crate::tmux::fork_probe::take(), 1);
+        drop(probe);
+        assert_eq!(
+            run(&["show-options", "-t", "=profile-test:"]).unwrap(),
+            before
+        );
         run(&[
             "set-option",
             "-t",
@@ -344,12 +422,81 @@ mod tests {
                     "automatic-rename"
                 ])
                 .unwrap(),
-                "on"
+                if window == first_window { "off" } else { "on" }
             );
         }
-        run(&["link-window", "-s", "profile-test:0", "-t", "untouched:5"]).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let workers = (0..2)
+            .map(|_| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    apply("profile-test", StatusProfile::Lean).unwrap()
+                })
+            })
+            .collect::<Vec<_>>();
+        barrier.wait();
+        let mut outcomes = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>();
+        outcomes.sort();
+        assert_eq!(outcomes, vec![false, true]);
+        assert!(apply("profile-test", StatusProfile::Detailed).unwrap());
+        assert_eq!(query("=profile-test:", "status-left"), "local left");
+        assert!(apply("missing-session", StatusProfile::Detailed)
+            .unwrap_err()
+            .is::<SessionGone>());
+        run(&["link-window", "-s", &first_window, "-t", "untouched:5"]).unwrap();
         assert!(apply("profile-test", StatusProfile::Lean).is_err());
         assert_eq!(query("=profile-test:", "status-right"), "new global bar");
+        run(&["unlink-window", "-t", "untouched:5"]).unwrap();
+        let _config_env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", dir.path().to_str().unwrap()),
+            ("XDG_CONFIG_HOME", dir.path().to_str().unwrap()),
+        ]);
+        crate::session::update_config(|config| {
+            config.tmux.status_bar = crate::session::config::TmuxSettingMode::Enabled;
+            config.tmux.mouse = crate::session::config::TmuxSettingMode::Enabled;
+        })
+        .unwrap();
+        run(&["set-option", "-t", "=profile-test:", SAVED, "invalid json"]).unwrap();
+        run(&["set-option", "-t", "=profile-test:", "mouse", "off"]).unwrap();
+        crate::tmux::status_bar::apply_all_tmux_options(
+            "profile-test",
+            "before",
+            Some("old"),
+            None,
+            "default",
+            ("id", ""),
+        );
+        assert!(query("=profile-test:", "status-right").contains("@aoe_title"));
+        assert_eq!(query("=profile-test:", "mouse"), "on");
+        run(&["set-option", "-u", "-t", "=profile-test:", SAVED]).unwrap();
+        crate::session::update_config(|config| config.tmux.status_profile = StatusProfile::Lean)
+            .unwrap();
+        crate::tmux::status_bar::apply_all_tmux_options(
+            "profile-test",
+            "before",
+            Some("old"),
+            None,
+            "default",
+            ("id", ""),
+        );
+        crate::session::update_config(|config| {
+            config.tmux.status_profile = StatusProfile::Detailed
+        })
+        .unwrap();
+        crate::tmux::status_bar::apply_all_tmux_options(
+            "profile-test",
+            "after",
+            Some("new"),
+            None,
+            "default",
+            ("id", ""),
+        );
+        assert_eq!(query("=profile-test:", "@aoe_title"), "after");
+        assert_eq!(query("=profile-test:", "@aoe_branch"), "new");
     }
 
     #[test]
@@ -371,10 +518,15 @@ mod tests {
         ] {
             assert_eq!(resolve(&config, id, group), expected);
         }
-        assert!(toml::from_str::<crate::session::Config>(
-            "[tmux]\nstatus_profile_rules = ['group:team=invalid']"
-        )
-        .is_err());
+        let tolerant: crate::session::Config = toml::from_str(
+            "[tmux]\nstatus_profile='lean'\nstatus_profile_rules = ['group:bad=invalid', 'group:team/=detailed']"
+        ).unwrap();
+        assert_eq!(tolerant.tmux.status_profile, StatusProfile::Lean);
+        assert_eq!(tolerant.tmux.status_profile_rules.len(), 1);
+        assert_eq!(
+            resolve(&tolerant.tmux, "other", "team/sub"),
+            StatusProfile::Detailed
+        );
         for rule in ["session:=lean", "other:x=lean", "group:x=unknown", "broken"] {
             assert!(parse_rule(rule).is_err(), "{rule}");
         }

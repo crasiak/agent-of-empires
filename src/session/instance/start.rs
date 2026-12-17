@@ -1192,7 +1192,11 @@ impl Instance {
                         &options_profile,
                         (&options_id, &options_group),
                     );
-                    let _ = crate::tmux::status_profile::refresh_state(&session_name, &options_state);
+                    if crate::tmux::status_profile::configured(&options_profile, &options_id, &options_group)
+                        == crate::tmux::status_profile::StatusProfile::Lean
+                    {
+                        let _ = crate::tmux::status_profile::refresh_state(&session_name, &options_state);
+                    }
                 })) {
                     tracing::error!(target: "session.store", "finalize-tmux thread panicked: {:?}", panic);
                 }

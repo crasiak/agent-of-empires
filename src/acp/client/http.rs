@@ -1209,7 +1209,10 @@ impl HttpClient {
         body: &crate::tmux::status_profile::StatusProfileRequest,
     ) -> Result<serde_json::Value, HttpError> {
         let url = format!("{}/api/tmux/status-profile", self.endpoint.base_url);
-        let response = check_global_status(self.execute(self.http.post(url).json(body)).await?)?;
+        let response = check_global_status(
+            self.execute_elevated(|| self.http.post(&url).json(body))
+                .await?,
+        )?;
         Ok(crate::daemon::decode_json(response).await?)
     }
 

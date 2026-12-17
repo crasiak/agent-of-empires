@@ -176,23 +176,27 @@ pub fn apply_all_tmux_options(
     let config = crate::tmux::tmux_option_config(profile);
 
     let status_profile = super::status_profile::resolve(&config.tmux, identity.0, identity.1);
-    if status_profile == super::status_profile::StatusProfile::Lean
-        && resolve_tmux_setting(TmuxSetting::StatusBar, &config) == TmuxSettingAction::Apply
-    {
-        let theme = load_theme(&crate::session::config::resolve_theme_name());
-        if let Err(error) = apply_status_bar(session_name, title, branch, sandbox, &theme) {
-            tracing::debug!(target: "tmux.status", %error, "failed to prepare detailed bar before lean snapshot");
-        }
-    }
-    let restored = match super::status_profile::apply(session_name, status_profile) {
-        Ok(restored) => restored,
+    let lock = super::status_profile::session_lock(session_name);
+    let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+    let (restored, lean_applied) = match apply_selected_status_bar_locked(
+        session_name,
+        title,
+        branch,
+        sandbox,
+        &config,
+        status_profile,
+    ) {
+        Ok(restored) => (
+            restored,
+            status_profile == super::status_profile::StatusProfile::Lean,
+        ),
         Err(error) => {
-            tracing::warn!(target: "tmux.status", %error, "failed to apply status profile");
-            return;
+            tracing::warn!(target: "tmux.status", %error, "failed to apply status profile; applying existing tmux settings");
+            (false, false)
         }
     };
-    if status_profile == super::status_profile::StatusProfile::Lean || restored {
-        // Lean owns the display; switching back restores exactly the previous local values.
+    if lean_applied || restored {
+        // The selected profile already painted or restored the bar.
     } else if resolve_tmux_setting(TmuxSetting::StatusBar, &config) == TmuxSettingAction::Apply {
         // tmux takes hex colors itself, so palette mode does not apply here.
         let theme = load_theme(&crate::session::config::resolve_theme_name());
@@ -232,6 +236,30 @@ pub fn apply_all_tmux_options(
             }
         }
     }
+}
+
+pub(crate) fn apply_selected_status_bar_locked(
+    session_name: &str,
+    title: &str,
+    branch: Option<&str>,
+    sandbox: Option<&SandboxDisplay>,
+    config: &crate::session::Config,
+    selected: super::status_profile::StatusProfile,
+) -> Result<bool> {
+    use crate::session::config::{resolve_tmux_setting, TmuxSetting, TmuxSettingAction};
+    let paint = || {
+        let theme = crate::tui::styles::load_theme(&crate::session::config::resolve_theme_name());
+        apply_status_bar(session_name, title, branch, sandbox, &theme)
+    };
+    let owns_bar = resolve_tmux_setting(TmuxSetting::StatusBar, config) == TmuxSettingAction::Apply;
+    if selected == super::status_profile::StatusProfile::Lean && owns_bar {
+        paint()?;
+    }
+    let restored = super::status_profile::apply_locked(session_name, selected)?;
+    if selected == super::status_profile::StatusProfile::Detailed && restored && owns_bar {
+        paint()?;
+    }
+    Ok(restored)
 }
 
 /// Session info retrieved from tmux user options.

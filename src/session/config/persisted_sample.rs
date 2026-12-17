@@ -69,7 +69,7 @@ pub(crate) fn config() -> Value {
             "extra_run_args": ["--init"],
             "custom_instruction": "be careful",
         },
-        "tmux": {"socket_name": "aoe"},
+        "tmux": {"socket_name": "aoe", "status_profile": "lean", "status_profile_rules": ["group:background=lean"]},
         "systemd": {"memory_max": "1G"},
         "hooks": {"on_create": ["make"], "on_launch": ["make"], "on_destroy": ["make"]},
         "host_hooks": {"before_start": ["a"], "before_session": ["b"], "before_destroy": ["c"]},
