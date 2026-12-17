@@ -165,6 +165,25 @@ impl Instance {
     // Local polling measures from finalization; the Daemon uses persisted pane birth.
     pub(crate) const STARTUP_GRACE_SECS: u64 = 3;
 
+    pub(crate) fn update_status_from_inventory(
+        &mut self,
+        inventory: &tmux::PaneInventory,
+        resolved: &str,
+        single_poll: bool,
+    ) {
+        if inventory.agent_metadata_unavailable(&self.id, resolved) {
+            let prior = self.agent_mode.take();
+            let evidence = self.keep_unreadable_capture();
+            self.settle_mode(prior, evidence);
+            return;
+        }
+        self.poll_status(
+            inventory.metadata.get(resolved),
+            Some(resolved),
+            single_poll,
+        );
+    }
+
     /// Update status using pre-fetched pane metadata to avoid per-instance subprocess spawns.
     pub fn update_status_with_metadata(
         &mut self,

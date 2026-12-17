@@ -172,9 +172,26 @@ fn unavailable(name: &str, reason: impl std::fmt::Display, agent: bool) -> anyho
     unavailable_with_cause(name, Refusal::Request(reason.to_string()).into(), agent)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Pane operation unavailable for session '{name}'")]
+struct OperationUnavailable {
+    name: String,
+    agent: bool,
+}
+
+pub(crate) fn is_agent_unavailable(error: &anyhow::Error) -> bool {
+    is_refusal(error)
+        || error
+            .downcast_ref::<OperationUnavailable>()
+            .is_some_and(|error| error.agent)
+}
+
 fn unavailable_with_cause(name: &str, error: anyhow::Error, agent: bool) -> anyhow::Error {
     if !observed_refusal(&error) {
-        return error.context(format!("Pane operation unavailable for session '{name}'"));
+        return error.context(OperationUnavailable {
+            name: name.into(),
+            agent,
+        });
     }
     let remedy = if agent
         && (matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Binding(_)))
@@ -473,6 +490,33 @@ impl Target {
             })
             .collect::<Vec<_>>();
         (scoped, condition, commands)
+    }
+
+    pub(super) fn command_batches<'a>(
+        &self,
+        commands: &'a [Vec<String>],
+    ) -> Result<Vec<&'a [Vec<String>]>> {
+        let mut batches = Vec::new();
+        let mut start = 0;
+        while start < commands.len() {
+            let mut end = start;
+            while end < commands.len() {
+                let (scoped, condition, prepared) =
+                    self.prepare_commands(&commands[start..=end], "1");
+                let command = guarded_command(None, &scoped, &condition, &prepared, None).0;
+                if packed_argv_len(&command) > TMUX_COMMAND_ARGV_BUDGET {
+                    break;
+                }
+                end += 1;
+            }
+            anyhow::ensure!(
+                end > start,
+                "guarded tmux command exceeds client-message size budget"
+            );
+            batches.push(&commands[start..end]);
+            start = end;
+        }
+        Ok(batches)
     }
 
     pub(super) fn raw_byte_batch_capacity(&self) -> Result<usize> {
@@ -830,7 +874,7 @@ pub(super) fn resolve(
     auxiliary_pane: impl FnOnce() -> Option<String>,
     deadline: &TmuxCommandDeadline,
 ) -> Result<Target> {
-    let mut agent = hint.is_some() || name.starts_with(super::SESSION_PREFIX);
+    let mut agent = hint.is_some() || SessionKind::of(name, None) == Some(SessionKind::Agent);
     let result: Result<Target> = (|| {
         let (panes, encoded, kind) = snapshot(name, deadline)?;
         let marker = SessionKind::from_marker(&kind);
@@ -1267,7 +1311,8 @@ mod tests {
             .pane_target(None, &spent)
             .err()
             .expect("spent resolution refuses");
-        for error in [effect_error, resolution_error] {
+        let plain_error = session.capture_plain_with_deadline(20, &spent).unwrap_err();
+        for error in [effect_error, resolution_error, plain_error] {
             assert_eq!(
                 error.downcast_ref::<std::io::Error>().unwrap().kind(),
                 std::io::ErrorKind::TimedOut
@@ -1426,7 +1471,10 @@ mod tests {
         assert_ne!(pane_field(&stale_pane, "#{pane_pid}"), original_pid);
         for binding in [original.as_str(), "corrupt-stored-tuple"] {
             tmux(&["set-option", "-t", stale_guard.name(), OPTION, binding]);
-            let metadata = super::super::batch_pane_metadata().unwrap();
+            let inventory = super::super::batch_pane_inventory().unwrap();
+            assert!(inventory.unavailable.contains(stale_guard.name()));
+            assert!(inventory.blocks_absence_recovery(stale_guard.name()));
+            let metadata = &inventory.metadata;
             let neighbor = metadata
                 .get(healthy_guard.name())
                 .expect("healthy metadata survives");
@@ -1437,6 +1485,52 @@ mod tests {
             assert_eq!(pane_field(&stale_pane, "#{@aoe_agent_pane}"), binding);
             assert!(healthy.try_capture_pane(20).unwrap().contains("AGENT_ONLY"));
         }
+    }
+
+    #[test]
+    fn bound_command_batches_fit_and_preserve_every_acknowledged_row() {
+        use super::super::test_helpers::require_tmux;
+        require_tmux!();
+        let (guard, _, _) = legacy_fixture("1");
+        let session = Session::from_name(guard.name()).with_agent_tool("cat");
+        let deadline = TmuxCommandDeadline::new();
+        let target = session.pane_target(None, &deadline).unwrap();
+        let commands = (0..80)
+            .map(|row| {
+                vec![
+                    "display-message".into(),
+                    "-p".into(),
+                    format!("BATCH{row:03}"),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let batches = target.command_batches(&commands).unwrap();
+        assert!(batches.len() > 1);
+        let mut output = Vec::new();
+        let mut offset = 0;
+        for batch in batches {
+            let (scoped, condition, prepared) = target.prepare_commands(batch, "1");
+            assert!(
+                packed_argv_len(&guarded_command(None, &scoped, &condition, &prepared, None).0)
+                    <= TMUX_COMMAND_ARGV_BUDGET
+            );
+            offset += batch.len();
+            if offset < commands.len() {
+                let (scoped, condition, prepared) =
+                    target.prepare_commands(&commands[offset - batch.len()..=offset], "1");
+                assert!(
+                    packed_argv_len(&guarded_command(None, &scoped, &condition, &prepared, None).0)
+                        > TMUX_COMMAND_ARGV_BUDGET
+                );
+            }
+            output.extend(target.run(batch, &deadline).unwrap().stdout);
+        }
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            (0..80)
+                .map(|row| format!("BATCH{row:03}\n"))
+                .collect::<String>()
+        );
     }
 
     #[test]

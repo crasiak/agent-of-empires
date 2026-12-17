@@ -1100,8 +1100,13 @@ fn capture_composited(
     let session = crate::tmux::Session::from_name(name);
     match session.capture_window_composited_with_cursor_with_deadline(lines, deadline) {
         Ok((content, cursor)) => (Some(content), cursor),
-        Err(error) if crate::tmux::is_agent_pane_refusal(&error) => {
-            (Some(format!("Preview refused: {error:#}")), None)
+        Err(error) if crate::tmux::is_agent_pane_unavailable(&error) => {
+            let label = if crate::tmux::is_agent_pane_refusal(&error) {
+                "Preview refused"
+            } else {
+                "Preview unavailable"
+            };
+            (Some(format!("{label}: {error:#}")), None)
         }
         Err(_) if forward_empty => (Some(String::new()), None),
         Err(_) => (None, None),
@@ -1219,8 +1224,13 @@ fn capture_via_tmux(
     let session = crate::tmux::Session::from_name(name);
     match session.capture_pane_with_cursor_with_deadline(lines, deadline) {
         Ok((content, cur)) => (Some(content), cur),
-        Err(error) if crate::tmux::is_agent_pane_refusal(&error) => {
-            (Some(format!("Preview refused: {error:#}")), None)
+        Err(error) if crate::tmux::is_agent_pane_unavailable(&error) => {
+            let label = if crate::tmux::is_agent_pane_refusal(&error) {
+                "Preview refused"
+            } else {
+                "Preview unavailable"
+            };
+            (Some(format!("{label}: {error:#}")), None)
         }
         Err(_) if forward_empty => (Some(String::new()), None),
         Err(_) => (None, None),
@@ -1823,7 +1833,8 @@ impl LiveCaptureWorker {
                             {
                                 let since =
                                     last_published_at.map(|t| t.elapsed().as_millis() as u64);
-                                let refused = content.starts_with("Preview refused:");
+                                let refused = content.starts_with("Preview refused:")
+                                    || content.starts_with("Preview unavailable:");
                                 let floor = if refused {
                                     0
                                 } else {
@@ -3753,6 +3764,41 @@ mod tests {
                 expected,
                 "owned={owned}, lock_lost={lock_lost}",
             );
+        }
+    }
+
+    #[test]
+    fn agent_preview_deadlines_publish_unavailable_without_cursor() {
+        let name = format!("{}unavailable_fixture", crate::tmux::SESSION_PREFIX);
+        for forward_empty in [false, true] {
+            for capture in [capture_via_tmux, capture_composited] {
+                let spent = crate::tmux::TmuxCommandDeadline::until(std::time::Instant::now());
+                let (frame, cursor) = capture(&name, 20, forward_empty, &spent);
+                let frame = frame.expect("unavailable agent preview must replace stale content");
+                assert!(frame.starts_with("Preview unavailable:"), "{frame}");
+                assert!(frame.contains("deadline"));
+                assert!(!frame.contains("restart"));
+                assert!(cursor.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn auxiliary_preview_deadlines_keep_their_empty_frame_policy() {
+        for prefix in [
+            crate::tmux::TERMINAL_PREFIX,
+            crate::tmux::CONTAINER_TERMINAL_PREFIX,
+            crate::tmux::TOOL_PREFIX,
+        ] {
+            let name = format!("{prefix}unavailable_fixture");
+            for forward_empty in [false, true] {
+                for capture in [capture_via_tmux, capture_composited] {
+                    let spent = crate::tmux::TmuxCommandDeadline::until(std::time::Instant::now());
+                    let (frame, cursor) = capture(&name, 20, forward_empty, &spent);
+                    assert_eq!(frame, forward_empty.then(String::new), "{name}");
+                    assert!(cursor.is_none());
+                }
+            }
         }
     }
 

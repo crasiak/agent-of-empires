@@ -1596,12 +1596,15 @@ impl Session {
     /// escapes (unlike `capture_pane`, which passes `-e`), so callers match on the
     /// text rather than on embedded SGR sequences. Used to scrape the pane.
     pub fn capture_plain(&self, lines: usize) -> Result<String> {
-        // The existence probe and capture share one deadline.
-        let deadline = crate::tmux::TmuxCommandDeadline::new();
-        if !self.exists_with_deadline(&deadline) {
-            return Ok(String::new());
-        }
-        let target = self.pane_target(None, &deadline)?;
+        self.capture_plain_with_deadline(lines, &crate::tmux::TmuxCommandDeadline::new())
+    }
+
+    pub(crate) fn capture_plain_with_deadline(
+        &self,
+        lines: usize,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<String> {
+        let target = self.pane_target(None, deadline)?;
         let args = [
             "capture-pane",
             "-t",
@@ -1613,13 +1616,8 @@ impl Session {
         ]
         .map(str::to_owned)
         .to_vec();
-        match target.run(&[args], &deadline) {
-            Ok(output) if output.status.success() => {
-                Ok(String::from_utf8_lossy(&output.stdout).to_string())
-            }
-            Err(error) if super::is_agent_pane_refusal(&error) => Err(error),
-            _ => Ok(String::new()),
-        }
+        let output = target.run(&[args], deadline)?;
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
     }
 
     /// Capture the pane's full scrollback (from session start) with wrapped

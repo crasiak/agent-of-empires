@@ -154,8 +154,7 @@ pub(super) fn relink_continuations(
     let read = (|| -> anyhow::Result<Vec<u8>> {
         if let Some(binding) = binding {
             let mut rows = Vec::new();
-            // Repeated guards include the receipt; bound argv size on macOS too.
-            for batch in commands.chunks(16) {
+            for batch in binding.command_batches(&commands)? {
                 rows.extend(binding.run(batch, deadline)?.stdout);
             }
             Ok(rows)
