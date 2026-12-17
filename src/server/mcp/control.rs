@@ -1430,7 +1430,7 @@ mod tests {
                     } else {
                         assert!(crate::tmux::tmux_command().args([
                             "send-keys", "-t", &replaced, "C-u", ";",
-                            "send-keys", "-t", &replaced, "-l", "\u001b[H\u001b[2Janother screen", ";",
+                            "send-keys", "-t", &replaced, "-l", "\x1b[H\x1b[2Janother screen", ";",
                             "send-keys", "-t", &replaced, "Enter",
                         ]).status().unwrap().success());
                     }
