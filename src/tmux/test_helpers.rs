@@ -113,6 +113,15 @@ pub(crate) fn bind_agent_pane(session_name: &str, pane_id: &str) {
     assert_eq!(session.live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new()).unwrap(), pane_id);
 }
 
+/// Observe an explicitly owned fixture pane, including a non-agent sibling or refused target.
+pub(crate) fn capture_owned_pane(pane: &str) -> String {
+    let output = crate::tmux::TmuxCommandDeadline::new().run(
+        crate::tmux::tmux_query_command().args(["capture-pane", "-p", "-e", "-t", pane]),
+    ).expect("capture owned fixture pane");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout).expect("UTF-8 fixture capture")
+}
+
 pub(crate) fn only_pane_id(session_name: &str) -> String {
     let id = pane_field(session_name, "#{pane_id}");
     assert!(

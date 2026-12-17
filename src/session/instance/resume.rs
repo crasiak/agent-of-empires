@@ -1503,6 +1503,8 @@ mod tests {
                 .status()
                 .unwrap()
                 .success());
+            let pane = crate::tmux::test_helpers::only_pane_id(&name);
+            crate::tmux::test_helpers::bind_agent_pane(&name, &pane);
             crate::tmux::refresh_session_cache();
             let ended = std::rc::Rc::new(std::cell::Cell::new(false));
             if end_past_grace {

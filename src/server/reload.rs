@@ -3262,6 +3262,8 @@ mod tests {
             "tmux new-session failed: {}",
             String::from_utf8_lossy(&created.stderr)
         );
+        let pane = crate::tmux::test_helpers::only_pane_id(&session_name);
+        crate::tmux::test_helpers::bind_agent_pane(&session_name, &pane);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let pane = crate::tmux::tmux_query_command()

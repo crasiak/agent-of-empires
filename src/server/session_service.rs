@@ -6546,9 +6546,7 @@ mod tests {
         assert!(status.success());
     }
 
-    /// With the live target pinned to a pane other than pane 0, the draft check and the keys both
-    /// address the pinned pane: a draft in pane 0 alone doesn't refuse the send, one in the pinned
-    /// pane does, and then nothing is typed into either.
+    /// Draft checks and input use the recorded agent pane, not a split shell's draft.
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial]
     async fn a_terminal_send_checks_and_types_into_the_pinned_pane() {
@@ -6568,15 +6566,18 @@ mod tests {
                 vec![inst.clone()],
             );
             let session = start_terminal_pane(&inst, INPUT_BOX_SCRIPT, false);
-            let tmux = crate::tmux::Session::from_name(session.name());
             let first = crate::tmux::test_helpers::only_pane_id(session.name());
             let pinned = crate::tmux::test_helpers::split_pane(session.name(), INPUT_BOX_SCRIPT);
+            assert!(crate::tmux::tmux_command().args([
+                "set-option", "-u", "-t", session.name(), "@aoe_agent_pane",
+            ]).status().unwrap().success());
+            crate::tmux::test_helpers::bind_agent_pane(session.name(), &pinned);
             let dir = tempfile::tempdir().unwrap();
             let _pin =
                 crate::tmux::vt::register_live_target_for_test(session.name(), dir.path(), &pinned);
             let screen = |pane: &str| {
                 crate::tmux::utils::strip_ansi(
-                    &tmux.try_capture_pane_in(pane, 0).unwrap_or_default(),
+                    &crate::tmux::test_helpers::capture_owned_pane(pane),
                 )
             };
             let wait_for = |pane: &str, text: &str| {

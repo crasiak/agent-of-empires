@@ -5032,6 +5032,7 @@ mod tests {
                 .map(|arg| arg.to_string())
                 .collect();
             crate::tmux::utils::append_pane_base_index_args(&mut args, name);
+            crate::tmux::session_kind::append_session_kind_args(&mut args, name, crate::tmux::SessionKind::Terminal);
             tmux(&args.iter().map(String::as_str).collect::<Vec<_>>());
         };
         let link_into_guard = |source: &str| {

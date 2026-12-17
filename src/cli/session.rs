@@ -2861,6 +2861,8 @@ mod rename_tests {
             "{}",
             String::from_utf8_lossy(&created.stderr)
         );
+        let pane = crate::tmux::test_helpers::only_pane_id(&tmux_name);
+        crate::tmux::test_helpers::bind_agent_pane(&tmux_name, &pane);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let captured = crate::tmux::tmux_command()
