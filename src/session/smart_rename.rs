@@ -1261,7 +1261,7 @@ fn prepare_terminal_rename(
             return Ok(None);
         }
     };
-    let tmux = crate::tmux::Session::new(session_id, &instance.title)?;
+    let tmux = crate::tmux::Session::new(session_id, &instance.title)?.with_agent_tool(&instance.tool);
     let detect_tool =
         crate::tmux::status_rules::detection_tool(profile, &instance.tool, &instance.detect_as);
     if let Ok(content) = tmux.capture_pane(50) {

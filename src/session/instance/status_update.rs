@@ -498,7 +498,7 @@ impl Instance {
         }
 
         let session = match resolved_name {
-            Some(name) => tmux::Session::from_name(name),
+            Some(name) => tmux::Session::from_name(name).with_agent_tool(&self.tool),
             None => match self.tmux_session() {
                 Ok(s) => s,
                 Err(_) => {
@@ -572,7 +572,6 @@ impl Instance {
                 self.ever_confirmed_present = true;
                 // tmux shows the pane again, so it explains itself, from a fresh capture.
                 if self.last_error.absence().is_some() {
-                    self.last_error.clear();
                     self.detection.activity = None;
                     self.detection.captured_at = None;
                     self.detection.observation_key = None;
@@ -602,6 +601,7 @@ impl Instance {
         if let Some((status, reported)) =
             crate::plugin::agent_integration::owned_status(self, is_dead)
         {
+            if self.last_error.absence().is_some() { self.last_error.clear(); }
             self.status = status;
             self.detection.pending = None;
             // The cached capture predates this status, so reusing it would keep
@@ -698,7 +698,10 @@ impl Instance {
                 self.title, hook_tool, hook.age);
         }
 
-        let pane_content = capture_for_status(&session, metadata, 50);
+        let Some(pane_content) = try_capture_for_status(&session, metadata, 50) else {
+            return self.keep_unreadable_capture();
+        };
+        if self.last_error.absence().is_some() { self.last_error.clear(); }
         let detected = if pane_tool == "prime-agent" {
             if is_dead {
                 Status::Error
@@ -1041,15 +1044,6 @@ impl Instance {
         (is_dead, has_mode): (bool, bool),
         rules_generation: u64,
     ) -> ModeEvidence {
-        // An edited command can make a named remedy stale, or due again, without moving the
-        // screen, so this runs before the returns below that reuse or keep the last verdict.
-        if self.status == Status::Error {
-            if is_dead || self.detection.ended {
-                self.name_refused_restart(None, None);
-            } else {
-                self.drop_remedy_if_launchable();
-            }
-        }
         let activity = metadata.and_then(|m| m.window_activity);
         let plan = tmux::DetectionPlan::for_manifest(&self.source_profile, rules_tool, agent)
             .expect("manifest was resolved before polling");
@@ -1102,31 +1096,30 @@ impl Instance {
         // Stamped before the capture, never after.
         let captured_at = Timestamp::now().as_unix_secs();
         let captured = try_capture_for_status(session, metadata, policy.scope.lines());
-        // A failed capture must not stamp the hook, or the next poll skips the retry.
-        let hook_stamp = captured.as_ref().and(hook_stamp);
-        let capture_ok = captured.is_some();
-        let pane_content = captured.unwrap_or_default();
+        let Some(pane_content) = captured else {
+            return self.keep_unreadable_capture();
+        };
+        if self.last_error.absence().is_some() { self.last_error.clear(); }
+        if self.status == Status::Error {
+            if is_dead || self.detection.ended {
+                self.name_refused_restart(None, None);
+            } else {
+                self.drop_remedy_if_launchable();
+            }
+        }
         let clean = tmux::utils::strip_ansi(&pane_content);
         let detection = plan.detect(&clean, &observation);
         let label = detection.mode.map(str::to_owned);
-        let mode_evidence = if capture_ok {
-            let pane = self.mode_pane(label.is_some(), metadata, session, is_dead, ownership);
-            ModeEvidence::Read { label, pane }
-        } else {
-            // A failed capture shows nothing, so the last read stands.
-            let pane = self.mode_pane(has_mode, metadata, session, is_dead, ownership);
-            ModeEvidence::Kept { pane: Some(pane) }
-        };
+        let pane = self.mode_pane(label.is_some(), metadata, session, is_dead, ownership);
+        let mode_evidence = ModeEvidence::Read { label, pane };
 
         let Some(candidate) = detection.status else {
             // The screen is an agent-owned viewer; the last known status
             // stands rather than being overwritten by what a pager shows.
-            self.stamp_capture(capture_ok, activity, captured_at);
+            self.stamp_capture(true, activity, captured_at);
             self.detection.rule = Some(detection.rule);
             self.detection.observation_key = observation_key;
-            if capture_ok {
-                self.detection.rules_generation = rules_generation;
-            }
+            self.detection.rules_generation = rules_generation;
             self.detection.hook = hook_stamp;
             return mode_evidence;
         };
@@ -1172,17 +1165,25 @@ impl Instance {
                 self.last_error.clear();
             }
         }
-        self.stamp_capture(capture_ok, activity, captured_at);
+        self.stamp_capture(true, activity, captured_at);
         self.detection.rule = Some(detection.rule);
         self.detection.observation_key = observation_key;
-        if capture_ok {
-            self.detection.rules_generation = rules_generation;
-        }
+        self.detection.rules_generation = rules_generation;
         self.detection.hook = hook_stamp;
         tracing::trace!(target: "session.store",
             "status '{}': manifest rule={} candidate={:?} visible={} -> {:?}",
             self.title, detection.rule, candidate, detection.visible, self.status);
         mode_evidence
+    }
+
+    fn keep_unreadable_capture(&mut self) -> ModeEvidence {
+        self.detection.activity = None;
+        self.detection.captured_at = None;
+        self.detection.observation_key = None;
+        self.detection.hook = None;
+        self.detection.pending = None;
+        self.detection.rule = Some(CAPTURE_FAILED_RULE);
+        ModeEvidence::Kept { pane: None }
     }
 
     /// A failed capture read nothing, so it leaves no stamp a later poll could skip on.
@@ -2544,6 +2545,9 @@ provider_versions = ["^18"]
         let mut args = [
             "new-session",
             "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
             "-s",
             name,
             "-x",
@@ -2568,6 +2572,10 @@ provider_versions = ["^18"]
             "tmux new-session failed: {}",
             String::from_utf8_lossy(&created.stderr)
         );
+        let pane = String::from_utf8(created.stdout).unwrap().trim().to_owned();
+        if crate::tmux::test_helpers::pane_field(&pane, "#{pane_dead}") == "0" {
+            crate::tmux::test_helpers::bind_agent_pane(name, &pane);
+        }
         guard
     }
 
@@ -2582,6 +2590,46 @@ provider_versions = ["^18"]
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         false
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn refused_capture_preserves_verdict_diagnostic_and_requires_a_fresh_read() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        for previous in [Status::Running, Status::Error] {
+            let mut inst = Instance::new("capture-refused", "/tmp");
+            inst.tool = "claude".into();
+            inst.view = crate::session::View::Terminal;
+            let name = tmux::Session::generate_name(&inst.id, &inst.title);
+            let _guard = spawn_pane(&name, "exec cat");
+            let session = inst.tmux_session().unwrap();
+            let metadata = tmux::batch_pane_metadata().unwrap().remove(&name).unwrap();
+            assert!(session.try_capture_pane(20).is_ok(), "fixture is readable before refusal");
+            let changed = tmux::tmux_command().args([
+                "set-option", "-t", &name, "@aoe_agent_pane", "corrupt",
+            ]).status().unwrap();
+            assert!(changed.success());
+            inst.status = previous;
+            inst.last_error.set("diagnostic retained without a new observation");
+            inst.detection.pending = Some(Status::Idle);
+            for _ in 0..2 {
+                let evidence = inst.update_status_from_manifest(
+                    &session, Some(&metadata), ("claude", "claude"), None,
+                    (false, false), tmux::status_rules::generation(),
+                );
+                assert!(matches!(evidence, ModeEvidence::Kept { pane: None }));
+                assert_eq!(inst.status, previous);
+                assert_eq!(inst.last_error.as_deref(), Some("diagnostic retained without a new observation"));
+                assert_eq!(inst.detection.rule, Some(CAPTURE_FAILED_RULE));
+                assert!(inst.detection.activity.is_none() && inst.detection.captured_at.is_none());
+                assert!(inst.detection.observation_key.is_none() && inst.detection.hook.is_none());
+                assert!(inst.detection.pending.is_none());
+            }
+        }
     }
 
     /// A read of a given pane takes that pane's title and death, not the first pane's: a working
