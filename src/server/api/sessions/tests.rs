@@ -2304,7 +2304,12 @@ async fn restart_extra_args_round_trip_preserves_omission_clears_and_quotes() ->
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(
             crate::tmux::Session::generate_name(&id, &row.title),
         );
-        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state_with_policy(
+            vec![row.clone()],
+            vec!["localhost".into()],
+            vec!["http://localhost".into()],
+            None,
+        );
         let storage = Storage::new("receipt", state.file_watch.clone())?;
         storage.update(|rows, _| {
             rows.push(row.clone());
