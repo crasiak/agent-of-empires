@@ -2230,7 +2230,10 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         assert!(!response
             .headers()
             .contains_key(crate::daemon::RUNTIME_REVISION_HEADER));
-        if matches!(refusal, "missing_profile" | "empty_profile" | "invalid_extra_args") {
+        if matches!(
+            refusal,
+            "missing_profile" | "empty_profile" | "invalid_extra_args"
+        ) {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             assert!(matches!(
                 *state.canonical_health.read().await,
@@ -2260,7 +2263,8 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
 
 #[tokio::test]
 #[serial_test::serial]
-async fn restart_extra_args_round_trip_preserves_omission_clears_and_quotes() -> anyhow::Result<()> {
+async fn restart_extra_args_round_trip_preserves_omission_clears_and_quotes() -> anyhow::Result<()>
+{
     use tower::ServiceExt;
     if !crate::tmux::is_tmux_available() {
         crate::test_require::skip_or_fail("tmux not available");
@@ -2269,7 +2273,10 @@ async fn restart_extra_args_round_trip_preserves_omission_clears_and_quotes() ->
     for (raw, expected) in [
         (None, vec!["--old"]),
         (Some(""), vec![]),
-        (Some("--flag 'two words' '' '$literal;not-a-command'"), vec!["--flag", "two words", "", "$literal;not-a-command"]),
+        (
+            Some("--flag 'two words' '' '$literal;not-a-command'"),
+            vec!["--flag", "two words", "", "$literal;not-a-command"],
+        ),
     ] {
         let _home = crate::session::test_support::isolate_app_dir();
         crate::session::config::update_app_state(|state| {
@@ -2279,12 +2286,15 @@ async fn restart_extra_args_round_trip_preserves_omission_clears_and_quotes() ->
         let observed = project.path().join("argv");
         let pending = project.path().join("argv.pending");
         let script = project.path().join("agent.sh");
-        std::fs::write(&script, format!(
+        std::fs::write(
+            &script,
+            format!(
             "for word in \"$@\"; do printf '%s\\0' \"$word\"; done > {}\nmv {} {}\nexec sleep 60\n",
             shell_words::quote(pending.to_str().unwrap()),
             shell_words::quote(pending.to_str().unwrap()),
             shell_words::quote(observed.to_str().unwrap()),
-        ))?;
+        ),
+        )?;
         let mut row = Instance::new("restart args", project.path().to_str().unwrap());
         row.source_profile = "receipt".into();
         row.command = format!("/bin/sh {}", shell_words::quote(script.to_str().unwrap()));
@@ -2296,7 +2306,10 @@ async fn restart_extra_args_round_trip_preserves_omission_clears_and_quotes() ->
         );
         let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
         let storage = Storage::new("receipt", state.file_watch.clone())?;
-        storage.update(|rows, _| { rows.push(row.clone()); Ok(()) })?;
+        storage.update(|rows, _| {
+            rows.push(row.clone());
+            Ok(())
+        })?;
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
         let baseline = state.runtime.publish(&state).await?.value.cursor.clone();
         let app = crate::server::test_support::build_router_for_test(state.clone());
@@ -2324,7 +2337,8 @@ async fn restart_extra_args_round_trip_preserves_omission_clears_and_quotes() ->
         let response = assert_response_status(response, StatusCode::OK, "restart extra_args").await;
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
         let receipt: serde_json::Value = serde_json::from_slice(&bytes)?;
-        let outcome: crate::daemon::RestartOutcome = serde_json::from_value(receipt["outcome"].clone())?;
+        let outcome: crate::daemon::RestartOutcome =
+            serde_json::from_value(receipt["outcome"].clone())?;
         assert_eq!(outcome.profile, "receipt");
         assert!(outcome.lifecycle_generation > row.lifecycle_generation);
         let mut expected_bytes = Vec::new();
@@ -2335,16 +2349,25 @@ async fn restart_extra_args_round_trip_preserves_omission_clears_and_quotes() ->
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             match std::fs::read(&observed) {
-                Ok(actual) => { assert_eq!(actual, expected_bytes, "{raw:?}"); break; }
+                Ok(actual) => {
+                    assert_eq!(actual, expected_bytes, "{raw:?}");
+                    break;
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
-            assert!(tokio::time::Instant::now() < deadline, "restart never published argv: {raw:?}");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "restart never published argv: {raw:?}"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         let stored = storage.load()?;
         let live = state.instances.read().await;
-        for actual in [stored.iter().find(|row| row.id == id).unwrap(), live.iter().find(|row| row.id == id).unwrap()] {
+        for actual in [
+            stored.iter().find(|row| row.id == id).unwrap(),
+            live.iter().find(|row| row.id == id).unwrap(),
+        ] {
             assert_eq!(shell_words::split(&actual.extra_args)?, expected, "{raw:?}");
             assert_eq!(actual.tool, row.tool);
             assert_eq!(actual.command, row.command);

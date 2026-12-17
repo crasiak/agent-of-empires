@@ -652,9 +652,13 @@ async fn start_mutation_posts_json_body_to_start_route() {
 
 #[tokio::test]
 async fn restart_request_encodes_the_session_id_as_one_path_segment() {
-    for extra_args in [None, Some(""), Some("  --flag 'two words' '' '$literal'\n  ")] {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let base = serve_mutation_once(
+    for extra_args in [
+        None,
+        Some(""),
+        Some("  --flag 'two words' '' '$literal'\n  "),
+    ] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let base = serve_mutation_once(
         "/api/sessions/{id}/restart",
         200,
         vec![
@@ -665,29 +669,37 @@ async fn restart_request_encodes_the_session_id_as_one_path_segment() {
         tx,
     )
     .await;
-    let client = DaemonClient::new(&base, None).unwrap();
-    let receipt = client
-        .restart_session("sess/a?b", &RestartSessionBody {
-            extra_args: extra_args.map(str::to_owned),
-            ..Default::default()
-        }, "epoch-1")
-        .await
-        .unwrap();
-    assert_eq!(receipt.cursor.epoch, "epoch-1");
-    assert_eq!(receipt.cursor.revision, 2);
-    assert_eq!(receipt.outcome.lifecycle_generation, 5);
-    assert_eq!(receipt.outcome.profile, "target-profile");
-    let target = receipt.outcome.target.unwrap();
-    assert_eq!(target.tmux_session, "prepared-pane");
-    assert_eq!(target.lifecycle_generation, 5);
-    assert_eq!(target.profile, "target-profile");
-    let captured = next_request(rx).await;
-    assert_eq!(captured.path, "/api/sessions/sess%2Fa%3Fb/restart");
-    assert_eq!(captured.method, "POST");
-    assert_eq!(captured.epoch.as_deref(), Some("epoch-1"));
-    let body: serde_json::Value = serde_json::from_slice(&captured.body).unwrap();
-    assert_eq!(body["extra_args"], serde_json::json!(extra_args));
-    assert!(body["tool"].is_null() && body["profile"].is_null() && body["command_override"].is_null());
+        let client = DaemonClient::new(&base, None).unwrap();
+        let receipt = client
+            .restart_session(
+                "sess/a?b",
+                &RestartSessionBody {
+                    extra_args: extra_args.map(str::to_owned),
+                    ..Default::default()
+                },
+                "epoch-1",
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt.cursor.epoch, "epoch-1");
+        assert_eq!(receipt.cursor.revision, 2);
+        assert_eq!(receipt.outcome.lifecycle_generation, 5);
+        assert_eq!(receipt.outcome.profile, "target-profile");
+        let target = receipt.outcome.target.unwrap();
+        assert_eq!(target.tmux_session, "prepared-pane");
+        assert_eq!(target.lifecycle_generation, 5);
+        assert_eq!(target.profile, "target-profile");
+        let captured = next_request(rx).await;
+        assert_eq!(captured.path, "/api/sessions/sess%2Fa%3Fb/restart");
+        assert_eq!(captured.method, "POST");
+        assert_eq!(captured.epoch.as_deref(), Some("epoch-1"));
+        let body: serde_json::Value = serde_json::from_slice(&captured.body).unwrap();
+        assert_eq!(body["extra_args"], serde_json::json!(extra_args));
+        assert!(
+            body["tool"].is_null()
+                && body["profile"].is_null()
+                && body["command_override"].is_null()
+        );
     }
 }
 #[tokio::test]

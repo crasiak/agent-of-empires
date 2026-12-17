@@ -450,7 +450,12 @@ pub struct RestartArgs {
 
     /// Replace the session's stored extra arguments with one shell-quoted
     /// string. An empty value clears them; omission keeps them unchanged.
-    #[arg(long, requires = "identifier", conflicts_with = "all", allow_hyphen_values = true)]
+    #[arg(
+        long,
+        requires = "identifier",
+        conflicts_with = "all",
+        allow_hyphen_values = true
+    )]
     pub extra_args: Option<String>,
 }
 
@@ -3543,8 +3548,16 @@ mod restart_args_tests {
                 _ => panic!("wrong subcommand"),
             })
         };
-        assert!(parse(&["aoe", "restart", "session"]).unwrap().extra_args.is_none());
-        for value in ["", "--flag 'two words' ''", "  --flag='line\none'  ", "--tool"] {
+        assert!(parse(&["aoe", "restart", "session"])
+            .unwrap()
+            .extra_args
+            .is_none());
+        for value in [
+            "",
+            "--flag 'two words' ''",
+            "  --flag='line\none'  ",
+            "--tool",
+        ] {
             let args = parse(&["aoe", "restart", "session", "--extra-args", value]).unwrap();
             assert_eq!(args.extra_args.as_deref(), Some(value));
             assert_eq!(args.identifier.as_deref(), Some("session"));
@@ -3556,7 +3569,13 @@ mod restart_args_tests {
             vec!["aoe", "restart", "session", "--extra-args"],
             vec!["aoe", "restart", "--extra-args="],
             vec!["aoe", "restart", "--all", "--extra-args="],
-            vec!["aoe", "restart", "session", "--extra-args=one", "--extra-args=two"],
+            vec![
+                "aoe",
+                "restart",
+                "session",
+                "--extra-args=one",
+                "--extra-args=two",
+            ],
         ] {
             assert!(parse(&argv).is_err(), "{argv:?}");
         }
@@ -4452,22 +4471,45 @@ mod daemon_route_tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let _env = crate::session::test_support::EnvGuard::set(&[
-            ("AOE_DAEMON_URL", url.as_str()), ("AOE_DAEMON_TOKEN", ""),
+            ("AOE_DAEMON_URL", url.as_str()),
+            ("AOE_DAEMON_TOKEN", ""),
         ]);
-        for raw in ["", "  --flag 'two words' ''  ", "--append-system-prompt 'line\none'", "refuse"] {
-            let result = super::restart_session_dispatch("", super::RestartArgs {
-                identifier: Some("session".into()), all: false, parallel: 3,
-                tool: None, to_profile: None, extra_args: Some(raw.into()),
-            }).await;
+        for raw in [
+            "",
+            "  --flag 'two words' ''  ",
+            "--append-system-prompt 'line\none'",
+            "refuse",
+        ] {
+            let result = super::restart_session_dispatch(
+                "",
+                super::RestartArgs {
+                    identifier: Some("session".into()),
+                    all: false,
+                    parallel: 3,
+                    tool: None,
+                    to_profile: None,
+                    extra_args: Some(raw.into()),
+                },
+            )
+            .await;
             if raw == "refuse" {
-                assert!(matches!(result.unwrap_err().downcast_ref::<DaemonClientError>(),
-                    Some(DaemonClientError::Status { code: Some(ApiErrorCode::LifecycleLocked), .. })));
+                assert!(matches!(
+                    result.unwrap_err().downcast_ref::<DaemonClientError>(),
+                    Some(DaemonClientError::Status {
+                        code: Some(ApiErrorCode::LifecycleLocked),
+                        ..
+                    })
+                ));
             } else {
                 result.unwrap();
             }
-            let body = rx.try_recv().expect("one explicit restart reached the Daemon");
+            let body = rx
+                .try_recv()
+                .expect("one explicit restart reached the Daemon");
             assert_eq!(body.extra_args.as_deref(), Some(raw));
-            assert!(body.tool.is_none() && body.profile.is_none() && body.command_override.is_none());
+            assert!(
+                body.tool.is_none() && body.profile.is_none() && body.command_override.is_none()
+            );
             assert!(rx.try_recv().is_err(), "refusal must not retry the restart");
         }
         server.abort();
