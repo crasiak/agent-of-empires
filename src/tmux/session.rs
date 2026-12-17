@@ -1883,6 +1883,35 @@ impl Session {
             .to_owned())
     }
 
+    pub(crate) fn status_metadata_in(&self, pane: Option<&str>) -> Result<super::PaneMetadata> {
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+        let target = self.pane_target(pane, &deadline)?;
+        let separator = uuid::Uuid::new_v4().simple().to_string();
+        let format = format!("#{{pane_dead}}{separator}#{{pane_current_command}}{separator}#{{pane_start_command}}{separator}#{{pane_title}}");
+        let args = ["display-message", "-p", "-t", &target.identity.pane_id, "-F", &format]
+            .map(str::to_owned).to_vec();
+        let output = target.run(&[args], &deadline)?;
+        let text = String::from_utf8(output.stdout)?;
+        let fields = text.strip_suffix('\n').unwrap_or(&text).splitn(4, separator.as_str()).collect::<Vec<_>>();
+        anyhow::ensure!(fields.len() == 4 && matches!(fields[0], "0" | "1"), "invalid pane status metadata");
+        Ok(super::PaneMetadata {
+            launch_report: None,
+            server: Some(std::sync::Arc::new(target.identity.server.clone())),
+            session_id: target.identity.session_id,
+            pane_id: target.identity.pane_id,
+            session_kind: None,
+            tool_owner: super::ToolPaneOwner::Unmarked,
+            pane_dead: fields[0] == "1",
+            pane_current_command: Some(fields[1].into()),
+            pane_start_command_is_protected: fields[2].contains(PANE_ENV_FILE_PREFIX),
+            pane_pid: Some(target.identity.pid),
+            first_window: false,
+            pane_title: Some(fields[3].into()),
+            window_activity: None,
+            window_size: None,
+        })
+    }
+
     pub(crate) fn agent_pane_command(&self) -> Result<(String, String, bool)> {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         let target = self.pane_target(None, &deadline)?;

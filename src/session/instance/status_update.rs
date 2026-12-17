@@ -581,9 +581,18 @@ impl Instance {
             }
         }
 
-        let is_dead = metadata
-            .map(|m| m.pane_dead)
-            .unwrap_or_else(|| session.is_pane_dead());
+        let fetched_metadata;
+        let metadata = match metadata {
+            Some(metadata) => Some(metadata),
+            None => {
+                fetched_metadata = match session.status_metadata_in(None) {
+                    Ok(metadata) => metadata,
+                    Err(_) => return self.keep_unreadable_capture(),
+                };
+                Some(&fetched_metadata)
+            }
+        };
+        let is_dead = metadata.is_some_and(|metadata| metadata.pane_dead);
 
         if is_dead {
             self.launch_identity = None;
@@ -784,7 +793,11 @@ impl Instance {
                     )
                 })
             })
-            .unwrap_or_else(|| session.is_pane_running_shell())
+            .unwrap_or_else(|| session.status_metadata_in(None).is_ok_and(|metadata| {
+                metadata.pane_current_command.as_deref().is_some_and(|command| {
+                    tmux::utils::is_pane_running_shell_command(command, metadata.pane_start_command_is_protected)
+                })
+            }))
     }
 
     /// What the agent's input box in `pane` holds, read through its detection manifest. A pane
@@ -881,10 +894,16 @@ impl Instance {
         reuse: Option<(&str, usize)>,
         pane: Option<&str>,
     ) -> Option<(Option<Status>, &'static str)> {
-        let dead = match pane {
-            Some(pane) => tmux::utils::is_pane_dead_at(pane),
-            None => session.is_pane_dead(),
+        let alias = tmux::status_rules::effective_detect_as(profile, &self.tool, &self.detect_as);
+        let manifest_tool: &str = if alias.is_empty() { &self.tool } else { &alias };
+        let rules_tool = tmux::status_rules::detection_tool(profile, &self.tool, &self.detect_as);
+        let plan = tmux::DetectionPlan::for_manifest(profile, &rules_tool, manifest_tool);
+        let metadata = match session.status_metadata_in(pane) {
+            Ok(metadata) => metadata,
+            Err(_) => return plan.map(|_| (None, CAPTURE_FAILED_RULE)),
         };
+        let dead = metadata.pane_dead;
+        let pane = Some(metadata.pane_id.as_str());
         if let Some((status, reported)) = crate::plugin::agent_integration::owned_status(self, dead)
         {
             let rule = if reported {
@@ -894,10 +913,7 @@ impl Instance {
             };
             return Some((Some(status), rule));
         }
-        let alias = tmux::status_rules::effective_detect_as(profile, &self.tool, &self.detect_as);
-        let manifest_tool: &str = if alias.is_empty() { &self.tool } else { &alias };
-        let rules_tool = tmux::status_rules::detection_tool(profile, &self.tool, &self.detect_as);
-        let plan = tmux::DetectionPlan::for_manifest(profile, &rules_tool, manifest_tool)?;
+        let plan = plan?;
         let policy = plan.capture_policy();
         let fresh = match reuse {
             Some((_, lines)) if policy.scope.can_reuse(lines) => None,
@@ -911,13 +927,9 @@ impl Instance {
             return Some((None, CAPTURE_FAILED_RULE));
         };
         let hook = self.hook_observation();
-        let title = match pane {
-            Some(pane) => tmux::utils::pane_title_at(pane),
-            None => tmux::utils::pane_title(session.name()),
-        }
-        .unwrap_or_default();
-        let owned = !policy.observe_ownership || self.live_pane_owned(session, None, pane, dead);
-        let observation = tmux::Observation::new(&title, hook, owned);
+        let title = metadata.pane_title.as_deref().unwrap_or_default();
+        let owned = !policy.observe_ownership || self.live_pane_owned(session, Some(&metadata), pane, dead);
+        let observation = tmux::Observation::new(title, hook, owned);
         let clean = tmux::utils::strip_ansi(content);
         let detection = plan.detect(&clean, &observation);
         Some((detection.status, detection.rule))
@@ -1011,27 +1023,20 @@ impl Instance {
         if self.expects_shell() || self.has_command_override() {
             return true;
         }
-        let fetched_command;
-        let command = match metadata.and_then(|m| m.pane_current_command.as_deref()) {
-            Some(command) => command,
+        let fetched;
+        let metadata = match metadata.filter(|metadata| metadata.pane_current_command.is_some()) {
+            Some(metadata) => metadata,
             None => {
-                fetched_command = match pane {
-                    Some(pane) => tmux::utils::pane_current_command_at(pane),
-                    None => tmux::utils::pane_current_command(session.name()),
+                fetched = match session.status_metadata_in(pane) {
+                    Ok(metadata) => metadata,
+                    Err(_) => return false,
                 };
-                let Some(command) = fetched_command.as_deref() else {
-                    return true;
-                };
-                command
+                &fetched
             }
         };
-        !tmux::utils::is_shell_command(command)
-            || metadata
-                .map(|m| m.pane_start_command_is_protected)
-                .unwrap_or_else(|| match pane {
-                    Some(pane) => tmux::utils::pane_start_command_is_protected_at(pane),
-                    None => tmux::utils::pane_start_command_is_protected(session.name()),
-                })
+        metadata.pane_current_command.as_deref().is_some_and(|command| {
+            !tmux::utils::is_shell_command(command) || metadata.pane_start_command_is_protected
+        })
     }
 
     /// Resolve status from the agent's detection manifest.
@@ -1048,17 +1053,20 @@ impl Instance {
         let plan = tmux::DetectionPlan::for_manifest(&self.source_profile, rules_tool, agent)
             .expect("manifest was resolved before polling");
         let policy = plan.capture_policy();
-        let fetched_title;
-        let osc_title = match metadata.and_then(|m| m.pane_title.as_deref()) {
-            Some(title) => title,
-            None if policy.fetch_missing_title => {
-                fetched_title = tmux::utils::pane_title(session.name()).unwrap_or_default();
-                &fetched_title
+        let needs_fields = (policy.fetch_missing_title && metadata.and_then(|m| m.pane_title.as_ref()).is_none())
+            || (policy.observe_ownership && metadata.and_then(|m| m.pane_current_command.as_ref()).is_none());
+        let fetched = if needs_fields {
+            let pane = metadata.map(|m| m.pane_id.as_str()).filter(|id| !id.is_empty());
+            match session.status_metadata_in(pane) {
+                Ok(metadata) => Some(metadata),
+                Err(_) => return self.keep_unreadable_capture(),
             }
-            None => "",
-        };
-        let live_owned =
-            !policy.observe_ownership || self.live_pane_owned(session, metadata, None, is_dead);
+        } else { None };
+        let osc_title = metadata.and_then(|m| m.pane_title.as_deref())
+            .or_else(|| fetched.as_ref().and_then(|m| m.pane_title.as_deref())).unwrap_or_default();
+        let ownership_metadata = metadata.filter(|m| m.pane_current_command.is_some()).or(fetched.as_ref());
+        let live_owned = !policy.observe_ownership
+            || self.live_pane_owned(session, ownership_metadata, None, is_dead);
         let ownership = policy.observe_ownership.then_some(live_owned);
         let observation =
             tmux::Observation::new(osc_title, hook.map(HookRead::observation), live_owned);
@@ -2680,6 +2688,10 @@ provider_versions = ["^18"]
                 assert!(titled.success(), "{case}");
             }
             let pinned = crate::tmux::test_helpers::split_pane(&session_name, script);
+            assert!(tmux::tmux_command().args([
+                "set-option", "-u", "-t", &session_name, "@aoe_agent_pane",
+            ]).status().unwrap().success());
+            tmux::test_helpers::bind_agent_pane(&session_name, &pinned);
             if let Some(title) = pinned_title {
                 let titled = crate::tmux::tmux_command()
                     .args(["select-pane", "-t", &pinned, "-T", title])
@@ -2714,6 +2726,11 @@ provider_versions = ["^18"]
                 .detect_pane_now(&inst.source_profile, &session, None, Some(&pinned))
                 .expect("the agent has a manifest");
             assert_eq!(status, Some(want), "{case}: {rule}");
+            let (status, rule) = inst.detect_pane_now(&inst.source_profile, &session, None, None).unwrap();
+            assert_eq!(status, Some(want), "{case}: metadata-free {rule}");
+            inst.status = Status::Unknown;
+            inst.update_status_with_metadata(None, None);
+            assert_eq!(inst.status, want, "{case}: metadata-free poll");
         }
     }
 
