@@ -379,11 +379,14 @@ fn verified_idle_pane(instance: &mut Instance) -> anyhow::Result<String> {
     );
 
     // A successful fresh capture plus visible built-in evidence excludes fallback and stale hooks.
-    let session = instance.tmux_session().map_err(|_| VerifiedIdleUnavailable)?;
+    let session = instance
+        .tmux_session()
+        .map_err(|_| VerifiedIdleUnavailable)?;
     #[cfg(test)]
     crate::tmux::test_helpers::before_verified_idle_capture(&pane.pane_id);
     let deadline = crate::tmux::TmuxCommandDeadline::new();
-    let content = session.try_capture_current_screen_in_with(&pane.pane_id, &deadline)
+    let content = session
+        .try_capture_current_screen_in_with(&pane.pane_id, &deadline)
         .map_err(|_| VerifiedIdleUnavailable)?;
     anyhow::ensure!(
         positive_idle_capture(
@@ -1035,7 +1038,10 @@ mod send_output_tests {
             agent_binary.display()
         );
         #[derive(Clone, Copy, Debug)]
-        enum Change { Move, Respawn }
+        enum Change {
+            Move,
+            Respawn,
+        }
         let past_only = format!("pi>\n{}", "unrecognized screen\n".repeat(80));
         for ((screen, reported, unrelated, duplicate, admitted), change) in [
             ("pi>\n", false, false, false, false),
@@ -1052,7 +1058,10 @@ mod send_output_tests {
             ("pi>\n", true, true, false, false),
             ("pi>\n", true, false, true, false),
             ("pi>\n", true, false, false, true),
-        ].into_iter().map(|case| (case, None)).chain([
+        ]
+        .into_iter()
+        .map(|case| (case, None))
+        .chain([
             (("pi>\n", true, false, false, false), Some(Change::Move)),
             (("pi>\n", true, false, false, false), Some(Change::Respawn)),
         ]) {
@@ -1221,23 +1230,39 @@ mod send_output_tests {
             let changed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let foreign_session = change.map(|_| TmuxTestSession::new("verified_idle_foreign"));
             if let Some(change) = change {
-                crate::tmux::Session::from_name(&name).with_agent_tool("pi")
-                    .try_capture_pane_in(&pane_id, 0).unwrap();
+                crate::tmux::Session::from_name(&name)
+                    .with_agent_tool("pi")
+                    .try_capture_pane_in(&pane_id, 0)
+                    .unwrap();
                 let binding = pane_field(&pane_id, "#{@aoe_agent_pane}");
                 assert!(!binding.is_empty());
                 let pid: u32 = pane_field(&pane_id, "#{pane_pid}").parse().unwrap();
-                let birth = crate::process::process_birth_identity(pid).unwrap().unwrap();
+                let birth = crate::process::process_birth_identity(pid)
+                    .unwrap()
+                    .unwrap();
                 let destination = if matches!(change, Change::Move) {
-                    let output = crate::tmux::tmux_command().args([
-                        "new-session", "-d", "-P", "-F", "#{pane_id}", "-s",
-                        foreign_session.as_ref().unwrap().name(), "sleep 3600",
-                    ]).output().unwrap();
+                    let output = crate::tmux::tmux_command()
+                        .args([
+                            "new-session",
+                            "-d",
+                            "-P",
+                            "-F",
+                            "#{pane_id}",
+                            "-s",
+                            foreign_session.as_ref().unwrap().name(),
+                            "sleep 3600",
+                        ])
+                        .output()
+                        .unwrap();
                     assert!(output.status.success());
                     String::from_utf8(output.stdout).unwrap().trim().to_owned()
-                } else { String::new() };
+                } else {
+                    String::new()
+                };
                 let replacement_command = format!(
                     "stty -echo; cat '{}'; exec {input_reader} > '{}'",
-                    scene.display(), replacement_received.display(),
+                    scene.display(),
+                    replacement_received.display(),
                 );
                 let pane = pane_id.clone();
                 let replacement = replacement_received.clone();
@@ -1245,21 +1270,42 @@ mod send_output_tests {
                 on_verified_idle_capture(&pane_id, move || {
                     assert_eq!(pane_field(&pane, "#{@aoe_agent_pane}"), binding);
                     let output = match change {
-                        Change::Move => crate::tmux::tmux_command().args(["join-pane", "-d", "-s", &pane, "-t", &destination]).output(),
-                        Change::Respawn => crate::tmux::tmux_command().args(["respawn-pane", "-k", "-t", &pane, &replacement_command]).output(),
-                    }.unwrap();
-                    assert!(output.status.success(), "{change:?}: {}", String::from_utf8_lossy(&output.stderr));
+                        Change::Move => crate::tmux::tmux_command()
+                            .args(["join-pane", "-d", "-s", &pane, "-t", &destination])
+                            .output(),
+                        Change::Respawn => crate::tmux::tmux_command()
+                            .args(["respawn-pane", "-k", "-t", &pane, &replacement_command])
+                            .output(),
+                    }
+                    .unwrap();
+                    assert!(
+                        output.status.success(),
+                        "{change:?}: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
                     if matches!(change, Change::Move) {
                         assert!(crate::process::process_birth_is_live(pid, &birth).unwrap());
                     }
                     wait_for_pane_command(&pane, "pi");
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
                     loop {
-                        let output = crate::tmux::tmux_command().args(["capture-pane", "-p", "-t", &pane]).output().unwrap();
+                        let output = crate::tmux::tmux_command()
+                            .args(["capture-pane", "-p", "-t", &pane])
+                            .output()
+                            .unwrap();
                         assert!(output.status.success());
-                        if positive_idle_capture("pi", &String::from_utf8(output.stdout).unwrap(), "")
-                            && (matches!(change, Change::Move) || replacement.exists()) { break; }
-                        assert!(std::time::Instant::now() < deadline, "{change:?}: replacement idle screen not ready");
+                        if positive_idle_capture(
+                            "pi",
+                            &String::from_utf8(output.stdout).unwrap(),
+                            "",
+                        ) && (matches!(change, Change::Move) || replacement.exists())
+                        {
+                            break;
+                        }
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "{change:?}: replacement idle screen not ready"
+                        );
                         std::thread::yield_now();
                     }
                     reached.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1277,8 +1323,13 @@ mod send_output_tests {
             )
             .await;
             if change.is_some() {
-                assert!(changed.load(std::sync::atomic::Ordering::SeqCst), "full verification must reach the capture race seam");
-                assert!(matches!(&result, Err(SendKeysError::Preparation { detail, .. }) if detail["error"] == "verified_idle_unavailable"));
+                assert!(
+                    changed.load(std::sync::atomic::Ordering::SeqCst),
+                    "full verification must reach the capture race seam"
+                );
+                assert!(
+                    matches!(&result, Err(SendKeysError::Preparation { detail, .. }) if detail["error"] == "verified_idle_unavailable")
+                );
             }
             if admitted {
                 result.expect("guard must admit positively observed input");

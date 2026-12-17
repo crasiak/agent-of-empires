@@ -386,7 +386,10 @@ impl Session {
     pub fn new(id: &str, title: &str) -> Result<Self> {
         Ok(Self {
             name: Self::resolve_name(id, title),
-            adoption: Some(super::agent_pane::AdoptionHint { tool: String::new(), process: None }),
+            adoption: Some(super::agent_pane::AdoptionHint {
+                tool: String::new(),
+                process: None,
+            }),
         })
     }
 
@@ -400,17 +403,35 @@ impl Session {
 
     /// The agent tool is an adoption hint, never a positional fallback.
     pub fn with_agent_tool(mut self, tool: &str) -> Self {
-        self.adoption.get_or_insert_with(|| super::agent_pane::AdoptionHint { tool: String::new(), process: None }).tool = tool.to_owned();
+        self.adoption
+            .get_or_insert_with(|| super::agent_pane::AdoptionHint {
+                tool: String::new(),
+                process: None,
+            })
+            .tool = tool.to_owned();
         self
     }
 
     /// A known process takes precedence over tool matching and must retain its birth identity.
-    pub fn with_agent_process(mut self, pid: u32, birth: crate::process::ProcessBirthIdentity) -> Self {
-        self.adoption.get_or_insert_with(|| super::agent_pane::AdoptionHint { tool: String::new(), process: None }).process = Some((pid, birth));
+    pub fn with_agent_process(
+        mut self,
+        pid: u32,
+        birth: crate::process::ProcessBirthIdentity,
+    ) -> Self {
+        self.adoption
+            .get_or_insert_with(|| super::agent_pane::AdoptionHint {
+                tool: String::new(),
+                process: None,
+            })
+            .process = Some((pid, birth));
         self
     }
 
-    pub(super) fn pane_target(&self, explicit: Option<&str>, deadline: &crate::tmux::TmuxCommandDeadline) -> Result<super::agent_pane::Target> {
+    pub(super) fn pane_target(
+        &self,
+        explicit: Option<&str>,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<super::agent_pane::Target> {
         super::agent_pane::resolve(&self.name, self.adoption.as_ref(), explicit, deadline)
     }
 
@@ -621,16 +642,29 @@ impl Session {
             size,
         );
         let creation_nonce = uuid::Uuid::new_v4();
-        args.splice(2..2, [
-            "-P".to_owned(), "-F".to_owned(), super::agent_pane::creation_format(),
-            "-e".to_owned(), format!("{}={creation_nonce}", super::agent_pane::CREATION_KEY),
-        ]);
+        args.splice(
+            2..2,
+            [
+                "-P".to_owned(),
+                "-F".to_owned(),
+                super::agent_pane::creation_format(),
+                "-e".to_owned(),
+                format!("{}={creation_nonce}", super::agent_pane::CREATION_KEY),
+            ],
+        );
         let target = format!("={}:", self.name);
         append_session_setup_args(&mut args, &target, &config, None);
         crate::tmux::append_session_kind_args(&mut args, &target, crate::tmux::SessionKind::Agent);
 
-        let output = crate::tmux::tmux_query_command().args(&args).output()
-            .with_context(|| format!("new-session failed without an ownership receipt for '{}'; cleanup refused", self.name))?;
+        let output = crate::tmux::tmux_query_command()
+            .args(&args)
+            .output()
+            .with_context(|| {
+                format!(
+                    "new-session failed without an ownership receipt for '{}'; cleanup refused",
+                    self.name
+                )
+            })?;
 
         // Never log argv: the pane command can contain legacy credentials.
         tracing::debug!(
@@ -645,11 +679,17 @@ impl Session {
             .with_context(|| format!("Cannot establish newborn ownership for session '{}'; cleanup refused (tmux status {}, stderr: {})", self.name, output.status, String::from_utf8_lossy(&output.stderr)))?;
         let result = (|| {
             if !output.status.success() {
-                bail!("Failed to create tmux session: {}", String::from_utf8_lossy(&output.stderr));
+                bail!(
+                    "Failed to create tmux session: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
             }
             created.record(&self.name)?;
             // The pane unlinking the file acknowledges it; tmux -d can return first.
-            anyhow::ensure!(env_file.wait_until_consumed(Duration::from_secs(5)), "Pane did not consume its protected launch script");
+            anyhow::ensure!(
+                env_file.wait_until_consumed(Duration::from_secs(5)),
+                "Pane did not consume its protected launch script"
+            );
             env_file.disarm();
             Ok(())
         })();
@@ -876,7 +916,15 @@ impl Session {
     pub fn pane_tty(&self) -> Result<String> {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         let target = self.pane_target(None, &deadline)?;
-        let args = ["display-message", "-t", &target.identity.pane_id, "-p", "#{pane_tty}"].map(str::to_owned).to_vec();
+        let args = [
+            "display-message",
+            "-t",
+            &target.identity.pane_id,
+            "-p",
+            "#{pane_tty}",
+        ]
+        .map(str::to_owned)
+        .to_vec();
         let output = target.run(&[args], &deadline)?;
         if !output.status.success() {
             bail!("Failed to read pane TTY for tmux session '{}'", self.name);
@@ -923,7 +971,9 @@ impl Session {
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<String> {
         let checked = self.pane_target(Some(pane), deadline)?;
-        let capture = ["capture-pane", "-p", "-e", "-t", &checked.identity.pane_id].map(str::to_owned).to_vec();
+        let capture = ["capture-pane", "-p", "-e", "-t", &checked.identity.pane_id]
+            .map(str::to_owned)
+            .to_vec();
         let output = checked.run(&[capture], deadline)?;
         Ok(String::from_utf8(output.stdout)?)
     }
@@ -955,10 +1005,23 @@ impl Session {
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<Option<String>> {
         let target = self.pane_target(Some(target), deadline)?;
-        let args = vec!["capture-pane".into(), "-t".into(), target.identity.pane_id.clone(), "-p".into(), "-e".into(), "-S".into(), format!("-{lines}")];
+        let args = vec![
+            "capture-pane".into(),
+            "-t".into(),
+            target.identity.pane_id.clone(),
+            "-p".into(),
+            "-e".into(),
+            "-S".into(),
+            format!("-{lines}"),
+        ];
         match target.run(&[args], deadline) {
             Ok(output) => Ok(capture_output(output.status.success(), &output.stdout)),
-            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut) => Ok(None),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut) =>
+            {
+                Ok(None)
+            }
             Err(e) => Err(e),
         }
     }
@@ -1225,8 +1288,15 @@ impl Session {
             &format!("{AFTER_CURSOR_SENTINEL} {CURSOR_FMT}"),
         ]);
         let prefix = crate::tmux::tmux_command().get_args().count();
-        let args = command.get_args().skip(prefix).map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
-        let commands = args.split(|arg| arg == ";").map(<[String]>::to_vec).collect::<Vec<_>>();
+        let args = command
+            .get_args()
+            .skip(prefix)
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let commands = args
+            .split(|arg| arg == ";")
+            .map(<[String]>::to_vec)
+            .collect::<Vec<_>>();
         let output = checked.run(&commands, deadline)?;
 
         if !output.status.success() {
@@ -1332,7 +1402,10 @@ impl Session {
         let Some(mut layout) = layout else {
             return Ok(single(pane0_content, cursor));
         };
-        let position = layout.panes.iter().position(|pane| pane.id == pane0)
+        let position = layout
+            .panes
+            .iter()
+            .position(|pane| pane.id == pane0)
             .ok_or_else(|| checked.refusal("agent pane left the preview window"))?;
         layout.panes.swap(0, position);
         // Reuse the pane-0 bytes bracketed by the cursor probes above. The
@@ -1395,8 +1468,13 @@ impl Session {
         want: usize,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Vec<String> {
-        self.pane_target(None, deadline).and_then(|target| target.preview_targets(deadline))
-            .unwrap_or_default().into_iter().take(want).map(|target| target.identity.pane_id).collect()
+        self.pane_target(None, deadline)
+            .and_then(|target| target.preview_targets(deadline))
+            .unwrap_or_default()
+            .into_iter()
+            .take(want)
+            .map(|target| target.identity.pane_id)
+            .collect()
     }
 
     pub(crate) fn capture_window_layout_with_deadline(
@@ -1415,7 +1493,11 @@ impl Session {
 
         let checked = self.pane_target(None, deadline).ok()?;
         let targets = checked.preview_targets(deadline).ok()?;
-        let ids = targets.iter().take(count as usize).map(|target| target.identity.pane_id.clone()).collect::<Vec<_>>();
+        let ids = targets
+            .iter()
+            .take(count as usize)
+            .map(|target| target.identity.pane_id.clone())
+            .collect::<Vec<_>>();
         let first_id = ids.first()?;
         let mut args: Vec<String> = vec![
             "display-message".to_string(),
@@ -1448,8 +1530,13 @@ impl Session {
 
         let mut stdout = Vec::new();
         for args in args.split(|arg| arg == ";") {
-            let pane = args.windows(2).find(|pair| pair[0] == "-t").map(|pair| pair[1].as_str())?;
-            let target = targets.iter().find(|target| target.identity.pane_id == pane)?;
+            let pane = args
+                .windows(2)
+                .find(|pair| pair[0] == "-t")
+                .map(|pair| pair[1].as_str())?;
+            let target = targets
+                .iter()
+                .find(|target| target.identity.pane_id == pane)?;
             stdout.extend(target.run(&[args.to_vec()], deadline).ok()?.stdout);
         }
         let raw = String::from_utf8_lossy(&stdout);
@@ -1499,7 +1586,17 @@ impl Session {
             return Ok(String::new());
         }
         let target = self.pane_target(None, &deadline)?;
-        let args = ["capture-pane", "-t", &target.identity.pane_id, "-p", "-J", "-S", &format!("-{lines}")].map(str::to_owned).to_vec();
+        let args = [
+            "capture-pane",
+            "-t",
+            &target.identity.pane_id,
+            "-p",
+            "-J",
+            "-S",
+            &format!("-{lines}"),
+        ]
+        .map(str::to_owned)
+        .to_vec();
         match target.run(&[args], &deadline) {
             Ok(output) if output.status.success() => {
                 Ok(String::from_utf8_lossy(&output.stdout).to_string())
@@ -1521,13 +1618,28 @@ impl Session {
         }
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         let target = self.pane_target(None, &deadline)?;
-        let args = ["capture-pane", "-t", &target.identity.pane_id, "-p", "-J", "-S", "-"].map(str::to_owned).to_vec();
+        let args = [
+            "capture-pane",
+            "-t",
+            &target.identity.pane_id,
+            "-p",
+            "-J",
+            "-S",
+            "-",
+        ]
+        .map(str::to_owned)
+        .to_vec();
         match target.run(&[args], &deadline) {
             Ok(output) if output.status.success() => {
                 Ok(String::from_utf8_lossy(&output.stdout).to_string())
             }
             Ok(_) => Ok(String::new()),
-            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut) => Ok(String::new()),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut) =>
+            {
+                Ok(String::new())
+            }
             Err(e) => Err(e),
         }
     }
@@ -1625,7 +1737,10 @@ impl Session {
             "-F",
             HEADER_FMT,
         ];
-        let commands = args.split(|arg| *arg == ";").map(|args| args.iter().map(|arg| (*arg).to_owned()).collect()).collect::<Vec<_>>();
+        let commands = args
+            .split(|arg| *arg == ";")
+            .map(|args| args.iter().map(|arg| (*arg).to_owned()).collect())
+            .collect::<Vec<_>>();
         let checked = self.pane_target(Some(&target), deadline)?;
         let output = checked.run(&commands, deadline)?;
 
@@ -1668,7 +1783,14 @@ impl Session {
                 &String::from_utf8_lossy(&rows),
                 &String::from_utf8_lossy(joined),
             );
-            crate::tmux::wraps::relink_continuations(&target, &mut rows, &wraps, height, Some(&checked), deadline)?;
+            crate::tmux::wraps::relink_continuations(
+                &target,
+                &mut rows,
+                &wraps,
+                height,
+                Some(&checked),
+                deadline,
+            )?;
         }
         Ok((
             String::from_utf8_lossy(&rows).into_owned(),
@@ -1692,7 +1814,12 @@ impl Session {
 
     fn send_raw_bytes_to_target(target: &super::agent_pane::Target, bytes: &[u8]) -> Result<()> {
         for batch in raw_byte_batches(bytes) {
-            let mut args = vec!["send-keys".into(), "-t".into(), target.identity.pane_id.clone(), "-H".into()];
+            let mut args = vec![
+                "send-keys".into(),
+                "-t".into(),
+                target.identity.pane_id.clone(),
+                "-H".into(),
+            ];
             args.extend(batch);
             let output = target.run(&[args], &crate::tmux::TmuxCommandDeadline::new())?;
             if !output.status.success() {
@@ -1720,29 +1847,66 @@ impl Session {
         Self::send_via_paste_buffer(&target, text)
     }
 
-    pub(crate) fn is_bound_agent_preview(&self, deadline: &crate::tmux::TmuxCommandDeadline) -> Result<bool> {
+    pub(crate) fn is_bound_agent_preview(
+        &self,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<bool> {
         Ok(self.pane_target(None, deadline)?.is_bound_agent())
     }
 
-    pub(crate) fn pane_format(&self, format: &str, deadline: &crate::tmux::TmuxCommandDeadline) -> Result<String> {
+    pub(crate) fn pane_format(
+        &self,
+        format: &str,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<String> {
         let target = self.pane_target(None, deadline)?;
-        let args = ["display-message", "-p", "-t", &target.identity.pane_id, "-F", format].map(str::to_owned).to_vec();
+        let args = [
+            "display-message",
+            "-p",
+            "-t",
+            &target.identity.pane_id,
+            "-F",
+            format,
+        ]
+        .map(str::to_owned)
+        .to_vec();
         let output = target.run(&[args], deadline)?;
-        Ok(String::from_utf8_lossy(&output.stdout).trim_end_matches('\n').to_owned())
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .trim_end_matches('\n')
+            .to_owned())
     }
 
     pub(crate) fn agent_pane_command(&self) -> Result<(String, String, bool)> {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         let target = self.pane_target(None, &deadline)?;
-        let args = ["display-message", "-p", "-t", &target.identity.pane_id, "#{pane_current_command}\t#{pane_start_command}"].map(str::to_owned).to_vec();
+        let args = [
+            "display-message",
+            "-p",
+            "-t",
+            &target.identity.pane_id,
+            "#{pane_current_command}\t#{pane_start_command}",
+        ]
+        .map(str::to_owned)
+        .to_vec();
         let output = target.run(&[args], &deadline)?;
         let text = String::from_utf8_lossy(&output.stdout);
-        let (command, start) = text.trim_end_matches('\n').split_once('\t').ok_or_else(|| anyhow::anyhow!("Agent pane command is unknown for session {}", self.name))?;
-        Ok((target.identity.pane_id, command.to_owned(), start.contains(PANE_ENV_FILE_PREFIX)))
+        let (command, start) = text
+            .trim_end_matches('\n')
+            .split_once('\t')
+            .ok_or_else(|| {
+                anyhow::anyhow!("Agent pane command is unknown for session {}", self.name)
+            })?;
+        Ok((
+            target.identity.pane_id,
+            command.to_owned(),
+            start.contains(PANE_ENV_FILE_PREFIX),
+        ))
     }
 
     pub fn get_pane_pid(&self) -> Option<u32> {
-        self.pane_target(None, &crate::tmux::TmuxCommandDeadline::new()).ok().map(|target| target.identity.pid)
+        self.pane_target(None, &crate::tmux::TmuxCommandDeadline::new())
+            .ok()
+            .map(|target| target.identity.pid)
     }
 
     pub fn get_foreground_pid(&self) -> Option<u32> {
@@ -1853,13 +2017,34 @@ impl Session {
     /// Best-effort restoration of the bound window, without overriding a live size owner.
     pub fn reset_size_to_latest_client(&self) {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
-        let Ok((owner, heartbeat)) = self.owner_snapshot_with_deadline(SIZE_OWNER_OPT, SIZE_OWNER_HB_OPT, &deadline) else { return; };
-        if !owner.is_empty() && heartbeat.parse::<u64>().ok().is_none_or(|hb| {
-            now_ms().saturating_sub(hb) <= SIZE_OWNER_TTL.as_millis() as u64
-        }) { return; }
-        let Ok(target) = self.pane_target(None, &deadline) else { return; };
-        let condition = Self::owner_pair_condition(SIZE_OWNER_OPT, SIZE_OWNER_HB_OPT, &owner, &heartbeat);
-        let restore = ["set-option", "-w", "-t", &target.identity.pane_id, "window-size", "latest"].map(str::to_owned).to_vec();
+        let Ok((owner, heartbeat)) =
+            self.owner_snapshot_with_deadline(SIZE_OWNER_OPT, SIZE_OWNER_HB_OPT, &deadline)
+        else {
+            return;
+        };
+        if !owner.is_empty()
+            && heartbeat
+                .parse::<u64>()
+                .ok()
+                .is_none_or(|hb| now_ms().saturating_sub(hb) <= SIZE_OWNER_TTL.as_millis() as u64)
+        {
+            return;
+        }
+        let Ok(target) = self.pane_target(None, &deadline) else {
+            return;
+        };
+        let condition =
+            Self::owner_pair_condition(SIZE_OWNER_OPT, SIZE_OWNER_HB_OPT, &owner, &heartbeat);
+        let restore = [
+            "set-option",
+            "-w",
+            "-t",
+            &target.identity.pane_id,
+            "window-size",
+            "latest",
+        ]
+        .map(str::to_owned)
+        .to_vec();
         let _ = target.run_if(&[restore], &condition, &deadline);
     }
 
@@ -2228,15 +2413,37 @@ impl Session {
             return None;
         }
         let target = self.pane_target(None, deadline).ok()?;
-        let probe = ["display-message", "-p", "-t", &target.identity.pane_id, "-F", "#{window_height} #{pane_height}"].map(str::to_owned).to_vec();
+        let probe = [
+            "display-message",
+            "-p",
+            "-t",
+            &target.identity.pane_id,
+            "-F",
+            "#{window_height} #{pane_height}",
+        ]
+        .map(str::to_owned)
+        .to_vec();
         let output = target.run(&[probe], deadline).ok()?;
         let text = String::from_utf8_lossy(&output.stdout);
         let mut fields = text.split_whitespace();
         let window: u16 = fields.next()?.parse().ok()?;
         let pane: u16 = fields.next()?.parse().ok()?;
         let window_rows = rows.saturating_add(chrome_rows(window, pane));
-        let resize = ["resize-window", "-t", &target.identity.pane_id, "-x", &cols.to_string(), "-y", &window_rows.to_string()].map(str::to_owned).to_vec();
-        target.run_if(&[resize], condition, deadline).ok().map(|_| window_rows)
+        let resize = [
+            "resize-window",
+            "-t",
+            &target.identity.pane_id,
+            "-x",
+            &cols.to_string(),
+            "-y",
+            &window_rows.to_string(),
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        target
+            .run_if(&[resize], condition, deadline)
+            .ok()
+            .map(|_| window_rows)
     }
 
     fn release_owner_at_with_deadline(
@@ -2253,25 +2460,48 @@ impl Session {
     }
 
     fn release_owner_if_with_deadline(
-        &self, opt: &str, hb_opt: &str, condition: &str, restore_window_size: bool,
+        &self,
+        opt: &str,
+        hb_opt: &str,
+        condition: &str,
+        restore_window_size: bool,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) {
         if restore_window_size {
-            let Ok(checked) = self.pane_target(None, deadline) else { return; };
+            let Ok(checked) = self.pane_target(None, deadline) else {
+                return;
+            };
             let session = Self::tmux_command_string_literal(&checked.identity.session_id);
             let pane = Self::tmux_command_string_literal(&checked.identity.pane_id);
             let release = format!("set-option -w -t {pane} window-size latest ; set-option -u -t {session} {opt} ; set-option -u -t {session} {hb_opt}");
             // Owner changes are one conditional batch; the outer receipt guard survives them.
-            let command = ["if-shell", "-t", &checked.identity.pane_id, "-F", condition, &release].map(str::to_owned).to_vec();
+            let command = [
+                "if-shell",
+                "-t",
+                &checked.identity.pane_id,
+                "-F",
+                condition,
+                &release,
+            ]
+            .map(str::to_owned)
+            .to_vec();
             if let Err(error) = checked.run(&[command], deadline) {
                 tracing::debug!(target: "tmux.command", %error, "size owner release refused");
             }
             return;
         }
         let target = Self::tmux_command_string_literal(&format!("={}:", self.name));
-        let release = format!("set-option -u -t {target} {opt} ; set-option -u -t {target} {hb_opt}");
+        let release =
+            format!("set-option -u -t {target} {opt} ; set-option -u -t {target} {hb_opt}");
         let mut command = crate::tmux::tmux_command();
-        command.args(["if-shell", "-t", &format!("={}:", self.name), "-F", condition, &release]);
+        command.args([
+            "if-shell",
+            "-t",
+            &format!("={}:", self.name),
+            "-F",
+            condition,
+            &release,
+        ]);
         if let Err(error) = deadline.run(&mut command) {
             tracing::debug!(target: "tmux.command", %error, "owner release failed");
         }
@@ -2675,7 +2905,17 @@ impl Session {
             bail!("tmux load-buffer failed (status={:?})", status.code());
         }
 
-        let args = ["paste-buffer", "-d", "-p", "-b", &buf_name, "-t", &target.identity.pane_id].map(str::to_owned).to_vec();
+        let args = [
+            "paste-buffer",
+            "-d",
+            "-p",
+            "-b",
+            &buf_name,
+            "-t",
+            &target.identity.pane_id,
+        ]
+        .map(str::to_owned)
+        .to_vec();
         if let Err(error) = target.run(&[args], &crate::tmux::TmuxCommandDeadline::new()) {
             // `-d` only deletes on success.
             let _ = crate::tmux::tmux_command()
@@ -2688,7 +2928,11 @@ impl Session {
     }
 
     fn tmux_send(target: &super::agent_pane::Target, args: &[&str]) -> Result<()> {
-        let mut command = vec!["send-keys".to_owned(), "-t".to_owned(), target.identity.pane_id.clone()];
+        let mut command = vec![
+            "send-keys".to_owned(),
+            "-t".to_owned(),
+            target.identity.pane_id.clone(),
+        ];
         command.extend(args.iter().map(|arg| (*arg).to_owned()));
         let output = target.run(&[command], &crate::tmux::TmuxCommandDeadline::new())?;
 

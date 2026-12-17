@@ -130,10 +130,25 @@ pub(super) fn relink_continuations(
         .iter()
         .map(|&i| (i as i64 - history as i64).to_string())
         .collect();
-    let commands = lines.iter().map(|line| {
-        ["capture-pane", "-t", target, "-p", "-e", "-N", "-S", line, "-E", line]
-            .map(str::to_owned).to_vec()
-    }).collect::<Vec<_>>();
+    let commands = lines
+        .iter()
+        .map(|line| {
+            [
+                "capture-pane",
+                "-t",
+                target,
+                "-p",
+                "-e",
+                "-N",
+                "-S",
+                line,
+                "-E",
+                line,
+            ]
+            .map(str::to_owned)
+            .to_vec()
+        })
+        .collect::<Vec<_>>();
     #[cfg(test)]
     super::test_helpers::before_continuation_repair(target);
     let read = (|| -> anyhow::Result<Vec<u8>> {
@@ -147,7 +162,9 @@ pub(super) fn relink_continuations(
         } else {
             let mut command = crate::tmux::tmux_command();
             for (index, args) in commands.iter().enumerate() {
-                if index > 0 { command.arg(";"); }
+                if index > 0 {
+                    command.arg(";");
+                }
                 command.args(args);
             }
             let output = deadline.run(&mut command)?;

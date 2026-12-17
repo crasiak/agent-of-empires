@@ -1511,9 +1511,15 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
             // A stale/corrupt binding is unknown ownership, not a missing session.
             for line in stdout.lines() {
                 let mut fields = line.splitn(4, '|');
-                let (_, _, binding, row) = (fields.next(), fields.next(), fields.next(), fields.next());
-                if binding.is_some_and(|binding| binding.starts_with("binding=") && binding != "binding=") {
-                    if let Some(name) = row.and_then(|row| row.split('|').next()).filter(|name| name.starts_with(SESSION_PREFIX)) {
+                let (_, _, binding, row) =
+                    (fields.next(), fields.next(), fields.next(), fields.next());
+                if binding
+                    .is_some_and(|binding| binding.starts_with("binding=") && binding != "binding=")
+                {
+                    if let Some(name) = row
+                        .and_then(|row| row.split('|').next())
+                        .filter(|name| name.starts_with(SESSION_PREFIX))
+                    {
                         anyhow::ensure!(panes.contains_key(name), "Agent-pane binding unavailable for session '{name}'; restart the session to record its binding");
                     }
                 }
@@ -1716,13 +1722,21 @@ fn parse_pane_metadata(output: &str) -> HashMap<String, PaneMetadata> {
             (line, None)
         };
         let (line, binding) = if let Some(rest) = line.strip_prefix("binding=") {
-            let Some((encoded, rest)) = rest.split_once('|') else { continue; };
-            let binding = if encoded.is_empty() { None } else {
-                let Ok(binding) = agent_pane::Identity::decode(encoded) else { continue; };
+            let Some((encoded, rest)) = rest.split_once('|') else {
+                continue;
+            };
+            let binding = if encoded.is_empty() {
+                None
+            } else {
+                let Ok(binding) = agent_pane::Identity::decode(encoded) else {
+                    continue;
+                };
                 Some(binding)
             };
             (rest, binding)
-        } else { (line, None) };
+        } else {
+            (line, None)
+        };
         // tmux 3.4 renders TAIL_SEP in octal; newer versions emit the raw byte.
         let (line, activity, tool_owner, pane_title) = split_pane_metadata_tail(line);
         let tool_owner = match tool_owner {
@@ -1783,8 +1797,11 @@ fn parse_pane_metadata(output: &str) -> HashMap<String, PaneMetadata> {
             continue;
         };
         let pane_pid = pane_pid.trim().parse().ok();
-        if binding.as_ref().is_some_and(|binding| binding.pane_id != pane_id
-            || binding.session_id != session_id || Some(binding.pid) != pane_pid) {
+        if binding.as_ref().is_some_and(|binding| {
+            binding.pane_id != pane_id
+                || binding.session_id != session_id
+                || Some(binding.pid) != pane_pid
+        }) {
             continue;
         }
         if !session_name.starts_with(SESSION_PREFIX) {

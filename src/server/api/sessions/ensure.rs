@@ -238,7 +238,9 @@ fn agent_pane_in(
     trust_hook_status: bool,
 ) -> anyhow::Result<Option<(String, String)>> {
     let session = instance.tmux_session()?;
-    if !session.exists() { return Ok(None); }
+    if !session.exists() {
+        return Ok(None);
+    }
     let (pane_id, command, protected) = session.agent_pane_command()?;
     // A wrapper's pane process is unrecognisable, but a plugin launch runs the
     // program its declaration names, so the shell check still holds for it.
@@ -246,10 +248,7 @@ fn agent_pane_in(
         && instance.launches_agent_itself()
         && !(trust_hook_status && instance.hook_status().is_some())
     {
-        if crate::tmux::utils::is_pane_running_shell_command(
-            &command,
-            protected,
-        ) {
+        if crate::tmux::utils::is_pane_running_shell_command(&command, protected) {
             return Ok(None);
         }
     }

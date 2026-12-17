@@ -1109,8 +1109,12 @@ async fn handle_live_ws_inner(
     let name = tmux_name.clone();
     let attempted = Instant::now();
     let classified = tokio::task::spawn_blocking(move || {
-        crate::tmux::Session::from_name(&name).is_bound_agent_preview(&crate::tmux::TmuxCommandDeadline::new())
-    }).await.ok().and_then(Result::ok);
+        crate::tmux::Session::from_name(&name)
+            .is_bound_agent_preview(&crate::tmux::TmuxCommandDeadline::new())
+    })
+    .await
+    .ok()
+    .and_then(Result::ok);
     let mut classification = crate::tmux::PreviewClassification::default();
     classification.observe(attempted, classified);
     let guarded_preview = classification.guarded();
@@ -1263,11 +1267,16 @@ async fn handle_live_ws_inner(
             if capture_cancelled.is_cancelled() {
                 break;
             }
-            let screen = (capture_settings.screen_rows.load(Ordering::Relaxed) as usize).max(DEFAULT_WINDOW_LINES);
+            let screen = (capture_settings.screen_rows.load(Ordering::Relaxed) as usize)
+                .max(DEFAULT_WINDOW_LINES);
             let small = capture_settings.window_lines.load(Ordering::Relaxed) <= screen * 4;
-            let interval = capture_interval_ms(capture_settings.fast.load(Ordering::Relaxed), small, false).max(crate::tmux::GUARDED_PREVIEW_INTERVAL_MS);
+            let interval =
+                capture_interval_ms(capture_settings.fast.load(Ordering::Relaxed), small, false)
+                    .max(crate::tmux::GUARDED_PREVIEW_INTERVAL_MS);
             if classification.guarded() {
-                let wait = last_guarded_sample.map(|at| Duration::from_millis(interval).saturating_sub(at.elapsed())).unwrap_or_default();
+                let wait = last_guarded_sample
+                    .map(|at| Duration::from_millis(interval).saturating_sub(at.elapsed()))
+                    .unwrap_or_default();
                 tokio::select! {
                     _ = capture_cancelled.cancelled() => break,
                     _ = tokio::time::sleep(wait) => {}
@@ -1277,8 +1286,12 @@ async fn handle_live_ws_inner(
             if classification.retry_due(now, interval) {
                 let name = capture_tmux.clone();
                 let classified = tokio::task::spawn_blocking(move || {
-                    crate::tmux::Session::from_name(&name).is_bound_agent_preview(&crate::tmux::TmuxCommandDeadline::new())
-                }).await.ok().and_then(Result::ok);
+                    crate::tmux::Session::from_name(&name)
+                        .is_bound_agent_preview(&crate::tmux::TmuxCommandDeadline::new())
+                })
+                .await
+                .ok()
+                .and_then(Result::ok);
                 classification.observe(now, classified);
                 #[cfg(unix)]
                 if !classification.guarded() {
@@ -1286,9 +1299,17 @@ async fn handle_live_ws_inner(
                     if grid_requested {
                         let name = capture_tmux.clone();
                         let acquired = tokio::task::spawn_blocking(move || {
-                            crate::tmux::vt::VtChannel::acquire_with_deadline(&name, &crate::tmux::TmuxCommandDeadline::new())
-                        }).await.ok();
-                        vt_pipe_owned = matches!(acquired, Some(Err(crate::tmux::vt::VtUnavailable::PipeOwned)));
+                            crate::tmux::vt::VtChannel::acquire_with_deadline(
+                                &name,
+                                &crate::tmux::TmuxCommandDeadline::new(),
+                            )
+                        })
+                        .await
+                        .ok();
+                        vt_pipe_owned = matches!(
+                            acquired,
+                            Some(Err(crate::tmux::vt::VtUnavailable::PipeOwned))
+                        );
                         rearm_eligible = vt_pipe_owned;
                         if let Some(Ok(ch)) = acquired {
                             vt_clipboard_seen = ch.clipboard_sequence();
@@ -1299,7 +1320,12 @@ async fn handle_live_ws_inner(
                     }
                     if observer_wanted && capture_vt.is_none() {
                         let name = capture_tmux.clone();
-                        capture_osc52 = tokio::task::spawn_blocking(move || crate::tmux::vt::Osc52Channel::acquire(&name)).await.ok().flatten();
+                        capture_osc52 = tokio::task::spawn_blocking(move || {
+                            crate::tmux::vt::Osc52Channel::acquire(&name)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
                         if let Some(ch) = capture_osc52.as_ref() {
                             osc52_seen = ch.clipboard_sequence();
                             output_rx = Some(ch.subscribe_output());
@@ -1470,7 +1496,9 @@ async fn handle_live_ws_inner(
             };
 
             let sample_started = std::time::Instant::now();
-            if guarded_preview { last_guarded_sample = Some(sample_started); }
+            if guarded_preview {
+                last_guarded_sample = Some(sample_started);
+            }
             let lines = capture_settings.window_lines.load(Ordering::Relaxed);
 
             // Fetch tmux's authoritative rendered cells.
@@ -1590,10 +1618,17 @@ async fn handle_live_ws_inner(
                                 )
                             }
                             Ok(_) => CaptureOutcome::Dead,
-                            Err(error) if guarded_preview || crate::tmux::is_agent_pane_refusal(&error) => {
+                            Err(error)
+                                if guarded_preview
+                                    || crate::tmux::is_agent_pane_refusal(&error) =>
+                            {
                                 last_sent = None;
                                 last_published = None;
-                                CaptureOutcome::Frame(format!("Preview refused: {error:#}"), None, Vec::new())
+                                CaptureOutcome::Frame(
+                                    format!("Preview refused: {error:#}"),
+                                    None,
+                                    Vec::new(),
+                                )
                             }
                             Err(_) => break,
                         }
@@ -1622,10 +1657,16 @@ async fn handle_live_ws_inner(
                         CaptureOutcome::Frame(capture.content, capture.cursor, capture.wrapped)
                     }
                     Ok(Ok(_)) => CaptureOutcome::Dead,
-                    Ok(Err(error)) if guarded_preview || crate::tmux::is_agent_pane_refusal(&error) => {
+                    Ok(Err(error))
+                        if guarded_preview || crate::tmux::is_agent_pane_refusal(&error) =>
+                    {
                         last_sent = None;
                         last_published = None;
-                        CaptureOutcome::Frame(format!("Preview refused: {error:#}"), None, Vec::new())
+                        CaptureOutcome::Frame(
+                            format!("Preview refused: {error:#}"),
+                            None,
+                            Vec::new(),
+                        )
                     }
                     _ => break,
                 };
@@ -2417,7 +2458,12 @@ fn window_pane_probe(tmux_name: &str) -> Option<PaneProbe> {
     let deadline = crate::tmux::TmuxCommandDeadline::new();
     let session = crate::tmux::Session::from_name(tmux_name);
     if session.is_bound_agent_preview(&deadline).ok()? {
-        let text = session.pane_format("#{window_panes} #{pane_id} #{pane_width} #{pane_height} #{history_size}", &deadline).ok()?;
+        let text = session
+            .pane_format(
+                "#{window_panes} #{pane_id} #{pane_width} #{pane_height} #{history_size}",
+                &deadline,
+            )
+            .ok()?;
         let mut fields = text.split_whitespace();
         return Some(PaneProbe {
             count: fields.next()?.parse().ok()?,

@@ -1375,7 +1375,8 @@ fn capture_seed_stream<S>(
     sample: impl FnMut() -> S,
 ) -> Option<(Vec<u8>, S)> {
     let (cols, rows) = size;
-    let (mut body, state, sampled) = capture_seed_snapshot(target, binding, (cols, rows), deadline, sample)?;
+    let (mut body, state, sampled) =
+        capture_seed_snapshot(target, binding, (cols, rows), deadline, sample)?;
     crate::tmux::wraps::relink_continuations(
         target,
         &mut body.rows,
@@ -1383,7 +1384,8 @@ fn capture_seed_stream<S>(
         state.pane_height,
         binding,
         deadline,
-    ).ok()?;
+    )
+    .ok()?;
     let stream = assemble_seed_stream(&body.rows, &body.wraps, &state, (cols, rows));
     Some((stream, sampled))
 }
@@ -1545,12 +1547,17 @@ fn capture_seed_snapshot<S>(
         // reader already holds is in this capture.
         let sampled = sample();
         let out = if let Some(binding) = binding {
-            let commands = args.split(|arg| *arg == ";").map(|args| args.iter().map(|arg| (*arg).to_owned()).collect()).collect::<Vec<_>>();
+            let commands = args
+                .split(|arg| *arg == ";")
+                .map(|args| args.iter().map(|arg| (*arg).to_owned()).collect())
+                .collect::<Vec<_>>();
             binding.run(&commands, deadline).ok()
         } else {
             deadline.run(&mut command).ok()
         };
-        let Some(out) = out.filter(|out| out.status.success()) else { break; };
+        let Some(out) = out.filter(|out| out.status.success()) else {
+            break;
+        };
         let (captured, probe_line) = split_seed_capture(&out.stdout);
         // A chained invocation can exit 0 with the probe dropped.
         if !is_probe_line(probe_line) {
@@ -2686,9 +2693,13 @@ impl VtChannel {
         if !tmux_supports_pipe_pane_io(deadline) {
             return Err(VtUnavailable::Other);
         }
-        let bound = super::Session::from_name(name).pane_target(None, deadline).map_err(|_| VtUnavailable::Other)?;
+        let bound = super::Session::from_name(name)
+            .pane_target(None, deadline)
+            .map_err(|_| VtUnavailable::Other)?;
         // The VT pipe is not tuple-fenced per output chunk; bound agent previews use guarded capture.
-        if bound.is_bound_agent() { return Err(VtUnavailable::Other); }
+        if bound.is_bound_agent() {
+            return Err(VtUnavailable::Other);
+        }
         let target = bound.identity.pane_id.clone();
         // Arming only needs the geometry; the cursor rides along because the
         // probe is shared with `reconcile_grid` and costs one fork either way.
@@ -3588,8 +3599,12 @@ impl Osc52Channel {
         if !tmux_supports_pipe_pane_io(deadline) {
             return None;
         }
-        let bound = super::Session::from_name(name).pane_target(None, deadline).ok()?;
-        if bound.is_bound_agent() { return None; }
+        let bound = super::Session::from_name(name)
+            .pane_target(None, deadline)
+            .ok()?;
+        if bound.is_bound_agent() {
+            return None;
+        }
         let target = bound.identity.pane_id;
         let session = crate::tmux::Session::from_name(name);
         let owner = new_pipe_owner_id();

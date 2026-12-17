@@ -1076,7 +1076,8 @@ const PANE_COUNT_PROBE_MS: u64 = 1_000;
 /// Missing or malformed observations retain the single-pane transport.
 fn probe_pane_count(name: &str, deadline: &crate::tmux::TmuxCommandDeadline) -> u16 {
     let out = crate::tmux::Session::from_name(name)
-        .pane_format("#{window_panes} #{window_zoomed_flag}", deadline).ok();
+        .pane_format("#{window_panes} #{window_zoomed_flag}", deadline)
+        .ok();
     let Some(out) = out else { return 1 };
     let mut fields = out.split_whitespace();
     let count: u16 = fields.next().and_then(|f| f.parse().ok()).unwrap_or(1);
@@ -1099,7 +1100,9 @@ fn capture_composited(
     let session = crate::tmux::Session::from_name(name);
     match session.capture_window_composited_with_cursor_with_deadline(lines, deadline) {
         Ok((content, cursor)) => (Some(content), cursor),
-        Err(error) if crate::tmux::is_agent_pane_refusal(&error) => (Some(format!("Preview refused: {error:#}")), None),
+        Err(error) if crate::tmux::is_agent_pane_refusal(&error) => {
+            (Some(format!("Preview refused: {error:#}")), None)
+        }
         Err(_) if forward_empty => (Some(String::new()), None),
         Err(_) => (None, None),
     }
@@ -1193,8 +1196,16 @@ fn capture_composited_over_grid(
 }
 
 fn guarded_capture_wait_ms(guarded: bool, configured_ms: u64, elapsed_ms: Option<u64>) -> u64 {
-    if !guarded { return 0; }
-    elapsed_ms.map(|elapsed| configured_ms.max(crate::tmux::GUARDED_PREVIEW_INTERVAL_MS).saturating_sub(elapsed)).unwrap_or(0)
+    if !guarded {
+        return 0;
+    }
+    elapsed_ms
+        .map(|elapsed| {
+            configured_ms
+                .max(crate::tmux::GUARDED_PREVIEW_INTERVAL_MS)
+                .saturating_sub(elapsed)
+        })
+        .unwrap_or(0)
 }
 
 /// The default capture transport: one `capture-pane` fork that folds in the
@@ -1208,7 +1219,9 @@ fn capture_via_tmux(
     let session = crate::tmux::Session::from_name(name);
     match session.capture_pane_with_cursor_with_deadline(lines, deadline) {
         Ok((content, cur)) => (Some(content), cur),
-        Err(error) if crate::tmux::is_agent_pane_refusal(&error) => (Some(format!("Preview refused: {error:#}")), None),
+        Err(error) if crate::tmux::is_agent_pane_refusal(&error) => {
+            (Some(format!("Preview refused: {error:#}")), None)
+        }
         Err(_) if forward_empty => (Some(String::new()), None),
         Err(_) => (None, None),
     }
@@ -1456,14 +1469,17 @@ impl LiveCaptureWorker {
                     composite_layout = None;
                 }
                 let now = std::time::Instant::now();
-                if !scripted_capture && !name.is_empty()
+                if !scripted_capture
+                    && !name.is_empty()
                     && classification.retry_due(now, interval_cell.load(Ordering::Relaxed))
                 {
                     let result = crate::tmux::Session::from_name(&name)
-                        .is_bound_agent_preview(&command_deadline).ok();
+                        .is_bound_agent_preview(&command_deadline)
+                        .ok();
                     classification.observe(now, result);
                 }
-                let guarded_preview = !scripted_capture && !name.is_empty() && classification.guarded();
+                let guarded_preview =
+                    !scripted_capture && !name.is_empty() && classification.guarded();
                 // Adopt finished arms before the enable checks below so a
                 // setting toggled off meanwhile tears the channel down at once.
                 #[cfg(unix)]
@@ -1501,10 +1517,13 @@ impl LiveCaptureWorker {
                 // channel, and resetting the arm latch lets a later re-enable arm afresh for
                 // the same target instead of waiting for a retarget.
                 #[cfg(unix)]
-                let vt_enabled = !scripted_capture && !guarded_preview && vt_enabled_cell.load(Ordering::Relaxed);
+                let vt_enabled = !scripted_capture
+                    && !guarded_preview
+                    && vt_enabled_cell.load(Ordering::Relaxed);
                 #[cfg(unix)]
-                let clipboard_capture_enabled =
-                    !scripted_capture && !guarded_preview && clipboard_capture_enabled_cell.load(Ordering::Relaxed);
+                let clipboard_capture_enabled = !scripted_capture
+                    && !guarded_preview
+                    && clipboard_capture_enabled_cell.load(Ordering::Relaxed);
                 // The throttle resets even when no channel is armed (a failed
                 // arm attempt), so re-enabling always arms on the next cycle.
                 #[cfg(unix)]
@@ -1530,11 +1549,21 @@ impl LiveCaptureWorker {
                     osc52_seen = 0;
                     last_osc52_arm = None;
                 }
-                let capture_floor = interval_cell.load(Ordering::Relaxed).max(crate::tmux::GUARDED_PREVIEW_INTERVAL_MS);
-                let capture_wait = guarded_capture_wait_ms(guarded_preview, interval_cell.load(Ordering::Relaxed), last_guarded_capture.map(|at| at.elapsed().as_millis() as u64));
-                if capture_wait > 0 { defer_wait_ms = Some(capture_wait); }
+                let capture_floor = interval_cell
+                    .load(Ordering::Relaxed)
+                    .max(crate::tmux::GUARDED_PREVIEW_INTERVAL_MS);
+                let capture_wait = guarded_capture_wait_ms(
+                    guarded_preview,
+                    interval_cell.load(Ordering::Relaxed),
+                    last_guarded_capture.map(|at| at.elapsed().as_millis() as u64),
+                );
+                if capture_wait > 0 {
+                    defer_wait_ms = Some(capture_wait);
+                }
                 if lines > 0 && !name.is_empty() && capture_wait == 0 {
-                    if guarded_preview { last_guarded_capture = Some(std::time::Instant::now()); }
+                    if guarded_preview {
+                        last_guarded_capture = Some(std::time::Instant::now());
+                    }
                     let forward_empty_policy = forward_empty_cell.load(Ordering::Relaxed);
                     // Keep a lazy count of the target window's panes so a hand-made split
                     // stops being invisible: one tiny fork every couple of seconds.
@@ -1795,7 +1824,11 @@ impl LiveCaptureWorker {
                                 let since =
                                     last_published_at.map(|t| t.elapsed().as_millis() as u64);
                                 let refused = content.starts_with("Preview refused:");
-                                let floor = if refused { 0 } else { publish_floor_wait_ms(since) };
+                                let floor = if refused {
+                                    0
+                                } else {
+                                    publish_floor_wait_ms(since)
+                                };
                                 // Repaint-quiescence debounce (VT path only): hold a
                                 // changed frame while output streams back-to-back so a
                                 // multi-chunk clear-then-reprint publishes once settled

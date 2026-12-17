@@ -362,21 +362,31 @@ pub(crate) fn after_text_typed(pane: &str) {
 static CONTINUATION_REPAIR_HOOKS: HookRegistry = std::sync::Mutex::new(Vec::new());
 
 pub(crate) fn on_continuation_repair(pane: &str, hook: impl FnOnce() + Send + 'static) {
-    CONTINUATION_REPAIR_HOOKS.lock().unwrap().push((pane.to_owned(), Box::new(hook)));
+    CONTINUATION_REPAIR_HOOKS
+        .lock()
+        .unwrap()
+        .push((pane.to_owned(), Box::new(hook)));
 }
 
 pub(crate) fn before_continuation_repair(pane: &str) {
-    for hook in take_hooks(&CONTINUATION_REPAIR_HOOKS, pane) { hook(); }
+    for hook in take_hooks(&CONTINUATION_REPAIR_HOOKS, pane) {
+        hook();
+    }
 }
 
 static VERIFIED_IDLE_CAPTURE_HOOKS: HookRegistry = std::sync::Mutex::new(Vec::new());
 
 pub(crate) fn on_verified_idle_capture(pane: &str, hook: impl FnOnce() + Send + 'static) {
-    VERIFIED_IDLE_CAPTURE_HOOKS.lock().unwrap().push((pane.to_owned(), Box::new(hook)));
+    VERIFIED_IDLE_CAPTURE_HOOKS
+        .lock()
+        .unwrap()
+        .push((pane.to_owned(), Box::new(hook)));
 }
 
 pub(crate) fn before_verified_idle_capture(pane: &str) {
-    for hook in take_hooks(&VERIFIED_IDLE_CAPTURE_HOOKS, pane) { hook(); }
+    for hook in take_hooks(&VERIFIED_IDLE_CAPTURE_HOOKS, pane) {
+        hook();
+    }
 }
 
 mod tests {

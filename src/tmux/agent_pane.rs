@@ -18,12 +18,18 @@ pub(crate) struct PreviewClassification {
 }
 
 impl PreviewClassification {
-    pub(crate) fn guarded(&self) -> bool { self.guarded.unwrap_or(true) }
+    pub(crate) fn guarded(&self) -> bool {
+        self.guarded.unwrap_or(true)
+    }
 
     pub(crate) fn retry_due(&self, now: std::time::Instant, refresh_ms: u64) -> bool {
-        self.guarded.is_none() && self.attempted.is_none_or(|at| {
-            now.saturating_duration_since(at) >= std::time::Duration::from_millis(refresh_ms.max(super::GUARDED_PREVIEW_INTERVAL_MS))
-        })
+        self.guarded.is_none()
+            && self.attempted.is_none_or(|at| {
+                now.saturating_duration_since(at)
+                    >= std::time::Duration::from_millis(
+                        refresh_ms.max(super::GUARDED_PREVIEW_INTERVAL_MS),
+                    )
+            })
     }
 
     pub(crate) fn observe(&mut self, now: std::time::Instant, result: Option<bool>) {
@@ -54,9 +60,13 @@ impl Identity {
         anyhow::ensure!(encoded.len() <= 4096, "invalid agent-pane binding");
         let identity: Self = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded)?)?;
         anyhow::ensure!(
-            identity.session_id.strip_prefix('$').is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+            identity
+                .session_id
+                .strip_prefix('$')
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
                 && crate::session::launch_identity::valid_pane_id(&identity.pane_id)
-                && identity.pid > 1 && identity.server.pid > 1,
+                && identity.pid > 1
+                && identity.server.pid > 1,
             "invalid agent-pane binding"
         );
         Ok(identity)
@@ -101,10 +111,12 @@ impl Identity {
         if let Some(encoded) = encoded {
             fields.push((OPTION, encoded.into()));
         }
-        fields.into_iter().fold("1".into(), |condition, (field, value)| {
-            let value = Session::tmux_format_literal(&value);
-            format!("#{{&&:{condition},#{{==:#{{{field}}},{value}}}}}")
-        })
+        fields
+            .into_iter()
+            .fold("1".into(), |condition, (field, value)| {
+                let value = Session::tmux_format_literal(&value);
+                format!("#{{&&:{condition},#{{==:#{{{field}}},{value}}}}}")
+            })
     }
 }
 
@@ -123,36 +135,72 @@ struct Unavailable {
 }
 
 fn unavailable(name: &str, reason: impl std::fmt::Display, agent: bool) -> anyhow::Error {
-    Unavailable { name: name.into(), reason: reason.to_string(), agent }.into()
+    Unavailable {
+        name: name.into(),
+        reason: reason.to_string(),
+        agent,
+    }
+    .into()
 }
 
 pub(crate) fn is_refusal(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<Unavailable>().is_some_and(|error| error.agent)
+    error
+        .downcast_ref::<Unavailable>()
+        .is_some_and(|error| error.agent)
 }
 
 impl Target {
-    pub fn is_bound_agent(&self) -> bool { self.encoded.is_some() }
+    pub fn is_bound_agent(&self) -> bool {
+        self.encoded.is_some()
+    }
 
     pub fn refusal(&self, reason: impl std::fmt::Display) -> anyhow::Error {
         unavailable(&self.name, reason, self.is_bound_agent())
     }
 
     pub fn preview_targets(&self, deadline: &TmuxCommandDeadline) -> Result<Vec<Self>> {
-        let args = ["list-panes", "-t", &self.identity.pane_id, "-F", SNAPSHOT_FORMAT].map(str::to_owned).to_vec();
+        let args = [
+            "list-panes",
+            "-t",
+            &self.identity.pane_id,
+            "-F",
+            SNAPSHOT_FORMAT,
+        ]
+        .map(str::to_owned)
+        .to_vec();
         let output = self.run(&[args], deadline)?;
         let (panes, _, _) = parse_snapshot(&String::from_utf8_lossy(&output.stdout))?;
-        panes.into_iter().map(|pane| {
-            anyhow::ensure!(pane.session_id == self.identity.session_id, "preview pane left the agent session");
-            Ok(Self { identity: Identity::capture(&pane)?, encoded: self.encoded.clone(), name: self.name.clone() })
-        }).collect()
+        panes
+            .into_iter()
+            .map(|pane| {
+                anyhow::ensure!(
+                    pane.session_id == self.identity.session_id,
+                    "preview pane left the agent session"
+                );
+                Ok(Self {
+                    identity: Identity::capture(&pane)?,
+                    encoded: self.encoded.clone(),
+                    name: self.name.clone(),
+                })
+            })
+            .collect()
     }
 
     /// Each effect gets its own server-side guard, including the final acknowledgement.
-    pub fn run(&self, commands: &[Vec<String>], deadline: &TmuxCommandDeadline) -> Result<std::process::Output> {
+    pub fn run(
+        &self,
+        commands: &[Vec<String>],
+        deadline: &TmuxCommandDeadline,
+    ) -> Result<std::process::Output> {
         self.run_if(commands, "1", deadline)
     }
 
-    pub fn run_if(&self, commands: &[Vec<String>], additional: &str, deadline: &TmuxCommandDeadline) -> Result<std::process::Output> {
+    pub fn run_if(
+        &self,
+        commands: &[Vec<String>],
+        additional: &str,
+        deadline: &TmuxCommandDeadline,
+    ) -> Result<std::process::Output> {
         self.identity.check_births().map_err(|e| self.refusal(e))?;
         let binding = self.identity.condition(self.encoded.as_deref());
         let condition = format!("#{{&&:{binding},{additional}}}");
@@ -165,36 +213,71 @@ fn command_arg(value: &str) -> String {
     // Escape the command parser, not the effect's later format expansion.
     let mut quoted = String::from("\"");
     for ch in value.chars() {
-        if matches!(ch, '\\' | '"' | '$') { quoted.push('\\'); }
+        if matches!(ch, '\\' | '"' | '$') {
+            quoted.push('\\');
+        }
         quoted.push(ch);
     }
     quoted.push('"');
     quoted
 }
 
-fn run_guarded(pane: &str, condition: &str, commands: &[Vec<String>], deadline: &TmuxCommandDeadline) -> Result<std::process::Output> {
+fn run_guarded(
+    pane: &str,
+    condition: &str,
+    commands: &[Vec<String>],
+    deadline: &TmuxCommandDeadline,
+) -> Result<std::process::Output> {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let refused = format!("{nonce}:refused");
     let complete = format!("{nonce}:complete\n");
     let mut command = super::tmux_query_command();
-    for (index, effect) in commands.iter().cloned()
-        .chain(std::iter::once(vec!["display-message".into(), "-p".into(), complete.trim_end().into()]))
+    for (index, effect) in commands
+        .iter()
+        .cloned()
+        .chain(std::iter::once(vec![
+            "display-message".into(),
+            "-p".into(),
+            complete.trim_end().into(),
+        ]))
         .enumerate()
     {
-        if index > 0 { command.arg(";"); }
-        let effect = effect.iter().map(|arg| command_arg(arg)).collect::<Vec<_>>().join(" ");
+        if index > 0 {
+            command.arg(";");
+        }
+        let effect = effect
+            .iter()
+            .map(|arg| command_arg(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
         let refusal = format!("display-message -p {}", command_arg(&refused));
         command.args(["if-shell", "-t", pane, "-F", condition, &effect, &refusal]);
     }
     let mut output = deadline.run(&mut command)?;
     let text = String::from_utf8_lossy(&output.stdout);
-    anyhow::ensure!(output.status.success() && output.stderr.is_empty() && !text.contains(&refused) && text.ends_with(&complete), "identity changed or tmux effect failed");
+    anyhow::ensure!(
+        output.status.success()
+            && output.stderr.is_empty()
+            && !text.contains(&refused)
+            && text.ends_with(&complete),
+        "identity changed or tmux effect failed"
+    );
     output.stdout.truncate(output.stdout.len() - complete.len());
     Ok(output)
 }
 
-fn snapshot(name: &str, deadline: &TmuxCommandDeadline) -> Result<(Vec<Candidate>, String, String)> {
-    let output = deadline.run(super::tmux_query_command().args(["list-panes", "-s", "-t", &format!("={name}:"), "-F", SNAPSHOT_FORMAT]))?;
+fn snapshot(
+    name: &str,
+    deadline: &TmuxCommandDeadline,
+) -> Result<(Vec<Candidate>, String, String)> {
+    let output = deadline.run(super::tmux_query_command().args([
+        "list-panes",
+        "-s",
+        "-t",
+        &format!("={name}:"),
+        "-F",
+        SNAPSHOT_FORMAT,
+    ]))?;
     anyhow::ensure!(output.status.success(), "cannot list session panes");
     parse_snapshot(&String::from_utf8_lossy(&output.stdout))
 }
@@ -206,13 +289,27 @@ fn parse_snapshot(output: &str) -> Result<(Vec<Candidate>, String, String)> {
         let fields = line.split('\t').collect::<Vec<_>>();
         anyhow::ensure!(fields.len() == 7, "invalid pane snapshot");
         let current = (fields[5].to_owned(), fields[6].to_owned());
-        anyhow::ensure!(state.as_ref().is_none_or(|old| old == &current), "inconsistent pane binding snapshot");
+        anyhow::ensure!(
+            state.as_ref().is_none_or(|old| old == &current),
+            "inconsistent pane binding snapshot"
+        );
         state = Some(current);
-        anyhow::ensure!(crate::session::launch_identity::valid_pane_id(fields[1]) && matches!(fields[3], "0" | "1"), "invalid pane identity");
+        anyhow::ensure!(
+            crate::session::launch_identity::valid_pane_id(fields[1])
+                && matches!(fields[3], "0" | "1"),
+            "invalid pane identity"
+        );
         let pane = Candidate {
-            session_id: fields[0].into(), pane_id: fields[1].into(), pid: fields[2].parse()?, dead: fields[3] == "1", command: fields[4].into(),
+            session_id: fields[0].into(),
+            pane_id: fields[1].into(),
+            pid: fields[2].parse()?,
+            dead: fields[3] == "1",
+            command: fields[4].into(),
         };
-        if !panes.iter().any(|existing: &Candidate| existing.pane_id == pane.pane_id) {
+        if !panes
+            .iter()
+            .any(|existing: &Candidate| existing.pane_id == pane.pane_id)
+        {
             panes.push(pane);
         }
     }
@@ -222,29 +319,55 @@ fn parse_snapshot(output: &str) -> Result<(Vec<Candidate>, String, String)> {
 
 fn contains_pid(root: u32, mut child: u32) -> bool {
     for _ in 0..128 {
-        if child == root { return true; }
-        let Some((parent, _)) = crate::process::parent_and_argv0(child) else { return false; };
-        if parent <= 1 || parent == child { return false; }
+        if child == root {
+            return true;
+        }
+        let Some((parent, _)) = crate::process::parent_and_argv0(child) else {
+            return false;
+        };
+        if parent <= 1 || parent == child {
+            return false;
+        }
         child = parent;
     }
     false
 }
 
-pub(super) fn resolve(name: &str, hint: Option<&AdoptionHint>, explicit: Option<&str>, deadline: &TmuxCommandDeadline) -> Result<Target> {
+pub(super) fn resolve(
+    name: &str,
+    hint: Option<&AdoptionHint>,
+    explicit: Option<&str>,
+    deadline: &TmuxCommandDeadline,
+) -> Result<Target> {
     let mut agent = hint.is_some() || name.starts_with(super::SESSION_PREFIX);
     let result: Result<Target> = (|| {
         let (panes, encoded, kind) = snapshot(name, deadline)?;
         let marker = SessionKind::from_marker(&kind);
         anyhow::ensure!(kind.is_empty() || marker.is_some(), "unknown session kind");
-        agent = !encoded.is_empty() || hint.is_some() || marker == Some(SessionKind::Agent)
+        agent = !encoded.is_empty()
+            || hint.is_some()
+            || marker == Some(SessionKind::Agent)
             || (kind.is_empty() && name.starts_with(super::SESSION_PREFIX));
         let target = if !encoded.is_empty() {
             let identity = Identity::decode(&encoded)?;
-            anyhow::ensure!(panes.iter().any(|pane| pane.pane_id == identity.pane_id && pane.session_id == identity.session_id && pane.pid == identity.pid && !pane.dead), "stored agent-pane tuple is stale");
-            Target { identity, encoded: Some(encoded), name: name.into() }
+            anyhow::ensure!(
+                panes.iter().any(|pane| pane.pane_id == identity.pane_id
+                    && pane.session_id == identity.session_id
+                    && pane.pid == identity.pid
+                    && !pane.dead),
+                "stored agent-pane tuple is stale"
+            );
+            Target {
+                identity,
+                encoded: Some(encoded),
+                name: name.into(),
+            }
         } else if agent {
             if let Some((pid, birth)) = hint.and_then(|hint| hint.process.as_ref()) {
-                anyhow::ensure!(crate::process::process_birth_is_live(*pid, birth)?, "recorded agent PID is stale");
+                anyhow::ensure!(
+                    crate::process::process_birth_is_live(*pid, birth)?,
+                    "recorded agent PID is stale"
+                );
             }
             let tool = hint.map_or("", |hint| hint.tool.as_str());
             let pid = hint.and_then(|hint| hint.process.as_ref().map(|(pid, _)| *pid));
@@ -257,15 +380,27 @@ pub(super) fn resolve(name: &str, hint: Option<&AdoptionHint>, explicit: Option<
             let reason = format!("binding absent (legacy or lost with tmux server); re-adopted on unique {matched} match");
             publish(name, &identity, &encoded, &reason, None, deadline)?;
             tracing::warn!(target: "session.status", session = name, %reason, pane = %pane.pane_id, "agent-pane binding adopted");
-            Target { identity, encoded: Some(encoded), name: name.into() }
+            Target {
+                identity,
+                encoded: Some(encoded),
+                name: name.into(),
+            }
         } else {
             let pane = match explicit {
                 Some(id) => panes.iter().find(|pane| pane.pane_id == id),
                 None => panes.first(),
-            }.ok_or_else(|| anyhow::anyhow!("requested pane is not in this session"))?;
-            Target { identity: Identity::capture(pane)?, encoded: None, name: name.into() }
+            }
+            .ok_or_else(|| anyhow::anyhow!("requested pane is not in this session"))?;
+            Target {
+                identity: Identity::capture(pane)?,
+                encoded: None,
+                name: name.into(),
+            }
         };
-        anyhow::ensure!(explicit.is_none_or(|id| id == target.identity.pane_id), "requested pane is not the bound agent pane");
+        anyhow::ensure!(
+            explicit.is_none_or(|id| id == target.identity.pane_id),
+            "requested pane is not the bound agent pane"
+        );
         target.identity.check_births()?;
         Ok(target)
     })();
@@ -276,7 +411,14 @@ pub(super) fn resolve(name: &str, hint: Option<&AdoptionHint>, explicit: Option<
     })
 }
 
-fn publish(name: &str, identity: &Identity, encoded: &str, reason: &str, creation_nonce: Option<uuid::Uuid>, deadline: &TmuxCommandDeadline) -> Result<()> {
+fn publish(
+    name: &str,
+    identity: &Identity,
+    encoded: &str,
+    reason: &str,
+    creation_nonce: Option<uuid::Uuid>,
+    deadline: &TmuxCommandDeadline,
+) -> Result<()> {
     identity.check_births()?;
     let mut condition = identity.condition(Some(""));
     if let Some(nonce) = creation_nonce {
@@ -286,9 +428,19 @@ fn publish(name: &str, identity: &Identity, encoded: &str, reason: &str, creatio
     let session = command_arg(&identity.session_id);
     let effect = format!("set-option -t {session} {OPTION} {} ; set-option -t {session} {REASON_OPTION} {} ; display-message -p {nonce}", command_arg(encoded), command_arg(reason));
     let output = deadline.run(super::tmux_query_command().args([
-        "if-shell", "-t", &identity.pane_id, "-F", &condition, &effect,
+        "if-shell",
+        "-t",
+        &identity.pane_id,
+        "-F",
+        &condition,
+        &effect,
     ]))?;
-    anyhow::ensure!(output.status.success() && output.stderr.is_empty() && String::from_utf8_lossy(&output.stdout).trim() == nonce, "binding changed before publication for session '{name}'");
+    anyhow::ensure!(
+        output.status.success()
+            && output.stderr.is_empty()
+            && String::from_utf8_lossy(&output.stdout).trim() == nonce,
+        "binding changed before publication for session '{name}'"
+    );
     Ok(())
 }
 
@@ -317,9 +469,13 @@ impl Newborn {
         let server_pid: u32 = fields[0].parse()?;
         let pid: u32 = fields[4].parse()?;
         anyhow::ensure!(
-            server_pid > 1 && pid > 1
-                && fields[1].starts_with('/') && !fields[1].contains('\n')
-                && fields[2].strip_prefix('$').is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()))
+            server_pid > 1
+                && pid > 1
+                && fields[1].starts_with('/')
+                && !fields[1].contains('\n')
+                && fields[2]
+                    .strip_prefix('$')
+                    .is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()))
                 && crate::session::launch_identity::valid_pane_id(fields[3])
                 && uuid::Uuid::parse_str(fields[5])? == nonce,
             "invalid newborn identity or creation nonce"
@@ -330,22 +486,40 @@ impl Newborn {
             birth: crate::process::process_birth_identity(server_pid)?
                 .ok_or_else(|| anyhow::anyhow!("creation server birth is unavailable"))?,
         };
-        Ok(Self { server, session_id: fields[2].into(), pane_id: fields[3].into(), pid, nonce })
+        Ok(Self {
+            server,
+            session_id: fields[2].into(),
+            pane_id: fields[3].into(),
+            pid,
+            nonce,
+        })
     }
 
     pub fn record(&self, name: &str) -> Result<()> {
         let identity = Identity {
-            server: self.server.clone(), session_id: self.session_id.clone(),
-            pane_id: self.pane_id.clone(), pid: self.pid,
+            server: self.server.clone(),
+            session_id: self.session_id.clone(),
+            pane_id: self.pane_id.clone(),
+            pid: self.pid,
             birth: crate::process::process_birth_identity(self.pid)?
                 .ok_or_else(|| anyhow::anyhow!("newborn pane birth is unavailable"))?,
             nonce: self.nonce,
         };
-        publish(name, &identity, &identity.encode()?, "recorded at session creation", Some(self.nonce), &TmuxCommandDeadline::new())
+        publish(
+            name,
+            &identity,
+            &identity.encode()?,
+            "recorded at session creation",
+            Some(self.nonce),
+            &TmuxCommandDeadline::new(),
+        )
     }
 
     fn cleanup(&self) -> Result<()> {
-        anyhow::ensure!(crate::process::process_birth_is_live(self.server.pid, &self.server.birth)?, "creation server was replaced");
+        anyhow::ensure!(
+            crate::process::process_birth_is_live(self.server.pid, &self.server.birth)?,
+            "creation server was replaced"
+        );
         let mut condition = "1".to_owned();
         for (field, value) in [
             ("pid", self.server.pid.to_string()),
@@ -353,16 +527,28 @@ impl Newborn {
             ("session_id", self.session_id.clone()),
             (CREATION_KEY, self.nonce.to_string()),
         ] {
-            condition = format!("#{{&&:{condition},#{{==:#{{{field}}},{}}}}}", Session::tmux_format_literal(&value));
+            condition = format!(
+                "#{{&&:{condition},#{{==:#{{{field}}},{}}}}}",
+                Session::tmux_format_literal(&value)
+            );
         }
         let effect = format!("kill-session -t {}", command_arg(&self.session_id));
         let refused = format!("{}:cleanup-refused", self.nonce);
         let refusal = format!("display-message -p {}", command_arg(&refused));
         let output = TmuxCommandDeadline::new().run(super::tmux_query_command().args([
-            "if-shell", "-t", &self.session_id, "-F", &condition, &effect, &refusal,
+            "if-shell",
+            "-t",
+            &self.session_id,
+            "-F",
+            &condition,
+            &effect,
+            &refusal,
         ]))?;
         // No post-kill acknowledgement: killing the last session may exit the server.
-        anyhow::ensure!(output.status.success() && output.stderr.is_empty() && output.stdout.is_empty(), "original creation session absent or cleanup fence refused");
+        anyhow::ensure!(
+            output.status.success() && output.stderr.is_empty() && output.stdout.is_empty(),
+            "original creation session absent or cleanup fence refused"
+        );
         Ok(())
     }
 
@@ -423,8 +609,7 @@ fn tool_matches(tool: &str, command: &str) -> bool {
         return false;
     }
     command == tool
-        || crate::agents::get_agent(tool)
-            .is_some_and(|agent| agent.aliases.contains(&command))
+        || crate::agents::get_agent(tool).is_some_and(|agent| agent.aliases.contains(&command))
 }
 
 #[cfg(test)]
@@ -443,18 +628,48 @@ mod tests {
 
     fn tmux(args: &[&str]) -> String {
         let output = super::super::TmuxCommandDeadline::new()
-            .run(super::super::tmux_command().args(args)).unwrap();
-        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
-        String::from_utf8(output.stdout).unwrap().trim_end_matches('\n').to_owned()
+            .run(super::super::tmux_command().args(args))
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim_end_matches('\n')
+            .to_owned()
     }
 
     fn legacy_fixture(base: &str) -> (super::super::test_helpers::TmuxTestSession, String, String) {
         use super::super::test_helpers::{settle_server, wait_for_pane_command, TmuxTestSession};
         settle_server();
         let guard = TmuxTestSession::new(&format!("{}binding", super::super::SESSION_PREFIX));
-        let shell = tmux(&["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", guard.name(), "-x", "80", "-y", "24", "sh -c 'printf SHELL_ONLY; exec sh'"]);
+        let shell = tmux(&[
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-s",
+            guard.name(),
+            "-x",
+            "80",
+            "-y",
+            "24",
+            "sh -c 'printf SHELL_ONLY; exec sh'",
+        ]);
         tmux(&["set-option", "-t", guard.name(), "@aoe_kind", "agent"]);
-        let agent = tmux(&["new-window", "-a", "-t", &shell, "-P", "-F", "#{pane_id}", "sh -c 'printf AGENT_ONLY; exec cat'"]);
+        let agent = tmux(&[
+            "new-window",
+            "-a",
+            "-t",
+            &shell,
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "sh -c 'printf AGENT_ONLY; exec cat'",
+        ]);
         tmux(&["set-option", "-w", "-t", &agent, "pane-base-index", base]);
         wait_for_pane_command(&agent, "cat");
         tmux(&["select-window", "-t", &shell]);
@@ -472,32 +687,63 @@ mod tests {
             let capture = session.try_capture_pane(20).unwrap();
             assert!(capture.contains("AGENT_ONLY"), "{capture:?}");
             assert!(!capture.contains("SHELL_ONLY"));
-            assert_eq!(session.get_pane_pid().unwrap().to_string(), pane_field(&agent, "#{pane_pid}"));
+            assert_eq!(
+                session.get_pane_pid().unwrap().to_string(),
+                pane_field(&agent, "#{pane_pid}")
+            );
             let original = pane_field(&agent, "#{@aoe_agent_pane}");
             assert!(!original.is_empty());
-            assert_eq!(super::super::batch_pane_metadata().unwrap().get(guard.name()).unwrap().pane_id, agent);
+            assert_eq!(
+                super::super::batch_pane_metadata()
+                    .unwrap()
+                    .get(guard.name())
+                    .unwrap()
+                    .pane_id,
+                agent
+            );
             assert!(pane_field(&agent, "#{@aoe_agent_pane_reason}").contains("unique agent-tool"));
             assert!(session.capture_plain(20).unwrap().contains("AGENT_ONLY"));
             assert!(session.capture_pane_full().unwrap().contains("AGENT_ONLY"));
             let (capture, cursor) = session.capture_pane_with_cursor(20).unwrap();
             assert!(capture.contains("AGENT_ONLY"));
-            assert!(cursor.is_some(), "formatted cursor probes must survive the guard");
+            assert!(
+                cursor.is_some(),
+                "formatted cursor probes must survive the guard"
+            );
             for payload in ["x;", "literal#{}$;", "paste-one\npaste-two"] {
                 session.send_keys_to_pane(&agent, payload, 0).unwrap();
             }
             session.send_raw_bytes(b"raw-input").unwrap();
-            session.send_key_tokens(&[crate::agents::KeyToken::Literal("-token-"), crate::agents::KeyToken::Named("Enter")]).unwrap();
+            session
+                .send_key_tokens(&[
+                    crate::agents::KeyToken::Literal("-token-"),
+                    crate::agents::KeyToken::Named("Enter"),
+                ])
+                .unwrap();
             session.send_named_key("Enter", 1).unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
                 let capture = session.try_capture_pane(40).unwrap();
-                if capture.contains("literal#{}$;") && capture.contains("raw-input-token-") && capture.contains("paste-two") { break; }
-                assert!(std::time::Instant::now() < deadline, "agent did not receive exact input: {capture:?}");
+                if capture.contains("literal#{}$;")
+                    && capture.contains("raw-input-token-")
+                    && capture.contains("paste-two")
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "agent did not receive exact input: {capture:?}"
+                );
                 std::thread::yield_now();
             }
             assert!(!tmux(&["capture-pane", "-p", "-t", &shell]).contains("raw-input"));
             let client = Session::from_name(guard.name()).with_agent_tool("not-the-tool");
-            assert_eq!(client.live_pane_target_with_deadline(&TmuxCommandDeadline::new()).unwrap(), agent);
+            assert_eq!(
+                client
+                    .live_pane_target_with_deadline(&TmuxCommandDeadline::new())
+                    .unwrap(),
+                agent
+            );
             assert_eq!(pane_field(&agent, "#{@aoe_agent_pane}"), original);
             let shell_width = pane_field(&shell, "#{window_width}");
             tmux(&["set-option", "-w", "-t", &shell, "window-size", "largest"]);
@@ -508,22 +754,52 @@ mod tests {
             tmux(&["select-window", "-t", &shell]);
             session.reset_size_to_latest_client();
             session.release_size_owner("not-the-owner");
-            assert_eq!(tmux(&["show-options", "-w", "-v", "-t", &agent, "window-size"]), "manual");
+            assert_eq!(
+                tmux(&["show-options", "-w", "-v", "-t", &agent, "window-size"]),
+                "manual"
+            );
             session.release_size_owner("binding-fixture");
             assert!(session.size_owner().is_none());
-            assert_eq!(tmux(&["show-options", "-w", "-v", "-t", &agent, "window-size"]), "latest");
+            assert_eq!(
+                tmux(&["show-options", "-w", "-v", "-t", &agent, "window-size"]),
+                "latest"
+            );
             tmux(&["resize-window", "-t", &agent, "-x", "72", "-y", "20"]);
             tmux(&["select-window", "-t", &shell]);
             session.reset_size_to_latest_client();
-            assert_eq!(tmux(&["show-options", "-w", "-v", "-t", &agent, "window-size"]), "latest");
-            assert_eq!(tmux(&["show-options", "-w", "-v", "-t", &shell, "window-size"]), "largest");
+            assert_eq!(
+                tmux(&["show-options", "-w", "-v", "-t", &agent, "window-size"]),
+                "latest"
+            );
+            assert_eq!(
+                tmux(&["show-options", "-w", "-v", "-t", &shell, "window-size"]),
+                "largest"
+            );
             tmux(&["split-window", "-h", "-b", "-t", &agent, "sh"]);
-            assert!(session.pane_format("#{window_panes} #{window_zoomed_flag}", &TmuxCommandDeadline::new()).unwrap().starts_with("2 "));
-            let geom = super::super::PaneGeom::parse(&pane_field(&agent, "#{pane_left} #{pane_top} #{pane_width} #{pane_height}")).unwrap();
+            assert!(session
+                .pane_format(
+                    "#{window_panes} #{window_zoomed_flag}",
+                    &TmuxCommandDeadline::new()
+                )
+                .unwrap()
+                .starts_with("2 "));
+            let geom = super::super::PaneGeom::parse(&pane_field(
+                &agent,
+                "#{pane_left} #{pane_top} #{pane_width} #{pane_height}",
+            ))
+            .unwrap();
             let (_, cursor) = session.capture_window_composited_with_cursor(20).unwrap();
-            assert_eq!(cursor.unwrap().composite_pane0, Some(geom), "the bound pane, not layout pane zero, owns the cursor/input origin");
+            assert_eq!(
+                cursor.unwrap().composite_pane0,
+                Some(geom),
+                "the bound pane, not layout pane zero, owns the cursor/input origin"
+            );
             #[cfg(unix)]
-            assert!(super::super::vt::VtChannel::acquire_with_deadline(guard.name(), &TmuxCommandDeadline::new()).is_err());
+            assert!(super::super::vt::VtChannel::acquire_with_deadline(
+                guard.name(),
+                &TmuxCommandDeadline::new()
+            )
+            .is_err());
         }
     }
 
@@ -534,8 +810,12 @@ mod tests {
         let logs = crate::session::test_support::LogCapture::start();
         let (guard, shell, agent) = legacy_fixture("1");
         let pid: u32 = pane_field(&agent, "#{pane_pid}").parse().unwrap();
-        let birth = crate::process::process_birth_identity(pid).unwrap().unwrap();
-        let by_pid = Session::from_name(guard.name()).with_agent_tool("pi").with_agent_process(pid, birth);
+        let birth = crate::process::process_birth_identity(pid)
+            .unwrap()
+            .unwrap();
+        let by_pid = Session::from_name(guard.name())
+            .with_agent_tool("pi")
+            .with_agent_process(pid, birth);
         assert!(by_pid.try_capture_pane(20).unwrap().contains("AGENT_ONLY"));
         assert!(pane_field(&agent, "#{@aoe_agent_pane_reason}").contains("unique PID"));
         let first = pane_field(&agent, "#{@aoe_agent_pane}");
@@ -547,12 +827,28 @@ mod tests {
         let reason = pane_field(&agent, "#{@aoe_agent_pane_reason}");
         assert!(reason.contains("lost with tmux server") && reason.contains("unique agent-tool"));
         let logged = logs.contents();
-        assert!(logged.contains(guard.name()) && logged.contains(&reason), "{logged}");
+        assert!(
+            logged.contains(guard.name()) && logged.contains(&reason),
+            "{logged}"
+        );
         tmux(&["set-option", "-u", "-t", guard.name(), OPTION]);
-        let second = tmux(&["new-window", "-d", "-t", guard.name(), "-P", "-F", "#{pane_id}", "cat"]);
+        let second = tmux(&[
+            "new-window",
+            "-d",
+            "-t",
+            guard.name(),
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "cat",
+        ]);
         wait_for_pane_command(&second, "cat");
         let error = session.try_capture_pane(20).unwrap_err().to_string();
-        assert!(error.contains("multiple matching") && error.contains(guard.name()) && error.contains("restart"));
+        assert!(
+            error.contains("multiple matching")
+                && error.contains(guard.name())
+                && error.contains("restart")
+        );
         tmux(&["kill-pane", "-t", &second]);
         tmux(&["respawn-pane", "-k", "-t", &agent, "sh"]);
         wait_for_pane_command(&agent, "sh");
@@ -580,15 +876,37 @@ mod tests {
             session.try_capture_pane(20).unwrap();
             tmux(&["kill-session", "-t", guard.name()]);
             settle_server();
-            let pane = tmux(&["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", guard.name(), "sh"]);
+            let pane = tmux(&[
+                "new-session",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id}",
+                "-s",
+                guard.name(),
+                "sh",
+            ]);
             tmux(&["set-option", "-t", guard.name(), "@aoe_kind", "agent"]);
             for _ in 0..matches {
-                let pane = tmux(&["new-window", "-d", "-t", guard.name(), "-P", "-F", "#{pane_id}", "cat"]);
+                let pane = tmux(&[
+                    "new-window",
+                    "-d",
+                    "-t",
+                    guard.name(),
+                    "-P",
+                    "-F",
+                    "#{pane_id}",
+                    "cat",
+                ]);
                 wait_for_pane_command(&pane, "cat");
             }
             assert!(tmux(&["display-message", "-p", "-t", &pane, "#{@aoe_agent_pane}"]).is_empty());
             let result = session.try_capture_pane(20);
-            assert_eq!(result.is_ok(), matches == 1, "replacement with {matches} matches: {result:?}");
+            assert_eq!(
+                result.is_ok(),
+                matches == 1,
+                "replacement with {matches} matches: {result:?}"
+            );
             if let Err(error) = result {
                 let error = error.to_string();
                 assert!(error.contains(guard.name()) && error.contains("restart"));
@@ -598,19 +916,41 @@ mod tests {
 
     #[test]
     fn queue_local_guards_refuse_moved_panes_and_enter_after_text() {
-        use super::super::test_helpers::{on_text_typed, pane_field, require_tmux, TmuxTestSession};
+        use super::super::test_helpers::{
+            on_text_typed, pane_field, require_tmux, TmuxTestSession,
+        };
         require_tmux!();
         let (guard, _, agent) = legacy_fixture("1");
         let session = Session::from_name(guard.name()).with_agent_tool("cat");
-        let checked = session.pane_target(None, &TmuxCommandDeadline::new()).unwrap();
+        let checked = session
+            .pane_target(None, &TmuxCommandDeadline::new())
+            .unwrap();
         let foreign = TmuxTestSession::new("agent_binding_foreign");
-        let foreign_pane = tmux(&["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", foreign.name(), "sh"]);
+        let foreign_pane = tmux(&[
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-s",
+            foreign.name(),
+            "sh",
+        ]);
         let moved = agent.clone();
         let destination = foreign_pane.clone();
-        on_text_typed(&agent, move || { tmux(&["join-pane", "-d", "-s", &moved, "-t", &destination]); });
+        on_text_typed(&agent, move || {
+            tmux(&["join-pane", "-d", "-s", &moved, "-t", &destination]);
+        });
         assert!(session.send_keys_to_pane(&agent, "unsubmitted", 0).is_err());
-        assert_eq!(pane_field(&agent, "#{session_id}"), pane_field(&foreign_pane, "#{session_id}"));
-        assert!(crate::process::process_birth_is_live(checked.identity.pid, &checked.identity.birth).unwrap());
+        assert_eq!(
+            pane_field(&agent, "#{session_id}"),
+            pane_field(&foreign_pane, "#{session_id}")
+        );
+        assert!(crate::process::process_birth_is_live(
+            checked.identity.pid,
+            &checked.identity.birth
+        )
+        .unwrap());
         for args in [
             vec!["capture-pane", "-p", "-t", &agent],
             vec!["send-keys", "-t", &agent, "Enter"],
@@ -629,46 +969,90 @@ mod tests {
         for moved in [true, false] {
             let (guard, _, agent) = legacy_fixture("1");
             let session = Session::from_name(guard.name()).with_agent_tool("cat");
-            let checked = session.pane_target(None, &TmuxCommandDeadline::new()).unwrap();
-            let read = ["capture-pane", "-p", "-t", &agent].map(str::to_owned).to_vec();
+            let checked = session
+                .pane_target(None, &TmuxCommandDeadline::new())
+                .unwrap();
+            let read = ["capture-pane", "-p", "-t", &agent]
+                .map(str::to_owned)
+                .to_vec();
             let primary = checked.run(&[read], &TmuxCommandDeadline::new()).unwrap();
             assert!(String::from_utf8_lossy(&primary.stdout).contains("AGENT_ONLY"));
             let foreign = TmuxTestSession::new("agent_repair_foreign");
-            let destination = tmux(&["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", foreign.name(), "cat"]);
+            let destination = tmux(&[
+                "new-session",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id}",
+                "-s",
+                foreign.name(),
+                "cat",
+            ]);
             let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let reached = fired.clone();
             let changed = agent.clone();
             on_continuation_repair(&agent, move || {
                 reached.store(true, std::sync::atomic::Ordering::SeqCst);
-                if moved { tmux(&["join-pane", "-d", "-s", &changed, "-t", &destination]); }
-                else { tmux(&["respawn-pane", "-k", "-t", &changed, "cat"]); }
+                if moved {
+                    tmux(&["join-pane", "-d", "-s", &changed, "-t", &destination]);
+                } else {
+                    tmux(&["respawn-pane", "-k", "-t", &changed, "cat"]);
+                }
             });
             // Synthetic link rows drive repair independently of the installed tmux's OSC 8 support.
             let mut rows = b"\x1b]8;;https://fixture.invalid\x1b\\A\x1b]8;;\x1b\\\nB\n".to_vec();
             let original = rows.clone();
-            let error = super::super::wraps::relink_continuations(&agent, &mut rows, &[0], 2, Some(&checked), &TmuxCommandDeadline::new()).unwrap_err();
+            let error = super::super::wraps::relink_continuations(
+                &agent,
+                &mut rows,
+                &[0],
+                2,
+                Some(&checked),
+                &TmuxCommandDeadline::new(),
+            )
+            .unwrap_err();
             assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
             assert!(is_refusal(&error), "{error:#}");
-            assert_eq!(rows, original, "refused repair must not publish replacement rows");
-            if moved { assert!(crate::process::process_birth_is_live(checked.identity.pid, &checked.identity.birth).unwrap()); }
+            assert_eq!(
+                rows, original,
+                "refused repair must not publish replacement rows"
+            );
+            if moved {
+                assert!(crate::process::process_birth_is_live(
+                    checked.identity.pid,
+                    &checked.identity.birth
+                )
+                .unwrap());
+            }
         }
     }
 
     #[test]
     #[serial_test::serial]
     fn creation_records_newborn_identity_before_any_lookup() {
-        use super::super::test_helpers::{only_pane_id, pane_field, require_tmux, settle_server, TmuxTestSession};
+        use super::super::test_helpers::{
+            only_pane_id, pane_field, require_tmux, settle_server, TmuxTestSession,
+        };
         require_tmux!();
         let _app = crate::session::test_support::isolate_app_dir();
-        let _locale = crate::session::test_support::EnvGuard::set(&[("LC_ALL", "C"), ("LC_CTYPE", "C"), ("LANG", "C")]);
+        let _locale = crate::session::test_support::EnvGuard::set(&[
+            ("LC_ALL", "C"),
+            ("LC_CTYPE", "C"),
+            ("LANG", "C"),
+        ]);
         let directory = tempfile::tempdir().unwrap();
         settle_server();
         let guard = TmuxTestSession::new("agent_binding_new");
         let session = Session::from_name(guard.name());
-        session.create(directory.path().to_str().unwrap(), Some("cat"), "default").unwrap();
+        session
+            .create(directory.path().to_str().unwrap(), Some("cat"), "default")
+            .unwrap();
         let pane = only_pane_id(guard.name());
         let encoded = pane_field(&pane, "#{@aoe_agent_pane}");
-        assert!(!encoded.is_empty(), "creation, not a later lookup, records the tuple");
+        assert!(
+            !encoded.is_empty(),
+            "creation, not a later lookup, records the tuple"
+        );
         let identity = Identity::decode(&encoded).unwrap();
         assert_eq!(identity.pane_id, pane);
         assert_eq!(identity.pid.to_string(), pane_field(&pane, "#{pane_pid}"));
@@ -677,7 +1061,10 @@ mod tests {
         let (resolved, command, _) = session.agent_pane_command().unwrap();
         assert_eq!(resolved, pane);
         assert_eq!(command, "cat");
-        assert_eq!(pane_field(&pane, "#{@aoe_agent_pane_reason}"), "recorded at session creation");
+        assert_eq!(
+            pane_field(&pane, "#{@aoe_agent_pane_reason}"),
+            "recorded at session creation"
+        );
     }
 
     #[test]
@@ -690,14 +1077,19 @@ mod tests {
             assert!(state.retry_due(start, refresh));
             state.observe(start, None);
             assert!(state.guarded());
-            for ms in 0..floor { assert!(!state.retry_due(at(ms), refresh)); }
+            for ms in 0..floor {
+                assert!(!state.retry_due(at(ms), refresh));
+            }
             assert!(state.retry_due(at(floor), refresh));
             state.observe(at(floor), None);
             assert!(state.guarded());
             assert!(!state.retry_due(at(2 * floor - 1), refresh));
             assert!(state.retry_due(at(2 * floor), refresh));
             state.observe(at(2 * floor), Some(false));
-            assert!(!state.guarded(), "auxiliary transports must become eligible without retargeting");
+            assert!(
+                !state.guarded(),
+                "auxiliary transports must become eligible without retargeting"
+            );
             assert!(!state.retry_due(at(100 * floor), refresh));
             let mut agent = PreviewClassification::default();
             agent.observe(start, Some(true));
@@ -724,11 +1116,25 @@ mod tests {
     fn newborn_fixture() -> (super::super::test_helpers::TmuxTestSession, Newborn) {
         let guard = super::super::test_helpers::TmuxTestSession::new("agent_newborn_fence");
         let nonce = uuid::Uuid::new_v4();
-        let output = TmuxCommandDeadline::new().run(super::super::tmux_query_command().args([
-            "new-session", "-d", "-P", "-F", &creation_format(),
-            "-e", &format!("{CREATION_KEY}={nonce}"), "-s", guard.name(), "cat",
-        ])).unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let output = TmuxCommandDeadline::new()
+            .run(super::super::tmux_query_command().args([
+                "new-session",
+                "-d",
+                "-P",
+                "-F",
+                &creation_format(),
+                "-e",
+                &format!("{CREATION_KEY}={nonce}"),
+                "-s",
+                guard.name(),
+                "cat",
+            ]))
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let receipt = Newborn::from_output(&output.stdout, nonce).unwrap();
         (guard, receipt)
     }
@@ -740,17 +1146,32 @@ mod tests {
         let sentinel = TmuxTestSession::new("agent_newborn_sentinel");
         tmux(&["new-session", "-d", "-s", sentinel.name(), "cat"]);
         let (guard, receipt) = newborn_fixture();
-        tmux(&["set-option", "-w", "-t", &receipt.pane_id, "remain-on-exit", "on"]);
+        tmux(&[
+            "set-option",
+            "-w",
+            "-t",
+            &receipt.pane_id,
+            "remain-on-exit",
+            "on",
+        ]);
         tmux(&["respawn-pane", "-k", "-t", &receipt.pane_id, "true"]);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while pane_field(&receipt.pane_id, "#{pane_dead}") != "1" {
-            assert!(std::time::Instant::now() < deadline, "owned pane did not exit");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "owned pane did not exit"
+            );
             std::thread::yield_now();
         }
         let recording = receipt.record(guard.name());
         assert!(recording.is_err());
         let failure = receipt.finish(guard.name(), recording).unwrap_err();
-        assert!(failure.to_string().contains("removed the original creation session"), "{failure:#}");
+        assert!(
+            failure
+                .to_string()
+                .contains("removed the original creation session"),
+            "{failure:#}"
+        );
         assert!(!Session::from_name(guard.name()).exists_live());
         assert!(Session::from_name(sentinel.name()).exists_live());
     }
@@ -769,15 +1190,31 @@ mod tests {
         wrong_birth.server.pid = std::process::id();
         assert!(wrong_birth.cleanup().is_err());
         assert!(Session::from_name(guard.name()).exists_live());
-        tmux(&["set-environment", "-u", "-t", &receipt.session_id, CREATION_KEY]);
-        assert!(receipt.record(guard.name()).is_err(), "recording must still require the creation nonce");
+        tmux(&[
+            "set-environment",
+            "-u",
+            "-t",
+            &receipt.session_id,
+            CREATION_KEY,
+        ]);
+        assert!(
+            receipt.record(guard.name()).is_err(),
+            "recording must still require the creation nonce"
+        );
         assert!(receipt.cleanup().is_err());
         assert!(Session::from_name(guard.name()).exists_live());
         tmux(&["kill-session", "-t", &receipt.session_id]);
         tmux(&["new-session", "-d", "-s", guard.name(), "cat"]);
-        let failure: Result<()> = receipt.finish(guard.name(), Err(anyhow::anyhow!("forced setup failure")));
-        assert!(failure.unwrap_err().to_string().contains("cleanup refused or unconfirmed"));
-        assert!(Session::from_name(guard.name()).exists_live(), "same-name replacement must survive");
+        let failure: Result<()> =
+            receipt.finish(guard.name(), Err(anyhow::anyhow!("forced setup failure")));
+        assert!(failure
+            .unwrap_err()
+            .to_string()
+            .contains("cleanup refused or unconfirmed"));
+        assert!(
+            Session::from_name(guard.name()).exists_live(),
+            "same-name replacement must survive"
+        );
         assert!(Session::from_name(sentinel.name()).exists_live());
     }
 
