@@ -2612,7 +2612,7 @@ provider_versions = ["^18"]
             crate::test_require::skip_or_fail("tmux not available");
             return;
         }
-        for previous in [Status::Running, Status::Error] {
+        for (previous, diagnostic_kind) in [(Status::Running, "plain"), (Status::Error, "remedy"), (Status::Error, "absence")] {
             let mut inst = Instance::new("capture-refused", "/tmp");
             inst.tool = "claude".into();
             inst.view = crate::session::View::Terminal;
@@ -2628,6 +2628,20 @@ provider_versions = ["^18"]
             assert!(changed.success());
             inst.status = previous;
             inst.last_error.set("diagnostic retained without a new observation");
+            match diagnostic_kind {
+                "remedy" => {
+                    inst.command = "claude --resume external".into();
+                    inst.agent_session_id = Some("sid-aoe".into());
+                    inst.name_refused_restart(None, None);
+                    inst.command = "claude".into();
+                }
+                "absence" => inst.last_error.latch_tmux(TmuxAbsence::Gone, TMUX_SESSION_GONE_ERROR),
+                _ => {}
+            }
+            let diagnostic = (inst.last_error.as_deref().map(str::to_owned), inst.last_error.absence());
+            if diagnostic_kind == "remedy" {
+                assert!(diagnostic.0.as_ref().unwrap().contains("can't start this Session again"));
+            }
             inst.detection.activity = Some(-1);
             inst.detection.captured_at = Some(0);
             inst.detection.observation_key = Some(1234);
@@ -2639,7 +2653,7 @@ provider_versions = ["^18"]
                 );
                 assert!(matches!(evidence, ModeEvidence::Kept { pane: None }));
                 assert_eq!(inst.status, previous);
-                assert_eq!(inst.last_error.as_deref(), Some("diagnostic retained without a new observation"));
+                assert_eq!((inst.last_error.as_deref().map(str::to_owned), inst.last_error.absence()), diagnostic);
                 assert_eq!(inst.detection.rule, Some(CAPTURE_FAILED_RULE));
                 assert!(inst.detection.activity.is_none() && inst.detection.captured_at.is_none());
                 assert!(inst.detection.observation_key.is_none() && inst.detection.hook.is_none());
@@ -2904,6 +2918,11 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
             .capture_pane_at(&own, 20)
             .expect("twice-linked pane");
         assert!(out.contains("pane-id-marker"), "{out:?}");
+        assert!(tmux::tmux_command().args([
+            "set-option", "-u", "-t", &name, "@aoe_agent_pane",
+        ]).status().unwrap().success());
+        tmux::test_helpers::bind_agent_pane(&name, &own);
+        assert!(session.capture_pane_at(&own, 20).unwrap().contains("pane-id-marker"));
 
         // The previous VT channel still holds the moved pane: it is rejected, not re-selected.
         #[cfg(unix)]

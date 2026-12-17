@@ -1883,6 +1883,10 @@ impl Session {
             .to_owned())
     }
 
+    pub(crate) fn ended_diagnostic_receipt(&self) -> Result<super::EndedPaneReceipt> {
+        super::agent_pane::ended_receipt(&self.name)
+    }
+
     pub(crate) fn status_metadata_in(&self, pane: Option<&str>) -> Result<super::PaneMetadata> {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         let target = self.pane_target(pane, &deadline)?;

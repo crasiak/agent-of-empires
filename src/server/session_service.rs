@@ -6316,9 +6316,8 @@ mod tests {
     }
 
     fn pane_text(pane: &crate::tmux::test_helpers::TmuxTestSession) -> String {
-        crate::tmux::Session::from_name(pane.name())
-            .capture_pane(20)
-            .expect("capture pane")
+        let owned = crate::tmux::test_helpers::only_pane_id(pane.name());
+        crate::tmux::test_helpers::capture_owned_pane(&owned)
     }
 
     /// Claude Code 2.1.326 first-run folder-trust dialog, as `capture-pane -p -e` returns it.
@@ -7136,6 +7135,11 @@ mod tests {
             let inst = terminal_turn_instance(&id, &format!("term-{case}"), "must-not-be-typed");
             let pane =
                 (!script.is_empty()).then(|| start_terminal_pane(&inst, script, remain_on_exit));
+            if case == "dead" {
+                let owned = crate::tmux::test_helpers::only_pane_id(pane.as_ref().unwrap().name());
+                crate::tmux::test_helpers::wait_for_pane_dead(&owned);
+                assert!(crate::tmux::test_helpers::capture_owned_pane(&owned).contains("error banner"));
+            }
             let service = crate::server::test_support::build_test_app_state(vec![inst.clone()])
                 .session_service
                 .clone();

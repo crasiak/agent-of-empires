@@ -1,7 +1,7 @@
 //! tmux integration module
 
 mod agent_pane;
-pub(crate) use agent_pane::{is_refusal as is_agent_pane_refusal, PreviewClassification};
+pub(crate) use agent_pane::{is_refusal as is_agent_pane_refusal, EndedPaneReceipt, PreviewClassification};
 pub(crate) mod composite;
 pub(crate) mod detect;
 pub(crate) mod env;
