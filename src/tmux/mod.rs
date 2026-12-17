@@ -2887,7 +2887,7 @@ fn configured_tmux_server_identity(
     command.args(["list-sessions", "-F", "#{socket_path}|#{pid}"]);
     let output = deadline
         .run(&mut command)
-        .map_err(|error| anyhow::anyhow!("failed to inspect configured tmux server: {error}"))?;
+        .map_err(|error| anyhow::Error::new(error).context("failed to inspect configured tmux server"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if configured_tmux_server_is_absent(&stderr) {

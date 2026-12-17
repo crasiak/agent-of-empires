@@ -8,7 +8,7 @@ use super::{Session, SessionKind, TmuxCommandDeadline};
 
 pub(super) const OPTION: &str = "@aoe_agent_pane";
 const REASON_OPTION: &str = "@aoe_agent_pane_reason";
-pub(super) const SNAPSHOT_FORMAT: &str = "#{session_id}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{pane_current_command}\t#{@aoe_agent_pane}\t#{@aoe_kind}";
+pub(super) const SNAPSHOT_FORMAT: &str = "#{session_id}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{pane_current_command}\t#{@aoe_agent_pane}\t#{@aoe_kind}\t#{window_id}";
 
 /// Unknown classifications stay conservative without becoming a cached agent verdict.
 #[derive(Default)]
@@ -76,9 +76,13 @@ impl Identity {
         Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(self)?))
     }
 
-    fn capture(pane: &Candidate) -> Result<Self> {
+    fn capture(pane: &Candidate, deadline: &TmuxCommandDeadline) -> Result<Self> {
+        let (socket, pid) = super::configured_tmux_server_identity(deadline)?
+            .ok_or_else(|| anyhow::anyhow!("original tmux server is absent"))?;
+        let birth = crate::process::process_birth_identity(pid)?
+            .ok_or_else(|| anyhow::anyhow!("original tmux server birth is unavailable"))?;
         let identity = Self {
-            server: super::ToolSession::server_identity()?,
+            server: crate::session::TmuxServerIdentity { socket, pid, birth },
             session_id: pane.session_id.clone(),
             pane_id: pane.pane_id.clone(),
             pid: pane.pid,
@@ -122,6 +126,7 @@ impl Identity {
 
 pub(super) struct Target {
     pub identity: Identity,
+    window_id: String,
     encoded: Option<String>,
     name: String,
 }
@@ -182,7 +187,8 @@ impl Target {
                     "preview pane left the agent session"
                 );
                 Ok(Self {
-                    identity: Identity::capture(&pane)?,
+                    identity: Identity::capture(&pane, deadline)?,
+                    window_id: pane.window_id,
                     encoded: self.encoded.clone(),
                     name: self.name.clone(),
                 })
@@ -208,8 +214,19 @@ impl Target {
         self.identity.check_births()
             .map_err(|error| unavailable_with_cause(&self.name, error, self.is_bound_agent()))?;
         let binding = self.identity.condition(self.encoded.as_deref());
-        let condition = format!("#{{&&:{binding},{additional}}}");
-        run_guarded(&self.identity.pane_id, &condition, commands, deadline)
+        let window = Session::tmux_format_literal(&self.window_id);
+        let condition = format!("#{{&&:{binding},#{{&&:#{{==:#{{window_id}},{window}}},{additional}}}}}");
+        let scoped = format!("{}:{}.{}", self.identity.session_id, self.window_id, self.identity.pane_id);
+        let commands = commands.iter().map(|command| {
+            let mut command = command.clone();
+            for index in 1..command.len() {
+                if command[index - 1] == "-t" && command[index] == self.identity.pane_id {
+                    command[index] = scoped.clone();
+                }
+            }
+            command
+        }).collect::<Vec<_>>();
+        run_guarded(&scoped, &condition, &commands, deadline)
             .map_err(|error| unavailable_with_cause(&self.name, error, self.is_bound_agent()))
     }
 }
@@ -292,7 +309,7 @@ fn parse_snapshot(output: &str) -> Result<(Vec<Candidate>, String, String)> {
     let mut state = None;
     for line in output.lines() {
         let fields = line.split('\t').collect::<Vec<_>>();
-        anyhow::ensure!(fields.len() == 7, "invalid pane snapshot");
+        anyhow::ensure!(fields.len() == 8, "invalid pane snapshot");
         let current = (fields[5].to_owned(), fields[6].to_owned());
         anyhow::ensure!(
             state.as_ref().is_none_or(|old| old == &current),
@@ -301,12 +318,14 @@ fn parse_snapshot(output: &str) -> Result<(Vec<Candidate>, String, String)> {
         state = Some(current);
         anyhow::ensure!(
             crate::session::launch_identity::valid_pane_id(fields[1])
-                && matches!(fields[3], "0" | "1"),
+                && matches!(fields[3], "0" | "1")
+                && fields[7].strip_prefix('@').is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit())),
             "invalid pane identity"
         );
         let pane = Candidate {
             session_id: fields[0].into(),
             pane_id: fields[1].into(),
+            window_id: fields[7].into(),
             pid: fields[2].parse()?,
             dead: fields[3] == "1",
             command: fields[4].into(),
@@ -356,15 +375,12 @@ pub(super) fn resolve(
             || (kind.is_empty() && name.starts_with(super::SESSION_PREFIX));
         let target = if !encoded.is_empty() {
             let identity = Identity::decode(&encoded)?;
-            anyhow::ensure!(
-                panes.iter().any(|pane| pane.pane_id == identity.pane_id
-                    && pane.session_id == identity.session_id
-                    && pane.pid == identity.pid
-                    && !pane.dead),
-                "stored agent-pane tuple is stale"
-            );
+            let pane = panes.iter().find(|pane| pane.pane_id == identity.pane_id
+                && pane.session_id == identity.session_id && pane.pid == identity.pid && !pane.dead)
+                .ok_or_else(|| anyhow::anyhow!("stored agent-pane tuple is stale"))?;
             Target {
                 identity,
+                window_id: pane.window_id.clone(),
                 encoded: Some(encoded),
                 name: name.into(),
             }
@@ -379,7 +395,7 @@ pub(super) fn resolve(
             let pid = hint.and_then(|hint| hint.process.as_ref().map(|(pid, _)| *pid));
             let pane = select_legacy(name, &panes, tool, pid, contains_pid)
                 .context("binding absent (legacy or lost with tmux server)")?;
-            let identity = Identity::capture(pane)?;
+            let identity = Identity::capture(pane, deadline)?;
             let encoded = identity.encode()?;
             let matched = if pid.is_some() { "PID" } else { "agent-tool" };
             // Adopt-once holds per tmux-server lifetime, not across server/options loss.
@@ -388,6 +404,7 @@ pub(super) fn resolve(
             tracing::warn!(target: "session.status", session = name, %reason, pane = %pane.pane_id, "agent-pane binding adopted");
             Target {
                 identity,
+                window_id: pane.window_id.clone(),
                 encoded: Some(encoded),
                 name: name.into(),
             }
@@ -402,7 +419,8 @@ pub(super) fn resolve(
             }
             .ok_or_else(|| anyhow::anyhow!("requested pane is not in this session"))?;
             Target {
-                identity: Identity::capture(pane)?,
+                identity: Identity::capture(pane, deadline)?,
+                window_id: pane.window_id.clone(),
                 encoded: None,
                 name: name.into(),
             }
@@ -582,6 +600,7 @@ impl Newborn {
 pub(super) struct Candidate {
     pub session_id: String,
     pub pane_id: String,
+    pub window_id: String,
     pub pid: u32,
     pub dead: bool,
     pub command: String,
@@ -630,6 +649,7 @@ mod tests {
         Candidate {
             session_id: "$12".into(),
             pane_id: id.into(),
+            window_id: "@9".into(),
             pid,
             dead: false,
             command: command.into(),

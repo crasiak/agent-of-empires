@@ -43,9 +43,8 @@ fn ended_sentence(diagnostic: Option<&str>) -> String {
     }
 }
 
-/// Capture the pane a live VT channel holds, else the tick's batched pane id. A failed capture
-/// by id retries on the session's first pane, so a stale or moved id never reads as a blank
-/// pane and a rejected channel pane is not picked again.
+/// Capture known metadata when accepted, otherwise freshly resolve the intended pane.
+/// A rejected binding remains unreadable, never a blank screen or a positional fallback.
 fn capture_for_status(
     session: &tmux::Session,
     metadata: Option<&tmux::PaneMetadata>,
@@ -69,7 +68,7 @@ fn try_capture_for_status(
         });
     known
         .and_then(|pane_id| session.capture_pane_at(&pane_id, lines))
-        .or_else(|| session.capture_first_pane(lines))
+        .or_else(|| session.capture_intended_pane(lines))
 }
 
 /// One read of the hook file, taken at `read_at`.
@@ -2808,7 +2807,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
 
     #[test]
     #[serial_test::serial]
-    fn capture_by_known_pane_id_skips_the_pane_lookup_forks() {
+    fn known_pane_capture_keeps_identity_guards_and_rejects_foreign_ids() {
         let _home = crate::session::test_support::isolate_app_dir();
         if !tmux_available() {
             crate::test_require::skip_or_fail("tmux not available");
@@ -2828,13 +2827,13 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
             (out, crate::tmux::fork_probe::take())
         };
 
-        let (out, count) = forks(Some(&metadata), &session);
+        let (out, guarded_count) = forks(Some(&metadata), &session);
         assert!(out.contains("pane-id-marker"), "{out:?}");
-        assert_eq!(count, 1, "only capture-pane may fork when the id is known");
+        assert!(guarded_count > 1, "a known id still requires identity guards");
 
         let (out, count) = forks(None, &session);
         assert!(out.contains("pane-id-marker"), "{out:?}");
-        assert!(count > 1, "the fallback still resolves the pane first");
+        assert!(count > guarded_count, "an unknown id also resolves the live target");
 
         metadata.pane_id = "%999999".into();
         let (out, count) = forks(Some(&metadata), &session);

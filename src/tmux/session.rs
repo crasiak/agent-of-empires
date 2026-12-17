@@ -1040,8 +1040,8 @@ impl Session {
         self.try_capture_pane_in(pane_id, lines).ok()
     }
 
-    /// Capture the bound agent pane; a stale channel never selects a replacement pane.
-    pub(crate) fn capture_first_pane(&self, lines: usize) -> Option<String> {
+    /// Capture the bound agent or membership-checked auxiliary pane.
+    pub(crate) fn capture_intended_pane(&self, lines: usize) -> Option<String> {
         self.try_capture_pane(lines).ok()
     }
 
@@ -3682,8 +3682,12 @@ mod tests {
         for (name, captured) in rows {
             assert!(!captured(), "{name} captured past a spent deadline");
         }
-        let error = session.try_capture_current_screen_in_with(&pane, &spent()).unwrap_err();
-        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::TimedOut);
+        for commands in [0, 1] {
+            let budget = || crate::tmux::TmuxCommandDeadline::expiring_after_commands(commands);
+            assert!(session.capture_target(&pane, 0, &budget()).unwrap().is_none());
+            let error = session.try_capture_current_screen_in_with(&pane, &budget()).unwrap_err();
+            assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::TimedOut);
+        }
         let checked = session.pane_target(Some(&pane), &fresh()).unwrap();
         let command = vec!["capture-pane".into(), "-p".into(), "-t".into(), pane.clone()];
         let error = checked.run(&[command], &spent()).unwrap_err();
@@ -4261,6 +4265,9 @@ mod tests {
             .output()
             .expect("tmux new-session");
         assert!(out.status.success());
+        assert!(crate::tmux::tmux_command().args([
+            "set-option", "-t", guard.name(), "@aoe_kind", "term",
+        ]).status().unwrap().success());
         refresh_session_cache();
         let session = Session::from_name(guard.name());
         (guard, session)
@@ -4365,14 +4372,12 @@ mod tests {
             (fields[0], fields[1])
         };
 
-        // One owner-pair snapshot precedes the chrome probe and queue-local
-        // guard. Reading owner and heartbeat separately would add a fourth
-        // fork, expose a torn pair, and reopen the takeover race.
+        // One owner-pair read, two identity probes, one geometry read and one guarded resize.
         let _ = crate::tmux::fork_probe::take();
         {
             let _probe = crate::tmux::fork_probe::arm();
             assert!(session.resize_window_if_owner("d", 90, 30));
-            assert_eq!(crate::tmux::fork_probe::take(), 3);
+            assert_eq!(crate::tmux::fork_probe::take(), 5);
         }
         assert_eq!(pane_size(), (90, 30));
         assert!(!session.resize_window_if_owner("not-d", 91, 31));
@@ -4385,13 +4390,12 @@ mod tests {
         assert!(session.size_owner().is_none());
         assert!(session.steal_size_owner("d"));
 
-        // A conditional release is one tmux command queue: a non-owner no-op
-        // cannot race a later takeover between a read and separate unsets.
+        // Identity probes precede a single conditional release queue.
         let _ = crate::tmux::fork_probe::take();
         {
             let _probe = crate::tmux::fork_probe::arm();
             session.release_size_owner("not-d");
-            assert_eq!(crate::tmux::fork_probe::take(), 1);
+            assert_eq!(crate::tmux::fork_probe::take(), 3);
         }
         assert_eq!(
             session.size_owner().map(|(id, _)| id),
@@ -4400,7 +4404,7 @@ mod tests {
         {
             let _probe = crate::tmux::fork_probe::arm();
             session.release_size_owner("d");
-            assert_eq!(crate::tmux::fork_probe::take(), 1);
+            assert_eq!(crate::tmux::fork_probe::take(), 3);
         }
         assert!(session.size_owner().is_none());
 
@@ -4481,8 +4485,8 @@ mod tests {
         let (_guard, session) = owner_lock_session("aoe_test_owner_resize_deadline");
         assert!(session.steal_size_owner("owner"));
 
-        // The owner snapshot and the chrome probe behind the guarded resize.
-        const COMMANDS_BEFORE_RESIZE: i64 = 2;
+        // Owner snapshot, pane/server identity probes, then guarded geometry.
+        const COMMANDS_BEFORE_RESIZE: i64 = 4;
         let deadline =
             crate::tmux::TmuxCommandDeadline::expiring_after_commands(COMMANDS_BEFORE_RESIZE);
         assert!(!session.resize_window_if_owner_with_deadline("owner", 91, 31, &deadline));
@@ -4527,11 +4531,10 @@ mod tests {
             .expect("tmux heartbeat hook");
         assert!(out.status.success());
 
-        // An attempt spends four tmux commands and displays three messages: the
-        // guarded resize prints nothing while its condition fails. Budgeting two
-        // attempts leaves the third attempt's owner read past the deadline.
-        const COMMANDS_PER_ATTEMPT: i64 = 4;
-        const MESSAGES_PER_ATTEMPT: u64 = 3;
+        // Owner read, two identity probes, geometry, refused resize, then owner recheck.
+        // Geometry and refused resize each emit an acknowledgement as well as a result.
+        const COMMANDS_PER_ATTEMPT: i64 = 6;
+        const MESSAGES_PER_ATTEMPT: u64 = 6;
         const ATTEMPTS: i64 = 2;
         let deadline = crate::tmux::TmuxCommandDeadline::expiring_after_commands(
             COMMANDS_PER_ATTEMPT * ATTEMPTS,
