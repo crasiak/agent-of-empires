@@ -1814,22 +1814,20 @@ impl Session {
         ))
     }
 
-    /// Deliver raw bytes to the session's agent pane via `tmux send-keys
-    /// -H`, one hex argument per byte, chunked so a large paste cannot
-    /// overflow `execve` ARG_MAX (the same bound the TUI's live-send path
-    /// uses; macOS caps total argv at 256KB and per-byte hex args burn it
-    /// ~13x faster than the payload size). tmux injects the bytes in
-    /// order, so a bracketed paste split across forks reassembles
-    /// transparently on the agent's PTY. This is the web live view's
-    /// input path: raw bytes from the browser (printables, CSI sequences,
-    /// control bytes) all ride the same encoding.
+    /// Deliver raw bytes through tuple-fenced `send-keys -H` batches. Sizing includes
+    /// nested guard strings, acknowledgements and argument terminators so each request
+    /// stays below tmux's client-message limit. Bytes retain their order across batches.
     pub fn send_raw_bytes(&self, bytes: &[u8]) -> Result<()> {
         let target = self.pane_target(None, &crate::tmux::TmuxCommandDeadline::new())?;
         Self::send_raw_bytes_to_target(&target, bytes)
     }
 
     fn send_raw_bytes_to_target(target: &super::agent_pane::Target, bytes: &[u8]) -> Result<()> {
-        for batch in raw_byte_batches(bytes) {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let capacity = target.raw_byte_batch_capacity()?;
+        for batch in raw_byte_batches(bytes, capacity) {
             let mut args = vec![
                 "send-keys".into(),
                 "-t".into(),
@@ -3038,18 +3036,10 @@ fn sanitize_session_name(name: &str) -> String {
         .collect()
 }
 
-/// Max bytes per `send-keys -H` fork. Each byte becomes one two-char
-/// argv entry, so a bound well under ARG_MAX keeps the spawn safe on
-/// every platform (macOS caps argv+envp at 256KB). Matches the TUI
-/// live-send chunking bound.
-const MAX_RAW_BYTES_PER_SEND: usize = 4096;
-
-/// Split a raw byte payload into per-fork hex argument batches for
-/// [`Session::send_raw_bytes`]. Pure so the chunk bound and byte order
-/// are unit-testable without tmux.
-fn raw_byte_batches(bytes: &[u8]) -> Vec<Vec<String>> {
+/// Preserve byte order while applying the resolved target's packed-command budget.
+fn raw_byte_batches(bytes: &[u8], capacity: usize) -> Vec<Vec<String>> {
     bytes
-        .chunks(MAX_RAW_BYTES_PER_SEND)
+        .chunks(capacity)
         .map(|chunk| chunk.iter().map(|b| format!("{:02x}", b)).collect())
         .collect()
 }
@@ -3837,13 +3827,13 @@ mod tests {
 
     #[test]
     fn raw_byte_batches_chunk_and_roundtrip_in_order() {
-        for len in [0, MAX_RAW_BYTES_PER_SEND + 10, 100_000] {
+        for (len, capacity) in [(0usize, 2048), (4106, 1703), (100_000, 1979)] {
             let payload: Vec<u8> = (0..len).map(|i| (i % 256) as u8).collect();
-            let batches = raw_byte_batches(&payload);
-            assert_eq!(batches.len(), len.div_ceil(MAX_RAW_BYTES_PER_SEND), "{len}");
+            let batches = raw_byte_batches(&payload, capacity);
+            assert_eq!(batches.len(), len.div_ceil(capacity), "{len}");
             assert!(batches[..batches.len().saturating_sub(1)]
                 .iter()
-                .all(|batch| batch.len() == MAX_RAW_BYTES_PER_SEND));
+                .all(|batch| batch.len() == capacity));
             let roundtrip: Vec<u8> = batches
                 .iter()
                 .flatten()

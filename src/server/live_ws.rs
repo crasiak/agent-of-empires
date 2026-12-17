@@ -810,8 +810,16 @@ impl FrameDeflater {
     }
 }
 
-/// One iteration's fetch result, normalizing the vt100-grid sample and the
-/// legacy capture-pane fork onto the same downstream publish/death logic.
+fn preview_error_frame(error: &anyhow::Error) -> String {
+    let label = if crate::tmux::is_agent_pane_refusal(error) {
+        "Preview refused"
+    } else {
+        "Preview unavailable"
+    };
+    format!("{label}: {error:#}")
+}
+
+/// One capture iteration, sharing frame and death handling across grid and tmux sources.
 enum CaptureOutcome {
     /// A renderable frame: ANSI content, the cursor (reliability-filtered
     /// before publishing), and the rows that soft-wrap.
@@ -1624,11 +1632,7 @@ async fn handle_live_ws_inner(
                             {
                                 last_sent = None;
                                 last_published = None;
-                                CaptureOutcome::Frame(
-                                    format!("Preview refused: {error:#}"),
-                                    None,
-                                    Vec::new(),
-                                )
+                                CaptureOutcome::Frame(preview_error_frame(&error), None, Vec::new())
                             }
                             Err(_) => break,
                         }
@@ -1662,11 +1666,7 @@ async fn handle_live_ws_inner(
                     {
                         last_sent = None;
                         last_published = None;
-                        CaptureOutcome::Frame(
-                            format!("Preview refused: {error:#}"),
-                            None,
-                            Vec::new(),
-                        )
+                        CaptureOutcome::Frame(preview_error_frame(&error), None, Vec::new())
                     }
                     _ => break,
                 };
@@ -2714,6 +2714,23 @@ fn frame_json(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn guarded_preview_operation_failures_are_unavailable_not_refused() {
+        let error = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "tmux deadline",
+        ))
+        .context("capture failed");
+        let frame = super::preview_error_frame(&error);
+        assert!(frame.starts_with("Preview unavailable:"), "{frame}");
+        assert!(frame.contains("capture failed") && frame.contains("tmux deadline"));
+        assert!(!frame.contains("restart"));
+        let frame =
+            super::preview_error_frame(&anyhow::anyhow!("effect acknowledgement unconfirmed"));
+        assert!(frame.starts_with("Preview unavailable:"), "{frame}");
+        assert!(frame.contains("unconfirmed"));
+    }
+
     use super::*;
 
     #[cfg(unix)]

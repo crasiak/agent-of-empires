@@ -1488,12 +1488,11 @@ fn stop_aoe_sessions<'a>(
         .count()
 }
 
-/// Fetch the first pane of each aoe session.
+/// Fetch each aoe session's bound pane, or its first inventory row when unbound.
 ///
-/// An empty map proves absence. A missing server or a successful empty session
-/// inventory also proves absence when `list-panes` has no current target.
-/// Other query failures return `Err`; recovery and status pollers must retain
-/// possibly-live resources until a later successful inventory.
+/// Stale or corrupt bindings are omitted without affecting healthy sessions.
+/// Missing metadata alone does not prove a session absent. Server absence or a
+/// successful empty inventory does; other query failures return `Err`.
 pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
     let start = Instant::now();
     // Fields that may contain `|` ride `TAIL_SEP` after `pane_pid`.
@@ -1511,20 +1510,30 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let mut panes = parse_pane_metadata(&stdout);
-            // A stale/corrupt binding is unknown ownership, not a missing session.
+            let mut unavailable_bindings = HashSet::new();
             for line in stdout.lines() {
                 let mut fields = line.splitn(4, '|');
                 let (_, _, binding, row) =
                     (fields.next(), fields.next(), fields.next(), fields.next());
-                if binding
-                    .is_some_and(|binding| binding.starts_with("binding=") && binding != "binding=")
-                {
-                    if let Some(name) = row
-                        .and_then(|row| row.split('|').next())
-                        .filter(|name| name.starts_with(SESSION_PREFIX))
-                    {
-                        anyhow::ensure!(panes.contains_key(name), "Agent-pane binding unavailable for session '{name}'; restart the session to record its binding");
-                    }
+                let Some(encoded) = binding
+                    .and_then(|value| value.strip_prefix("binding="))
+                    .filter(|encoded| !encoded.is_empty())
+                else {
+                    continue;
+                };
+                let Some(name) = row
+                    .and_then(|row| row.split('|').next())
+                    .filter(|name| name.starts_with(SESSION_PREFIX))
+                else {
+                    continue;
+                };
+                if !panes.contains_key(name) && unavailable_bindings.insert(name) {
+                    let reason = match agent_pane::Identity::decode(encoded) {
+                        Ok(_) => "stored tuple does not match an observed pane".to_owned(),
+                        Err(error) => format!("invalid stored tuple: {error}"),
+                    };
+                    tracing::warn!(target: "tmux.pane", session = name, %reason,
+                        "agent-pane binding unavailable; omitting this session from pane metadata");
                 }
             }
             if panes.iter().any(|(name, pane)| {

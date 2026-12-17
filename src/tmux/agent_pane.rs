@@ -1,6 +1,6 @@
 //! Agent-pane identity and fail-closed legacy selection.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 
@@ -79,16 +79,16 @@ impl Identity {
 
     fn capture(pane: &Candidate, deadline: &TmuxCommandDeadline) -> Result<Self> {
         let (socket, pid) = super::configured_tmux_server_identity(deadline)?
-            .ok_or_else(|| anyhow::anyhow!("original tmux server is absent"))?;
+            .ok_or_else(|| binding_error("original tmux server is absent"))?;
         let birth = crate::process::process_birth_identity(pid)?
-            .ok_or_else(|| anyhow::anyhow!("original tmux server birth is unavailable"))?;
+            .ok_or_else(|| binding_error("original tmux server birth is unavailable"))?;
         let identity = Self {
             server: crate::session::TmuxServerIdentity { socket, pid, birth },
             session_id: pane.session_id.clone(),
             pane_id: pane.pane_id.clone(),
             pid: pane.pid,
             birth: crate::process::process_birth_identity(pane.pid)?
-                .ok_or_else(|| anyhow::anyhow!("pane process birth is unavailable"))?,
+                .ok_or_else(|| binding_error("pane process birth is unavailable"))?,
             nonce: uuid::Uuid::new_v4(),
         };
         identity.check_births()?;
@@ -96,11 +96,11 @@ impl Identity {
     }
 
     fn check_births(&self) -> Result<()> {
-        anyhow::ensure!(
-            crate::process::process_birth_is_live(self.server.pid, &self.server.birth)?
-                && crate::process::process_birth_is_live(self.pid, &self.birth)?,
-            "pane or tmux server process was replaced"
-        );
+        if !(crate::process::process_birth_is_live(self.server.pid, &self.server.birth)?
+            && crate::process::process_birth_is_live(self.pid, &self.birth)?)
+        {
+            return Err(binding_error("pane or tmux server process was replaced"));
+        }
         Ok(())
     }
 
@@ -137,28 +137,59 @@ pub(super) struct Target {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("Pane unavailable for session '{name}': {reason}; restart the session to record its agent-pane binding")]
+enum Refusal {
+    #[error("{0}")]
+    Binding(String),
+    #[error("{0}")]
+    Request(String),
+    #[error("Cannot bind agent pane for session '{session}': {reason}; restart the session to record its agent-pane binding")]
+    Legacy {
+        session: String,
+        reason: &'static str,
+    },
+}
+
+fn binding_error(reason: impl Into<String>) -> anyhow::Error {
+    Refusal::Binding(reason.into()).into()
+}
+
+fn observed_refusal(error: &anyhow::Error) -> bool {
+    error.is::<Refusal>()
+        || error.is::<GuardedEffectRefused>()
+        || error.is::<OriginalPaneNotRunning>()
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Pane unavailable for session '{name}': {reason}{remedy}")]
 struct Unavailable {
     name: String,
     reason: String,
     agent: bool,
+    remedy: &'static str,
 }
 
 fn unavailable(name: &str, reason: impl std::fmt::Display, agent: bool) -> anyhow::Error {
-    Unavailable {
-        name: name.into(),
-        reason: reason.to_string(),
-        agent,
-    }
-    .into()
+    unavailable_with_cause(name, Refusal::Request(reason.to_string()).into(), agent)
 }
 
 fn unavailable_with_cause(name: &str, error: anyhow::Error, agent: bool) -> anyhow::Error {
+    if !observed_refusal(&error) {
+        return error.context(format!("Pane operation unavailable for session '{name}'"));
+    }
+    let remedy = if agent
+        && (matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Binding(_)))
+            || error.is::<OriginalPaneNotRunning>())
+    {
+        "; restart the session to record its agent-pane binding"
+    } else {
+        ""
+    };
     let reason = format!("{error:#}");
     error.context(Unavailable {
         name: name.into(),
         reason,
         agent,
+        remedy,
     })
 }
 
@@ -347,6 +378,80 @@ impl Target {
         self.identity
             .check_births()
             .map_err(|error| unavailable_with_cause(&self.name, error, self.is_bound_agent()))?;
+        let (scoped, condition, commands) = self.prepare_commands(commands, additional);
+        let membership = format!("#{{==:#{{W:#{{P:#{{?{condition},1,}}}}}},1}}");
+        let refusal_scope =
+            submission.then_some((self.identity.session_id.as_str(), membership.as_str()));
+        run_guarded(
+            None,
+            &scoped,
+            &condition,
+            &commands,
+            deadline,
+            refusal_scope,
+        )
+        .map_err(|mut error| {
+            if self.is_bound_agent()
+                && !observed_refusal(&error)
+                && !error.is::<std::io::Error>()
+                && !deadline.remaining().is_zero()
+            {
+                if let Ok(Some(refusal)) = self.observed_change(deadline) {
+                    error = error.context(refusal);
+                }
+            }
+            unavailable_with_cause(&self.name, error, self.is_bound_agent())
+        })
+    }
+
+    // A follow-up observation classifies a failed operation, never whether its effect ran.
+    fn observed_change(&self, deadline: &TmuxCommandDeadline) -> Result<Option<Refusal>> {
+        if !original_server_matches(&self.identity, deadline)?
+            || !crate::process::process_birth_is_live(self.identity.pid, &self.identity.birth)?
+        {
+            return Ok(Some(Refusal::Binding(
+                "original pane or tmux server is no longer live".into(),
+            )));
+        }
+        let (panes, encoded, _) = match snapshot(&self.name, deadline) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return match error.downcast::<Refusal>() {
+                    Ok(refusal) => Ok(Some(refusal)),
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        let pane = panes.iter().find(|pane| {
+            pane.session_id == self.identity.session_id
+                && pane.pane_id == self.identity.pane_id
+                && pane.pid == self.identity.pid
+                && !pane.dead
+        });
+        let changed = if Some(encoded.as_str()) != self.encoded.as_deref() || pane.is_none() {
+            Some(Refusal::Binding(
+                "stored agent-pane tuple no longer matches this session".into(),
+            ))
+        } else if pane.is_some_and(|pane| pane.window_id != self.window_id) {
+            Some(Refusal::Request(
+                "checked pane left the operation's window".into(),
+            ))
+        } else {
+            None
+        };
+        if !original_server_matches(&self.identity, deadline)? {
+            return Ok(Some(Refusal::Binding(
+                "original tmux server changed".into(),
+            )));
+        }
+        Ok(changed)
+    }
+
+    fn prepare_commands(
+        &self,
+        commands: &[Vec<String>],
+        additional: &str,
+    ) -> (String, String, Vec<Vec<String>>) {
         let binding = self.identity.condition(self.encoded.as_deref());
         let window = Session::tmux_format_literal(&self.window_id);
         let condition =
@@ -367,19 +472,40 @@ impl Target {
                 command
             })
             .collect::<Vec<_>>();
-        let membership = format!("#{{==:#{{W:#{{P:#{{?{condition},1,}}}}}},1}}");
-        let refusal_scope =
-            submission.then_some((self.identity.session_id.as_str(), membership.as_str()));
-        run_guarded(
-            None,
-            &scoped,
-            &condition,
-            &commands,
-            deadline,
-            refusal_scope,
-        )
-        .map_err(|error| unavailable_with_cause(&self.name, error, self.is_bound_agent()))
+        (scoped, condition, commands)
     }
+
+    pub(super) fn raw_byte_batch_capacity(&self) -> Result<usize> {
+        let mut raw = vec![
+            "send-keys".into(),
+            "-t".into(),
+            self.identity.pane_id.clone(),
+            "-H".into(),
+        ];
+        let size = |command: &[String]| {
+            let (scoped, condition, commands) = self.prepare_commands(&[command.to_vec()], "1");
+            packed_argv_len(&guarded_command(None, &scoped, &condition, &commands, None).0)
+        };
+        let fixed = size(&raw);
+        raw.push("00".into());
+        let per_byte = size(&raw) - fixed;
+        let capacity = TMUX_COMMAND_ARGV_BUDGET.saturating_sub(fixed) / per_byte;
+        anyhow::ensure!(
+            capacity > 0,
+            "agent-pane guard exceeds tmux command size budget"
+        );
+        Ok(capacity)
+    }
+}
+
+// Leave room for tmux's message header below its 16 KiB client-message limit.
+const TMUX_COMMAND_ARGV_BUDGET: usize = 16 * 1024 - 256;
+
+fn packed_argv_len(command: &std::process::Command) -> usize {
+    command
+        .get_args()
+        .map(|arg| arg.as_encoded_bytes().len() + 1)
+        .sum()
 }
 
 fn command_arg(value: &str) -> String {
@@ -434,19 +560,18 @@ fn validate_guarded_reply(
     }
     anyhow::ensure!(
         success && stderr_empty && !text.contains(refused) && text.ends_with(complete),
-        "identity changed or tmux effect failed"
+        "tmux effect failed or its acknowledgement is unconfirmed"
     );
     Ok(())
 }
 
-fn run_guarded(
+fn guarded_command(
     socket: Option<&str>,
     pane: &str,
     condition: &str,
     commands: &[Vec<String>],
-    deadline: &TmuxCommandDeadline,
     refusal_scope: Option<(&str, &str)>,
-) -> Result<std::process::Output> {
+) -> (std::process::Command, String, String) {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let refused = format!("{nonce}:refused");
     let complete = format!("{nonce}:complete\n");
@@ -491,6 +616,23 @@ fn run_guarded(
             command.args(["if-shell", "-t", pane, "-F", condition, &effect, &refusal]);
         }
     }
+    (command, refused, complete)
+}
+
+fn run_guarded(
+    socket: Option<&str>,
+    pane: &str,
+    condition: &str,
+    commands: &[Vec<String>],
+    deadline: &TmuxCommandDeadline,
+    refusal_scope: Option<(&str, &str)>,
+) -> Result<std::process::Output> {
+    let (mut command, refused, complete) =
+        guarded_command(socket, pane, condition, commands, refusal_scope);
+    anyhow::ensure!(
+        packed_argv_len(&command) <= TMUX_COMMAND_ARGV_BUDGET,
+        "guarded tmux command exceeds client-message size budget"
+    );
     let mut output = deadline.run(&mut command)?;
     let text = String::from_utf8_lossy(&output.stdout);
     validate_guarded_reply(
@@ -634,10 +776,9 @@ fn parse_snapshot(output: &str) -> Result<(Vec<Candidate>, String, String)> {
         let fields = line.split('\t').collect::<Vec<_>>();
         anyhow::ensure!(fields.len() == 8, "invalid pane snapshot");
         let current = (fields[5].to_owned(), fields[6].to_owned());
-        anyhow::ensure!(
-            state.as_ref().is_none_or(|old| old == &current),
-            "inconsistent pane binding snapshot"
-        );
+        if state.as_ref().is_some_and(|old| old != &current) {
+            return Err(binding_error("inconsistent pane binding snapshot"));
+        }
         state = Some(current);
         anyhow::ensure!(
             crate::session::launch_identity::valid_pane_id(fields[1])
@@ -662,7 +803,7 @@ fn parse_snapshot(output: &str) -> Result<(Vec<Candidate>, String, String)> {
             panes.push(pane);
         }
     }
-    let (encoded, kind) = state.ok_or_else(|| anyhow::anyhow!("no session panes"))?;
+    let (encoded, kind) = state.ok_or_else(|| binding_error("no session panes"))?;
     Ok((panes, encoded, kind))
 }
 
@@ -693,13 +834,17 @@ pub(super) fn resolve(
     let result: Result<Target> = (|| {
         let (panes, encoded, kind) = snapshot(name, deadline)?;
         let marker = SessionKind::from_marker(&kind);
-        anyhow::ensure!(kind.is_empty() || marker.is_some(), "unknown session kind");
+        if !kind.is_empty() && marker.is_none() {
+            return Err(Refusal::Request("unknown session kind".into()).into());
+        }
         agent = !encoded.is_empty()
             || hint.is_some()
             || marker == Some(SessionKind::Agent)
             || (kind.is_empty() && name.starts_with(super::SESSION_PREFIX));
         let target = if !encoded.is_empty() {
-            let identity = Identity::decode(&encoded)?;
+            let identity = Identity::decode(&encoded).map_err(|error| {
+                error.context(Refusal::Binding("invalid stored agent-pane binding".into()))
+            })?;
             let pane = panes.iter().find(|pane| {
                 pane.pane_id == identity.pane_id
                     && pane.session_id == identity.session_id
@@ -711,7 +856,7 @@ pub(super) fn resolve(
                 None if original_pane_is_not_running(&identity, deadline)? => {
                     return Err(OriginalPaneNotRunning.into());
                 }
-                None => bail!("stored agent-pane tuple is stale"),
+                None => return Err(binding_error("stored agent-pane tuple is stale")),
             };
             Target {
                 identity,
@@ -721,10 +866,9 @@ pub(super) fn resolve(
             }
         } else if agent {
             if let Some((pid, birth)) = hint.and_then(|hint| hint.process.as_ref()) {
-                anyhow::ensure!(
-                    crate::process::process_birth_is_live(*pid, birth)?,
-                    "recorded agent PID is stale"
-                );
+                if !crate::process::process_birth_is_live(*pid, birth)? {
+                    return Err(binding_error("recorded agent PID is stale"));
+                }
             }
             let tool = hint.map_or("", |hint| hint.tool.as_str());
             let pid = hint.and_then(|hint| hint.process.as_ref().map(|(pid, _)| *pid));
@@ -765,7 +909,7 @@ pub(super) fn resolve(
                         .or_else(|| panes.first())
                 }
             }
-            .ok_or_else(|| anyhow::anyhow!("requested pane is not in this session"))?;
+            .ok_or_else(|| Refusal::Request("requested pane is not in this session".into()))?;
             Target {
                 identity: Identity::capture(pane, deadline)?,
                 window_id: pane.window_id.clone(),
@@ -773,16 +917,21 @@ pub(super) fn resolve(
                 name: name.into(),
             }
         };
-        anyhow::ensure!(
-            explicit.is_none_or(|id| id == target.identity.pane_id),
-            "requested pane is not the bound agent pane"
-        );
+        if explicit.is_some_and(|id| id != target.identity.pane_id) {
+            return Err(
+                Refusal::Request("requested pane is not the bound agent pane".into()).into(),
+            );
+        }
         target.identity.check_births()?;
         Ok(target)
     })();
     result.map_err(|e| {
         let reason = format!("{e:#}");
-        tracing::warn!(target: "session.status", session = name, %reason, "agent-pane binding refused");
+        if observed_refusal(&e) {
+            tracing::warn!(target: "session.status", session = name, %reason, "agent-pane binding refused");
+        } else {
+            tracing::warn!(target: "session.status", session = name, %reason, "pane resolution unavailable");
+        }
         unavailable_with_cause(name, e, agent)
     })
 }
@@ -836,7 +985,7 @@ fn publish(
         output.status.success()
             && output.stderr.is_empty()
             && String::from_utf8_lossy(&output.stdout).trim() == nonce,
-        "binding changed before publication for session '{name}'"
+        "binding publication failed or is unconfirmed for session '{name}'"
     );
     Ok(())
 }
@@ -1029,12 +1178,22 @@ pub(super) fn select_legacy<'a>(
         };
         if matches {
             if found.is_some() {
-                bail!("Cannot bind agent pane for session '{session}': multiple matching panes; restart the session to record its agent-pane binding");
+                return Err(Refusal::Legacy {
+                    session: session.into(),
+                    reason: "multiple matching panes",
+                }
+                .into());
             }
             found = Some(pane);
         }
     }
-    found.ok_or_else(|| anyhow::anyhow!("Cannot bind agent pane for session '{session}': no matching pane; restart the session to record its agent-pane binding"))
+    found.ok_or_else(|| {
+        Refusal::Legacy {
+            session: session.into(),
+            reason: "no matching pane",
+        }
+        .into()
+    })
 }
 
 fn tool_matches(tool: &str, command: &str) -> bool {
@@ -1052,6 +1211,87 @@ fn tool_matches(tool: &str, command: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_failures_preserve_operational_causes_without_binding_advice() {
+        for kind in [
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            let cause = anyhow::Error::new(std::io::Error::new(kind, "inspection failed"))
+                .context("process inspection");
+            let error = unavailable_with_cause("fixture", cause, true);
+            assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), kind);
+            assert!(!is_refusal(&error), "{error:#}");
+            assert!(!format!("{error:#}").contains("restart"));
+        }
+        for cause in [
+            anyhow::anyhow!("tmux command failed"),
+            anyhow::anyhow!("stale binding words are not identity evidence"),
+            parse_snapshot("malformed").unwrap_err(),
+        ] {
+            let error = unavailable_with_cause("fixture", cause, true);
+            assert!(!is_refusal(&error), "{error:#}");
+            assert!(!format!("{error:#}").contains("restart"));
+        }
+        let error = unavailable("fixture", "checked pane left the preview window", true);
+        assert!(is_refusal(&error));
+        assert!(!format!("{error:#}").contains("restart"));
+        let cause = select_legacy("fixture", &[], "pi", None, |_, _| false).unwrap_err();
+        let error = unavailable_with_cause("fixture", cause, true);
+        assert!(is_refusal(&error));
+        assert!(format!("{error:#}").contains("restart"));
+        let error = unavailable_with_cause("fixture", OriginalPaneNotRunning.into(), true);
+        assert!(is_refusal(&error) && is_not_running(&error));
+        assert!(format!("{error:#}").contains("restart"));
+    }
+
+    #[test]
+    fn bound_agent_deadline_errors_do_not_become_binding_refusals() {
+        use super::super::test_helpers::require_tmux;
+        require_tmux!();
+        let (guard, _, _) = legacy_fixture("1");
+        let session = Session::from_name(guard.name()).with_agent_tool("cat");
+        let target = session
+            .pane_target(None, &TmuxCommandDeadline::new())
+            .unwrap();
+        assert!(target.is_bound_agent());
+        let spent = TmuxCommandDeadline::with_timeout(std::time::Duration::ZERO);
+        let effect_error = target
+            .run(
+                &[vec!["display-message".into(), "-p".into(), "unused".into()]],
+                &spent,
+            )
+            .unwrap_err();
+        let resolution_error = session
+            .pane_target(None, &spent)
+            .err()
+            .expect("spent resolution refuses");
+        for error in [effect_error, resolution_error] {
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::TimedOut
+            );
+            assert!(!is_refusal(&error), "{error:#}");
+            assert!(!format!("{error:#}").contains("restart"));
+        }
+    }
+
+    #[test]
+    fn observed_binding_loss_does_not_prove_enter_was_withheld() {
+        let error = anyhow::anyhow!("effect acknowledgement unconfirmed")
+            .context(Refusal::Binding("pane moved after the attempt".into()));
+        let error = unavailable_with_cause("fixture", error, true);
+        assert!(is_refusal(&error));
+        let error = submission_error("%42", error);
+        assert!(error.to_string().contains("unconfirmed"));
+        assert!(!error.to_string().contains("did not submit"));
+        assert!(!error.is::<GuardedEffectRefused>());
+        assert!(format!("{error:#}").contains("acknowledgement"));
+        let error = unavailable_with_cause("shell", binding_error("pane changed"), false);
+        assert!(!is_refusal(&error));
+        assert!(!format!("{error:#}").contains("restart"));
+    }
 
     #[test]
     fn guarded_submission_requires_an_effect_refusal_before_claiming_no_enter() {
@@ -1167,6 +1407,100 @@ mod tests {
         wait_for_pane_command(&agent, "cat");
         tmux(&["select-window", "-t", &shell_window]);
         (guard, shell, agent)
+    }
+
+    #[test]
+    fn stale_binding_metadata_does_not_hide_a_healthy_neighbor() {
+        use super::super::test_helpers::{pane_field, require_tmux, wait_for_pane_command};
+        require_tmux!();
+        let (healthy_guard, _, healthy_pane) = legacy_fixture("1");
+        let healthy = Session::from_name(healthy_guard.name()).with_agent_tool("cat");
+        assert!(healthy.try_capture_pane(20).unwrap().contains("AGENT_ONLY"));
+        let (stale_guard, _, stale_pane) = legacy_fixture("1");
+        let stale = Session::from_name(stale_guard.name()).with_agent_tool("cat");
+        stale.try_capture_pane(20).unwrap();
+        let original = pane_field(&stale_pane, "#{@aoe_agent_pane}");
+        let original_pid = pane_field(&stale_pane, "#{pane_pid}");
+        tmux(&["respawn-pane", "-k", "-t", &stale_pane, "cat"]);
+        wait_for_pane_command(&stale_pane, "cat");
+        assert_ne!(pane_field(&stale_pane, "#{pane_pid}"), original_pid);
+        for binding in [original.as_str(), "corrupt-stored-tuple"] {
+            tmux(&["set-option", "-t", stale_guard.name(), OPTION, binding]);
+            let metadata = super::super::batch_pane_metadata().unwrap();
+            let neighbor = metadata
+                .get(healthy_guard.name())
+                .expect("healthy metadata survives");
+            assert_eq!(neighbor.pane_id, healthy_pane);
+            assert!(!neighbor.pane_dead);
+            assert!(!metadata.contains_key(stale_guard.name()));
+            assert!(stale.try_capture_pane(20).is_err());
+            assert_eq!(pane_field(&stale_pane, "#{@aoe_agent_pane}"), binding);
+            assert!(healthy.try_capture_pane(20).unwrap().contains("AGENT_ONLY"));
+        }
+    }
+
+    #[test]
+    fn bound_raw_input_delivers_4096_bytes_within_the_packed_command_budget() {
+        use super::super::test_helpers::{
+            bind_agent_pane, pane_field, require_tmux, settle_server, wait_for_pane_command,
+            TmuxTestSession,
+        };
+        require_tmux!();
+        settle_server();
+        let directory = tempfile::tempdir().unwrap();
+        let received = directory.path().join("received");
+        let quoted = format!("'{}'", received.to_string_lossy().replace('\'', "'\\''"));
+        let guard = TmuxTestSession::new(&format!("{}raw_budget", super::super::SESSION_PREFIX));
+        let launch = format!("stty raw -echo; printf RAW_READY; exec cat > {quoted}");
+        let pane = tmux(&[
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-s",
+            guard.name(),
+            &launch,
+        ]);
+        wait_for_pane_command(&pane, "cat");
+        assert!(tmux(&["capture-pane", "-p", "-t", &pane]).contains("RAW_READY"));
+        bind_agent_pane(guard.name(), &pane);
+        let session = Session::from_name(guard.name()).with_agent_tool("cat");
+        let target = session
+            .pane_target(None, &TmuxCommandDeadline::new())
+            .unwrap();
+        assert!(target.is_bound_agent());
+        let capacity = target.raw_byte_batch_capacity().unwrap();
+        assert!(capacity > 0 && capacity < 4096);
+        for (size, fits) in [(capacity, true), (capacity + 1, false), (4096, false)] {
+            let mut raw = vec!["send-keys".into(), "-t".into(), pane.clone(), "-H".into()];
+            raw.extend(std::iter::repeat_n("61".to_owned(), size));
+            let (scoped, condition, commands) = target.prepare_commands(&[raw], "1");
+            let command = guarded_command(None, &scoped, &condition, &commands, None).0;
+            assert_eq!(
+                packed_argv_len(&command) <= TMUX_COMMAND_ARGV_BUDGET,
+                fits,
+                "{size}"
+            );
+        }
+        let binding = pane_field(&pane, "#{@aoe_agent_pane}");
+        let payload = (0..4096).map(|i| b'a' + (i % 26) as u8).collect::<Vec<_>>();
+        session.send_raw_bytes(&payload).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let actual = std::fs::read(&received).unwrap();
+            if actual.len() >= payload.len() {
+                assert_eq!(actual, payload);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "only {} raw bytes received",
+                actual.len()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(pane_field(&pane, "#{@aoe_agent_pane}"), binding);
     }
 
     #[test]
@@ -1338,7 +1672,15 @@ mod tests {
         let capture = ["capture-pane", "-p", "-t", &agent]
             .map(str::to_owned)
             .to_vec();
-        assert!(old.run(&[capture], &TmuxCommandDeadline::new()).is_err());
+        let error = old
+            .run(&[capture], &TmuxCommandDeadline::new())
+            .unwrap_err();
+        assert!(is_refusal(&error), "{error:#}");
+        assert!(!format!("{error:#}").contains("restart"));
+        assert!(matches!(
+            old.observed_change(&TmuxCommandDeadline::new()).unwrap(),
+            Some(Refusal::Request(_))
+        ));
         assert!(session.try_capture_pane(20).unwrap().contains("AGENT_ONLY"));
         assert_eq!(pane_field(&agent, "#{@aoe_agent_pane}"), binding);
     }

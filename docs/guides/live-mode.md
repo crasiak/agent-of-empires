@@ -73,7 +73,9 @@ Without native access, the TUI does not re-arm pane input. After a disconnect, p
 
 New agent sessions record their server, session, pane and process identities in tmux runtime options. Capture and input do not follow the active pane, window order or pane index. A stale stored tuple refuses live capture and input and names the session; restart it to record a new binding.
 
-An unbound session adopts only a unique recorded-PID or agent-tool match. Zero or multiple matches refuse with an actionable error. Loss of the tmux server or its runtime options requires this adoption again, even for the same session name. Adoption is logged with its reason and retained as `@aoe_agent_pane_reason`. Adopt-once is limited to the runtime receipt's lifetime; it is not a durable cross-server binding.
+An unbound existing session adopts only a unique live pane whose command matches the stored agent tool or a declared alias. AoE does not retain the original terminal-agent PID and birth on the Session instance, so production legacy adoption cannot use a recorded-PID hint. A wrapper reported as `node`, `docker` or another nonmatching command refuses capture, input and preview until a restart records its binding. Newly created sessions with a valid runtime binding are unaffected.
+
+Zero or multiple matches refuse with an actionable error. Loss of the tmux server or its runtime options requires adoption again, even for the same session name. Adoption is logged with its reason and retained as `@aoe_agent_pane_reason`. Adopt-once is limited to the runtime receipt's lifetime; it is not a durable cross-server binding.
 
 Launch errors may include labelled output from an ended pane, checked against its retained original receipt and server identity. This diagnostic text never establishes status, readiness or input authority. Tool creation records a separate optional diagnostic receipt only while the original process is live. A missing or changed receipt, a live pane or a replaced server makes the diagnostic unavailable; AoE does not read another pane instead.
 
