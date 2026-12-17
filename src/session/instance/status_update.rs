@@ -1094,6 +1094,7 @@ impl Instance {
         );
 
         if screen_unchanged {
+            self.reconcile_readable_error(is_dead);
             // Nothing to re-decide, and nothing to re-derive from: the checks
             // below read the capture we deliberately did not take.
             self.detection.rule = Some("screen_unchanged");
@@ -1108,13 +1109,7 @@ impl Instance {
             return self.keep_unreadable_capture();
         };
         if self.last_error.absence().is_some() { self.last_error.clear(); }
-        if self.status == Status::Error {
-            if is_dead || self.detection.ended {
-                self.name_refused_restart(None, None);
-            } else {
-                self.drop_remedy_if_launchable();
-            }
-        }
+        self.reconcile_readable_error(is_dead);
         let clean = tmux::utils::strip_ansi(&pane_content);
         let detection = plan.detect(&clean, &observation);
         let label = detection.mode.map(str::to_owned);
@@ -1182,6 +1177,16 @@ impl Instance {
             "status '{}': manifest rule={} candidate={:?} visible={} -> {:?}",
             self.title, detection.rule, candidate, detection.visible, self.status);
         mode_evidence
+    }
+
+    fn reconcile_readable_error(&mut self, is_dead: bool) {
+        if self.status == Status::Error {
+            if is_dead || self.detection.ended {
+                self.name_refused_restart(None, None);
+            } else {
+                self.drop_remedy_if_launchable();
+            }
+        }
     }
 
     fn keep_unreadable_capture(&mut self) -> ModeEvidence {
@@ -2617,12 +2622,16 @@ provider_versions = ["^18"]
             let session = inst.tmux_session().unwrap();
             let metadata = tmux::batch_pane_metadata().unwrap().remove(&name).unwrap();
             assert!(session.try_capture_pane(20).is_ok(), "fixture is readable before refusal");
+            let binding = tmux::test_helpers::pane_field(&metadata.pane_id, "#{@aoe_agent_pane}");
             let changed = tmux::tmux_command().args([
                 "set-option", "-t", &name, "@aoe_agent_pane", "corrupt",
             ]).status().unwrap();
             assert!(changed.success());
             inst.status = previous;
             inst.last_error.set("diagnostic retained without a new observation");
+            inst.detection.activity = Some(-1);
+            inst.detection.captured_at = Some(0);
+            inst.detection.observation_key = Some(1234);
             inst.detection.pending = Some(Status::Idle);
             for _ in 0..2 {
                 let evidence = inst.update_status_from_manifest(
@@ -2637,6 +2646,16 @@ provider_versions = ["^18"]
                 assert!(inst.detection.observation_key.is_none() && inst.detection.hook.is_none());
                 assert!(inst.detection.pending.is_none());
             }
+            assert!(tmux::tmux_command().args([
+                "set-option", "-t", &name, "@aoe_agent_pane", &binding,
+            ]).status().unwrap().success());
+            let evidence = inst.update_status_from_manifest(
+                &session, Some(&metadata), ("claude", "claude"), None,
+                (false, false), tmux::status_rules::generation(),
+            );
+            assert!(matches!(evidence, ModeEvidence::Read { .. }));
+            assert!(inst.detection.captured_at.is_some());
+            assert_ne!(inst.detection.rule, Some(CAPTURE_FAILED_RULE));
         }
     }
 
