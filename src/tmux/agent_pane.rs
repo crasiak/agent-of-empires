@@ -159,16 +159,15 @@ impl Target {
     }
 
     pub fn preview_targets(&self, deadline: &TmuxCommandDeadline) -> Result<Vec<Self>> {
-        let args = [
-            "list-panes",
-            "-t",
-            &self.identity.pane_id,
-            "-F",
-            SNAPSHOT_FORMAT,
-        ]
-        .map(str::to_owned)
-        .to_vec();
-        let output = self.run(&[args], deadline)?;
+        let query = ["display-message", "-p", "-t", &self.identity.pane_id, "-F", "#{window_id}"]
+            .map(str::to_owned).to_vec();
+        let observed = self.run(&[query], deadline)?;
+        let window = String::from_utf8(observed.stdout)?.trim().to_owned();
+        anyhow::ensure!(window.strip_prefix('@').is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit())), "invalid bound window identity");
+        let args = ["list-panes", "-t", &window, "-F", SNAPSHOT_FORMAT]
+            .map(str::to_owned).to_vec();
+        let condition = format!("#{{==:#{{window_id}},{window}}}");
+        let output = self.run_if(&[args], &condition, deadline)?;
         let (panes, _, _) = parse_snapshot(&String::from_utf8_lossy(&output.stdout))?;
         panes
             .into_iter()
@@ -660,11 +659,12 @@ mod tests {
             "sh -c 'printf SHELL_ONLY; exec sh'",
         ]);
         tmux(&["set-option", "-t", guard.name(), "@aoe_kind", "agent"]);
+        let shell_window = tmux(&["display-message", "-p", "-t", &shell, "#{window_id}"]);
         let agent = tmux(&[
             "new-window",
             "-a",
             "-t",
-            &shell,
+            &shell_window,
             "-P",
             "-F",
             "#{pane_id}",
@@ -672,7 +672,7 @@ mod tests {
         ]);
         tmux(&["set-option", "-w", "-t", &agent, "pane-base-index", base]);
         wait_for_pane_command(&agent, "cat");
-        tmux(&["select-window", "-t", &shell]);
+        tmux(&["select-window", "-t", &shell_window]);
         (guard, shell, agent)
     }
 
@@ -751,7 +751,8 @@ mod tests {
             assert!(session.resize_window_if_owner("binding-fixture", 72, 20));
             assert_eq!(pane_field(&agent, "#{window_width}"), "72");
             assert_eq!(pane_field(&shell, "#{window_width}"), shell_width);
-            tmux(&["select-window", "-t", &shell]);
+            let shell_window = pane_field(&shell, "#{window_id}");
+            tmux(&["select-window", "-t", &shell_window]);
             session.reset_size_to_latest_client();
             session.release_size_owner("not-the-owner");
             assert_eq!(
@@ -764,8 +765,9 @@ mod tests {
                 tmux(&["show-options", "-w", "-v", "-t", &agent, "window-size"]),
                 "latest"
             );
-            tmux(&["resize-window", "-t", &agent, "-x", "72", "-y", "20"]);
-            tmux(&["select-window", "-t", &shell]);
+            let agent_window = pane_field(&agent, "#{window_id}");
+            tmux(&["resize-window", "-t", &agent_window, "-x", "72", "-y", "20"]);
+            tmux(&["select-window", "-t", &shell_window]);
             session.reset_size_to_latest_client();
             assert_eq!(
                 tmux(&["show-options", "-w", "-v", "-t", &agent, "window-size"]),
@@ -1045,7 +1047,7 @@ mod tests {
         let guard = TmuxTestSession::new("agent_binding_new");
         let session = Session::from_name(guard.name());
         session
-            .create(directory.path().to_str().unwrap(), Some("cat"), "default")
+            .create(directory.path().to_str().unwrap(), Some("exec cat"), "default")
             .unwrap();
         let pane = only_pane_id(guard.name());
         let encoded = pane_field(&pane, "#{@aoe_agent_pane}");

@@ -103,6 +103,16 @@ pub(crate) fn pane_field(target: &str, format: &str) -> String {
         .to_string()
 }
 
+/// Bind a caller-owned synthetic pane by PID, independently of its simulated tool label.
+pub(crate) fn bind_agent_pane(session_name: &str, pane_id: &str) {
+    let pid: u32 = pane_field(pane_id, "#{pane_pid}").parse().unwrap();
+    let birth = crate::process::process_birth_identity(pid).unwrap().expect("owned pane is live");
+    let session = crate::tmux::Session::from_name(session_name)
+        .with_agent_tool("fixture")
+        .with_agent_process(pid, birth);
+    assert_eq!(session.live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new()).unwrap(), pane_id);
+}
+
 pub(crate) fn only_pane_id(session_name: &str) -> String {
     let id = pane_field(session_name, "#{pane_id}");
     assert!(

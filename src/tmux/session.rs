@@ -2419,7 +2419,7 @@ impl Session {
             "-t",
             &target.identity.pane_id,
             "-F",
-            "#{window_height} #{pane_height}",
+            "#{window_height} #{pane_height} #{window_id}",
         ]
         .map(str::to_owned)
         .to_vec();
@@ -2428,11 +2428,14 @@ impl Session {
         let mut fields = text.split_whitespace();
         let window: u16 = fields.next()?.parse().ok()?;
         let pane: u16 = fields.next()?.parse().ok()?;
+        let window_id = fields.next()?;
+        if !window_id.strip_prefix('@').is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit())) { return None; }
         let window_rows = rows.saturating_add(chrome_rows(window, pane));
+        let condition = format!("#{{&&:{condition},#{{==:#{{window_id}},{window_id}}}}}");
         let resize = [
             "resize-window",
             "-t",
-            &target.identity.pane_id,
+            window_id,
             "-x",
             &cols.to_string(),
             "-y",
@@ -2441,7 +2444,7 @@ impl Session {
         .map(str::to_owned)
         .to_vec();
         target
-            .run_if(&[resize], condition, deadline)
+            .run_if(&[resize], &condition, deadline)
             .ok()
             .map(|_| window_rows)
     }

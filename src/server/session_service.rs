@@ -6263,6 +6263,9 @@ mod tests {
         let mut args: Vec<String> = [
             "new-session",
             "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
             "-s",
             &name,
             "-x",
@@ -6284,11 +6287,15 @@ mod tests {
             crate::tmux::test_helpers::server_state,
         );
         crate::tmux::test_helpers::settle_server();
-        let status = crate::tmux::tmux_command()
+        let output = crate::tmux::tmux_query_command()
             .args(args)
-            .status()
+            .output()
             .expect("tmux new-session");
-        assert!(status.success());
+        assert!(output.status.success());
+        let pane_id = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+        if crate::tmux::test_helpers::pane_field(&pane_id, "#{pane_dead}") == "0" {
+            crate::tmux::test_helpers::bind_agent_pane(&name, &pane_id);
+        }
         crate::tmux::refresh_session_cache();
         crate::tmux::test_helpers::TmuxTestSession::from_name(name)
     }
@@ -7401,13 +7408,14 @@ mod tests {
             },
         );
 
-        service
-            .drain_terminal_initial_turn_within("sess-grace", std::time::Duration::from_secs(10))
-            .await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            service.drain_terminal_initial_turn_within("sess-grace", std::time::Duration::from_secs(10)),
+        ).await.expect("the initial-turn drain must finish within its budget");
 
         let (elapsed, before_typing) = observed
-            .recv()
-            .expect("the automatic-input check runs before typing");
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("the automatic-input check must reach its capture before typing");
         assert!(
             elapsed >= MARKERLESS_READY_WAIT,
             "typed after only {elapsed:?}"
