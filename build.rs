@@ -157,10 +157,12 @@ fn build_frontend() {
         return;
     }
 
-    if let Ok(dist_src) = std::env::var("AOE_WEB_DIST") {
-        eprintln!("Using pre-built web frontend from AOE_WEB_DIST={dist_src}");
-        build_web_dist::replace_frontend(Path::new(&dist_src), Path::new("web/dist"))
-            .unwrap_or_else(|error| panic!("Invalid AOE_WEB_DIST={dist_src}: {error}"));
+    if build_web_dist::use_prebuilt_frontend(
+        std::env::var_os("AOE_WEB_DIST").as_deref(),
+        Path::new("web/dist"),
+    )
+    .unwrap_or_else(|error| panic!("Invalid AOE_WEB_DIST: {error}"))
+    {
         return;
     }
 

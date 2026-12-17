@@ -1,7 +1,20 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-pub fn replace_frontend(src: &Path, dst: &Path) -> io::Result<()> {
+pub fn use_prebuilt_frontend(src: Option<&std::ffi::OsStr>, dst: &Path) -> io::Result<bool> {
+    let Some(src) = src else {
+        return Ok(false);
+    };
+    let src = Path::new(src);
+    eprintln!(
+        "Using pre-built web frontend from AOE_WEB_DIST={}",
+        src.display()
+    );
+    replace_frontend(src, dst)?;
+    Ok(true)
+}
+
+fn replace_frontend(src: &Path, dst: &Path) -> io::Result<()> {
     let src = validate_source(src, dst)?;
     if dst.exists() {
         std::fs::remove_dir_all(dst)?;
@@ -75,6 +88,38 @@ fn copy_dir(src: &Path, dst: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn present_non_utf8_input_never_selects_the_normal_build() -> io::Result<()> {
+        use std::os::unix::ffi::OsStringExt;
+
+        for valid in [true, false] {
+            let root = tempfile::tempdir()?;
+            let name = std::ffi::OsString::from_vec(b"prebuilt-\xff".to_vec());
+            let source = root.path().join(name);
+            let output = root.path().join("web/dist");
+            std::fs::create_dir_all(&output)?;
+            std::fs::write(output.join("index.html"), b"previous frontend")?;
+            assert!(!use_prebuilt_frontend(None, &output)?);
+            assert_eq!(std::fs::read(output.join("index.html"))?, b"previous frontend");
+            if valid {
+                std::fs::create_dir(&source)?;
+                std::fs::write(source.join("index.html"), b"new frontend")?;
+            }
+            let result = use_prebuilt_frontend(Some(source.as_os_str()), &output);
+            let expected = if valid {
+                assert!(result?);
+                assert_eq!(std::fs::read(source.join("index.html"))?, b"new frontend");
+                b"new frontend".as_slice()
+            } else {
+                assert!(result.is_err());
+                b"previous frontend".as_slice()
+            };
+            assert_eq!(std::fs::read(output.join("index.html"))?, expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn invalid_prebuilt_sources_leave_existing_output_untouched() -> io::Result<()> {
