@@ -1268,6 +1268,11 @@ mod tests {
         run(&["set-option", "-t", &born.session_id, OPTION, &changed.encode().unwrap()]);
         assert!(receipt.capture_diagnostic(20).is_err(), "changed receipts must refuse");
         run(&["kill-server"]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while crate::process::process_birth_is_live(born.server.pid, &born.server.birth).unwrap() {
+            assert!(std::time::Instant::now() < deadline, "private server must exit before replacement");
+            std::thread::yield_now();
+        }
         let replacement = create();
         assert!(replacement.server.pid != born.server.pid || replacement.server.birth != born.server.birth);
         run(&["set-option", "-t", &replacement.session_id, OPTION, &encoded]);
