@@ -14,22 +14,35 @@ fn validate_source(src: &Path, dst: &Path) -> io::Result<PathBuf> {
     let output = match dst.canonicalize() {
         Ok(output) => output,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let parent = dst.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "output must have a parent"))?;
-            let name = dst.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "output must have a name"))?;
+            let parent = dst.parent().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "output must have a parent")
+            })?;
+            let name = dst.file_name().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "output must have a name")
+            })?;
             parent.canonicalize()?.join(name)
         }
         Err(error) => return Err(error),
     };
     // Either overlap deletes the input or copies the output back into itself.
     if src.starts_with(&output) || output.starts_with(&src) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!(
-            "AOE_WEB_DIST {} overlaps output {}", src.display(), output.display(),
-        )));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "AOE_WEB_DIST {} overlaps output {}",
+                src.display(),
+                output.display(),
+            ),
+        ));
     }
     if !src.join("index.html").is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!(
-            "AOE_WEB_DIST {} must contain an index.html file", src.display(),
-        )));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "AOE_WEB_DIST {} must contain an index.html file",
+                src.display(),
+            ),
+        ));
     }
     Ok(src)
 }
@@ -54,7 +67,14 @@ mod tests {
 
     #[test]
     fn invalid_prebuilt_sources_leave_existing_output_untouched() -> io::Result<()> {
-        for case in ["same", "nested", "ancestor", "missing_index", "index_directory", "missing_source"] {
+        for case in [
+            "same",
+            "nested",
+            "ancestor",
+            "missing_index",
+            "index_directory",
+            "missing_source",
+        ] {
             let root = tempfile::tempdir()?;
             let output = root.path().join("web/dist");
             std::fs::create_dir_all(&output)?;
@@ -75,9 +95,17 @@ mod tests {
             }
             let result = replace_frontend(&source, &output);
             assert!(result.is_err(), "{case}");
-            assert_eq!(std::fs::read(output.join("index.html"))?, b"previous frontend", "{case}");
+            assert_eq!(
+                std::fs::read(output.join("index.html"))?,
+                b"previous frontend",
+                "{case}"
+            );
             if matches!(case, "nested" | "ancestor") {
-                assert_eq!(std::fs::read(source.join("index.html"))?, b"new frontend", "{case}");
+                assert_eq!(
+                    std::fs::read(source.join("index.html"))?,
+                    b"new frontend",
+                    "{case}"
+                );
             }
         }
         Ok(())
@@ -91,7 +119,11 @@ mod tests {
             let output = root.path().join("web/dist");
             std::fs::create_dir_all(&output)?;
             std::fs::write(output.join("index.html"), b"previous frontend")?;
-            let source = if nested { output.join("nested") } else { output.clone() };
+            let source = if nested {
+                output.join("nested")
+            } else {
+                output.clone()
+            };
             if nested {
                 std::fs::create_dir(&source)?;
                 std::fs::write(source.join("index.html"), b"new frontend")?;
@@ -99,7 +131,10 @@ mod tests {
             let alias = root.path().join("alias");
             std::os::unix::fs::symlink(&source, &alias)?;
             assert!(replace_frontend(&alias, &output).is_err());
-            assert_eq!(std::fs::read(output.join("index.html"))?, b"previous frontend");
+            assert_eq!(
+                std::fs::read(output.join("index.html"))?,
+                b"previous frontend"
+            );
         }
         Ok(())
     }
@@ -120,7 +155,10 @@ mod tests {
             }
             replace_frontend(&source, &output)?;
             assert_eq!(std::fs::read(output.join("index.html"))?, b"new frontend");
-            assert_eq!(std::fs::read(output.join("assets/bundle.js"))?, b"bundle\0bytes");
+            assert_eq!(
+                std::fs::read(output.join("assets/bundle.js"))?,
+                b"bundle\0bytes"
+            );
             assert!(!output.join("stale").exists());
             assert_eq!(std::fs::read(source.join("index.html"))?, b"new frontend");
         }
