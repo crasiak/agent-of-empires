@@ -6253,11 +6253,11 @@ mod tests {
         inst
     }
 
-    /// Starts the pane `inst` resolves to, running `script`; the guard kills it.
+    /// Live fixtures are bound; retained-dead fixtures are observation-only.
     fn start_terminal_pane(
         inst: &Instance,
         script: &str,
-        remain_on_exit: bool,
+        retained_dead: bool,
     ) -> crate::tmux::test_helpers::TmuxTestSession {
         let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
         let mut args: Vec<String> = [
@@ -6279,7 +6279,7 @@ mod tests {
         .map(String::from)
         .into();
         crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
-        if remain_on_exit {
+        if retained_dead {
             crate::tmux::utils::append_remain_on_exit_args(&mut args, &name);
         }
         let _diag = crate::test_diag::on_panic(
@@ -6292,12 +6292,13 @@ mod tests {
             .output()
             .expect("tmux new-session");
         assert!(output.status.success());
+        let cleanup = crate::tmux::test_helpers::TmuxTestSession::from_name(name.clone());
         let pane_id = String::from_utf8(output.stdout).unwrap().trim().to_owned();
-        if crate::tmux::test_helpers::pane_field(&pane_id, "#{pane_dead}") == "0" {
+        if !retained_dead {
             crate::tmux::test_helpers::bind_agent_pane(&name, &pane_id);
         }
         crate::tmux::refresh_session_cache();
-        crate::tmux::test_helpers::TmuxTestSession::from_name(name)
+        cleanup
     }
 
     const READY_AGENT_SCRIPT: &str = "echo 'ask anything'; exec cat";

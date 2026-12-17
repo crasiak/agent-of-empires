@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::{Session, SessionKind, TmuxCommandDeadline};
 
 pub(super) const OPTION: &str = "@aoe_agent_pane";
+pub(super) const ENDED_OPTION: &str = "@aoe_ended_pane";
 const REASON_OPTION: &str = "@aoe_agent_pane_reason";
 pub(super) const SNAPSHOT_FORMAT: &str = "#{session_id}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{pane_current_command}\t#{@aoe_agent_pane}\t#{@aoe_kind}\t#{window_id}";
 
@@ -104,10 +105,10 @@ impl Identity {
     }
 
     fn condition(&self, encoded: Option<&str>) -> String {
-        self.condition_for_state(encoded, false)
+        self.condition_at(OPTION, encoded, false)
     }
 
-    fn condition_for_state(&self, encoded: Option<&str>, dead: bool) -> String {
+    fn condition_at(&self, option: &str, encoded: Option<&str>, dead: bool) -> String {
         let mut fields = vec![
             ("pid", self.server.pid.to_string()),
             ("socket_path", self.server.socket.clone()),
@@ -117,7 +118,7 @@ impl Identity {
             ("pane_dead", if dead { "1" } else { "0" }.into()),
         ];
         if let Some(encoded) = encoded {
-            fields.push((OPTION, encoded.into()));
+            fields.push((option, encoded.into()));
         }
         fields
             .into_iter()
@@ -297,6 +298,7 @@ fn run_guarded(
 pub(crate) struct EndedPaneReceipt {
     identity: Identity,
     encoded: String,
+    option: &'static str,
     window_id: String,
     name: String,
 }
@@ -311,7 +313,7 @@ impl EndedPaneReceipt {
         check_server()?;
         let scoped = format!("{}:{}.{}", self.identity.session_id, self.window_id, self.identity.pane_id);
         let window = Session::tmux_format_literal(&self.window_id);
-        let binding = self.identity.condition_for_state(Some(&self.encoded), true);
+        let binding = self.identity.condition_at(self.option, Some(&self.encoded), true);
         let condition = format!("#{{&&:{binding},#{{==:#{{window_id}},{window}}}}}");
         let capture = ["capture-pane", "-p", "-e", "-t", &scoped, "-S", &format!("-{lines}")]
             .map(str::to_owned).to_vec();
@@ -324,10 +326,10 @@ impl EndedPaneReceipt {
     }
 }
 
-pub(super) fn ended_receipt(name: &str) -> Result<EndedPaneReceipt> {
+pub(super) fn ended_receipt(name: &str, option: &'static str) -> Result<EndedPaneReceipt> {
     let deadline = TmuxCommandDeadline::new();
-    let (panes, encoded, _) = snapshot(name, &deadline)?;
-    anyhow::ensure!(!encoded.is_empty(), "no retained original agent-pane tuple");
+    let (panes, encoded, _) = snapshot_at_option(name, option, &deadline)?;
+    anyhow::ensure!(!encoded.is_empty(), "no retained original diagnostic tuple");
     let identity = Identity::decode(&encoded)?;
     anyhow::ensure!(super::configured_tmux_server_identity(&deadline)?
         .is_some_and(|(socket, pid)| socket == identity.server.socket && pid == identity.server.pid),
@@ -337,20 +339,25 @@ pub(super) fn ended_receipt(name: &str) -> Result<EndedPaneReceipt> {
         && pane.pane_id == identity.pane_id && pane.pid == identity.pid)
         .ok_or_else(|| anyhow::anyhow!("retained diagnostic tuple no longer names this pane"))?;
     if !pane.dead { identity.check_births()?; }
-    Ok(EndedPaneReceipt { identity, encoded, window_id: pane.window_id.clone(), name: name.into() })
+    Ok(EndedPaneReceipt { identity, encoded, option, window_id: pane.window_id.clone(), name: name.into() })
 }
 
 fn snapshot(
     name: &str,
     deadline: &TmuxCommandDeadline,
 ) -> Result<(Vec<Candidate>, String, String)> {
+    snapshot_at_option(name, OPTION, deadline)
+}
+
+fn snapshot_at_option(name: &str, option: &str, deadline: &TmuxCommandDeadline) -> Result<(Vec<Candidate>, String, String)> {
+    let format = SNAPSHOT_FORMAT.replace(&format!("#{{{OPTION}}}"), &format!("#{{{option}}}"));
     let output = deadline.run(super::tmux_query_command().args([
         "list-panes",
         "-s",
         "-t",
         &format!("={name}:"),
         "-F",
-        SNAPSHOT_FORMAT,
+        &format,
     ]))?;
     anyhow::ensure!(output.status.success(), "cannot list session panes");
     parse_snapshot(&String::from_utf8_lossy(&output.stdout))
@@ -452,7 +459,8 @@ pub(super) fn resolve(
             let matched = if pid.is_some() { "PID" } else { "agent-tool" };
             // Adopt-once holds per tmux-server lifetime, not across server/options loss.
             let reason = format!("binding absent (legacy or lost with tmux server); re-adopted on unique {matched} match");
-            publish(name, &identity, &encoded, &reason, None, Some(&pane.window_id), deadline)?;
+            publish(name, &identity, &encoded, &reason,
+                Publication { nonce: None, window_id: Some(&pane.window_id), option: OPTION }, deadline)?;
             tracing::warn!(target: "session.status", session = name, %reason, pane = %pane.pane_id, "agent-pane binding adopted");
             Target {
                 identity,
@@ -491,28 +499,37 @@ pub(super) fn resolve(
     })
 }
 
+struct Publication<'a> {
+    nonce: Option<uuid::Uuid>,
+    window_id: Option<&'a str>,
+    option: &'static str,
+}
+
 fn publish(
     name: &str,
     identity: &Identity,
     encoded: &str,
     reason: &str,
-    creation_nonce: Option<uuid::Uuid>,
-    window_id: Option<&str>,
+    publication: Publication<'_>,
     deadline: &TmuxCommandDeadline,
 ) -> Result<()> {
     identity.check_births()?;
-    let mut condition = identity.condition(Some(""));
-    if let Some(window) = window_id {
+    let mut condition = identity.condition_at(publication.option, Some(""), false);
+    if let Some(window) = publication.window_id {
         let window = Session::tmux_format_literal(window);
         condition = format!("#{{&&:{condition},#{{==:#{{window_id}},{window}}}}}");
     }
-    if let Some(nonce) = creation_nonce {
+    if let Some(nonce) = publication.nonce {
         condition = format!("#{{&&:{condition},#{{==:#{{{CREATION_KEY}}},{nonce}}}}}");
     }
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let session = command_arg(&identity.session_id);
-    let effect = format!("set-option -t {session} {OPTION} {} ; set-option -t {session} {REASON_OPTION} {} ; display-message -p {nonce}", command_arg(encoded), command_arg(reason));
-    let scoped = window_id.map_or_else(|| identity.pane_id.clone(), |window| {
+    let reason = if publication.option == OPTION {
+        format!(" ; set-option -t {session} {REASON_OPTION} {}", command_arg(reason))
+    } else { String::new() };
+    let option = publication.option;
+    let effect = format!("set-option -t {session} {option} {}{reason} ; display-message -p {nonce}", command_arg(encoded));
+    let scoped = publication.window_id.map_or_else(|| identity.pane_id.clone(), |window| {
         format!("{}:{}.{}", identity.session_id, window, identity.pane_id)
     });
     let output = deadline.run(super::tmux_query_command().args([
@@ -583,8 +600,8 @@ impl Newborn {
         })
     }
 
-    pub fn record(&self, name: &str) -> Result<()> {
-        let identity = Identity {
+    fn identity(&self) -> Result<Identity> {
+        Ok(Identity {
             server: self.server.clone(),
             session_id: self.session_id.clone(),
             pane_id: self.pane_id.clone(),
@@ -592,16 +609,30 @@ impl Newborn {
             birth: crate::process::process_birth_identity(self.pid)?
                 .ok_or_else(|| anyhow::anyhow!("newborn pane birth is unavailable"))?,
             nonce: self.nonce,
-        };
+        })
+    }
+
+    pub fn record(&self, name: &str) -> Result<()> {
+        let identity = self.identity()?;
         publish(
             name,
             &identity,
             &identity.encode()?,
             "recorded at session creation",
-            Some(self.nonce),
-            None,
+            Publication { nonce: Some(self.nonce), window_id: None, option: OPTION },
             &TmuxCommandDeadline::new(),
         )
+    }
+
+    pub fn record_tool_diagnostic(&self, name: &str) -> Result<()> {
+        let deadline = TmuxCommandDeadline::new();
+        let identity = self.identity()?;
+        let (panes, _, kind) = snapshot_at_option(name, ENDED_OPTION, &deadline)?;
+        anyhow::ensure!(SessionKind::from_marker(&kind) == Some(SessionKind::Tool), "diagnostic receipt requires the created tool session");
+        let pane = panes.iter().find(|pane| pane.session_id == self.session_id && pane.pane_id == self.pane_id
+            && pane.pid == self.pid && !pane.dead).ok_or_else(|| anyhow::anyhow!("original tool pane is no longer live"))?;
+        publish(name, &identity, &identity.encode()?, "",
+            Publication { nonce: Some(self.nonce), window_id: Some(&pane.window_id), option: ENDED_OPTION }, &deadline)
     }
 
     fn cleanup(&self) -> Result<()> {
@@ -1233,7 +1264,7 @@ mod tests {
         }
         let _server = PrivateServer(socket.clone());
         let run = |args: &[&str]| {
-            let output = TmuxCommandDeadline::new().run(super::super::tmux_query_command_for_socket(socket.to_str().unwrap()).args(args)).unwrap();
+            let output = TmuxCommandDeadline::new().run(super::super::tmux_query_command_for_socket(socket.to_str().unwrap()).args(["-f", "/dev/null"]).args(args)).unwrap();
             assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
             String::from_utf8(output.stdout).unwrap().trim_end_matches('\n').to_owned()
         };
@@ -1241,7 +1272,7 @@ mod tests {
             let nonce = uuid::Uuid::new_v4();
             let output = run(&["new-session", "-d", "-P", "-F", &creation_format(),
                 "-e", &format!("{CREATION_KEY}={nonce}"), "-s", "ended",
-                "printf ENDED_MARKER; exec cat"]);
+                "sh", "-c", "printf ENDED_MARKER; exec cat"]);
             Newborn::from_output(output.as_bytes(), nonce).unwrap()
         };
         let born = create();
@@ -1252,7 +1283,7 @@ mod tests {
         let encoded = identity.encode().unwrap();
         run(&["set-option", "-t", &born.session_id, OPTION, &encoded]);
         run(&["set-option", "-p", "-t", &born.pane_id, "remain-on-exit", "on"]);
-        let receipt = EndedPaneReceipt { identity: identity.clone(), encoded: encoded.clone(),
+        let receipt = EndedPaneReceipt { identity: identity.clone(), encoded: encoded.clone(), option: OPTION,
             window_id: run(&["display-message", "-p", "-t", &born.pane_id, "#{window_id}"]), name: "ended".into() };
         assert!(receipt.capture_diagnostic(20).is_err(), "live panes are not diagnostic sources");
         run(&["send-keys", "-t", &born.pane_id, "C-d"]);
