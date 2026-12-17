@@ -432,7 +432,10 @@ impl Session {
         explicit: Option<&str>,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<super::agent_pane::Target> {
-        super::agent_pane::resolve(&self.name, self.adoption.as_ref(), explicit, deadline)
+        super::agent_pane::resolve(
+            &self.name, self.adoption.as_ref(), explicit,
+            || self.live_channel_pane(deadline), deadline,
+        )
     }
 
     /// The name of the tmux session to ACT on for this session id: the
@@ -1832,7 +1835,7 @@ impl Session {
         Ok(())
     }
 
-    /// Paste `text` into the session's first pane through tmux's own paste
+    /// Paste `text` into the intended agent or held auxiliary pane through tmux's own paste
     /// path, so the bracketed-paste markers are emitted only when the
     /// receiving program actually set DECSET 2004. Hand-rolling the markers
     /// instead (as a raw `send-keys -H` payload) delivers them to raw shells

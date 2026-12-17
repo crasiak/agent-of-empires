@@ -336,6 +336,7 @@ pub(super) fn resolve(
     name: &str,
     hint: Option<&AdoptionHint>,
     explicit: Option<&str>,
+    auxiliary_pane: impl FnOnce() -> Option<String>,
     deadline: &TmuxCommandDeadline,
 ) -> Result<Target> {
     let mut agent = hint.is_some() || name.starts_with(super::SESSION_PREFIX);
@@ -387,7 +388,11 @@ pub(super) fn resolve(
         } else {
             let pane = match explicit {
                 Some(id) => panes.iter().find(|pane| pane.pane_id == id),
-                None => panes.first(),
+                None => {
+                    let preferred = auxiliary_pane();
+                    panes.iter().find(|pane| Some(pane.pane_id.as_str()) == preferred.as_deref())
+                        .or_else(|| panes.first())
+                }
             }
             .ok_or_else(|| anyhow::anyhow!("requested pane is not in this session"))?;
             Target {
@@ -682,6 +687,8 @@ mod tests {
         require_tmux!();
         for base in ["0", "1"] {
             let (guard, shell, agent) = legacy_fixture(base);
+            #[cfg(unix)]
+            let directory_for_channel = tempfile::tempdir().unwrap();
             let session = Session::from_name(guard.name()).with_agent_tool("cat");
             assert_eq!(pane_field(&agent, "#{pane_index}"), base);
             let capture = session.try_capture_pane(20).unwrap();
@@ -702,6 +709,10 @@ mod tests {
                 agent
             );
             assert!(pane_field(&agent, "#{@aoe_agent_pane_reason}").contains("unique agent-tool"));
+            #[cfg(unix)]
+            let misleading_channel = super::super::vt::register_live_target_for_test(
+                guard.name(), directory_for_channel.path(), &shell,
+            );
             assert!(session.capture_plain(20).unwrap().contains("AGENT_ONLY"));
             assert!(session.capture_pane_full().unwrap().contains("AGENT_ONLY"));
             let (capture, cursor) = session.capture_pane_with_cursor(20).unwrap();
@@ -796,6 +807,8 @@ mod tests {
                 Some(geom),
                 "the bound pane, not layout pane zero, owns the cursor/input origin"
             );
+            #[cfg(unix)]
+            drop(misleading_channel);
             #[cfg(unix)]
             assert!(super::super::vt::VtChannel::acquire_with_deadline(
                 guard.name(),

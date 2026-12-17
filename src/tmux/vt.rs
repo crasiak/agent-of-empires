@@ -874,14 +874,9 @@ pub(crate) fn channel_pane_id(
     deadline: &crate::tmux::TmuxCommandDeadline,
 ) -> Option<String> {
     let channel = lookup(session)?;
-    (channel.is_alive()
-        || crate::tmux::utils::session_holds_pane(
-            session,
-            Some(&channel.server_pid),
-            &channel.target,
-            deadline,
-        ))
-    .then(|| channel.target.clone())
+    crate::tmux::utils::session_holds_pane(
+        session, Some(&channel.server_pid), &channel.target, deadline,
+    ).then(|| channel.target.clone())
 }
 
 fn lookup_osc52(session: &str) -> Option<Arc<Osc52Channel>> {
@@ -3906,7 +3901,10 @@ pub(crate) fn register_live_target_for_test(
     target: &str,
 ) -> Arc<VtChannel> {
     let (mut channel, lifecycle) = dummy_channel_with_input(name, dir, false);
-    Arc::get_mut(&mut channel).expect("fresh channel").target = target.to_string();
+    let held = Arc::get_mut(&mut channel).expect("fresh channel");
+    held.target = target.to_string();
+    held.server_pid = server_pid(target, &crate::tmux::TmuxCommandDeadline::new())
+        .expect("owned fixture server");
     VtLifecycle::Live.store(&lifecycle);
     REGISTRY
         .lock()
@@ -5089,23 +5087,25 @@ mod tests {
             (&other_pane, &pid, "lost-link", &live_pane),
             (&tracked_pane, &restarted_pid, "after-restart", &live_pane),
         ];
-        for (held_target, held_pid, text, expected) in cases {
+        for live in [false, true] {
+        for (held_target, held_pid, label, expected) in cases {
+            let text = format!("{label}-{live}");
             let dir = tempfile::tempdir().expect("tempdir");
             let (mut held, lifecycle) = dummy_channel(guard.name(), dir.path());
             let channel = Arc::get_mut(&mut held).expect("unshared");
             channel.target = held_target.clone();
             channel.server_pid = held_pid.clone();
-            VtLifecycle::fail(&lifecycle);
+            if live { VtLifecycle::Live.store(&lifecycle); } else { VtLifecycle::fail(&lifecycle); }
             REGISTRY
                 .lock()
                 .unwrap()
                 .insert(guard.name().to_string(), Arc::downgrade(&held));
 
             crate::tmux::Session::from_name(guard.name())
-                .paste_text(text)
+                .paste_text(&text)
                 .unwrap_or_else(|e| panic!("paste {text} failed: {e}"));
             let deadline = Instant::now() + Duration::from_secs(5);
-            while !capture(expected).contains(text) {
+            while !capture(expected).contains(&text) {
                 assert!(
                     Instant::now() < deadline,
                     "paste {text} never reached {expected}"
@@ -5114,10 +5114,11 @@ mod tests {
             }
             for pane in [&live_pane, &tracked_pane, &other_pane, &shared_pane] {
                 assert!(
-                    pane == expected || !capture(pane).contains(text),
+                    pane == expected || !capture(pane).contains(&text),
                     "paste {text} also reached {pane}"
                 );
             }
+        }
         }
     }
 
