@@ -7,6 +7,7 @@ pub(crate) mod osc8;
 mod session;
 mod session_kind;
 pub mod status_bar;
+pub mod status_profile;
 pub(crate) mod status_detection;
 pub(crate) mod status_rules;
 mod terminal_session;

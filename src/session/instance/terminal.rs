@@ -258,6 +258,7 @@ impl Instance {
             branch,
             None,
             &self.effective_profile(),
+            (&self.id, &self.group_path),
         );
         Ok((session, created))
     }

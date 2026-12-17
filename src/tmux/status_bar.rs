@@ -168,13 +168,24 @@ pub fn apply_all_tmux_options(
     branch: Option<&str>,
     sandbox: Option<&SandboxDisplay>,
     profile: &str,
+    identity: (&str, &str),
 ) {
     use crate::session::config::{resolve_tmux_setting, TmuxSetting, TmuxSettingAction};
     use crate::tui::styles::load_theme;
 
     let config = crate::tmux::tmux_option_config(profile);
 
-    if resolve_tmux_setting(TmuxSetting::StatusBar, &config) == TmuxSettingAction::Apply {
+    let status_profile = super::status_profile::resolve(&config.tmux, identity.0, identity.1);
+    let restored = match super::status_profile::apply(session_name, status_profile) {
+        Ok(restored) => restored,
+        Err(error) => {
+            tracing::warn!(target: "tmux.status", %error, "failed to apply status profile");
+            return;
+        }
+    };
+    if status_profile == super::status_profile::StatusProfile::Lean || restored {
+        // Lean owns the display; switching back restores exactly the previous local values.
+    } else if resolve_tmux_setting(TmuxSetting::StatusBar, &config) == TmuxSettingAction::Apply {
         // tmux takes hex colors itself, so palette mode does not apply here.
         let theme = load_theme(&crate::session::config::resolve_theme_name());
 

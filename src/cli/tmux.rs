@@ -10,6 +10,45 @@ pub enum TmuxCommands {
     /// Add this to your ~/.tmux.conf:
     ///   set -g status-right "#(aoe tmux status)"
     Status(TmuxStatusArgs),
+    /// Select a shell-free lean bar or the existing detailed bar, and update live sessions.
+    Profile(TmuxProfileArgs),
+}
+
+#[derive(clap::ValueEnum, Clone, Copy)]
+pub enum ProfileSelection {
+    Lean,
+    Detailed,
+    Inherit,
+}
+
+#[derive(Args)]
+pub struct TmuxProfileArgs {
+    #[arg(value_enum)]
+    selection: ProfileSelection,
+    /// Stable session ID in the selected AoE profile.
+    #[arg(long, conflicts_with = "group")]
+    session: Option<String>,
+    /// Group path, including its descendants. Session overrides still win.
+    #[arg(long)]
+    group: Option<String>,
+}
+
+pub async fn run_profile(profile: &str, args: TmuxProfileArgs) -> Result<()> {
+    use crate::tmux::status_profile::{StatusProfile, StatusProfileRequest};
+    let selection = match args.selection {
+        ProfileSelection::Lean => Some(StatusProfile::Lean),
+        ProfileSelection::Detailed => Some(StatusProfile::Detailed),
+        ProfileSelection::Inherit => None,
+    };
+    let client = crate::acp::client::HttpClient::new(crate::acp::client::require_daemon().await?)?;
+    let reply = client.set_status_profile(&StatusProfileRequest {
+        profile: profile.to_owned(), session: args.session, group: args.group, selection,
+    }).await?;
+    println!("{}", serde_json::to_string_pretty(&reply)?);
+    if reply["failed"].as_array().is_some_and(|failures| !failures.is_empty()) {
+        anyhow::bail!("Saved selection, but some live sessions could not be updated");
+    }
+    Ok(())
 }
 
 #[derive(Args)]
