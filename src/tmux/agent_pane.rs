@@ -143,6 +143,11 @@ fn unavailable(name: &str, reason: impl std::fmt::Display, agent: bool) -> anyho
     .into()
 }
 
+fn unavailable_with_cause(name: &str, error: anyhow::Error, agent: bool) -> anyhow::Error {
+    let reason = format!("{error:#}");
+    error.context(Unavailable { name: name.into(), reason, agent })
+}
+
 pub(crate) fn is_refusal(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<Unavailable>()
@@ -200,11 +205,12 @@ impl Target {
         additional: &str,
         deadline: &TmuxCommandDeadline,
     ) -> Result<std::process::Output> {
-        self.identity.check_births().map_err(|e| self.refusal(e))?;
+        self.identity.check_births()
+            .map_err(|error| unavailable_with_cause(&self.name, error, self.is_bound_agent()))?;
         let binding = self.identity.condition(self.encoded.as_deref());
         let condition = format!("#{{&&:{binding},{additional}}}");
         run_guarded(&self.identity.pane_id, &condition, commands, deadline)
-            .map_err(|e| self.refusal(e))
+            .map_err(|error| unavailable_with_cause(&self.name, error, self.is_bound_agent()))
     }
 }
 
@@ -411,7 +417,7 @@ pub(super) fn resolve(
     result.map_err(|e| {
         let reason = format!("{e:#}");
         tracing::warn!(target: "session.status", session = name, %reason, "agent-pane binding refused");
-        unavailable(name, reason, agent)
+        unavailable_with_cause(name, e, agent)
     })
 }
 

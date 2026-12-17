@@ -996,8 +996,17 @@ impl Session {
         {
             return Ok(None);
         }
-        let target = self.live_pane_target_with_deadline(deadline)?;
-        self.capture_target(&target, lines, deadline)
+        let result = self.live_pane_target_with_deadline(deadline)
+            .and_then(|target| self.capture_target(&target, lines, deadline));
+        Self::capture_result(result)
+    }
+
+    fn capture_result(result: Result<Option<String>>) -> Result<Option<String>> {
+        match result {
+            Err(error) if error.downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut) => Ok(None),
+            other => other,
+        }
     }
 
     /// `None` when the capture failed or `deadline` cut it off, as a wedged server would.
@@ -1007,26 +1016,21 @@ impl Session {
         lines: usize,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<Option<String>> {
-        let target = self.pane_target(Some(target), deadline)?;
-        let args = vec![
-            "capture-pane".into(),
-            "-t".into(),
-            target.identity.pane_id.clone(),
-            "-p".into(),
-            "-e".into(),
-            "-S".into(),
-            format!("-{lines}"),
-        ];
-        match target.run(&[args], deadline) {
-            Ok(output) => Ok(capture_output(output.status.success(), &output.stdout)),
-            Err(e)
-                if e.downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut) =>
-            {
-                Ok(None)
-            }
-            Err(e) => Err(e),
-        }
+        let result = (|| {
+            let target = self.pane_target(Some(target), deadline)?;
+            let args = vec![
+                "capture-pane".into(),
+                "-t".into(),
+                target.identity.pane_id.clone(),
+                "-p".into(),
+                "-e".into(),
+                "-S".into(),
+                format!("-{lines}"),
+            ];
+            let output = target.run(&[args], deadline)?;
+            Ok(capture_output(output.status.success(), &output.stdout))
+        })();
+        Self::capture_result(result)
     }
 
     /// Capture a pane the caller already resolved, skipping the existence and pane-id probes.
@@ -3627,7 +3631,7 @@ mod tests {
             .capture_target(&pane, 0, &fresh())
             .unwrap()
             .is_some());
-        let rows: [(&str, Box<dyn Fn() -> bool>); 2] = [
+        let rows: [(&str, Box<dyn Fn() -> bool>); 3] = [
             (
                 "capture_target",
                 Box::new(|| {
@@ -3641,10 +3645,20 @@ mod tests {
                 "try_capture_pane_in_with",
                 Box::new(|| session.try_capture_pane_in_with(&pane, 0, &spent()).is_ok()),
             ),
+            (
+                "capture_with_resolution_timeout",
+                Box::new(|| session.capture_with(0, &spent()).unwrap().is_some()),
+            ),
         ];
         for (name, captured) in rows {
             assert!(!captured(), "{name} captured past a spent deadline");
         }
+        let error = session.try_capture_current_screen_in_with(&pane, &spent()).unwrap_err();
+        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::TimedOut);
+        let checked = session.pane_target(Some(&pane), &fresh()).unwrap();
+        let command = vec!["capture-pane".into(), "-p".into(), "-t".into(), pane.clone()];
+        let error = checked.run(&[command], &spent()).unwrap_err();
+        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::TimedOut);
 
         // capture_with probes first, so its deadline has to survive them and run out at the
         // capture itself. Warm the exists cache, count the probes, then spend the deadline there.
