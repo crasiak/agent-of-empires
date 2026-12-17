@@ -1,5 +1,6 @@
+use std::collections::VecDeque;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub fn use_prebuilt_frontend(src: Option<&std::ffi::OsStr>, dst: &Path) -> io::Result<bool> {
     let Some(src) = src else {
@@ -57,18 +58,65 @@ fn validate_source(src: &Path, dst: &Path) -> io::Result<PathBuf> {
             ),
         ));
     }
-    let entrypoint = src.join("index.html").canonicalize()?;
-    if entrypoint.starts_with(&output) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "AOE_WEB_DIST entrypoint {} depends on output {}",
-                entrypoint.display(),
-                output.display(),
-            ),
-        ));
-    }
+    validate_entrypoint(&src.join("index.html"), &output)?;
     Ok(src)
+}
+
+fn validate_entrypoint(entrypoint: &Path, output: &Path) -> io::Result<()> {
+    let mut pending: VecDeque<_> = entrypoint
+        .components()
+        .map(|part| part.as_os_str().to_os_string())
+        .collect();
+    let mut resolved = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = pending.pop_front() {
+        let component = Path::new(&part);
+        match component.components().next() {
+            Some(Component::ParentDir) => {
+                resolved.pop();
+            }
+            Some(Component::CurDir) => continue,
+            Some(Component::Prefix(_)) => {
+                resolved.push(component);
+                continue;
+            }
+            _ => resolved.push(component),
+        }
+        if resolved.starts_with(output) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "AOE_WEB_DIST entrypoint path {} depends on output {}",
+                    resolved.display(),
+                    output.display(),
+                ),
+            ));
+        }
+        let metadata = std::fs::symlink_metadata(&resolved)?;
+        if metadata.file_type().is_symlink() {
+            if links == 64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "too many symlinks in AOE_WEB_DIST entrypoint",
+                ));
+            }
+            links += 1;
+            let target = std::fs::read_link(&resolved)?;
+            resolved.pop();
+            if target.is_absolute() {
+                resolved.clear();
+            }
+            for part in target.components().rev() {
+                pending.push_front(part.as_os_str().to_os_string());
+            }
+        } else if !pending.is_empty() && !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "AOE_WEB_DIST entrypoint traverses a non-directory",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn copy_dir(src: &Path, dst: &Path) -> io::Result<()> {
@@ -205,34 +253,80 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn entrypoint_symlink_must_not_depend_on_removed_output() -> io::Result<()> {
-        for depends_on_output in [true, false] {
+        for case in [
+            "direct_output",
+            "indirect_output",
+            "directory_alias_in_output",
+            "dotdot_through_output",
+            "safe_direct",
+            "safe_two_hop",
+        ] {
             let root = tempfile::tempdir()?;
             let source = root.path().join("prebuilt");
             let output = root.path().join("web/dist");
             std::fs::create_dir_all(&source)?;
-            std::fs::create_dir_all(&output)?;
+            std::fs::create_dir_all(output.join("assets"))?;
             std::fs::write(output.join("index.html"), b"previous frontend")?;
-            let independent = root.path().join("snapshot.html");
+            std::fs::write(output.join("assets/bundle.js"), b"previous asset")?;
+            let independent = root.path().join("snapshot/index.html");
+            std::fs::create_dir_all(independent.parent().unwrap())?;
             std::fs::write(&independent, b"new frontend")?;
-            let target = if depends_on_output {
-                output.join("index.html")
-            } else {
-                independent.clone()
+            let target = match case {
+                "direct_output" => output.join("index.html"),
+                "indirect_output" => {
+                    let alias = output.join("entry-alias.html");
+                    std::os::unix::fs::symlink("../../snapshot/index.html", &alias)?;
+                    alias
+                }
+                "directory_alias_in_output" => {
+                    let alias = root.path().join("outside-directory");
+                    let intermediate = output.join("directory-alias");
+                    std::os::unix::fs::symlink(independent.parent().unwrap(), &intermediate)?;
+                    std::os::unix::fs::symlink(&intermediate, &alias)?;
+                    alias.join("index.html")
+                }
+                "dotdot_through_output" => output.join("../../snapshot/index.html"),
+                "safe_two_hop" => {
+                    std::os::unix::fs::symlink(
+                        "snapshot/index.html",
+                        root.path().join("safe-alias.html"),
+                    )?;
+                    PathBuf::from("../safe-alias.html")
+                }
+                _ => independent.clone(),
             };
             let entrypoint = source.join("index.html");
             std::os::unix::fs::symlink(&target, &entrypoint)?;
+            let source_bytes = std::fs::read(&entrypoint)?;
+            if case != "direct_output" {
+                assert_eq!(
+                    entrypoint.canonicalize()?,
+                    independent.canonicalize()?,
+                    "{case}"
+                );
+            }
             let result = replace_frontend(&source, &output);
-            let expected = if depends_on_output {
-                assert!(result.is_err());
-                b"previous frontend".as_slice()
-            } else {
+            let expected = if case.starts_with("safe_") {
                 result?;
+                assert!(!output.join("assets/bundle.js").exists(), "{case}");
                 b"new frontend".as_slice()
+            } else {
+                assert!(result.is_err(), "{case}");
+                assert_eq!(
+                    std::fs::read(output.join("assets/bundle.js"))?,
+                    b"previous asset",
+                    "{case}"
+                );
+                b"previous frontend".as_slice()
             };
-            assert_eq!(std::fs::read(output.join("index.html"))?, expected);
-            assert_eq!(std::fs::read(&entrypoint)?, expected);
-            assert_eq!(std::fs::read_link(&entrypoint)?, target);
-            assert_eq!(std::fs::read(&independent)?, b"new frontend");
+            assert_eq!(
+                std::fs::read(output.join("index.html"))?,
+                expected,
+                "{case}"
+            );
+            assert_eq!(std::fs::read(&entrypoint)?, source_bytes, "{case}");
+            assert_eq!(std::fs::read_link(&entrypoint)?, target, "{case}");
+            assert_eq!(std::fs::read(&independent)?, b"new frontend", "{case}");
         }
         Ok(())
     }
