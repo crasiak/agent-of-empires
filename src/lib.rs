@@ -7,6 +7,9 @@ pub mod acp;
 pub mod agents;
 pub mod breakout;
 pub mod build_info;
+#[cfg(test)]
+#[path = "../build_web_dist.rs"]
+mod build_web_dist;
 pub mod cli;
 pub mod containers;
 pub mod daemon;
