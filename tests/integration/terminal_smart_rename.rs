@@ -127,8 +127,10 @@ fn create_pane(name: &str, typed: &str) {
             .output()
             .expect("tmux capture-pane");
         pane = String::from_utf8_lossy(&output.stdout).into_owned();
-        if output.status.success() && pane.lines().any(|line| line.trim_end() == typed)
-            && intended.try_capture_pane(20).is_ok() {
+        if output.status.success()
+            && pane.lines().any(|line| line.trim_end() == typed)
+            && intended.try_capture_pane(20).is_ok()
+        {
             ready = true;
             break;
         }

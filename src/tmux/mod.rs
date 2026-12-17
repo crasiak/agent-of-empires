@@ -1,7 +1,9 @@
 //! tmux integration module
 
 mod agent_pane;
-pub(crate) use agent_pane::{is_refusal as is_agent_pane_refusal, EndedPaneReceipt, PreviewClassification};
+pub(crate) use agent_pane::{
+    is_refusal as is_agent_pane_refusal, EndedPaneReceipt, PreviewClassification,
+};
 pub(crate) mod composite;
 pub(crate) mod detect;
 pub(crate) mod env;
@@ -2885,9 +2887,9 @@ fn configured_tmux_server_identity(
 ) -> anyhow::Result<Option<(String, u32)>> {
     let mut command = tmux_query_command();
     command.args(["list-sessions", "-F", "#{socket_path}|#{pid}"]);
-    let output = deadline
-        .run(&mut command)
-        .map_err(|error| anyhow::Error::new(error).context("failed to inspect configured tmux server"))?;
+    let output = deadline.run(&mut command).map_err(|error| {
+        anyhow::Error::new(error).context("failed to inspect configured tmux server")
+    })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if configured_tmux_server_is_absent(&stderr) {

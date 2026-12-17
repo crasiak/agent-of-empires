@@ -775,7 +775,9 @@ impl Instance {
     /// Latency: the same window a resume attempt pays, sandboxed included, on the two launch
     /// shapes that can carry a doomed id. A brand-new session never reaches here.
     fn probe_pinned_fresh_launch(&mut self, sid: &str) -> Result<()> {
-        let diagnostic = self.tmux_session().ok()
+        let diagnostic = self
+            .tmux_session()
+            .ok()
             .and_then(|session| session.ended_diagnostic_receipt().ok());
         let probe = self.probe_resume(self.is_sandboxed());
         if matches!(probe, Ok(ProbeResult::Alive)) {
@@ -797,8 +799,14 @@ impl Instance {
             Err(error) => return format!(": ended-pane diagnostic refused: {error}"),
         };
         crate::tmux::utils::strip_ansi(&output)
-            .lines().rev().map(str::trim)
-            .find(|line| !line.is_empty() && !line.starts_with("Pane is dead") && *line != "Output from ended pane:")
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| {
+                !line.is_empty()
+                    && !line.starts_with("Pane is dead")
+                    && *line != "Output from ended pane:"
+            })
             .map(|line| format!(": {line} (from ended pane)"))
             .unwrap_or_else(|| ": ended pane contained no diagnostic text".into())
     }

@@ -6568,17 +6568,17 @@ mod tests {
             let session = start_terminal_pane(&inst, INPUT_BOX_SCRIPT, false);
             let first = crate::tmux::test_helpers::only_pane_id(session.name());
             let pinned = crate::tmux::test_helpers::split_pane(session.name(), INPUT_BOX_SCRIPT);
-            assert!(crate::tmux::tmux_command().args([
-                "set-option", "-u", "-t", session.name(), "@aoe_agent_pane",
-            ]).status().unwrap().success());
+            assert!(crate::tmux::tmux_command()
+                .args(["set-option", "-u", "-t", session.name(), "@aoe_agent_pane",])
+                .status()
+                .unwrap()
+                .success());
             crate::tmux::test_helpers::bind_agent_pane(session.name(), &pinned);
             let dir = tempfile::tempdir().unwrap();
             let _pin =
                 crate::tmux::vt::register_live_target_for_test(session.name(), dir.path(), &pinned);
             let screen = |pane: &str| {
-                crate::tmux::utils::strip_ansi(
-                    &crate::tmux::test_helpers::capture_owned_pane(pane),
-                )
+                crate::tmux::utils::strip_ansi(&crate::tmux::test_helpers::capture_owned_pane(pane))
             };
             let wait_for = |pane: &str, text: &str| {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -7139,7 +7139,9 @@ mod tests {
             if case == "dead" {
                 let owned = crate::tmux::test_helpers::only_pane_id(pane.as_ref().unwrap().name());
                 crate::tmux::test_helpers::wait_for_pane_dead(&owned);
-                assert!(crate::tmux::test_helpers::capture_owned_pane(&owned).contains("error banner"));
+                assert!(
+                    crate::tmux::test_helpers::capture_owned_pane(&owned).contains("error banner")
+                );
             }
             let service = crate::server::test_support::build_test_app_state(vec![inst.clone()])
                 .session_service
@@ -7416,8 +7418,13 @@ mod tests {
 
         tokio::time::timeout(
             std::time::Duration::from_secs(12),
-            service.drain_terminal_initial_turn_within("sess-grace", std::time::Duration::from_secs(10)),
-        ).await.expect("the initial-turn drain must finish within its budget");
+            service.drain_terminal_initial_turn_within(
+                "sess-grace",
+                std::time::Duration::from_secs(10),
+            ),
+        )
+        .await
+        .expect("the initial-turn drain must finish within its budget");
 
         let (elapsed, before_typing) = observed
             .recv_timeout(std::time::Duration::from_secs(2))

@@ -928,7 +928,10 @@ impl ToolSession {
             args.extend(["-y".to_string(), height.to_string()]);
         }
 
-        args.extend(["-e".into(), format!("{}={nonce}", super::agent_pane::CREATION_KEY)]);
+        args.extend([
+            "-e".into(),
+            format!("{}={nonce}", super::agent_pane::CREATION_KEY),
+        ]);
         // Per-pane routing context overrides both caller and tmux-server inheritance.
         for (key, value) in [("AOE_SESSION_ID", instance_id), ("AOE_PROFILE", profile)] {
             args.extend(["-e".to_owned(), format!("{key}={value}")]);
@@ -959,7 +962,8 @@ impl ToolSession {
         }
 
         if let Err(error) = super::agent_pane::Newborn::from_output(&output.stdout, nonce)
-            .and_then(|created| created.record_tool_diagnostic(&self.name)) {
+            .and_then(|created| created.record_tool_diagnostic(&self.name))
+        {
             tracing::debug!(target: "tmux.tool", session = %self.name, %error, "tool ended diagnostic receipt unavailable");
         }
         // The pane unlinking the file acknowledges it; tmux `-d` can return first.
@@ -987,12 +991,14 @@ impl ToolSession {
         const BUDGET: std::time::Duration = std::time::Duration::from_millis(200);
         const STEP: std::time::Duration = std::time::Duration::from_millis(25);
 
-        let diagnostic = super::agent_pane::ended_receipt(&self.name, super::agent_pane::ENDED_OPTION).ok();
+        let diagnostic =
+            super::agent_pane::ended_receipt(&self.name, super::agent_pane::ENDED_OPTION).ok();
         let deadline = std::time::Instant::now() + BUDGET;
         loop {
             if self.is_pane_dead() {
                 let tail = match diagnostic.as_ref() {
-                    Some(receipt) => receipt.capture_diagnostic(20)
+                    Some(receipt) => receipt
+                        .capture_diagnostic(20)
                         .map(|text| super::utils::strip_ansi(&text))
                         .unwrap_or_else(|error| format!("Ended-pane diagnostic refused: {error}")),
                     None => "Ended-pane diagnostic unavailable (no retained original tuple)".into(),
@@ -2142,30 +2148,62 @@ mod tests {
         for retained in [true, false] {
             let dir = tempfile::tempdir().expect("tempdir");
             let release = dir.path().join("release");
-            let body = format!("while [ ! -e {} ]; do sleep 0.01; done; printf 'boom\\n'; exit 1",
-                crate::session::environment::shell_escape_script_word(release.to_str().unwrap()));
-            let command = format!("sh -c {}", crate::session::environment::shell_escape_script_word(&body));
+            let body = format!(
+                "while [ ! -e {} ]; do sleep 0.01; done; printf 'boom\\n'; exit 1",
+                crate::session::environment::shell_escape_script_word(release.to_str().unwrap())
+            );
+            let command = format!(
+                "sh -c {}",
+                crate::session::environment::shell_escape_script_word(&body)
+            );
             let guard = TmuxTestSession::new("aoe_test_tool_dead");
-            let tool = ToolSession { name: guard.name().to_string() };
-            tool.create_with_size(dir.path().to_str().unwrap(), &command, Some((80, 24)), "default", ID, "dead")
-                .expect("create_with_size");
+            let tool = ToolSession {
+                name: guard.name().to_string(),
+            };
+            tool.create_with_size(
+                dir.path().to_str().unwrap(),
+                &command,
+                Some((80, 24)),
+                "default",
+                ID,
+                "dead",
+            )
+            .expect("create_with_size");
             let pane = crate::tmux::test_helpers::only_pane_id(tool.session_name());
-            assert!(!crate::tmux::test_helpers::pane_field(&pane, "#{@aoe_ended_pane}").is_empty(), "receipt precedes release");
+            assert!(
+                !crate::tmux::test_helpers::pane_field(&pane, "#{@aoe_ended_pane}").is_empty(),
+                "receipt precedes release"
+            );
             assert!(crate::tmux::test_helpers::pane_field(&pane, "#{@aoe_agent_pane}").is_empty());
             assert!(!super::super::Session::from_name(tool.session_name())
-                .is_bound_agent_preview(&crate::tmux::TmuxCommandDeadline::new()).unwrap());
+                .is_bound_agent_preview(&crate::tmux::TmuxCommandDeadline::new())
+                .unwrap());
             if !retained {
-                assert!(crate::tmux::tmux_command().args([
-                    "set-option", "-u", "-t", tool.session_name(), super::super::agent_pane::ENDED_OPTION,
-                ]).status().unwrap().success());
+                assert!(crate::tmux::tmux_command()
+                    .args([
+                        "set-option",
+                        "-u",
+                        "-t",
+                        tool.session_name(),
+                        super::super::agent_pane::ENDED_OPTION,
+                    ])
+                    .status()
+                    .unwrap()
+                    .success());
             }
             std::fs::write(&release, b"exit now").unwrap();
             crate::tmux::test_helpers::wait_for_pane_dead(&pane);
             let message = tool.wait_until_ready().unwrap_err().to_string();
             if retained {
-                assert!(message.contains("boom") && message.contains("Output from ended pane:"), "{message}");
+                assert!(
+                    message.contains("boom") && message.contains("Output from ended pane:"),
+                    "{message}"
+                );
             } else {
-                assert!(message.contains("diagnostic unavailable") && !message.contains("boom"), "{message}");
+                assert!(
+                    message.contains("diagnostic unavailable") && !message.contains("boom"),
+                    "{message}"
+                );
             }
         }
     }

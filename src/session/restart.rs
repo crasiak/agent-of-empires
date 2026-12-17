@@ -123,7 +123,8 @@ fn send_wake_with(
         crate::session::afk::wake::post(instance, message)?;
         return Ok(false); // Queued automation is not confirmed terminal input.
     }
-    let session = crate::tmux::Session::new(&instance.id, &instance.title)?.with_agent_tool(&instance.tool);
+    let session =
+        crate::tmux::Session::new(&instance.id, &instance.title)?.with_agent_tool(&instance.tool);
     if !session.exists() {
         return Ok(false);
     }
@@ -294,11 +295,15 @@ mod tests {
             let sent = send_wake_with(&expected, "AUTOMATIC WAKE", |_| {
                 delivered.set(true);
                 Ok(())
-            }).unwrap();
+            })
+            .unwrap();
             let commands = std::fs::read_to_string(&calls).unwrap_or_default();
             assert_eq!(sent, mode == "unchanged", "{mode}: {commands}");
             assert_eq!(delivered.get(), mode == "unchanged", "{mode}: {commands}");
-            assert!(!commands.contains("send-keys"), "the launch-fence test has no terminal sink");
+            assert!(
+                !commands.contains("send-keys"),
+                "the launch-fence test has no terminal sink"
+            );
         }
     }
 

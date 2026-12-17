@@ -1338,7 +1338,11 @@ mod tests {
         }
         let _guard = crate::session::test_support::isolate_app_dir();
         #[derive(Clone, Copy, PartialEq)]
-        enum AfterCapture { Keep, Repaint, Respawn }
+        enum AfterCapture {
+            Keep,
+            Repaint,
+            Respawn,
+        }
         // (case, tool, capture failures, post-capture change, want)
         for (case, tool, failures, after, want) in [
             (
@@ -1423,16 +1427,39 @@ mod tests {
                 let original_pid = crate::tmux::test_helpers::pane_field(&pane, "#{pane_pid}");
                 crate::tmux::test_helpers::on_screen_captured(&pane, move || {
                     if after == AfterCapture::Respawn {
-                        assert!(crate::tmux::tmux_command().args([
-                            "respawn-pane", "-k", "-t", &replaced,
-                            "printf 'another screen\\n'; exec cat",
-                        ]).status().unwrap().success());
+                        assert!(crate::tmux::tmux_command()
+                            .args([
+                                "respawn-pane",
+                                "-k",
+                                "-t",
+                                &replaced,
+                                "printf 'another screen\\n'; exec cat",
+                            ])
+                            .status()
+                            .unwrap()
+                            .success());
                     } else {
-                        assert!(crate::tmux::tmux_command().args([
-                            "send-keys", "-t", &replaced, "C-u", ";",
-                            "send-keys", "-t", &replaced, "-l", "\x1b[H\x1b[2Janother screen", ";",
-                            "send-keys", "-t", &replaced, "Enter",
-                        ]).status().unwrap().success());
+                        assert!(crate::tmux::tmux_command()
+                            .args([
+                                "send-keys",
+                                "-t",
+                                &replaced,
+                                "C-u",
+                                ";",
+                                "send-keys",
+                                "-t",
+                                &replaced,
+                                "-l",
+                                "\x1b[H\x1b[2Janother screen",
+                                ";",
+                                "send-keys",
+                                "-t",
+                                &replaced,
+                                "Enter",
+                            ])
+                            .status()
+                            .unwrap()
+                            .success());
                     }
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                     while !crate::tmux::tmux_command()
@@ -1446,7 +1473,8 @@ mod tests {
                         assert!(std::time::Instant::now() < deadline, "the new screen shows");
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }
-                    let current_pid = crate::tmux::test_helpers::pane_field(&replaced, "#{pane_pid}");
+                    let current_pid =
+                        crate::tmux::test_helpers::pane_field(&replaced, "#{pane_pid}");
                     assert_eq!(current_pid == original_pid, after == AfterCapture::Repaint);
                 });
             }

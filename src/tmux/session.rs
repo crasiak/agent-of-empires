@@ -433,8 +433,11 @@ impl Session {
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<super::agent_pane::Target> {
         super::agent_pane::resolve(
-            &self.name, self.adoption.as_ref(), explicit,
-            || self.live_channel_pane(deadline), deadline,
+            &self.name,
+            self.adoption.as_ref(),
+            explicit,
+            || self.live_channel_pane(deadline),
+            deadline,
         )
     }
 
@@ -996,15 +999,21 @@ impl Session {
         {
             return Ok(None);
         }
-        let result = self.live_pane_target_with_deadline(deadline)
+        let result = self
+            .live_pane_target_with_deadline(deadline)
             .and_then(|target| self.capture_target(&target, lines, deadline));
         Self::capture_result(result)
     }
 
     fn capture_result(result: Result<Option<String>>) -> Result<Option<String>> {
         match result {
-            Err(error) if error.downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut) => Ok(None),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut) =>
+            {
+                Ok(None)
+            }
             other => other,
         }
     }
@@ -1892,12 +1901,27 @@ impl Session {
         let target = self.pane_target(pane, &deadline)?;
         let separator = uuid::Uuid::new_v4().simple().to_string();
         let format = format!("#{{pane_dead}}{separator}#{{pane_current_command}}{separator}#{{pane_start_command}}{separator}#{{pane_title}}");
-        let args = ["display-message", "-p", "-t", &target.identity.pane_id, "-F", &format]
-            .map(str::to_owned).to_vec();
+        let args = [
+            "display-message",
+            "-p",
+            "-t",
+            &target.identity.pane_id,
+            "-F",
+            &format,
+        ]
+        .map(str::to_owned)
+        .to_vec();
         let output = target.run(&[args], &deadline)?;
         let text = String::from_utf8(output.stdout)?;
-        let fields = text.strip_suffix('\n').unwrap_or(&text).splitn(4, separator.as_str()).collect::<Vec<_>>();
-        anyhow::ensure!(fields.len() == 4 && matches!(fields[0], "0" | "1"), "invalid pane status metadata");
+        let fields = text
+            .strip_suffix('\n')
+            .unwrap_or(&text)
+            .splitn(4, separator.as_str())
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            fields.len() == 4 && matches!(fields[0], "0" | "1"),
+            "invalid pane status metadata"
+        );
         Ok(super::PaneMetadata {
             launch_report: None,
             server: Some(std::sync::Arc::new(target.identity.server.clone())),
@@ -2469,7 +2493,12 @@ impl Session {
         let window: u16 = fields.next()?.parse().ok()?;
         let pane: u16 = fields.next()?.parse().ok()?;
         let window_id = fields.next()?;
-        if !window_id.strip_prefix('@').is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit())) { return None; }
+        if !window_id
+            .strip_prefix('@')
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()))
+        {
+            return None;
+        }
         let window_rows = rows.saturating_add(chrome_rows(window, pane));
         let condition = format!("#{{&&:{condition},#{{==:#{{window_id}},{window_id}}}}}");
         let resize = [
@@ -3688,14 +3717,30 @@ mod tests {
         }
         for commands in [0, 1] {
             let budget = || crate::tmux::TmuxCommandDeadline::expiring_after_commands(commands);
-            assert!(session.capture_target(&pane, 0, &budget()).unwrap().is_none());
-            let error = session.try_capture_current_screen_in_with(&pane, &budget()).unwrap_err();
-            assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::TimedOut);
+            assert!(session
+                .capture_target(&pane, 0, &budget())
+                .unwrap()
+                .is_none());
+            let error = session
+                .try_capture_current_screen_in_with(&pane, &budget())
+                .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::TimedOut
+            );
         }
         let checked = session.pane_target(Some(&pane), &fresh()).unwrap();
-        let command = vec!["capture-pane".into(), "-p".into(), "-t".into(), pane.clone()];
+        let command = vec![
+            "capture-pane".into(),
+            "-p".into(),
+            "-t".into(),
+            pane.clone(),
+        ];
         let error = checked.run(&[command], &spent()).unwrap_err();
-        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::TimedOut
+        );
 
         // capture_with probes first, so its deadline has to survive them and run out at the
         // capture itself. Warm the exists cache, count the probes, then spend the deadline there.
@@ -4269,9 +4314,11 @@ mod tests {
             .output()
             .expect("tmux new-session");
         assert!(out.status.success());
-        assert!(crate::tmux::tmux_command().args([
-            "set-option", "-t", guard.name(), "@aoe_kind", "term",
-        ]).status().unwrap().success());
+        assert!(crate::tmux::tmux_command()
+            .args(["set-option", "-t", guard.name(), "@aoe_kind", "term",])
+            .status()
+            .unwrap()
+            .success());
         refresh_session_cache();
         let session = Session::from_name(guard.name());
         (guard, session)
