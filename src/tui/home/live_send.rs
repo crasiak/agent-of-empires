@@ -2886,7 +2886,7 @@ mod tests {
     fn guarded_capture_cannot_be_accelerated_by_input_wakes() {
         let mut last = None;
         let mut captured = Vec::new();
-        for now in (0..=700).step_by(25) {
+        for now in (0_u64..=700).step_by(25) {
             if guarded_capture_wait_ms(true, 25, last.map(|at| now - at)) == 0 {
                 captured.push(now);
                 last = Some(now);
