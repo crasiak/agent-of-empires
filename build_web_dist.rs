@@ -44,6 +44,17 @@ fn validate_source(src: &Path, dst: &Path) -> io::Result<PathBuf> {
             ),
         ));
     }
+    let entrypoint = src.join("index.html").canonicalize()?;
+    if entrypoint.starts_with(&output) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "AOE_WEB_DIST entrypoint {} depends on output {}",
+                entrypoint.display(),
+                output.display(),
+            ),
+        ));
+    }
     Ok(src)
 }
 
@@ -135,6 +146,41 @@ mod tests {
                 std::fs::read(output.join("index.html"))?,
                 b"previous frontend"
             );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn entrypoint_symlink_must_not_depend_on_removed_output() -> io::Result<()> {
+        for depends_on_output in [true, false] {
+            let root = tempfile::tempdir()?;
+            let source = root.path().join("prebuilt");
+            let output = root.path().join("web/dist");
+            std::fs::create_dir_all(&source)?;
+            std::fs::create_dir_all(&output)?;
+            std::fs::write(output.join("index.html"), b"previous frontend")?;
+            let independent = root.path().join("snapshot.html");
+            std::fs::write(&independent, b"new frontend")?;
+            let target = if depends_on_output {
+                output.join("index.html")
+            } else {
+                independent.clone()
+            };
+            let entrypoint = source.join("index.html");
+            std::os::unix::fs::symlink(&target, &entrypoint)?;
+            let result = replace_frontend(&source, &output);
+            let expected = if depends_on_output {
+                assert!(result.is_err());
+                b"previous frontend".as_slice()
+            } else {
+                result?;
+                b"new frontend".as_slice()
+            };
+            assert_eq!(std::fs::read(output.join("index.html"))?, expected);
+            assert_eq!(std::fs::read(&entrypoint)?, expected);
+            assert_eq!(std::fs::read_link(&entrypoint)?, target);
+            assert_eq!(std::fs::read(&independent)?, b"new frontend");
         }
         Ok(())
     }
