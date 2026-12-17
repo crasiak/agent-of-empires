@@ -1892,6 +1892,15 @@ impl Session {
             .to_owned())
     }
 
+    pub(crate) fn confirms_retained_dead_pane(&self, metadata: &super::PaneMetadata) -> bool {
+        super::agent_pane::confirms_retained_dead_pane(
+            &self.name,
+            metadata,
+            &crate::tmux::TmuxCommandDeadline::new(),
+        )
+        .unwrap_or(false)
+    }
+
     pub(crate) fn ended_diagnostic_receipt(&self) -> Result<super::EndedPaneReceipt> {
         super::agent_pane::ended_receipt(&self.name, super::agent_pane::OPTION)
     }
@@ -1985,7 +1994,7 @@ impl Session {
         ))
     }
 
-    /// Send literal text to the session's first window pane, followed by Enter.
+    /// Send literal text to the intended pane, followed by Enter.
     /// Short single-line text is delivered via `send-keys -l`; multi-line or
     /// long payloads route through `paste-buffer -p` (bracketed paste) so the
     /// receiving agent ingests the whole block as a paste rather than
@@ -2045,8 +2054,7 @@ impl Session {
         #[cfg(test)]
         crate::tmux::test_helpers::after_text_typed(&target.identity.pane_id);
 
-        // Enter to submit
-        Self::tmux_send(target, &["Enter"])?;
+        target.submit_enter(&crate::tmux::TmuxCommandDeadline::new())?;
 
         Ok(())
     }

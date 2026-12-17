@@ -162,6 +162,94 @@ fn unavailable_with_cause(name: &str, error: anyhow::Error, agent: bool) -> anyh
     })
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("stored agent-pane tuple is stale: the original pane is absent or dead")]
+struct OriginalPaneNotRunning;
+
+pub(crate) fn is_not_running(error: &anyhow::Error) -> bool {
+    error.is::<OriginalPaneNotRunning>()
+}
+
+fn original_server_matches(identity: &Identity, deadline: &TmuxCommandDeadline) -> Result<bool> {
+    Ok(
+        super::configured_tmux_server_identity(deadline)?.is_some_and(|(socket, pid)| {
+            socket == identity.server.socket && pid == identity.server.pid
+        }) && crate::process::process_birth_is_live(identity.server.pid, &identity.server.birth)?,
+    )
+}
+
+fn original_pane_is_not_running(
+    identity: &Identity,
+    deadline: &TmuxCommandDeadline,
+) -> Result<bool> {
+    if !original_server_matches(identity, deadline)? {
+        return Ok(false);
+    }
+    let output = deadline.run(
+        super::tmux_query_command_for_socket(&identity.server.socket).args([
+            "list-panes",
+            "-a",
+            "-F",
+            "#{pid}\t#{socket_path}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}",
+        ]),
+    )?;
+    anyhow::ensure!(
+        output.status.success() && output.stderr.is_empty(),
+        "cannot inspect original pane presence"
+    );
+    let text = std::str::from_utf8(&output.stdout)?;
+    let mut found = false;
+    let mut dead = true;
+    for line in text.lines() {
+        let fields = line.split('\t').collect::<Vec<_>>();
+        anyhow::ensure!(
+            fields.len() == 5
+                && fields[0].parse::<u32>()? == identity.server.pid
+                && fields[1] == identity.server.socket
+                && matches!(fields[4], "0" | "1"),
+            "original pane inventory changed server"
+        );
+        if fields[2] == identity.pane_id {
+            found = true;
+            dead &= fields[3].parse::<u32>()? == identity.pid && fields[4] == "1";
+        }
+    }
+    Ok((!found || dead) && original_server_matches(identity, deadline)?)
+}
+
+/// Reconcile an Error explanation from an exact retained dead tuple, never live evidence.
+pub(super) fn confirms_retained_dead_pane(
+    name: &str,
+    metadata: &super::PaneMetadata,
+    deadline: &TmuxCommandDeadline,
+) -> Result<bool> {
+    if !metadata.pane_dead {
+        return Ok(false);
+    }
+    let (panes, encoded, _) = snapshot(name, deadline)?;
+    if encoded.is_empty() {
+        return Ok(false);
+    }
+    let identity = Identity::decode(&encoded)?;
+    if metadata
+        .server
+        .as_deref()
+        .is_some_and(|server| server != &identity.server)
+        || metadata.session_id != identity.session_id
+        || metadata.pane_id != identity.pane_id
+        || metadata.pane_pid != Some(identity.pid)
+        || !original_server_matches(&identity, deadline)?
+    {
+        return Ok(false);
+    }
+    Ok(panes.iter().any(|pane| {
+        pane.dead
+            && pane.session_id == identity.session_id
+            && pane.pane_id == identity.pane_id
+            && pane.pid == identity.pid
+    }) && original_server_matches(&identity, deadline)?)
+}
+
 pub(crate) fn is_refusal(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<Unavailable>()
@@ -234,6 +322,28 @@ impl Target {
         additional: &str,
         deadline: &TmuxCommandDeadline,
     ) -> Result<std::process::Output> {
+        self.run_if_inner(commands, additional, deadline, false)
+    }
+
+    pub fn submit_enter(&self, deadline: &TmuxCommandDeadline) -> Result<()> {
+        let command = vec![
+            "send-keys".into(),
+            "-t".into(),
+            self.identity.pane_id.clone(),
+            "Enter".into(),
+        ];
+        self.run_if_inner(&[command], "1", deadline, true)
+            .map(|_| ())
+            .map_err(|error| submission_error(&self.identity.pane_id, error))
+    }
+
+    fn run_if_inner(
+        &self,
+        commands: &[Vec<String>],
+        additional: &str,
+        deadline: &TmuxCommandDeadline,
+        submission: bool,
+    ) -> Result<std::process::Output> {
         self.identity
             .check_births()
             .map_err(|error| unavailable_with_cause(&self.name, error, self.is_bound_agent()))?;
@@ -257,8 +367,18 @@ impl Target {
                 command
             })
             .collect::<Vec<_>>();
-        run_guarded(None, &scoped, &condition, &commands, deadline)
-            .map_err(|error| unavailable_with_cause(&self.name, error, self.is_bound_agent()))
+        let membership = format!("#{{==:#{{W:#{{P:#{{?{condition},1,}}}}}},1}}");
+        let refusal_scope =
+            submission.then_some((self.identity.session_id.as_str(), membership.as_str()));
+        run_guarded(
+            None,
+            &scoped,
+            &condition,
+            &commands,
+            deadline,
+            refusal_scope,
+        )
+        .map_err(|error| unavailable_with_cause(&self.name, error, self.is_bound_agent()))
     }
 }
 
@@ -275,12 +395,57 @@ fn command_arg(value: &str) -> String {
     quoted
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("guarded effect {effect} was refused")]
+struct GuardedEffectRefused {
+    effect: usize,
+}
+
+fn submission_error(pane: &str, error: anyhow::Error) -> anyhow::Error {
+    if error
+        .downcast_ref::<GuardedEffectRefused>()
+        .is_some_and(|refusal| refusal.effect == 0)
+    {
+        error.context(format!(
+            "Checked pane {pane} changed before Enter; AoE did not submit the message"
+        ))
+    } else {
+        error.context(format!(
+            "Enter outcome for checked pane {pane} is unconfirmed"
+        ))
+    }
+}
+
+fn validate_guarded_reply(
+    success: bool,
+    stderr_empty: bool,
+    text: &str,
+    refused: &str,
+    complete: &str,
+    effects: usize,
+) -> Result<()> {
+    for effect in 0..=effects {
+        if text
+            .lines()
+            .any(|line| line == format!("{refused}:{effect}"))
+        {
+            return Err(GuardedEffectRefused { effect }.into());
+        }
+    }
+    anyhow::ensure!(
+        success && stderr_empty && !text.contains(refused) && text.ends_with(complete),
+        "identity changed or tmux effect failed"
+    );
+    Ok(())
+}
+
 fn run_guarded(
     socket: Option<&str>,
     pane: &str,
     condition: &str,
     commands: &[Vec<String>],
     deadline: &TmuxCommandDeadline,
+    refusal_scope: Option<(&str, &str)>,
 ) -> Result<std::process::Output> {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let refused = format!("{nonce}:refused");
@@ -307,18 +472,35 @@ fn run_guarded(
             .map(|arg| command_arg(arg))
             .collect::<Vec<_>>()
             .join(" ");
-        let refusal = format!("display-message -p {}", command_arg(&refused));
-        command.args(["if-shell", "-t", pane, "-F", condition, &effect, &refusal]);
+        let refusal = format!(
+            "display-message -p {}",
+            command_arg(&format!("{refused}:{index}"))
+        );
+        if let Some((session, membership)) = refusal_scope {
+            let guarded = format!(
+                "if-shell -t {} -F {} {} {}",
+                command_arg(pane),
+                command_arg(condition),
+                command_arg(&effect),
+                command_arg(&refusal)
+            );
+            command.args([
+                "if-shell", "-t", session, "-F", membership, &guarded, &refusal,
+            ]);
+        } else {
+            command.args(["if-shell", "-t", pane, "-F", condition, &effect, &refusal]);
+        }
     }
     let mut output = deadline.run(&mut command)?;
     let text = String::from_utf8_lossy(&output.stdout);
-    anyhow::ensure!(
-        output.status.success()
-            && output.stderr.is_empty()
-            && !text.contains(&refused)
-            && text.ends_with(&complete),
-        "identity changed or tmux effect failed"
-    );
+    validate_guarded_reply(
+        output.status.success(),
+        output.stderr.is_empty(),
+        &text,
+        &refused,
+        &complete,
+        commands.len(),
+    )?;
     output.stdout.truncate(output.stdout.len() - complete.len());
     Ok(output)
 }
@@ -374,6 +556,7 @@ impl EndedPaneReceipt {
             &condition,
             &[capture],
             &TmuxCommandDeadline::new(),
+            None,
         )
         .map_err(|error| unavailable_with_cause(&self.name, error, true))?;
         check_server()?;
@@ -517,15 +700,19 @@ pub(super) fn resolve(
             || (kind.is_empty() && name.starts_with(super::SESSION_PREFIX));
         let target = if !encoded.is_empty() {
             let identity = Identity::decode(&encoded)?;
-            let pane = panes
-                .iter()
-                .find(|pane| {
-                    pane.pane_id == identity.pane_id
-                        && pane.session_id == identity.session_id
-                        && pane.pid == identity.pid
-                        && !pane.dead
-                })
-                .ok_or_else(|| anyhow::anyhow!("stored agent-pane tuple is stale"))?;
+            let pane = panes.iter().find(|pane| {
+                pane.pane_id == identity.pane_id
+                    && pane.session_id == identity.session_id
+                    && pane.pid == identity.pid
+                    && !pane.dead
+            });
+            let pane = match pane {
+                Some(pane) => pane,
+                None if original_pane_is_not_running(&identity, deadline)? => {
+                    return Err(OriginalPaneNotRunning.into());
+                }
+                None => bail!("stored agent-pane tuple is stale"),
+            };
             Target {
                 identity,
                 window_id: pane.window_id.clone(),
@@ -865,6 +1052,60 @@ fn tool_matches(tool: &str, command: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guarded_submission_requires_an_effect_refusal_before_claiming_no_enter() {
+        for (reply, success, stderr_empty, no_submit, okay) in [
+            ("nonce:complete\n", true, true, false, true),
+            (
+                "nonce:refused:0\nnonce:refused:1\n",
+                true,
+                true,
+                true,
+                false,
+            ),
+            ("nonce:refused:1\n", true, true, false, false),
+            ("", false, false, false, false),
+            ("nonce:complete\n", false, true, false, false),
+            ("another:refused:0\n", true, true, false, false),
+            (
+                "nonce:refused:9\nnonce:complete\n",
+                true,
+                true,
+                false,
+                false,
+            ),
+            (
+                "prefixnonce:refused:0\nnonce:complete\n",
+                true,
+                true,
+                false,
+                false,
+            ),
+        ] {
+            let result = validate_guarded_reply(
+                success,
+                stderr_empty,
+                reply,
+                "nonce:refused",
+                "nonce:complete\n",
+                1,
+            );
+            assert_eq!(result.is_ok(), okay, "{reply:?}");
+            if let Err(error) = result {
+                let error = submission_error("%42", error);
+                assert_eq!(
+                    error.to_string().contains("did not submit"),
+                    no_submit,
+                    "{reply:?}: {error}"
+                );
+                assert!(error.to_string().contains("%42"));
+                if no_submit {
+                    assert!(error.is::<GuardedEffectRefused>());
+                }
+            }
+        }
+    }
 
     fn pane(id: &str, pid: u32, command: &str) -> Candidate {
         Candidate {

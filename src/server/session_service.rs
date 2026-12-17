@@ -7129,7 +7129,11 @@ mod tests {
                 "echo 'login banner, nothing is running here'; exec sh",
                 false,
             ),
-            ("dead", "echo 'the agent exited with an error banner'", true),
+            (
+                "dead",
+                "echo 'the agent exited with an error banner'; exec cat",
+                true,
+            ),
             ("missing", "", false),
         ] {
             let id = format!("sess-term-{case}");
@@ -7137,11 +7141,43 @@ mod tests {
             let pane =
                 (!script.is_empty()).then(|| start_terminal_pane(&inst, script, remain_on_exit));
             if case == "dead" {
-                let owned = crate::tmux::test_helpers::only_pane_id(pane.as_ref().unwrap().name());
+                let name = pane.as_ref().unwrap().name();
+                let owned = crate::tmux::test_helpers::only_pane_id(name);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !crate::tmux::test_helpers::capture_owned_pane(&owned)
+                    .contains("error banner")
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "banner observed before exit"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                crate::tmux::test_helpers::bind_agent_pane(name, &owned);
+                assert!(crate::tmux::tmux_command()
+                    .args(["send-keys", "-t", &owned, "C-d"])
+                    .status()
+                    .unwrap()
+                    .success());
                 crate::tmux::test_helpers::wait_for_pane_dead(&owned);
+                let history = crate::tmux::TmuxCommandDeadline::new()
+                    .run(crate::tmux::tmux_query_command().args([
+                        "capture-pane",
+                        "-p",
+                        "-e",
+                        "-S",
+                        "-2000",
+                        "-t",
+                        &owned,
+                    ]))
+                    .expect("owned dead pane history");
                 assert!(
-                    crate::tmux::test_helpers::capture_owned_pane(&owned).contains("error banner")
+                    history.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&history.stderr)
                 );
+                let history = String::from_utf8(history.stdout).unwrap();
+                assert!(history.contains("error banner"), "{history:?}");
             }
             let service = crate::server::test_support::build_test_app_state(vec![inst.clone()])
                 .session_service

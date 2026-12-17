@@ -241,7 +241,11 @@ fn agent_pane_in(
     if !session.exists() {
         return Ok(None);
     }
-    let (pane_id, command, protected) = session.agent_pane_command()?;
+    let (pane_id, command, protected) = match session.agent_pane_command() {
+        Ok(observation) => observation,
+        Err(error) if crate::tmux::is_agent_pane_not_running(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
     // A wrapper's pane process is unrecognisable, but a plugin launch runs the
     // program its declaration names, so the shell check still holds for it.
     if !instance.expects_shell()

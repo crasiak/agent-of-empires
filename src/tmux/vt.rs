@@ -5053,7 +5053,7 @@ mod tests {
                 &format!("={}:", guard.name()),
             ]);
         };
-        let capture = |pane: &str| tmux(&["capture-pane", "-p", "-t", pane]);
+        let capture = |pane: &str| tmux(&["capture-pane", "-p", "-J", "-t", pane]);
         create(other.name());
         create(shared.name());
         create(guard.name());
