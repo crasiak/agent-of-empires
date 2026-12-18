@@ -26,11 +26,18 @@ impl TmuxTestSession {
 
 impl Drop for TmuxTestSession {
     fn drop(&mut self) {
-        let _ = crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_command().args([
-            "kill-session",
-            "-t",
-            &self.name,
-        ]));
+        let killed =
+            crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_command().args([
+                "kill-session",
+                "-t",
+                &self.name,
+            ]))
+            .is_ok_and(|out| out.status.success());
+        // Killing the last session makes the server exit; wait so the next `new-session` cannot
+        // reach it mid-exit. Best effort: a drop must not panic and may run while unwinding.
+        if killed {
+            let _ = wait_for_settled_server();
+        }
     }
 }
 
@@ -38,6 +45,12 @@ impl Drop for TmuxTestSession {
 /// `new-session` can't reach a server that is exiting after its last session was killed: tmux can
 /// accept that connection and then drop it ("server exited unexpectedly").
 pub(crate) fn settle_server() {
+    if let Err(error) = wait_for_settled_server() {
+        panic!("tmux server never settled: {error}");
+    }
+}
+
+fn wait_for_settled_server() -> Result<(), String> {
     // One budget for the probes and the retries, so a server that never answers fails here too.
     let deadline =
         crate::tmux::TmuxCommandDeadline::with_timeout(std::time::Duration::from_secs(5));
@@ -52,21 +65,20 @@ pub(crate) fn settle_server() {
                 "-F",
                 "x",
             ]))
-            .unwrap_or_else(|error| panic!("tmux server never settled: {error}"));
+            .map_err(|error| error.to_string())?;
         if out.status.success() {
             // An empty server exits once this client leaves, unless exit-empty is off.
             let stdout = String::from_utf8_lossy(&out.stdout);
             let mut lines = stdout.lines();
             if lines.next() == Some("off") || lines.next().is_some() {
-                return;
+                return Ok(());
             }
         } else if crate::tmux::tmux_no_server_running(&out.stderr) {
-            return;
+            return Ok(());
         }
-        assert!(
-            !deadline.remaining().is_zero(),
-            "tmux server never settled: {out:?}"
-        );
+        if deadline.remaining().is_zero() {
+            return Err(format!("{out:?}"));
+        }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
