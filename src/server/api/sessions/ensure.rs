@@ -233,18 +233,51 @@ fn agent_session_in_pane(
 }
 
 /// The agent pane's session name and `#{pane_id}`.
+fn fresh_agent_session(instance: &Instance) -> anyhow::Result<Option<crate::tmux::Session>> {
+    let inventory = crate::tmux::batch_pane_inventory()?;
+    let Some((name, _)) =
+        crate::tmux::agent_pane_metadata_in(&inventory, &instance.id, &instance.title)?
+    else {
+        let derived = crate::tmux::Session::generate_name(&instance.id, &instance.title);
+        anyhow::ensure!(
+            !inventory.blocks_agent_recovery(&instance.id, &derived),
+            "Agent session presence is unavailable"
+        );
+        return Ok(None);
+    };
+    Ok(Some(
+        crate::tmux::Session::from_name(name).with_agent_tool(&instance.tool),
+    ))
+}
+
 fn agent_pane_in(
     instance: &Instance,
     trust_hook_status: bool,
 ) -> anyhow::Result<Option<(String, String)>> {
-    let session = instance.tmux_session()?;
-    if !session.exists() {
+    agent_pane_in_with_lookup(instance, trust_hook_status, |session| {
+        session.agent_pane_command()
+    })
+}
+
+fn agent_pane_in_with_lookup(
+    instance: &Instance,
+    trust_hook_status: bool,
+    lookup: impl FnOnce(&crate::tmux::Session) -> anyhow::Result<(String, String, bool)>,
+) -> anyhow::Result<Option<(String, String)>> {
+    let Some(session) = fresh_agent_session(instance)? else {
         return Ok(None);
-    }
-    let (pane_id, command, protected) = match session.agent_pane_command() {
+    };
+    let (pane_id, command, protected) = match lookup(&session) {
         Ok(observation) => observation,
         Err(error) if crate::tmux::is_agent_pane_not_running(&error) => return Ok(None),
-        Err(error) => return Err(error),
+        Err(error) if crate::tmux::is_agent_pane_refusal(&error) => return Err(error),
+        Err(error) => {
+            // Resolution can lose a session after the inventory; only fresh absence permits launch.
+            if fresh_agent_session(instance)?.is_none() {
+                return Ok(None);
+            }
+            return Err(error);
+        }
     };
     // A wrapper's pane process is unrecognisable, but a plugin launch runs the
     // program its declaration names, so the shell check still holds for it.
@@ -650,6 +683,109 @@ pub async fn kill_terminal(
             }
             tracing::error!(target: "http.api.sessions", session = %id, %error, "Terminal kill failed");
             (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "kill_failed", "message": "Failed to kill terminal"}))).into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn authoritative_readiness_does_not_trust_a_positive_session_cache() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::tmux::test_helpers::require_tmux!();
+        let project = tempfile::tempdir().unwrap();
+        let instance = Instance::new("readiness-absence", project.path().to_str().unwrap());
+        let name = crate::tmux::Session::generate_name(&instance.id, &instance.title);
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        cache.force_present(&[&name]);
+        assert!(crate::tmux::session_exists(&name));
+        let observed = ready_agent_session(&instance);
+        assert!(matches!(observed, Ok(None)), "{observed:?}");
+
+        use crate::tmux::test_helpers::{
+            bind_agent_pane, settle_server, wait_for_pane_command, TmuxTestSession,
+        };
+        fn tmux(args: &[&str]) -> String {
+            let output = crate::tmux::TmuxCommandDeadline::new()
+                .run(crate::tmux::tmux_query_command().args(args))
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        }
+        settle_server();
+        let anchor = TmuxTestSession::new("readiness_anchor");
+        tmux(&["new-session", "-d", "-s", anchor.name(), "sleep 3600"]);
+        for scenario in [
+            "present",
+            "disappeared",
+            "refused",
+            "unavailable",
+            "operation-failed",
+        ] {
+            let mut row = Instance::new("readiness-race", project.path().to_str().unwrap());
+            row.tool = "sleep".into();
+            let owned = TmuxTestSession::from_name(crate::tmux::Session::generate_name(
+                &row.id, &row.title,
+            ));
+            let pane = tmux(&[
+                "new-session",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id}",
+                "-s",
+                owned.name(),
+                "sleep 3600",
+            ]);
+            wait_for_pane_command(&pane, "sleep");
+            bind_agent_pane(owned.name(), &pane);
+            cache.force_present(&[owned.name()]);
+            match scenario {
+                "present" => assert_eq!(
+                    ready_agent_session(&row).unwrap().as_deref(),
+                    Some(owned.name())
+                ),
+                "unavailable" => {
+                    tmux(&[
+                        "set-option",
+                        "-t",
+                        owned.name(),
+                        "@aoe_agent_pane",
+                        "invalid",
+                    ]);
+                    assert!(ready_agent_session(&row).is_err());
+                }
+                _ => {
+                    let observed = agent_pane_in_with_lookup(&row, true, |session| {
+                        if scenario == "operation-failed" {
+                            return Err(anyhow::anyhow!("fixture probe unavailable"));
+                        }
+                        if scenario == "refused" {
+                            tmux(&[
+                                "set-option",
+                                "-t",
+                                owned.name(),
+                                "@aoe_agent_pane",
+                                "invalid",
+                            ]);
+                            let error = session.agent_pane_command().unwrap_err();
+                            assert!(crate::tmux::is_agent_pane_refusal(&error));
+                            tmux(&["kill-session", "-t", owned.name()]);
+                            return Err(error);
+                        }
+                        tmux(&["kill-session", "-t", owned.name()]);
+                        session.agent_pane_command()
+                    });
+                    if matches!(scenario, "refused" | "operation-failed") {
+                        assert!(observed.is_err(), "{observed:?}");
+                    } else {
+                        assert!(matches!(observed, Ok(None)), "{observed:?}");
+                    }
+                }
+            }
         }
     }
 }

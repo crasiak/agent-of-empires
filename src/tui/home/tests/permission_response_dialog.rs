@@ -337,6 +337,39 @@ fn removed_integration_session_reports_response_not_sent() {
 }
 
 #[test]
+#[ignore = "stdin fixture invoked through a private executable alias"]
+fn permission_reply_fixture_process() {
+    use std::io::{Read, Write};
+    crossterm::terminal::enable_raw_mode().unwrap();
+    let mut input = std::io::stdin().lock();
+    let mut output = std::io::stdout().lock();
+    write!(output, "\r\nPERMISSION_FIXTURE_READY\r\n").unwrap();
+    output.flush().unwrap();
+    let mut received = Vec::new();
+    let mut buffer = [0; 64];
+    loop {
+        let count = input.read(&mut buffer).unwrap();
+        if count == 0 {
+            break;
+        }
+        received.extend(
+            buffer[..count]
+                .iter()
+                .copied()
+                .filter(|byte| !matches!(byte, b'\r' | b'\n')),
+        );
+        write!(
+            output,
+            "\r\nPERMISSION_REPLY:{}\r\n",
+            String::from_utf8_lossy(&received)
+        )
+        .unwrap();
+        output.flush().unwrap();
+    }
+    crossterm::terminal::disable_raw_mode().unwrap();
+}
+
+#[test]
 #[serial]
 fn native_permission_dispatch_re_adopts_only_a_unique_tool_after_binding_loss() {
     use crate::tmux::test_helpers::{
@@ -356,6 +389,20 @@ fn native_permission_dispatch_re_adopts_only_a_unique_tool_after_binding_loss() 
             .unwrap()
             .trim_end_matches('\n')
             .to_owned()
+    }
+    fn wait_ready(pane: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let screen = tmux(&["capture-pane", "-p", "-t", pane]);
+            if screen.contains("PERMISSION_FIXTURE_READY") {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "permission fixture {pane} was not ready: {screen:?}"
+            );
+            std::thread::yield_now();
+        }
     }
     for declared in [false, true] {
         let mut env = create_test_env_empty();
@@ -390,18 +437,26 @@ deny = [{ kind = "literal", value = "deny-fixture" }]
             Vec::new()
         };
         let _registry = crate::plugin::install_test_registry(plugins);
-        // A private cat copy supplies the builtin tool name, not a real Codex installation.
-        let fake_codex = env._temp.path().join("codex");
-        let cat = which::which("cat").unwrap();
-        std::fs::copy(&cat, &fake_codex).unwrap();
         let tool = if declared { "cat" } else { "codex" };
-        let command = if declared {
-            cat.to_str().unwrap()
+        let executable = env._temp.path().join(tool);
+        let current = std::env::current_exe().unwrap();
+        std::fs::hard_link(&current, &executable)
+            .or_else(|_| std::fs::copy(&current, &executable).map(|_| ()))
+            .unwrap();
+        let helper = concat!(module_path!(), "::permission_reply_fixture_process")
+            .split_once("::")
+            .unwrap()
+            .1;
+        let command = format!(
+            "{} --ignored --exact {} --nocapture --test-threads=1",
+            crate::session::environment::shell_escape_script_word(executable.to_str().unwrap()),
+            crate::session::environment::shell_escape_script_word(helper),
+        );
+        let expected = if declared {
+            "PERMISSION_REPLY:allow-fixture"
         } else {
-            fake_codex.to_str().unwrap()
+            "PERMISSION_REPLY:y"
         };
-        let command = crate::session::environment::shell_escape_script_word(command);
-        let expected = if declared { "allow-fixture" } else { "y" };
         for matches in [1, 0, 2] {
             let mut inst = Instance::new(
                 "permission-loss-fixture",
@@ -436,6 +491,7 @@ deny = [{ kind = "literal", value = "deny-fixture" }]
                 &command,
             ]);
             wait_for_pane_command(&agent, tool);
+            wait_ready(&agent);
             session.try_capture_pane(20).unwrap();
             assert!(
                 !tmux(&["display-message", "-p", "-t", &agent, "#{@aoe_agent_pane}"]).is_empty()
@@ -456,6 +512,7 @@ deny = [{ kind = "literal", value = "deny-fixture" }]
                     &command,
                 ]);
                 wait_for_pane_command(&other, tool);
+                wait_ready(&other);
             }
             tmux(&["select-window", "-t", &shell]);
             Storage::new_unwatched("test")
