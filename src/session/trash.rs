@@ -1634,6 +1634,7 @@ mod tests {
             format!("{}title{suffix}_t2", crate::tmux::TERMINAL_PREFIX),
         ] {
             let pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name);
+            crate::tmux::test_helpers::settle_server();
             assert!(crate::tmux::tmux_command()
                 .args(["new-session", "-d", "-s", pane.name(), "sleep", "600"])
                 .output()
@@ -1681,6 +1682,7 @@ mod tests {
             "{}lazygit{suffix}",
             crate::tmux::TOOL_PREFIX
         ));
+        crate::tmux::test_helpers::settle_server();
         assert!(crate::tmux::tmux_command()
             .args(["new-session", "-d", "-s", pane.name(), "sleep", "600"])
             .output()
