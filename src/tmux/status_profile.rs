@@ -179,7 +179,10 @@ const WINDOW_OPTIONS: &[(&str, &str)] = &[("automatic-rename", "off")];
 type SavedOptions = Vec<(String, String)>;
 
 fn run(args: &[&str]) -> Result<String> {
-    let mut command = crate::tmux::tmux_command();
+    run_command(crate::tmux::tmux_command(), args)
+}
+
+fn run_command(mut command: std::process::Command, args: &[&str]) -> Result<String> {
     command.args(args);
     let output = crate::tmux::run_tmux_command_with_timeout(&mut command)?;
     if !output.status.success() {
@@ -203,6 +206,16 @@ fn run(args: &[&str]) -> Result<String> {
 }
 
 fn apply_options(target: &str, window: bool, lean: bool, options: &[(&str, &str)]) -> Result<bool> {
+    apply_options_with(target, window, lean, options, run)
+}
+
+fn apply_options_with(
+    target: &str,
+    window: bool,
+    lean: bool,
+    options: &[(&str, &str)],
+    run: impl Fn(&[&str]) -> Result<String>,
+) -> Result<bool> {
     let mut show = vec!["show-options", "-t", target];
     if window {
         show.push("-w");
@@ -345,130 +358,214 @@ pub fn refresh_state(session_name: &str, state: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn isolated_tmux_switch_restores_local_values_and_inheritance() {
-        crate::tmux::test_helpers::require_tmux!();
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("tmux.sock");
-        let _env = crate::session::test_support::EnvGuard::set(&[(
-            crate::tmux::TMUX_SOCKET_ENV,
-            socket.to_str().unwrap(),
-        )]);
-        struct Server;
-        impl Drop for Server {
-            fn drop(&mut self) {
-                let _ = run(&["kill-server"]);
-            }
+    struct PrivateTmux {
+        dir: tempfile::TempDir,
+    }
+
+    impl PrivateTmux {
+        fn new() -> Self {
+            let server = Self {
+                dir: tempfile::tempdir().unwrap(),
+            };
+            server
+                .run(&[
+                    "-f",
+                    "/dev/null",
+                    "new-session",
+                    "-d",
+                    "-s",
+                    "inheritance",
+                    "sleep 120",
+                ])
+                .unwrap();
+            assert_eq!(
+                server
+                    .run(&["display-message", "-p", "#{socket_path}"])
+                    .unwrap(),
+                server.dir.path().join("tmux.sock").to_str().unwrap()
+            );
+            server
         }
-        run(&[
-            "-f",
-            "/dev/null",
-            "new-session",
-            "-d",
-            "-s",
-            "profile-test",
-            "sleep 120",
-        ])
-        .unwrap();
-        let _server = Server;
-        run(&["new-session", "-d", "-s", "untouched", "sleep 120"]).unwrap();
-        run(&["new-window", "-d", "-t", "=profile-test:", "sleep 120"]).unwrap();
-        run(&["set-option", "-g", "status-right", "#(printf expensive)"]).unwrap();
-        run(&["set-option", "-g", "status-interval", "10"]).unwrap();
-        let first_window = run(&["list-windows", "-t", "=profile-test:", "-F", "#{window_id}"])
+
+        fn run(&self, args: &[&str]) -> Result<String> {
+            let mut command = std::process::Command::new("tmux");
+            command.arg("-S").arg(self.dir.path().join("tmux.sock"));
+            run_command(command, args)
+        }
+    }
+
+    impl Drop for PrivateTmux {
+        fn drop(&mut self) {
+            let _ = self.run(&["kill-session", "-t", "=inheritance:"]);
+        }
+    }
+
+    #[test]
+    fn private_tmux_restores_global_inheritance() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        crate::tmux::test_helpers::require_tmux!();
+        let server = PrivateTmux::new();
+        let target = "=inheritance:";
+        server
+            .run(&["set-option", "-g", "status-right", "#(printf expensive)"])
+            .unwrap();
+        server
+            .run(&["set-option", "-g", "status-interval", "10"])
+            .unwrap();
+        let before = server.run(&["show-options", "-t", target]).unwrap();
+        let apply_session = |lean| {
+            apply_options_with(target, false, lean, SESSION_OPTIONS, |args| {
+                server.run(args)
+            })
             .unwrap()
-            .lines()
-            .next()
+        };
+        assert!(!apply_session(true));
+        assert!(!server
+            .run(&["show-options", "-Av", "-t", target, "status-right"])
             .unwrap()
-            .to_owned();
-        run(&[
-            "set-option",
-            "-w",
-            "-t",
-            &first_window,
-            "automatic-rename",
-            "off",
-        ])
-        .unwrap();
-        let before = run(&["show-options", "-t", "=profile-test:"]).unwrap();
-        let _ = crate::tmux::fork_probe::take();
-        let probe = crate::tmux::fork_probe::arm();
-        assert!(!apply("profile-test", StatusProfile::Detailed).unwrap());
-        assert_eq!(crate::tmux::fork_probe::take(), 1);
-        drop(probe);
+            .contains("#("));
+        server
+            .run(&["set-option", "-g", "status-right", "new global bar"])
+            .unwrap();
+        server
+            .run(&["set-option", "-g", "status-interval", "20"])
+            .unwrap();
+        assert!(apply_session(false));
+        assert_eq!(server.run(&["show-options", "-t", target]).unwrap(), before);
         assert_eq!(
-            run(&["show-options", "-t", "=profile-test:"]).unwrap(),
+            server
+                .run(&["show-options", "-Av", "-t", target, "status-right"])
+                .unwrap(),
+            "new global bar"
+        );
+        assert_eq!(
+            server
+                .run(&["show-options", "-Av", "-t", target, "status-interval"])
+                .unwrap(),
+            "20"
+        );
+
+        let window = server
+            .run(&["list-windows", "-t", target, "-F", "#{window_id}"])
+            .unwrap();
+        server
+            .run(&["set-option", "-gw", "automatic-rename", "on"])
+            .unwrap();
+        let before = server.run(&["show-options", "-w", "-t", &window]).unwrap();
+        let apply_window = |lean| {
+            apply_options_with(&window, true, lean, WINDOW_OPTIONS, |args| server.run(args))
+                .unwrap()
+        };
+        assert!(!apply_window(true));
+        server
+            .run(&["set-option", "-gw", "automatic-rename", "off"])
+            .unwrap();
+        assert!(apply_window(false));
+        assert_eq!(
+            server.run(&["show-options", "-w", "-t", &window]).unwrap(),
             before
         );
+        assert_eq!(
+            server
+                .run(&["show-options", "-wAv", "-t", &window, "automatic-rename"])
+                .unwrap(),
+            "off"
+        );
+    }
+
+    #[test]
+    fn isolated_tmux_switch_restores_local_values() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        crate::tmux::test_helpers::require_tmux!();
+        // Fail before creating guards or sessions if an inherited override points elsewhere.
+        assert_eq!(
+            crate::tmux::tmux_socket(),
+            Some(crate::tmux::TmuxSocket::Path(
+                crate::tmux::build_isolation_socket().unwrap()
+            ))
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let session = crate::tmux::test_helpers::TmuxTestSession::new("status-profile");
+        let untouched = crate::tmux::test_helpers::TmuxTestSession::new("status-untouched");
+        let target = format!("={}:", session.name());
+        let other_target = format!("={}:", untouched.name());
+        crate::tmux::test_helpers::settle_server();
+        for name in [session.name(), untouched.name()] {
+            run(&[
+                "-f",
+                "/dev/null",
+                "new-session",
+                "-d",
+                "-s",
+                name,
+                "sleep 120",
+            ])
+            .unwrap();
+            run(&[
+                "set-option",
+                "-t",
+                &format!("={name}:"),
+                "status-right",
+                "#(printf expensive)",
+            ])
+            .unwrap();
+        }
+        run(&["new-window", "-d", "-t", &target, "sleep 120"]).unwrap();
+        run(&["set-option", "-t", &target, "status-interval", "10"]).unwrap();
+        let windows = run(&["list-windows", "-t", &target, "-F", "#{window_id}"]).unwrap();
+        let first_window = windows.lines().next().unwrap();
+        for window in windows.lines() {
+            run(&[
+                "set-option",
+                "-w",
+                "-t",
+                window,
+                "automatic-rename",
+                if window == first_window { "off" } else { "on" },
+            ])
+            .unwrap();
+        }
+        let before = run(&["show-options", "-t", &target]).unwrap();
+        let _ = crate::tmux::fork_probe::take();
+        let probe = crate::tmux::fork_probe::arm();
+        assert!(!apply(session.name(), StatusProfile::Detailed).unwrap());
+        assert_eq!(crate::tmux::fork_probe::take(), 1);
+        drop(probe);
+        assert_eq!(run(&["show-options", "-t", &target]).unwrap(), before);
+        run(&["set-option", "-t", &target, "status-left", "local left"]).unwrap();
         run(&[
             "set-option",
             "-t",
-            "=profile-test:",
-            "status-left",
-            "local left",
-        ])
-        .unwrap();
-        run(&[
-            "set-option",
-            "-t",
-            "=profile-test:",
+            &target,
             "status-format[1]",
             "local second line",
         ])
         .unwrap();
-        assert!(!apply("profile-test", StatusProfile::Lean).unwrap());
-        assert!(apply("profile-test", StatusProfile::Lean).unwrap());
-        refresh_state("profile-test", "Waiting").unwrap();
+        assert!(!apply(session.name(), StatusProfile::Lean).unwrap());
+        assert!(apply(session.name(), StatusProfile::Lean).unwrap());
+        refresh_state(session.name(), "Waiting").unwrap();
         let query = |name, option| run(&["show-options", "-A", "-v", "-t", name, option]).unwrap();
         for (option, _) in SESSION_OPTIONS {
-            assert!(!query("=profile-test:", option).contains("#("), "{option}");
+            assert!(!query(&target, option).contains("#("), "{option}");
         }
-        assert_eq!(query("=profile-test:", "@aoe_state"), "Waiting");
-        assert_eq!(query("=profile-test:", "status-format").lines().count(), 1);
-        for window in run(&["list-windows", "-t", "=profile-test:", "-F", "#{window_id}"])
-            .unwrap()
-            .lines()
-        {
+        assert_eq!(query(&target, "@aoe_state"), "Waiting");
+        assert_eq!(query(&target, "status-format").lines().count(), 1);
+        for window in windows.lines() {
             assert_eq!(
-                run(&[
-                    "show-options",
-                    "-w",
-                    "-A",
-                    "-v",
-                    "-t",
-                    window,
-                    "automatic-rename"
-                ])
-                .unwrap(),
+                run(&["show-options", "-wAv", "-t", window, "automatic-rename"]).unwrap(),
                 "off"
             );
         }
-        assert_eq!(query("=untouched:", "status-right"), "#(printf expensive)");
-        run(&["set-option", "-g", "status-right", "new global bar"]).unwrap();
-        assert!(apply("profile-test", StatusProfile::Detailed).unwrap());
-        assert_eq!(query("=profile-test:", "status-left"), "local left");
-        assert_eq!(query("=profile-test:", "status-right"), "new global bar");
-        assert_eq!(
-            query("=profile-test:", "status-format[1]"),
-            "local second line"
-        );
-        assert_eq!(query("=profile-test:", "status-interval"), "10");
-        assert!(!apply("profile-test", StatusProfile::Detailed).unwrap());
-        for window in run(&["list-windows", "-t", "=profile-test:", "-F", "#{window_id}"])
-            .unwrap()
-            .lines()
-        {
+        assert_eq!(query(&other_target, "status-right"), "#(printf expensive)");
+        assert!(apply(session.name(), StatusProfile::Detailed).unwrap());
+        assert_eq!(query(&target, "status-left"), "local left");
+        assert_eq!(query(&target, "status-right"), "#(printf expensive)");
+        assert_eq!(query(&target, "status-format[1]"), "local second line");
+        assert_eq!(query(&target, "status-interval"), "10");
+        assert!(!apply(session.name(), StatusProfile::Detailed).unwrap());
+        for window in windows.lines() {
             assert_eq!(
-                run(&[
-                    "show-options",
-                    "-w",
-                    "-A",
-                    "-v",
-                    "-t",
-                    window,
-                    "automatic-rename"
-                ])
-                .unwrap(),
+                run(&["show-options", "-wAv", "-t", window, "automatic-rename"]).unwrap(),
                 if window == first_window { "off" } else { "on" }
             );
         }
@@ -476,9 +573,10 @@ mod tests {
         let workers = (0..2)
             .map(|_| {
                 let barrier = barrier.clone();
+                let name = session.name().to_owned();
                 std::thread::spawn(move || {
                     barrier.wait();
-                    apply("profile-test", StatusProfile::Lean).unwrap()
+                    apply(&name, StatusProfile::Lean).unwrap()
                 })
             })
             .collect::<Vec<_>>();
@@ -489,9 +587,10 @@ mod tests {
             .collect::<Vec<_>>();
         outcomes.sort();
         assert_eq!(outcomes, vec![false, true]);
-        assert!(apply("profile-test", StatusProfile::Detailed).unwrap());
-        assert_eq!(query("=profile-test:", "status-left"), "local left");
-        assert!(apply("missing-session", StatusProfile::Detailed)
+        assert!(apply(session.name(), StatusProfile::Detailed).unwrap());
+        assert_eq!(query(&target, "status-left"), "local left");
+        let missing = crate::tmux::test_helpers::TmuxTestSession::new("status-missing");
+        assert!(apply(missing.name(), StatusProfile::Detailed)
             .unwrap_err()
             .is::<TargetGone>());
         assert!(
@@ -499,10 +598,11 @@ mod tests {
                 .unwrap_err()
                 .is::<TargetGone>()
         );
-        run(&["link-window", "-s", &first_window, "-t", "untouched:5"]).unwrap();
-        assert!(apply("profile-test", StatusProfile::Lean).is_err());
-        assert_eq!(query("=profile-test:", "status-right"), "new global bar");
-        run(&["unlink-window", "-t", "untouched:5"]).unwrap();
+        let link_target = format!("{}5", other_target);
+        run(&["link-window", "-s", first_window, "-t", &link_target]).unwrap();
+        assert!(apply(session.name(), StatusProfile::Lean).is_err());
+        assert_eq!(query(&target, "status-right"), "#(printf expensive)");
+        run(&["unlink-window", "-t", &link_target]).unwrap();
         let _config_env = crate::session::test_support::EnvGuard::set(&[
             ("HOME", dir.path().to_str().unwrap()),
             ("XDG_CONFIG_HOME", dir.path().to_str().unwrap()),
@@ -512,23 +612,23 @@ mod tests {
             config.tmux.mouse = crate::session::config::TmuxSettingMode::Enabled;
         })
         .unwrap();
-        run(&["set-option", "-t", "=profile-test:", SAVED, "invalid json"]).unwrap();
-        run(&["set-option", "-t", "=profile-test:", "mouse", "off"]).unwrap();
+        run(&["set-option", "-t", &target, SAVED, "invalid json"]).unwrap();
+        run(&["set-option", "-t", &target, "mouse", "off"]).unwrap();
         crate::tmux::status_bar::apply_all_tmux_options(
-            "profile-test",
+            session.name(),
             "before",
             Some("old"),
             None,
             "default",
             ("id", ""),
         );
-        assert!(query("=profile-test:", "status-right").contains("@aoe_title"));
-        assert_eq!(query("=profile-test:", "mouse"), "on");
-        run(&["set-option", "-u", "-t", "=profile-test:", SAVED]).unwrap();
+        assert!(query(&target, "status-right").contains("@aoe_title"));
+        assert_eq!(query(&target, "mouse"), "on");
+        run(&["set-option", "-u", "-t", &target, SAVED]).unwrap();
         crate::session::update_config(|config| config.tmux.status_profile = StatusProfile::Lean)
             .unwrap();
         crate::tmux::status_bar::apply_all_tmux_options(
-            "profile-test",
+            session.name(),
             "before",
             Some("old"),
             None,
@@ -540,15 +640,16 @@ mod tests {
         })
         .unwrap();
         crate::tmux::status_bar::apply_all_tmux_options(
-            "profile-test",
+            session.name(),
             "after",
             Some("new"),
             None,
             "default",
             ("id", ""),
         );
-        assert_eq!(query("=profile-test:", "@aoe_title"), "after");
-        assert_eq!(query("=profile-test:", "@aoe_branch"), "new");
+        assert_eq!(query(&target, "@aoe_title"), "after");
+        assert_eq!(query(&target, "@aoe_branch"), "new");
+        assert_eq!(query(&other_target, "status-right"), "#(printf expensive)");
     }
 
     #[test]
