@@ -2149,6 +2149,8 @@ async fn lifecycle_requests_reject_a_peer_reservation_without_acknowledging_it(
 async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Result<()> {
     for refusal in [
         "read_only",
+        "read_only_clear",
+        "invalid_extra_args",
         "cityhall",
         "degraded",
         "reserved",
@@ -2177,7 +2179,7 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         let state = crate::server::test_support::build_test_app_state_configured(
             vec![row.clone()],
             |state| {
-                state.read_only = refusal == "read_only";
+                state.read_only = matches!(refusal, "read_only" | "read_only_clear");
                 state.cityhall_mode = refusal == "cityhall";
             },
         );
@@ -2213,7 +2215,11 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
                 },
                 tool: Some("codex".into()),
                 command_override: Some("replacement-wrapper".into()),
-                extra_args: Some("--replacement".into()),
+                extra_args: Some(match refusal {
+                    "read_only_clear" => String::new(),
+                    "invalid_extra_args" => "'unterminated".into(),
+                    _ => "--replacement".into(),
+                }),
                 unsnooze: true,
                 ..Default::default()
             }))),
@@ -2224,7 +2230,10 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         assert!(!response
             .headers()
             .contains_key(crate::daemon::RUNTIME_REVISION_HEADER));
-        if matches!(refusal, "missing_profile" | "empty_profile") {
+        if matches!(
+            refusal,
+            "missing_profile" | "empty_profile" | "invalid_extra_args"
+        ) {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             assert!(matches!(
                 *state.canonical_health.read().await,
@@ -2247,6 +2256,127 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
                 "{refusal}"
             );
             assert_eq!(row.status, Status::Running, "{refusal}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn restart_extra_args_round_trip_preserves_omission_clears_and_quotes() -> anyhow::Result<()>
+{
+    use tower::ServiceExt;
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    for (raw, expected) in [
+        (None, vec!["--old"]),
+        (Some(""), vec![]),
+        (
+            Some("--flag 'two words' '' '$literal;not-a-command'"),
+            vec!["--flag", "two words", "", "$literal;not-a-command"],
+        ),
+    ] {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true;
+        })?;
+        let project = tempfile::tempdir()?;
+        let observed = project.path().join("argv");
+        let pending = project.path().join("argv.pending");
+        let script = project.path().join("agent.sh");
+        std::fs::write(
+            &script,
+            format!(
+            "for word in \"$@\"; do printf '%s\\0' \"$word\"; done > {}\nmv {} {}\nexec sleep 60\n",
+            shell_words::quote(pending.to_str().unwrap()),
+            shell_words::quote(pending.to_str().unwrap()),
+            shell_words::quote(observed.to_str().unwrap()),
+        ),
+        )?;
+        let mut row = Instance::new("restart args", project.path().to_str().unwrap());
+        row.source_profile = "receipt".into();
+        row.command = format!("/bin/sh {}", shell_words::quote(script.to_str().unwrap()));
+        row.extra_args = "--old".into();
+        row.status = Status::Stopped;
+        let id = row.id.clone();
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(
+            crate::tmux::Session::generate_name(&id, &row.title),
+        );
+        let state = crate::server::test_support::build_test_app_state_with_policy(
+            vec![row.clone()],
+            vec!["localhost".into()],
+            vec!["http://localhost".into()],
+            None,
+        );
+        let storage = Storage::new("receipt", state.file_watch.clone())?;
+        storage.update(|rows, _| {
+            rows.push(row.clone());
+            Ok(())
+        })?;
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let baseline = state.runtime.publish(&state).await?.value.cursor.clone();
+        let app = crate::server::test_support::build_router_for_test(state.clone());
+        let mut body = serde_json::to_value(crate::daemon::RestartSessionBody {
+            extra_args: raw.map(str::to_owned),
+            wake_message: Some(String::new()),
+            ..Default::default()
+        })?;
+        if raw.is_none() {
+            body.as_object_mut().unwrap().remove("extra_args");
+        }
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/api/sessions/{id}/restart"))
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .header(crate::daemon::RUNTIME_EPOCH_HEADER, &baseline.epoch)
+            .extension(axum::extract::ConnectInfo(
+                crate::server::peer::ConnectionPeer::UnixOwner {
+                    uid: nix::unistd::geteuid().as_raw(),
+                },
+            ))
+            .body(axum::body::Body::from(serde_json::to_vec(&body)?))?;
+        let response = app.oneshot(request).await?;
+        let response = assert_response_status(response, StatusCode::OK, "restart extra_args").await;
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let receipt: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let outcome: crate::daemon::RestartOutcome =
+            serde_json::from_value(receipt["outcome"].clone())?;
+        assert_eq!(outcome.profile, "receipt");
+        assert!(outcome.lifecycle_generation > row.lifecycle_generation);
+        let mut expected_bytes = Vec::new();
+        for word in &expected {
+            expected_bytes.extend_from_slice(word.as_bytes());
+            expected_bytes.push(0);
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match std::fs::read(&observed) {
+                Ok(actual) => {
+                    assert_eq!(actual, expected_bytes, "{raw:?}");
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "restart never published argv: {raw:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let stored = storage.load()?;
+        let live = state.instances.read().await;
+        for actual in [
+            stored.iter().find(|row| row.id == id).unwrap(),
+            live.iter().find(|row| row.id == id).unwrap(),
+        ] {
+            assert_eq!(shell_words::split(&actual.extra_args)?, expected, "{raw:?}");
+            assert_eq!(actual.tool, row.tool);
+            assert_eq!(actual.command, row.command);
+            assert_eq!(actual.source_profile, row.source_profile);
         }
     }
     Ok(())

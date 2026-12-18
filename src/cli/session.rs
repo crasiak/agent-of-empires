@@ -447,6 +447,16 @@ pub struct RestartArgs {
     /// the Daemon.
     #[arg(long, conflicts_with = "all")]
     pub to_profile: Option<String>,
+
+    /// Replace the session's stored extra arguments with one shell-quoted
+    /// string. An empty value clears them; omission keeps them unchanged.
+    #[arg(
+        long,
+        requires = "identifier",
+        conflicts_with = "all",
+        allow_hyphen_values = true
+    )]
+    pub extra_args: Option<String>,
 }
 
 #[derive(Args)]
@@ -1341,7 +1351,7 @@ async fn restart_session_dispatch(profile: &str, args: RestartArgs) -> Result<()
     let identifier = args
         .identifier
         .ok_or_else(|| anyhow::anyhow!("session identifier required (or pass --all)"))?;
-    if args.tool.is_some() || args.to_profile.is_some() {
+    if args.tool.is_some() || args.to_profile.is_some() || args.extra_args.is_some() {
         let body = crate::daemon::RestartSessionBody {
             size: crate::terminal::get_size().and_then(|(cols, rows)| {
                 Some(crate::daemon::TerminalSize {
@@ -1351,6 +1361,7 @@ async fn restart_session_dispatch(profile: &str, args: RestartArgs) -> Result<()
             }),
             tool: args.tool,
             profile: args.to_profile,
+            extra_args: args.extra_args,
             ..Default::default()
         };
         let row = restart_through_daemon(Some(profile), &identifier, body, |_| Ok(())).await?;
@@ -3530,6 +3541,47 @@ mod restart_args_tests {
     }
 
     #[test]
+    fn restart_extra_args_preserve_exact_values_and_require_one_session() {
+        let parse = |argv: &[&str]| {
+            Cli::try_parse_from(argv).map(|cli| match cli.cmd {
+                SessionCommands::Restart(args) => args,
+                _ => panic!("wrong subcommand"),
+            })
+        };
+        assert!(parse(&["aoe", "restart", "session"])
+            .unwrap()
+            .extra_args
+            .is_none());
+        for value in [
+            "",
+            "--flag 'two words' ''",
+            "  --flag='line\none'  ",
+            "--tool",
+        ] {
+            let args = parse(&["aoe", "restart", "session", "--extra-args", value]).unwrap();
+            assert_eq!(args.extra_args.as_deref(), Some(value));
+            assert_eq!(args.identifier.as_deref(), Some("session"));
+            assert!(args.tool.is_none() && args.to_profile.is_none());
+        }
+        let args = parse(&["aoe", "restart", "session", "--extra-args="]).unwrap();
+        assert_eq!(args.extra_args.as_deref(), Some(""));
+        for argv in [
+            vec!["aoe", "restart", "session", "--extra-args"],
+            vec!["aoe", "restart", "--extra-args="],
+            vec!["aoe", "restart", "--all", "--extra-args="],
+            vec![
+                "aoe",
+                "restart",
+                "session",
+                "--extra-args=one",
+                "--extra-args=two",
+            ],
+        ] {
+            assert!(parse(&argv).is_err(), "{argv:?}");
+        }
+    }
+
+    #[test]
     fn set_base_parses_branch_or_clear_but_not_both() {
         let set_base = |argv: &[&str]| {
             Cli::try_parse_from(argv).map(|cli| match cli.cmd {
@@ -4366,6 +4418,102 @@ mod daemon_route_tests {
         routing::{get, post},
         Json, Router,
     };
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn restart_extra_args_reach_the_daemon_even_when_empty_and_preserve_refusals() {
+        use crate::daemon::{DaemonClientError, RestartSessionBody};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new()
+            .route("/api/sessions", get(|| async { axum::http::StatusCode::OK }))
+            .route("/api/runtime", get(|| async {
+                Json(serde_json::json!({
+                    "protocol_version": RUNTIME_PROTOCOL_VERSION, "epoch": "restart-epoch",
+                    "namespace": "n", "tmux_socket": null, "local_owner": true,
+                    "profiles": ["p"], "read_only": false, "cityhall_mode": false,
+                    "health": {"state": "healthy"},
+                    "interaction_capabilities": {"mutations": true, "native_interaction": true},
+                }))
+            }))
+            .route("/api/runtime/snapshot", get(|| async {
+                Json(serde_json::json!({
+                    "cursor": {"epoch": "restart-epoch", "revision": 1},
+                    "health": {"state": "healthy"},
+                    "capabilities": {"mutations": true, "native_interaction": true},
+                    "default_profile": "p", "profiles": [], "workspace_ordering": [],
+                    "global_projects": [],
+                    "sessions": [{"id": "s1", "title": "session", "profile": "p", "project_path": "/p"}],
+                }))
+            }))
+            .route("/api/sessions/{id}/restart", post(
+                move |Path(id): Path<String>, headers: axum::http::HeaderMap, Json(body): Json<RestartSessionBody>| {
+                    let tx = tx.clone();
+                    async move {
+                        use axum::response::IntoResponse;
+                        assert_eq!(id, "s1");
+                        assert_eq!(headers[crate::daemon::RUNTIME_EPOCH_HEADER], "restart-epoch");
+                        let refused = body.extra_args.as_deref() == Some("refuse");
+                        tx.send(body).unwrap();
+                        if refused {
+                            return api_error_with_code_header(ApiErrorCode::LifecycleLocked, "busy");
+                        }
+                        ([
+                            (crate::daemon::RUNTIME_EPOCH_HEADER, "restart-epoch"),
+                            (crate::daemon::RUNTIME_REVISION_HEADER, "2"),
+                        ], Json(serde_json::json!({
+                            "outcome": {"lifecycle_generation": 1, "profile": "p", "target": null},
+                        }))).into_response()
+                    }
+                },
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("AOE_DAEMON_URL", url.as_str()),
+            ("AOE_DAEMON_TOKEN", ""),
+        ]);
+        for raw in [
+            "",
+            "  --flag 'two words' ''  ",
+            "--append-system-prompt 'line\none'",
+            "refuse",
+        ] {
+            let result = super::restart_session_dispatch(
+                "",
+                super::RestartArgs {
+                    identifier: Some("session".into()),
+                    all: false,
+                    parallel: 3,
+                    tool: None,
+                    to_profile: None,
+                    extra_args: Some(raw.into()),
+                },
+            )
+            .await;
+            if raw == "refuse" {
+                assert!(matches!(
+                    result.unwrap_err().downcast_ref::<DaemonClientError>(),
+                    Some(DaemonClientError::Status {
+                        code: Some(ApiErrorCode::LifecycleLocked),
+                        ..
+                    })
+                ));
+            } else {
+                result.unwrap();
+            }
+            let body = rx
+                .try_recv()
+                .expect("one explicit restart reached the Daemon");
+            assert_eq!(body.extra_args.as_deref(), Some(raw));
+            assert!(
+                body.tool.is_none() && body.profile.is_none() && body.command_override.is_none()
+            );
+            assert!(rx.try_recv().is_err(), "refusal must not retry the restart");
+        }
+        server.abort();
+    }
 
     #[tokio::test]
     async fn set_base_ambiguous_http_errors_omit_the_response_body() {
