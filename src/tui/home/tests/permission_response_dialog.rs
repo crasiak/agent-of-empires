@@ -339,7 +339,9 @@ fn removed_integration_session_reports_response_not_sent() {
 #[test]
 #[serial]
 fn native_permission_dispatch_re_adopts_only_a_unique_tool_after_binding_loss() {
-    use crate::tmux::test_helpers::{require_tmux, wait_for_pane_command, TmuxTestSession};
+    use crate::tmux::test_helpers::{
+        require_tmux, settle_server, wait_for_pane_command, TmuxTestSession,
+    };
     require_tmux!();
     fn tmux(args: &[&str]) -> String {
         let output = crate::tmux::TmuxCommandDeadline::new()
@@ -410,6 +412,7 @@ deny = [{ kind = "literal", value = "deny-fixture" }]
             let id = inst.id.clone();
             let session = inst.tmux_session().unwrap();
             let _owned = TmuxTestSession::from_name(session.name());
+            settle_server();
             let shell = tmux(&[
                 "new-session",
                 "-d",
