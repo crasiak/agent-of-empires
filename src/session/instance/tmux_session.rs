@@ -145,6 +145,7 @@ impl Instance {
             branch,
             sandbox.as_ref(),
             &self.effective_profile(),
+            (&self.id, &self.group_path),
         );
     }
 

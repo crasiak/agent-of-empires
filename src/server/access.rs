@@ -574,6 +574,7 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("PATCH", "/api/settings"),
     ("PUT", "/api/profiles/{name}/acp-defaults/{agent}/model"),
     ("PATCH", "/api/log-level"),
+    ("POST", "/api/tmux/status-profile"),
     ("PUT", "/api/workspace-ordering"),
     ("PATCH", "/api/sidebar-view"),
 ];
@@ -2133,6 +2134,7 @@ mod tests {
         ("POST", "/api/groups", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/groups/collapse", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/log-level", Elevation::NotElevated, "{}"),
+        ("POST", "/api/tmux/status-profile", Elevation::Elevated, "{}"),
         ("POST", "/api/login", Elevation::NotElevated, "{}"),
         ("POST", "/api/login/elevate", Elevation::NotElevated, "{}"),
         ("POST", "/api/login/logout-all", Elevation::Elevated, "{}"),

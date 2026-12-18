@@ -237,6 +237,23 @@ impl Instance {
                 };
             }
         }
+        if baseline != Some(self.status) {
+            if let Some(name) = resolved_name {
+                if crate::tmux::status_profile::configured(
+                    &self.effective_profile(),
+                    &self.id,
+                    &self.group_path,
+                ) == crate::tmux::status_profile::StatusProfile::Lean
+                {
+                    if let Err(error) = crate::tmux::status_profile::refresh_state(
+                        name,
+                        &format!("{:?}", self.status),
+                    ) {
+                        tracing::debug!(target: "tmux.status", %error, "failed to refresh lean state");
+                    }
+                }
+            }
+        }
         self.live_status_baseline = Some(self.status);
     }
 
