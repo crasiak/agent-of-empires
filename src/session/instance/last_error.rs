@@ -67,6 +67,10 @@ impl LastError {
             .filter(|rest| !rest.is_empty())
     }
 
+    pub(crate) fn is_retained_diagnostic(&self) -> bool {
+        self.absence.is_some() && self.kept
+    }
+
     pub(crate) fn absence(&self) -> Option<TmuxAbsence> {
         self.absence
     }

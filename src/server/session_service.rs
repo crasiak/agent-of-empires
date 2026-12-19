@@ -6253,16 +6253,19 @@ mod tests {
         inst
     }
 
-    /// Starts the pane `inst` resolves to, running `script`; the guard kills it.
+    /// Live fixtures are bound; retained-dead fixtures are observation-only.
     fn start_terminal_pane(
         inst: &Instance,
         script: &str,
-        remain_on_exit: bool,
+        retained_dead: bool,
     ) -> crate::tmux::test_helpers::TmuxTestSession {
         let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
         let mut args: Vec<String> = [
             "new-session",
             "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
             "-s",
             &name,
             "-x",
@@ -6276,7 +6279,7 @@ mod tests {
         .map(String::from)
         .into();
         crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
-        if remain_on_exit {
+        if retained_dead {
             crate::tmux::utils::append_remain_on_exit_args(&mut args, &name);
         }
         let _diag = crate::test_diag::on_panic(
@@ -6284,13 +6287,18 @@ mod tests {
             crate::tmux::test_helpers::server_state,
         );
         crate::tmux::test_helpers::settle_server();
-        let status = crate::tmux::tmux_command()
+        let output = crate::tmux::tmux_query_command()
             .args(args)
-            .status()
+            .output()
             .expect("tmux new-session");
-        assert!(status.success());
+        assert!(output.status.success());
+        let cleanup = crate::tmux::test_helpers::TmuxTestSession::from_name(name.clone());
+        let pane_id = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+        if !retained_dead {
+            crate::tmux::test_helpers::bind_agent_pane(&name, &pane_id);
+        }
         crate::tmux::refresh_session_cache();
-        crate::tmux::test_helpers::TmuxTestSession::from_name(name)
+        cleanup
     }
 
     const READY_AGENT_SCRIPT: &str = "echo 'ask anything'; exec cat";
@@ -6309,9 +6317,8 @@ mod tests {
     }
 
     fn pane_text(pane: &crate::tmux::test_helpers::TmuxTestSession) -> String {
-        crate::tmux::Session::from_name(pane.name())
-            .capture_pane(20)
-            .expect("capture pane")
+        let owned = crate::tmux::test_helpers::only_pane_id(pane.name());
+        crate::tmux::test_helpers::capture_owned_pane(&owned)
     }
 
     /// Claude Code 2.1.326 first-run folder-trust dialog, as `capture-pane -p -e` returns it.
@@ -6539,9 +6546,7 @@ mod tests {
         assert!(status.success());
     }
 
-    /// With the live target pinned to a pane other than pane 0, the draft check and the keys both
-    /// address the pinned pane: a draft in pane 0 alone doesn't refuse the send, one in the pinned
-    /// pane does, and then nothing is typed into either.
+    /// Draft checks and input use the recorded agent pane, not a split shell's draft.
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial]
     async fn a_terminal_send_checks_and_types_into_the_pinned_pane() {
@@ -6561,16 +6566,19 @@ mod tests {
                 vec![inst.clone()],
             );
             let session = start_terminal_pane(&inst, INPUT_BOX_SCRIPT, false);
-            let tmux = crate::tmux::Session::from_name(session.name());
             let first = crate::tmux::test_helpers::only_pane_id(session.name());
             let pinned = crate::tmux::test_helpers::split_pane(session.name(), INPUT_BOX_SCRIPT);
+            assert!(crate::tmux::tmux_command()
+                .args(["set-option", "-u", "-t", session.name(), "@aoe_agent_pane",])
+                .status()
+                .unwrap()
+                .success());
+            crate::tmux::test_helpers::bind_agent_pane(session.name(), &pinned);
             let dir = tempfile::tempdir().unwrap();
             let _pin =
                 crate::tmux::vt::register_live_target_for_test(session.name(), dir.path(), &pinned);
             let screen = |pane: &str| {
-                crate::tmux::utils::strip_ansi(
-                    &tmux.try_capture_pane_in(pane, 0).unwrap_or_default(),
-                )
+                crate::tmux::utils::strip_ansi(&crate::tmux::test_helpers::capture_owned_pane(pane))
             };
             let wait_for = |pane: &str, text: &str| {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -7121,13 +7129,56 @@ mod tests {
                 "echo 'login banner, nothing is running here'; exec sh",
                 false,
             ),
-            ("dead", "echo 'the agent exited with an error banner'", true),
+            (
+                "dead",
+                "echo 'the agent exited with an error banner'; exec cat",
+                true,
+            ),
             ("missing", "", false),
         ] {
             let id = format!("sess-term-{case}");
             let inst = terminal_turn_instance(&id, &format!("term-{case}"), "must-not-be-typed");
             let pane =
                 (!script.is_empty()).then(|| start_terminal_pane(&inst, script, remain_on_exit));
+            if case == "dead" {
+                let name = pane.as_ref().unwrap().name();
+                let owned = crate::tmux::test_helpers::only_pane_id(name);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !crate::tmux::test_helpers::capture_owned_pane(&owned)
+                    .contains("error banner")
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "banner observed before exit"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                crate::tmux::test_helpers::bind_agent_pane(name, &owned);
+                assert!(crate::tmux::tmux_command()
+                    .args(["send-keys", "-t", &owned, "C-d"])
+                    .status()
+                    .unwrap()
+                    .success());
+                crate::tmux::test_helpers::wait_for_pane_dead(&owned);
+                let history = crate::tmux::TmuxCommandDeadline::new()
+                    .run(crate::tmux::tmux_query_command().args([
+                        "capture-pane",
+                        "-p",
+                        "-e",
+                        "-S",
+                        "-2000",
+                        "-t",
+                        &owned,
+                    ]))
+                    .expect("owned dead pane history");
+                assert!(
+                    history.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&history.stderr)
+                );
+                let history = String::from_utf8(history.stdout).unwrap();
+                assert!(history.contains("error banner"), "{history:?}");
+            }
             let service = crate::server::test_support::build_test_app_state(vec![inst.clone()])
                 .session_service
                 .clone();
@@ -7401,13 +7452,19 @@ mod tests {
             },
         );
 
-        service
-            .drain_terminal_initial_turn_within("sess-grace", std::time::Duration::from_secs(10))
-            .await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            service.drain_terminal_initial_turn_within(
+                "sess-grace",
+                std::time::Duration::from_secs(10),
+            ),
+        )
+        .await
+        .expect("the initial-turn drain must finish within its budget");
 
         let (elapsed, before_typing) = observed
-            .recv()
-            .expect("the automatic-input check runs before typing");
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("the automatic-input check must reach its capture before typing");
         assert!(
             elapsed >= MARKERLESS_READY_WAIT,
             "typed after only {elapsed:?}"

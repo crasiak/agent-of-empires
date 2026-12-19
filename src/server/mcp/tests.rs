@@ -1594,6 +1594,8 @@ async fn terminal_sessions_send_and_read_through_their_pane() {
     let started = crate::tmux::tmux_command().args(&args).status().unwrap();
     assert!(started.success());
     let _cleanup = crate::tmux::test_helpers::TmuxTestSession::from_name(pane.name());
+    let owned = crate::tmux::test_helpers::only_pane_id(pane.name());
+    crate::tmux::test_helpers::bind_agent_pane(pane.name(), &owned);
     let pane_shows = |needle: &'static str| {
         let (app, live_id) = (app.clone(), live_id.clone());
         async move {
@@ -1701,6 +1703,7 @@ async fn an_mcp_send_types_into_the_pane_it_checked() {
             },
         );
         wait_for_pane_command(&checked, "cat");
+        crate::tmux::test_helpers::bind_agent_pane(session.name(), &checked);
         if then == Then::Draft {
             // The draft's clear, at the send's first read of it, would let a wait type.
             let target = checked.clone();
