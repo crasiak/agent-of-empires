@@ -1,0 +1,586 @@
+#!/usr/bin/env python3
+"""Local unsigned pane-send spool and held-open Cove transport."""
+import argparse
+import contextlib
+import ctypes
+import datetime
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import selectors
+import struct
+import sys
+import time
+import uuid
+import stat
+
+MAX_FRAME = 65536
+TYPES = {"HELLO", "OUT", "FETCHED", "NACK", "BYE"}
+SESSION = re.compile(r"[0-9a-f]{16}\Z")
+ULID = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}\Z")
+DEFAULT_ROOT = Path.home() / ".local/state/aoe-cove-stream/cove"
+
+
+class Stop(Exception):
+    pass
+
+
+def canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def digest(record):
+    return hashlib.sha256(canonical(record)).hexdigest()
+
+
+def syncdir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def directory(path):
+    path = Path(path).absolute()
+    missing = []
+    current = path
+    while not current.exists() and not current.is_symlink():
+        missing.append(current)
+        current = current.parent
+    for parent in (current, *current.parents):
+        if parent.is_symlink() and parent.lstat().st_uid == os.getuid():
+            raise Stop("symlink-directory-refused")
+    for child in reversed(missing):
+        try:
+            child.mkdir(mode=0o700)
+            syncdir(child.parent)
+        except FileExistsError:
+            pass
+        info = child.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise Stop("nonprivate-directory-refused")
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise Stop("nonprivate-directory-refused")
+
+
+def atomic(path, data):
+    if path.exists() or path.is_symlink():
+        private_file(path)
+    temp = path.parent / (".writing-" + uuid.uuid4().hex)
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temp, path)
+    syncdir(path.parent)
+
+
+@contextlib.contextmanager
+def locked(root, name="lock", nonblocking=False):
+    directory(root)
+    fd = os.open(root / name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        private_file(root / name)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+        except BlockingIOError:
+            raise Stop("runner-already-active") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+
+def existing_directory(path):
+    path = Path(path).absolute()
+    for parent in (path, *path.parents):
+        if parent.is_symlink() and parent.lstat().st_uid == os.getuid():
+            raise Stop("symlink-directory-refused")
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise Stop("nonprivate-directory-refused")
+
+
+@contextlib.contextmanager
+def read_locked(root):
+    existing_directory(root)
+    path = root / "lock"
+    private_file(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)
+
+
+def active_lock(root, name):
+    path = root / name
+    if not path.exists() and not path.is_symlink():
+        return False
+    private_file(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+    finally:
+        os.close(fd)
+
+
+def empty_status():
+    return {"initialized": False, "connected": False, "waiting_cove_to_mac": 0, "waiting_mac_to_cove": 0, "pending": 0, "uncertain": 0, "nack": 0, "durable_cursor": 0, "last_good_exchange": None, "oldest_age_seconds": 0, "catchup": "incomplete"}
+
+
+def strict_json(data):
+    def pairs(values):
+        result = {}
+        for key, value in values:
+            if key in result:
+                raise ValueError("duplicate-key")
+            result[key] = value
+        return result
+
+    def invalid(value):
+        raise ValueError("nonfinite-json")
+
+    if isinstance(data, (bytes, bytearray)):
+        data = data.decode("utf-8")
+    def finite_float(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("nonfinite-json")
+        return number
+
+    try:
+        return json.loads(data, object_pairs_hook=pairs, parse_constant=invalid, parse_float=finite_float)
+    except RecursionError:
+        raise ValueError("json-too-deep") from None
+
+
+def private_file(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise Stop("nonprivate-file-refused")
+
+
+def load_json(path):
+    private_file(path)
+    return strict_json(path.read_bytes())
+
+
+def ledger_read(root):
+    path = root / "ledger.jsonl"
+    if not path.exists():
+        return []
+    private_file(path)
+    data = path.read_bytes()
+    if data and not data.endswith(b"\n"):
+        raise Stop("ledger-torn-preserved")
+    try:
+        rows = [strict_json(line) for line in data.splitlines()]
+        if any(not isinstance(row, dict) for row in rows):
+            raise ValueError()
+        return rows
+    except (ValueError, UnicodeError):
+        raise Stop("ledger-invalid-preserved") from None
+
+
+def append(root, row):
+    path = root / "ledger.jsonl"
+    if path.exists() or path.is_symlink():
+        private_file(path)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "ab") as stream:
+        stream.write(canonical(row) + b"\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    syncdir(root)
+
+
+def valid_seq(seq):
+    if type(seq) is not int or not 1 <= seq <= 99999999999999999999:
+        raise Stop("invalid-sequence")
+    return seq
+
+
+def identity(seq, record):
+    valid_seq(seq)
+    if not isinstance(record, dict) or set(record) != {"v", "kind", "id", "from", "to", "body", "created_at"}:
+        raise Stop("invalid-record")
+    if type(record["v"]) is not int or record["v"] != 0 or record["kind"] != "aoe-pane-send":
+        raise Stop("invalid-record-kind")
+    if not isinstance(record["id"], str) or not ULID.fullmatch(record["id"]):
+        raise Stop("invalid-message-id")
+    for key in ("from", "to"):
+        endpoint = record[key]
+        if not isinstance(endpoint, dict) or set(endpoint) != {"session", "host"}:
+            raise Stop("invalid-endpoint")
+        if not isinstance(endpoint["session"], str) or not SESSION.fullmatch(endpoint["session"]):
+            raise Stop("invalid-session-id")
+        if not isinstance(endpoint["host"], str) or len(endpoint["host"]) > 64:
+            raise Stop("invalid-host")
+    body = record["body"]
+    if not isinstance(body, str) or len(body.encode("utf-8")) > 16384 or any((ord(c) < 32 or 127 <= ord(c) <= 159) and c != "\n" for c in body):
+        raise Stop("invalid-body")
+    try:
+        created = datetime.datetime.fromisoformat(record["created_at"].replace("Z", "+00:00"))
+        if created.utcoffset() is None:
+            raise ValueError()
+    except (ValueError, TypeError, AttributeError):
+        raise Stop("invalid-created-at") from None
+    return {"seq": seq, "id": record["id"], "sha256": digest(record)}
+
+
+def filename(seq, mid):
+    valid_seq(seq)
+    if not ULID.fullmatch(mid):
+        raise Stop("invalid-message-id")
+    return f"{seq:020d}-{mid}.json"
+
+
+def encode(frame):
+    if frame.get("type") not in TYPES:
+        raise Stop("invalid-frame-type")
+    raw = canonical(frame)
+    if not 0 < len(raw) <= MAX_FRAME:
+        raise Stop("frame-too-large")
+    return struct.pack(">I", len(raw)) + raw
+
+
+class Decoder:
+    def __init__(self):
+        self.buffer = bytearray()
+
+    def feed(self, data):
+        self.buffer.extend(data)
+        frames = []
+        while len(self.buffer) >= 4:
+            size = struct.unpack(">I", self.buffer[:4])[0]
+            if not 0 < size <= MAX_FRAME:
+                raise Stop("invalid-frame-size")
+            if len(self.buffer) < size + 4:
+                break
+            try:
+                frame = strict_json(self.buffer[4:4 + size])
+            except (ValueError, UnicodeError):
+                raise Stop("invalid-frame-json") from None
+            del self.buffer[:4 + size]
+            if not isinstance(frame, dict) or frame.get("type") not in TYPES:
+                raise Stop("invalid-frame-type")
+            frames.append(frame)
+        return frames
+
+
+def exchange(readfd, writefd, receive, tick, initial, watcher=None, interval=None, wake=None):
+    """One selector loop for both production inotify and injected event pipes."""
+    decoder = Decoder()
+    outgoing = bytearray(b"".join(encode(frame) for frame in initial))
+    selector = selectors.DefaultSelector()
+    selector.register(readfd, selectors.EVENT_READ, "input")
+    if watcher is not None:
+        selector.register(watcher, selectors.EVENT_READ, "watch")
+    os.set_blocking(writefd, False)
+    writing = False
+    try:
+        while True:
+            for frame in tick():
+                outgoing.extend(encode(frame))
+            if outgoing and not writing:
+                selector.register(writefd, selectors.EVENT_WRITE, "output")
+                writing = True
+            elif not outgoing and writing:
+                selector.unregister(writefd)
+                writing = False
+            for key, _ in selector.select(interval):
+                if key.data == "watch":
+                    os.read(watcher, 65536)
+                    if wake:
+                        wake()
+                elif key.data == "output":
+                    try:
+                        count = os.write(writefd, outgoing)
+                        del outgoing[:count]
+                    except BlockingIOError:
+                        pass
+                else:
+                    data = os.read(readfd, 65536)
+                    if not data:
+                        if decoder.buffer:
+                            raise Stop("truncated-frame")
+                        return
+                    for frame in decoder.feed(data):
+                        if frame["type"] == "BYE":
+                            return
+                        for response in receive(frame):
+                            outgoing.extend(encode(response))
+    finally:
+        selector.close()
+        os.set_blocking(writefd, True)
+
+
+def mint_ulid():
+    number = (int(time.time() * 1000) << 80) | int.from_bytes(os.urandom(10), "big")
+    alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    return "".join(alphabet[(number >> (5 * i)) & 31] for i in reversed(range(26)))
+
+
+class Cove:
+    def __init__(self, root, readonly=False):
+        self.root = Path(root)
+        check_directory = existing_directory if readonly else directory
+        if self.root.parent.name == "aoe-cove-stream":
+            check_directory(self.root.parent)
+        check_directory(self.root)
+        for name in ("out", "sent"):
+            check_directory(self.root / name)
+        if readonly:
+            return
+        with locked(self.root):
+            refused = {(row["seq"], row["id"]) for row in self.rows() if row.get("state") == "nack"}
+            for seq, mid in refused:
+                source = self.root / "sent" / filename(seq, mid)
+                if source.exists():
+                    target = self.root / "out" / source.name
+                    if target.exists():
+                        raise Stop("spool-conflict")
+                    os.replace(source, target)
+                    syncdir(self.root / "sent")
+                    syncdir(self.root / "out")
+
+    def rows(self):
+        return ledger_read(self.root)
+
+    def records(self):
+        records = {}
+        for folder in ("out", "sent"):
+            for path in (self.root / folder).glob("*.json"):
+                value = load_json(path)
+                key = identity(value["seq"], value["record"])
+                if path.name != filename(key["seq"], key["id"]) or key["seq"] in records:
+                    raise Stop("spool-conflict")
+                records[key["seq"]] = (path, value, key)
+        return records
+
+    def post(self, recipient, sender, body):
+        record = {"v": 0, "kind": "aoe-pane-send", "id": mint_ulid(), "from": {"session": sender, "host": "cove"}, "to": {"session": recipient, "host": "yakyak"}, "body": body, "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat()}
+        with locked(self.root):
+            self.rows()
+            marker = self.root / "writers-stopped.json"
+            if marker.exists() or marker.is_symlink():
+                raise Stop("writers-stopped")
+            numbers = []
+            for folder in ("out", "sent"):
+                for path in (self.root / folder).glob("*.json"):
+                    match = re.fullmatch(r"([0-9]{20})-([0-7][0-9A-HJKMNP-TV-Z]{25})\.json", path.name)
+                    if match is None:
+                        raise Stop("invalid-spool-filename")
+                    numbers.append(int(match[1]))
+            seq = max(numbers, default=0) + 1
+            key = identity(seq, record)
+            atomic(self.root / "out" / filename(seq, key["id"]), canonical({"seq": seq, "record": record}))
+        return key
+
+    def serve(self, readfd, writefd, watcher=None):
+        with contextlib.ExitStack() as stack:
+            with locked(self.root):
+                stack.enter_context(locked(self.root, "serve.lock", nonblocking=True))
+                atomic(self.root / "connection.json", canonical({"connected": False}))
+            try:
+                self._serve(readfd, writefd, watcher)
+            finally:
+                with locked(self.root):
+                    atomic(self.root / "connection.json", canonical({"connected": False}))
+
+    def _serve(self, readfd, writefd, watcher=None):
+        owned = watcher is None
+        if owned:
+            if not sys.platform.startswith("linux"):
+                raise Stop("linux-inotify-required")
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.inotify_init1.argtypes = [ctypes.c_int]
+            libc.inotify_init1.restype = ctypes.c_int
+            libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+            libc.inotify_add_watch.restype = ctypes.c_int
+            watcher = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+            if watcher < 0:
+                raise Stop("inotify-init-failed")
+            # Register before scanning so publication cannot fall between scan and watch.
+            if libc.inotify_add_watch(watcher, os.fsencode(self.root / "out"), 0x80 | 0x100) < 0:
+                os.close(watcher)
+                raise Stop("inotify-watch-failed")
+        peer = None
+        offered = set()
+        inflight = set()
+        with locked(self.root):
+            snapshot = self.records()
+            refused = {row["seq"] for row in self.rows() if row.get("state") == "nack"}
+        dirty = False
+        highest = max(snapshot, default=0)
+
+        def receive(frame):
+            nonlocal peer
+            kind = frame["type"]
+            if kind == "HELLO" and peer is None:
+                if type(frame.get("v")) is not int or frame.get("v") != 0 or frame.get("host") != "yakyak" or type(frame.get("cursor")) is not int or frame["cursor"] < 0 or frame["cursor"] > highest:
+                    raise Stop("invalid-peer-hello")
+                peer = frame["cursor"]
+                with locked(self.root):
+                    atomic(self.root / "connection.json", canonical({"connected": True}))
+                    atomic(self.root / "cursor.json", canonical({"cursor": peer}))
+                    append(self.root, {"state": "exchange", "at": time.time()})
+                return []
+            if peer is None or kind not in {"FETCHED", "NACK"}:
+                raise Stop("unexpected-frame")
+            seq = valid_seq(frame.get("seq"))
+            with locked(self.root):
+                if seq not in snapshot:
+                    raise Stop("unknown-ack")
+                _, _, key = snapshot[seq]
+                name = filename(seq, key["id"])
+                path = self.root / "out" / name
+                if not path.exists():
+                    path = self.root / "sent" / name
+                value = load_json(path)
+                if identity(value["seq"], value["record"]) != key:
+                    raise Stop("ack-spool-conflict")
+                if frame.get("id") != key["id"] or (kind == "FETCHED" and frame.get("sha256") != key["sha256"]):
+                    raise Stop("ack-conflict")
+                if kind == "NACK":
+                    append(self.root, {**key, "state": "nack", "reason": "peer-refused", "at": time.time()})
+                    refused.add(seq)
+                    if path.parent.name == "sent":
+                        os.replace(path, self.root / "out" / path.name)
+                        syncdir(self.root / "sent")
+                        syncdir(self.root / "out")
+                elif path.parent.name == "out" and seq not in refused:
+                    os.replace(path, self.root / "sent" / path.name)
+                    syncdir(self.root / "out")
+                    syncdir(self.root / "sent")
+                if kind == "FETCHED":
+                    append(self.root, {**key, "state": "fetched", "at": time.time()})
+                append(self.root, {"state": "exchange", "at": time.time()})
+            inflight.discard(seq)
+            return []
+
+        def wake():
+            nonlocal dirty
+            dirty = True
+
+        def tick():
+            nonlocal dirty, snapshot
+            if dirty:
+                with locked(self.root):
+                    snapshot = self.records()
+                dirty = False
+            if peer is None or len(inflight) >= 4:
+                return []
+            frames = []
+            for seq, (path, value, _) in sorted(snapshot.items()):
+                if (seq > peer or path.parent.name == "out") and seq not in offered and seq not in refused:
+                    frames.append({"type": "OUT", **value})
+                    offered.add(seq)
+                    inflight.add(seq)
+                    if len(inflight) == 4:
+                        break
+            return frames
+
+        try:
+            exchange(readfd, writefd, receive, tick, [{"type": "HELLO", "v": 0, "host": "cove", "cursor": 0, "highest_staged_seq": highest}], watcher=watcher, wake=wake)
+        finally:
+            if owned:
+                os.close(watcher)
+
+    def stop_writer(self):
+        with locked(self.root):
+            marker = self.root / "writers-stopped.json"
+            if marker.exists() or marker.is_symlink():
+                result = load_json(marker)
+                if not isinstance(result, dict) or set(result) != {"v", "at", "highest_seq"} or type(result["v"]) is not int or result["v"] != 0 or type(result["highest_seq"]) is not int or result["highest_seq"] < 0 or type(result["at"]) not in (int, float):
+                    raise Stop("writer-stop-invalid-preserved")
+            else:
+                result = {"v": 0, "at": time.time(), "highest_seq": max(self.records(), default=0)}
+                atomic(marker, canonical(result))
+            return result
+
+    def status(self):
+        with read_locked(self.root):
+            rows = self.rows()
+            records = self.records()
+            for row in rows:
+                if row.get("state") not in {"exchange", "fetched", "nack"} or type(row.get("at")) not in (int, float):
+                    raise Stop("ledger-state-invalid-preserved")
+                if row["state"] in {"fetched", "nack"}:
+                    seq = valid_seq(row.get("seq"))
+                    if seq not in records or any(row.get(k) != records[seq][2][k] for k in ("seq", "id", "sha256")):
+                        raise Stop("ledger-identity-invalid-preserved")
+            marker = self.root / "writers-stopped.json"
+            stopped = marker.exists() or marker.is_symlink()
+            if stopped:
+                value = load_json(marker)
+                if not isinstance(value, dict) or set(value) != {"v", "at", "highest_seq"} or value["v"] != 0 or type(value["highest_seq"]) is not int or value["highest_seq"] < 0 or type(value["at"]) not in (int, float):
+                    raise Stop("writer-stop-invalid-preserved")
+            connection = self.root / "connection.json"
+            connected = False
+            if connection.exists() or connection.is_symlink():
+                value = load_json(connection)
+                if not isinstance(value, dict) or set(value) != {"connected"} or type(value["connected"]) is not bool:
+                    raise Stop("connection-invalid-preserved")
+                connected = value["connected"] and active_lock(self.root, "serve.lock")
+        refused = {row["seq"] for row in rows if row.get("state") == "nack"}
+        waiting = [value[1]["record"] for seq, value in records.items() if value[0].parent.name == "out"]
+        fetched = {seq for seq, value in records.items() if value[0].parent.name == "sent"} | {row["seq"] for row in rows if row.get("state") == "fetched"}
+        cursor = 0
+        while cursor + 1 in fetched:
+            cursor += 1
+        return {"initialized": True, "connected": connected, "writer_stopped": stopped, "highest_staged_seq": max(records, default=0), "last_good_exchange": max((r["at"] for r in rows if r.get("state") == "exchange"), default=None), "waiting_cove_to_mac": len(waiting), "waiting_mac_to_cove": 0, "oldest_age_seconds": max([0] + [time.time() - datetime.datetime.fromisoformat(r["created_at"].replace("Z", "+00:00")).timestamp() for r in waiting]), "durable_cursor": cursor, "pending": len(waiting), "uncertain": 0, "nack": len(refused)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
+    commands = parser.add_subparsers(dest="command", required=True)
+    post = commands.add_parser("post")
+    post.add_argument("--to", required=True)
+    commands.add_parser("serve")
+    commands.add_parser("status")
+    commands.add_parser("stop-writer")
+    args = parser.parse_args()
+    if args.command == "status":
+        if not args.root.exists() and not args.root.is_symlink():
+            result = empty_status()
+        else:
+            result = Cove(args.root, readonly=True).status()
+        print(json.dumps(result, sort_keys=True))
+        return
+    cove = Cove(args.root)
+    if args.command == "post":
+        raw = sys.stdin.buffer.read(16385)
+        try:
+            body = raw.decode("utf-8")
+        except UnicodeError:
+            raise Stop("invalid-body-utf8") from None
+        print(json.dumps(cove.post(args.to, os.environ.get("AOE_INSTANCE_ID", ""), body)))
+    elif args.command == "serve":
+        cove.serve(sys.stdin.fileno(), sys.stdout.fileno())
+    elif args.command == "stop-writer":
+        print(json.dumps(cove.stop_writer(), sort_keys=True))
+    else:
+        print(json.dumps(cove.status(), sort_keys=True))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Stop, OSError, ValueError, KeyError, TypeError):
+        print("aoe-cove-stream: stopped; inspect local status and retained spool", file=sys.stderr)
+        sys.exit(1)
