@@ -1,0 +1,633 @@
+#!/usr/bin/env python3
+"""Unsigned Cove receiver; production pane delivery is held unqualified."""
+import argparse
+import contextlib
+import datetime
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import selectors
+import struct
+import sys
+import time
+import uuid
+import stat
+import subprocess
+import shutil
+import threading
+
+MAX_FRAME = 65536
+TYPES = {"HELLO", "OUT", "FETCHED", "NACK", "BYE"}
+SESSION = re.compile(r"[0-9a-f]{16}\Z")
+ULID = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}\Z")
+DEFAULT_ROOT = Path.home() / ".local/state/aoe-cove-stream/cove"
+
+
+class Stop(Exception):
+    pass
+
+
+class StorageFailure(Stop):
+    pass
+
+
+def canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def digest(record):
+    return hashlib.sha256(canonical(record)).hexdigest()
+
+
+def syncdir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def directory(path):
+    path = Path(path).absolute()
+    missing = []
+    current = path
+    while not current.exists() and not current.is_symlink():
+        missing.append(current)
+        current = current.parent
+    for parent in (current, *current.parents):
+        if parent.is_symlink() and parent.lstat().st_uid == os.getuid():
+            raise Stop("symlink-directory-refused")
+    for child in reversed(missing):
+        try:
+            child.mkdir(mode=0o700)
+            syncdir(child.parent)
+        except FileExistsError:
+            pass
+        info = child.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise Stop("nonprivate-directory-refused")
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise Stop("nonprivate-directory-refused")
+
+
+def atomic(path, data):
+    if path.exists() or path.is_symlink():
+        private_file(path)
+    temp = path.parent / (".writing-" + uuid.uuid4().hex)
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temp, path)
+    syncdir(path.parent)
+
+
+@contextlib.contextmanager
+def locked(root, name="lock", nonblocking=False):
+    directory(root)
+    fd = os.open(root / name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        private_file(root / name)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+        except BlockingIOError:
+            raise Stop("runner-already-active") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def strict_json(data):
+    def pairs(values):
+        result = {}
+        for key, value in values:
+            if key in result:
+                raise ValueError("duplicate-key")
+            result[key] = value
+        return result
+
+    def invalid(value):
+        raise ValueError("nonfinite-json")
+
+    if isinstance(data, (bytes, bytearray)):
+        data = data.decode("utf-8")
+    def finite_float(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("nonfinite-json")
+        return number
+
+    try:
+        return json.loads(data, object_pairs_hook=pairs, parse_constant=invalid, parse_float=finite_float)
+    except RecursionError:
+        raise ValueError("json-too-deep") from None
+
+
+def private_file(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise StorageFailure("nonprivate-file-refused")
+
+
+def load_json(path):
+    private_file(path)
+    return strict_json(path.read_bytes())
+
+
+def ledger_read(root):
+    path = root / "ledger.jsonl"
+    if not path.exists():
+        return []
+    private_file(path)
+    data = path.read_bytes()
+    if data and not data.endswith(b"\n"):
+        raise Stop("ledger-torn-preserved")
+    try:
+        rows = [strict_json(line) for line in data.splitlines()]
+        if any(not isinstance(row, dict) for row in rows):
+            raise ValueError()
+        return rows
+    except (ValueError, UnicodeError):
+        raise Stop("ledger-invalid-preserved") from None
+
+
+def append(root, row):
+    path = root / "ledger.jsonl"
+    if path.exists() or path.is_symlink():
+        private_file(path)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "ab") as stream:
+        stream.write(canonical(row) + b"\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    syncdir(root)
+
+
+def valid_seq(seq):
+    if type(seq) is not int or not 1 <= seq <= 99999999999999999999:
+        raise Stop("invalid-sequence")
+    return seq
+
+
+def identity(seq, record):
+    valid_seq(seq)
+    if not isinstance(record, dict) or set(record) != {"v", "kind", "id", "from", "to", "body", "created_at"}:
+        raise Stop("invalid-record")
+    if type(record["v"]) is not int or record["v"] != 0 or record["kind"] != "aoe-pane-send":
+        raise Stop("invalid-record-kind")
+    if not isinstance(record["id"], str) or not ULID.fullmatch(record["id"]):
+        raise Stop("invalid-message-id")
+    for key in ("from", "to"):
+        endpoint = record[key]
+        if not isinstance(endpoint, dict) or set(endpoint) != {"session", "host"}:
+            raise Stop("invalid-endpoint")
+        if not isinstance(endpoint["session"], str) or not SESSION.fullmatch(endpoint["session"]):
+            raise Stop("invalid-session-id")
+        if not isinstance(endpoint["host"], str) or len(endpoint["host"]) > 64:
+            raise Stop("invalid-host")
+    body = record["body"]
+    if not isinstance(body, str) or len(body.encode("utf-8")) > 16384 or any((ord(c) < 32 or 127 <= ord(c) <= 159) and c != "\n" for c in body):
+        raise Stop("invalid-body")
+    try:
+        created = datetime.datetime.fromisoformat(record["created_at"].replace("Z", "+00:00"))
+        if created.utcoffset() is None:
+            raise ValueError()
+    except (ValueError, TypeError, AttributeError):
+        raise Stop("invalid-created-at") from None
+    return {"seq": seq, "id": record["id"], "sha256": digest(record)}
+
+
+def filename(seq, mid):
+    valid_seq(seq)
+    if not ULID.fullmatch(mid):
+        raise Stop("invalid-message-id")
+    return f"{seq:020d}-{mid}.json"
+
+
+def encode(frame):
+    if frame.get("type") not in TYPES:
+        raise Stop("invalid-frame-type")
+    raw = canonical(frame)
+    if not 0 < len(raw) <= MAX_FRAME:
+        raise Stop("frame-too-large")
+    return struct.pack(">I", len(raw)) + raw
+
+
+class Decoder:
+    def __init__(self):
+        self.buffer = bytearray()
+
+    def feed(self, data):
+        self.buffer.extend(data)
+        frames = []
+        while len(self.buffer) >= 4:
+            size = struct.unpack(">I", self.buffer[:4])[0]
+            if not 0 < size <= MAX_FRAME:
+                raise Stop("invalid-frame-size")
+            if len(self.buffer) < size + 4:
+                break
+            try:
+                frame = strict_json(self.buffer[4:4 + size])
+            except (ValueError, UnicodeError):
+                raise Stop("invalid-frame-json") from None
+            del self.buffer[:4 + size]
+            if not isinstance(frame, dict) or frame.get("type") not in TYPES:
+                raise Stop("invalid-frame-type")
+            frames.append(frame)
+        return frames
+
+
+def exchange(readfd, writefd, receive, tick, initial, watcher=None, interval=None, wake=None):
+    """One selector loop for both production inotify and injected event pipes."""
+    decoder = Decoder()
+    outgoing = bytearray(b"".join(encode(frame) for frame in initial))
+    selector = selectors.DefaultSelector()
+    selector.register(readfd, selectors.EVENT_READ, "input")
+    if watcher is not None:
+        selector.register(watcher, selectors.EVENT_READ, "watch")
+    os.set_blocking(writefd, False)
+    writing = False
+    try:
+        while True:
+            for frame in tick():
+                outgoing.extend(encode(frame))
+            if outgoing and not writing:
+                selector.register(writefd, selectors.EVENT_WRITE, "output")
+                writing = True
+            elif not outgoing and writing:
+                selector.unregister(writefd)
+                writing = False
+            for key, _ in selector.select(interval):
+                if key.data == "watch":
+                    os.read(watcher, 65536)
+                    if wake:
+                        wake()
+                elif key.data == "output":
+                    try:
+                        count = os.write(writefd, outgoing)
+                        del outgoing[:count]
+                    except BlockingIOError:
+                        pass
+                else:
+                    data = os.read(readfd, 65536)
+                    if not data:
+                        if decoder.buffer:
+                            raise Stop("truncated-frame")
+                        return
+                    for frame in decoder.feed(data):
+                        if frame["type"] == "BYE":
+                            return
+                        for response in receive(frame):
+                            outgoing.extend(encode(response))
+    finally:
+        selector.close()
+        os.set_blocking(writefd, True)
+
+
+SSH = ["/usr/bin/ssh", "-T", "-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "cove", "/data/home/jws/aoe-spikes/bin/aoe-cove-stream-cove", "serve"]
+PROFILE = "work-headroom-ledger"
+
+
+def synchronized(method):
+    def call(self, *args, **kwargs):
+        with self.mutex:
+            if self.storage_failed:
+                raise StorageFailure("storage-recovery-required")
+            try:
+                return method(self, *args, **kwargs)
+            except (OSError, StorageFailure):
+                self.storage_failed = True
+                raise StorageFailure("storage-recovery-required") from None
+    return call
+
+
+class Mac:
+    def __init__(self, root, clock=time.time):
+        raw_root = str(Path(root).absolute())
+        if any(ord(c) < 32 or 127 <= ord(c) <= 159 or c in "\u2028\u2029" for c in raw_root):
+            raise Stop("unsafe-root-path")
+        if Path(root).parent.name == "aoe-cove-stream":
+            directory(Path(root).parent)
+        directory(Path(root))
+        self.root = Path(root).resolve()
+        self.mutex = threading.RLock()
+        self.storage_failed = False
+        self.wakeup = threading.Event()
+        self.worker_error = None
+        self.clock = clock
+        for name in ("in", "conflict", "delivered"):
+            directory(self.root / name)
+        self.rows = ledger_read(self.root)
+        self.items = {}
+        self.blocked = None
+        self.cursor = 0
+        self.announced = set()
+        self.recover()
+
+    @synchronized
+    def event(self, row):
+        row = {**row, "at": self.clock()}
+        append(self.root, row)
+        self.rows.append(row)
+
+    @synchronized
+    def recover(self):
+        for path in sorted((self.root / "in").glob("*.json")):
+            value = load_json(path)
+            key = identity(value["seq"], value["record"])
+            if path.name != filename(key["seq"], key["id"]) or key["seq"] in self.items or any(item["id"] == key["id"] for item in self.items.values()):
+                raise Stop("staging-conflict-preserved")
+            self.items[key["seq"]] = {**key, "record": value["record"], "state": None}
+        states = {"pending", "uncertain", "delivered", "nack"}
+        for row in self.rows:
+            if row.get("state") in states:
+                item = self.items.get(row.get("seq"))
+                if item is None or any(row.get(k) != item[k] for k in ("seq", "id", "sha256")) or not isinstance(row.get("at"), (int, float)):
+                    raise Stop("ledger-identity-invalid-preserved")
+                if row["state"] == "uncertain" and (row.get("recipient") != item["record"]["to"]["session"] or not isinstance(row.get("line_sha256"), str)):
+                    raise Stop("ledger-attempt-invalid-preserved")
+                item["state"] = row["state"]
+            elif row.get("state") == "conflict":
+                seq = valid_seq(row.get("blocked"))
+                self.blocked = min(self.blocked or seq, seq)
+            elif row.get("state") not in {"exchange", "checkpoint"}:
+                raise Stop("ledger-state-invalid-preserved")
+        # A published record or conflict can survive a crash before its ledger append.
+        for path in (self.root / "conflict").glob("*.json"):
+            value = load_json(path)
+            key = identity(value["seq"], value["record"])
+            related = [key["seq"]] + [seq for seq, item in self.items.items() if item["id"] == key["id"]]
+            seq = min(related)
+            if self.blocked is None or seq < self.blocked:
+                self.event({"state": "conflict", "blocked": seq})
+                self.blocked = seq
+        for item in self.items.values():
+            if item["state"] is None:
+                self.disposition(item, "pending")
+        self.advance()
+
+    def key(self, item):
+        return {key: item[key] for key in ("seq", "id", "sha256")}
+
+    @synchronized
+    def disposition(self, item, state, **metadata):
+        self.event({**self.key(item), "state": state, **metadata})
+        item["state"] = state
+        self.snapshot()
+
+    @synchronized
+    def advance(self):
+        cursor = 0
+        while cursor + 1 in self.items and (self.blocked is None or cursor + 1 < self.blocked):
+            cursor += 1
+        self.cursor = cursor
+        atomic(self.root / "cursor.json", canonical({"cursor": cursor}))
+        self.snapshot()
+
+    @synchronized
+    def receive(self, frame):
+        if frame.get("type") != "OUT":
+            raise Stop("unexpected-frame")
+        record = frame.get("record")
+        key = identity(frame.get("seq"), record)
+        item = self.items.get(key["seq"])
+        previous = next((value for value in self.items.values() if value["id"] == key["id"]), None)
+        conflict = (item is not None and self.key(item) != key) or (previous is not None and self.key(previous) != key)
+        if conflict:
+            atomic(self.root / "conflict" / (filename(key["seq"], key["id"]) + "." + uuid.uuid4().hex + ".json"), canonical({"seq": key["seq"], "record": record}))
+            blocked = min(key["seq"], previous["seq"] if previous else key["seq"])
+            self.event({"state": "conflict", "blocked": blocked})
+            self.blocked = min(self.blocked or blocked, blocked)
+            self.advance()
+            return [{"type": "NACK", "seq": key["seq"], "id": key["id"], "reason": "identity-conflict"}]
+        if item is None:
+            atomic(self.root / "in" / filename(key["seq"], key["id"]), canonical({"seq": key["seq"], "record": record}))
+            item = {**key, "record": record, "state": None}
+            self.items[key["seq"]] = item
+            self.disposition(item, "pending")
+            self.advance()
+        self.event({"state": "exchange"})
+        self.snapshot()
+        self.wakeup.set()
+        responses = [{"type": "FETCHED", **key}]
+        if item["state"] == "nack":
+            responses.append(self.nack_frame(item))
+            self.announced.add(item["seq"])
+        return responses
+
+    def nack_frame(self, item):
+        return {"type": "NACK", "seq": item["seq"], "id": item["id"], "reason": "recipient-refused"}
+
+    def line(self, item):
+        record = item["record"]
+        body = record["body"]
+        if any(c in body for c in ("\n", "\u2028", "\u2029")) or len(body) > 500:
+            path = self.root / "delivered" / filename(item["seq"], item["id"])
+            atomic(path, canonical(record))
+            body = "message file: " + str(path)
+        return f"[from Cove {record['from']['session']}, unverified] [message {item['id']}] {body}"
+
+    @synchronized
+    def snapshot(self):
+        atomic(self.root / "status.json", canonical(self.status()))
+
+    def rate_ready(self, recipient):
+        if any(item["state"] == "uncertain" and item["record"]["to"]["session"] == recipient for item in self.items.values()):
+            return False
+        completed = [row for row in self.rows if row.get("state") == "delivered" and self.items[row["seq"]]["record"]["to"]["session"] == recipient and self.clock() - row["at"] < 60]
+        return len(completed) < 10
+
+    def tick_delivery(self, aoe):
+        with self.mutex:
+            candidates = [item for seq, item in sorted(self.items.items()) if seq <= self.cursor and (self.blocked is None or seq < self.blocked) and item["state"] == "pending"]
+        checked = set()
+        for item in candidates:
+            recipient = item["record"]["to"]["session"]
+            if recipient in checked:
+                continue
+            checked.add(recipient)
+            with self.mutex:
+                if not self.rate_ready(recipient):
+                    continue
+            readiness = aoe.ready(recipient)
+            with self.mutex:
+                if item["state"] != "pending" or item["seq"] > self.cursor or (self.blocked is not None and item["seq"] >= self.blocked):
+                    continue
+                if readiness == "refused":
+                    self.disposition(item, "nack", reason="recipient-refused")
+                    return True
+                if readiness is None or not self.rate_ready(recipient):
+                    continue
+                line = self.line(item)
+                # This fsync precedes even starting the side-effecting subprocess.
+                self.disposition(item, "uncertain", recipient=recipient, line_sha256=hashlib.sha256(line.encode("utf-8")).hexdigest(), conversation=readiness)
+            success = aoe.send(recipient, line)
+            if success and aoe.confirm(recipient, line, readiness):
+                self.disposition(item, "delivered")
+            return True
+        return False
+
+    @contextlib.contextmanager
+    def delivery_worker(self, aoe):
+        stopping = threading.Event()
+
+        def work():
+            try:
+                while not stopping.is_set():
+                    self.wakeup.wait()
+                    self.wakeup.clear()
+                    while not stopping.is_set() and self.tick_delivery(aoe):
+                        pass
+            except BaseException as error:
+                self.worker_error = error
+
+        thread = threading.Thread(target=work, name="local-pane-delivery")
+        thread.start()
+        self.wakeup.set()
+        try:
+            yield
+        finally:
+            stopping.set()
+            self.wakeup.set()
+            thread.join()
+
+    def serve(self, readfd, writefd, aoe, interval=1):
+        peer = False
+        self.announced = set()
+
+        def receive(frame):
+            nonlocal peer
+            if not peer:
+                if frame.get("type") != "HELLO" or type(frame.get("v")) is not int or frame.get("v") != 0 or frame.get("host") != "cove" or type(frame.get("highest_staged_seq")) is not int or frame["highest_staged_seq"] < 0:
+                    raise Stop("invalid-peer-hello")
+                peer = True
+                self.event({"state": "checkpoint", "highest": frame["highest_staged_seq"]})
+                self.event({"state": "exchange"})
+                self.snapshot()
+                return []
+            return self.receive(frame)
+
+        def tick():
+            if not peer:
+                return []
+            if self.worker_error is not None:
+                raise Stop("delivery-worker-stopped")
+            self.wakeup.set()
+            frames = []
+            for seq, item in sorted(self.items.items()):
+                if item["state"] == "nack" and seq not in self.announced:
+                    frames.append(self.nack_frame(item))
+                    self.announced.add(seq)
+            return frames
+
+        exchange(readfd, writefd, receive, tick, [{"type": "HELLO", "v": 0, "host": "yakyak", "cursor": self.cursor, "highest_staged_seq": 0}], interval=interval)
+
+    @synchronized
+    def status(self):
+        waiting = [item for item in self.items.values() if item["state"] in {"pending", "uncertain"}]
+        checkpoints = [row for row in self.rows if row.get("state") == "checkpoint"]
+        highest = checkpoints[-1]["highest"] if checkpoints else None
+        return {"delivery_mode": "held-unqualified", "snapshot_at": self.clock(), "last_good_exchange": max((r["at"] for r in self.rows if r.get("state") == "exchange"), default=None), "waiting_cove_to_mac": len(waiting), "waiting_mac_to_cove": 0, "oldest_age_seconds": max([0] + [self.clock() - datetime.datetime.fromisoformat(i["record"]["created_at"].replace("Z", "+00:00")).timestamp() for i in waiting]), "durable_cursor": self.cursor, "pending": sum(i["state"] == "pending" for i in self.items.values()), "uncertain": sum(i["state"] == "uncertain" for i in self.items.values()), "nack": sum(i["state"] == "nack" for i in self.items.values()), "blocked_at": self.blocked, "catchup_checkpoint": highest, "catchup": "complete" if highest is not None and self.cursor >= highest and self.blocked is None else "incomplete"}
+
+
+class AoE:
+    def __init__(self):
+        if os.environ.get("AOE_DAEMON_URL"):
+            raise Stop("endpoint-override-refused")
+        self.binary = shutil.which("aoe")
+        if not self.binary:
+            raise Stop("aoe-not-found")
+        self.env = {**os.environ, "AOE_NO_AUTOSTART": "1"}
+
+    def command(self, args, data=None):
+        try:
+            result = subprocess.run([self.binary, "--no-autostart", "-p", PROFILE, *args], input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env, timeout=130)
+            if result.returncode or result.stderr:
+                return None
+            return result.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    def query(self, args):
+        raw = self.command(args)
+        try:
+            return json.loads(raw) if raw is not None else None
+        except (ValueError, UnicodeError):
+            return None
+
+    def ready(self, recipient):
+        rows = self.query(["list", "--json"])
+        if not isinstance(rows, list):
+            return None
+        matches = [row for row in rows if isinstance(row, dict) and row.get("id") == recipient and row.get("profile") == PROFILE]
+        if len(matches) != 1:
+            return "refused"
+        # No qualified empty-editor/pane-binding API is available in this build.
+        return None
+
+    def send(self, recipient, line):
+        raise Stop("delivery-unqualified")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run")
+    run.add_argument("ssh", nargs=argparse.REMAINDER)
+    commands.add_parser("status")
+    args = parser.parse_args()
+    if args.command == "status":
+        print(json.dumps(load_json(args.root / "status.json"), sort_keys=True))
+        return
+    argv = args.ssh[1:] if args.ssh[:1] == ["--"] else args.ssh
+    if argv != SSH:
+        raise Stop("fixed-ssh-argv-required")
+    with locked(args.root, "runner.lock", nonblocking=True):
+        aoe = AoE()
+        mac = Mac(args.root)
+        with mac.delivery_worker(aoe):
+            run_connections(mac, aoe)
+
+
+def run_connections(mac, aoe):
+    backoff = 5
+    while True:
+        if mac.worker_error is not None:
+            raise Stop("delivery-worker-stopped")
+        before = len(mac.rows)
+        started = time.monotonic()
+        child = subprocess.Popen(SSH, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            mac.serve(child.stdout.fileno(), child.stdin.fileno(), aoe)
+        except StorageFailure:
+            raise
+        except (OSError, Stop, ValueError, KeyError, TypeError):
+            print("aoe-cove-stream: exchange interrupted; records retained", file=sys.stderr)
+        finally:
+            child.stdin.close()
+            child.stdout.close()
+            if child.poll() is None:
+                child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+        if time.monotonic() - started >= 60 and any(row.get("state") == "exchange" for row in mac.rows[before:]):
+            backoff = 5
+        time.sleep(backoff)
+        backoff = min(300, backoff * 2)
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Stop, OSError, ValueError, KeyError, TypeError):
+        print("aoe-cove-stream: stopped; inspect local status and retained spool", file=sys.stderr)
+        sys.exit(1)
