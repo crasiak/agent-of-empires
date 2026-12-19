@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unsigned Cove receiver; production pane delivery is held unqualified."""
+"""Unsigned Cove receiver with durable AoE CLI handoff."""
 import argparse
 import contextlib
 import datetime
@@ -101,6 +101,50 @@ def locked(root, name="lock", nonblocking=False):
         yield
     finally:
         os.close(fd)
+
+
+
+def existing_directory(path):
+    path = Path(path).absolute()
+    for parent in (path, *path.parents):
+        if parent.is_symlink() and parent.lstat().st_uid == os.getuid():
+            raise Stop("symlink-directory-refused")
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise Stop("nonprivate-directory-refused")
+
+
+@contextlib.contextmanager
+def read_locked(root):
+    existing_directory(root)
+    path = root / "lock"
+    private_file(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)
+
+
+def active_lock(root, name):
+    path = root / name
+    if not path.exists() and not path.is_symlink():
+        return False
+    private_file(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+    finally:
+        os.close(fd)
+
+
+def empty_status():
+    return {"initialized": False, "connected": False, "waiting_cove_to_mac": 0, "waiting_mac_to_cove": 0, "pending": 0, "uncertain": 0, "nack": 0, "durable_cursor": 0, "last_good_exchange": None, "oldest_age_seconds": 0, "catchup": "incomplete"}
 
 
 def strict_json(data):
@@ -290,7 +334,7 @@ def exchange(readfd, writefd, receive, tick, initial, watcher=None, interval=Non
         os.set_blocking(writefd, True)
 
 
-SSH = ["/usr/bin/ssh", "-T", "-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "cove", "/data/home/jws/aoe-spikes/bin/aoe-cove-stream-cove", "serve"]
+SSH = ["/usr/bin/ssh", "-T", "-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "cove", "/data/home/jws/aoe-spikes/bin/aoe-cove-stream-cove", "serve"]
 PROFILE = "work-headroom-ledger"
 
 
@@ -300,7 +344,14 @@ def synchronized(method):
             if self.storage_failed:
                 raise StorageFailure("storage-recovery-required")
             try:
-                return method(self, *args, **kwargs)
+                outer = not getattr(self, "in_transaction", False)
+                with locked(self.root) if outer and not self.readonly else contextlib.nullcontext():
+                    self.in_transaction = True
+                    try:
+                        return method(self, *args, **kwargs)
+                    finally:
+                        if outer:
+                            self.in_transaction = False
             except (OSError, StorageFailure):
                 self.storage_failed = True
                 raise StorageFailure("storage-recovery-required") from None
@@ -308,13 +359,16 @@ def synchronized(method):
 
 
 class Mac:
-    def __init__(self, root, clock=time.time):
+    def __init__(self, root, clock=time.time, readonly=False):
+        self.readonly = readonly
+        self.connected = False
         raw_root = str(Path(root).absolute())
         if any(ord(c) < 32 or 127 <= ord(c) <= 159 or c in "\u2028\u2029" for c in raw_root):
             raise Stop("unsafe-root-path")
+        check_directory = existing_directory if readonly else directory
         if Path(root).parent.name == "aoe-cove-stream":
-            directory(Path(root).parent)
-        directory(Path(root))
+            check_directory(Path(root).parent)
+        check_directory(Path(root))
         self.root = Path(root).resolve()
         self.mutex = threading.RLock()
         self.storage_failed = False
@@ -322,7 +376,7 @@ class Mac:
         self.worker_error = None
         self.clock = clock
         for name in ("in", "conflict", "delivered"):
-            directory(self.root / name)
+            check_directory(self.root / name)
         self.rows = ledger_read(self.root)
         self.items = {}
         self.blocked = None
@@ -353,10 +407,20 @@ class Mac:
                 if row["state"] == "uncertain" and (row.get("recipient") != item["record"]["to"]["session"] or not isinstance(row.get("line_sha256"), str)):
                     raise Stop("ledger-attempt-invalid-preserved")
                 item["state"] = row["state"]
+                if row["state"] == "pending":
+                    retries, retry_at = row.get("retries", 0), row.get("retry_at", 0)
+                    if type(retries) is not int or retries < 0 or type(retry_at) not in (int, float):
+                        raise Stop("ledger-retry-invalid-preserved")
+                    item.update(retries=retries, retry_at=retry_at)
             elif row.get("state") == "conflict":
                 seq = valid_seq(row.get("blocked"))
                 self.blocked = min(self.blocked or seq, seq)
-            elif row.get("state") not in {"exchange", "checkpoint"}:
+            elif row.get("state") in {"exchange", "checkpoint"}:
+                if type(row.get("at")) not in (int, float):
+                    raise Stop("ledger-state-invalid-preserved")
+                if row["state"] == "checkpoint" and (type(row.get("highest")) is not int or row["highest"] < 0):
+                    raise Stop("ledger-checkpoint-invalid-preserved")
+            else:
                 raise Stop("ledger-state-invalid-preserved")
         # A published record or conflict can survive a crash before its ledger append.
         for path in (self.root / "conflict").glob("*.json"):
@@ -365,10 +429,14 @@ class Mac:
             related = [key["seq"]] + [seq for seq, item in self.items.items() if item["id"] == key["id"]]
             seq = min(related)
             if self.blocked is None or seq < self.blocked:
+                if self.readonly:
+                    raise Stop("storage-recovery-required")
                 self.event({"state": "conflict", "blocked": seq})
                 self.blocked = seq
         for item in self.items.values():
             if item["state"] is None:
+                if self.readonly:
+                    raise Stop("storage-recovery-required")
                 self.disposition(item, "pending")
         self.advance()
 
@@ -378,7 +446,7 @@ class Mac:
     @synchronized
     def disposition(self, item, state, **metadata):
         self.event({**self.key(item), "state": state, **metadata})
-        item["state"] = state
+        item.update(state=state, **metadata)
         self.snapshot()
 
     @synchronized
@@ -387,7 +455,11 @@ class Mac:
         while cursor + 1 in self.items and (self.blocked is None or cursor + 1 < self.blocked):
             cursor += 1
         self.cursor = cursor
-        atomic(self.root / "cursor.json", canonical({"cursor": cursor}))
+        if self.readonly:
+            if load_json(self.root / "cursor.json") != {"cursor": cursor}:
+                raise Stop("cursor-recovery-required")
+        else:
+            atomic(self.root / "cursor.json", canonical({"cursor": cursor}))
         self.snapshot()
 
     @synchronized
@@ -435,17 +507,25 @@ class Mac:
 
     @synchronized
     def snapshot(self):
-        atomic(self.root / "status.json", canonical(self.status()))
+        if not self.readonly:
+            atomic(self.root / "status.json", canonical(self.status()))
 
     def rate_ready(self, recipient):
         if any(item["state"] == "uncertain" and item["record"]["to"]["session"] == recipient for item in self.items.values()):
             return False
-        completed = [row for row in self.rows if row.get("state") == "delivered" and self.items[row["seq"]]["record"]["to"]["session"] == recipient and self.clock() - row["at"] < 60]
-        return len(completed) < 10
+        slots = []
+        active = {}
+        for row in self.rows:
+            if row.get("state") == "uncertain" and row.get("recipient") == recipient:
+                active[row["seq"]] = len(slots)
+                slots.append(row["at"])
+            elif (row.get("attempt_finished") or row.get("state") == "delivered") and row.get("seq") in active:
+                slots[active.pop(row["seq"])] = row["at"]
+        return sum(self.clock() - at < 60 for at in slots) < 10
 
     def tick_delivery(self, aoe):
         with self.mutex:
-            candidates = [item for seq, item in sorted(self.items.items()) if seq <= self.cursor and (self.blocked is None or seq < self.blocked) and item["state"] == "pending"]
+            candidates = [item for seq, item in sorted(self.items.items()) if seq <= self.cursor and (self.blocked is None or seq < self.blocked) and item["state"] == "pending" and self.clock() >= item.get("retry_at", 0)]
         checked = set()
         for item in candidates:
             recipient = item["record"]["to"]["session"]
@@ -453,7 +533,7 @@ class Mac:
                 continue
             checked.add(recipient)
             with self.mutex:
-                if not self.rate_ready(recipient):
+                if self.clock() < item.get("retry_at", 0) or not self.rate_ready(recipient):
                     continue
             readiness = aoe.ready(recipient)
             with self.mutex:
@@ -466,10 +546,14 @@ class Mac:
                     continue
                 line = self.line(item)
                 # This fsync precedes even starting the side-effecting subprocess.
-                self.disposition(item, "uncertain", recipient=recipient, line_sha256=hashlib.sha256(line.encode("utf-8")).hexdigest(), conversation=readiness)
-            success = aoe.send(recipient, line)
-            if success and aoe.confirm(recipient, line, readiness):
-                self.disposition(item, "delivered")
+                self.disposition(item, "uncertain", recipient=recipient, line_sha256=hashlib.sha256(line.encode("utf-8")).hexdigest())
+            outcome, stdout = aoe.send(recipient, line)
+            if outcome == "delivered":
+                self.disposition(item, "delivered", stdout=stdout, attempt_finished=True)
+            elif outcome == "pending":
+                retries = item.get("retries", 0) + 1
+                delay = min(300, 5 * 2 ** min(retries - 1, 6))
+                self.disposition(item, "pending", retries=retries, retry_at=self.clock() + delay, attempt_finished=True)
             return True
         return False
 
@@ -497,7 +581,22 @@ class Mac:
             self.wakeup.set()
             thread.join()
 
+    @synchronized
+    def begin_serve(self, stack):
+        stack.enter_context(locked(self.root, "serve.lock", nonblocking=True))
+        self.connected = False
+        self.snapshot()
+
     def serve(self, readfd, writefd, aoe, interval=1):
+        with contextlib.ExitStack() as stack:
+            self.begin_serve(stack)
+            try:
+                self._serve(readfd, writefd, aoe, interval)
+            finally:
+                self.connected = False
+                self.snapshot()
+
+    def _serve(self, readfd, writefd, aoe, interval):
         peer = False
         self.announced = set()
 
@@ -507,6 +606,7 @@ class Mac:
                 if frame.get("type") != "HELLO" or type(frame.get("v")) is not int or frame.get("v") != 0 or frame.get("host") != "cove" or type(frame.get("highest_staged_seq")) is not int or frame["highest_staged_seq"] < 0:
                     raise Stop("invalid-peer-hello")
                 peer = True
+                self.connected = True
                 self.event({"state": "checkpoint", "highest": frame["highest_staged_seq"]})
                 self.event({"state": "exchange"})
                 self.snapshot()
@@ -533,7 +633,7 @@ class Mac:
         waiting = [item for item in self.items.values() if item["state"] in {"pending", "uncertain"}]
         checkpoints = [row for row in self.rows if row.get("state") == "checkpoint"]
         highest = checkpoints[-1]["highest"] if checkpoints else None
-        return {"delivery_mode": "held-unqualified", "snapshot_at": self.clock(), "last_good_exchange": max((r["at"] for r in self.rows if r.get("state") == "exchange"), default=None), "waiting_cove_to_mac": len(waiting), "waiting_mac_to_cove": 0, "oldest_age_seconds": max([0] + [self.clock() - datetime.datetime.fromisoformat(i["record"]["created_at"].replace("Z", "+00:00")).timestamp() for i in waiting]), "durable_cursor": self.cursor, "pending": sum(i["state"] == "pending" for i in self.items.values()), "uncertain": sum(i["state"] == "uncertain" for i in self.items.values()), "nack": sum(i["state"] == "nack" for i in self.items.values()), "blocked_at": self.blocked, "catchup_checkpoint": highest, "catchup": "complete" if highest is not None and self.cursor >= highest and self.blocked is None else "incomplete"}
+        return {"initialized": True, "connected": self.connected, "delivery_mode": "aoe-cli-handoff", "snapshot_at": self.clock(), "last_good_exchange": max((r["at"] for r in self.rows if r.get("state") == "exchange"), default=None), "waiting_cove_to_mac": len(waiting), "waiting_mac_to_cove": 0, "oldest_age_seconds": max([0] + [self.clock() - datetime.datetime.fromisoformat(i["record"]["created_at"].replace("Z", "+00:00")).timestamp() for i in waiting]), "durable_cursor": self.cursor, "pending": sum(i["state"] == "pending" for i in self.items.values()), "uncertain": sum(i["state"] == "uncertain" for i in self.items.values()), "uncertain_records": [{"seq": i["seq"], "id": i["id"], "recipient": i["record"]["to"]["session"]} for i in self.items.values() if i["state"] == "uncertain"], "nack": sum(i["state"] == "nack" for i in self.items.values()), "blocked_at": self.blocked, "catchup_checkpoint": highest, "catchup": "complete" if highest is not None and self.cursor >= highest and self.blocked is None else "incomplete"}
 
 
 class AoE:
@@ -547,17 +647,14 @@ class AoE:
 
     def command(self, args, data=None):
         try:
-            result = subprocess.run([self.binary, "--no-autostart", "-p", PROFILE, *args], input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env, timeout=130)
-            if result.returncode or result.stderr:
-                return None
-            return result.stdout
+            return subprocess.run([self.binary, "--no-autostart", "-p", PROFILE, *args], input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env, timeout=130)
         except (OSError, subprocess.TimeoutExpired):
             return None
 
     def query(self, args):
-        raw = self.command(args)
+        result = self.command(args)
         try:
-            return json.loads(raw) if raw is not None else None
+            return strict_json(result.stdout) if result is not None and result.returncode == 0 and not result.stderr else None
         except (ValueError, UnicodeError):
             return None
 
@@ -565,14 +662,43 @@ class AoE:
         rows = self.query(["list", "--json"])
         if not isinstance(rows, list):
             return None
-        matches = [row for row in rows if isinstance(row, dict) and row.get("id") == recipient and row.get("profile") == PROFILE]
-        if len(matches) != 1:
+        matches = [row for row in rows if isinstance(row, dict) and row.get("id") == recipient]
+        if len(matches) != 1 or matches[0].get("profile") != PROFILE:
             return "refused"
-        # No qualified empty-editor/pane-binding API is available in this build.
-        return None
+        return True
 
     def send(self, recipient, line):
-        raise Stop("delivery-unqualified")
+        result = self.command(["send", recipient, "--exact", "--no-revive", "--stdin"], line.encode("utf-8"))
+        if result is None:
+            return "uncertain", None
+        try:
+            stdout, stderr = result.stdout.decode("utf-8"), result.stderr.decode("utf-8")
+        except UnicodeError:
+            return "uncertain", None
+        if result.returncode == 0 and not stderr and re.fullmatch(r"(?:Sent|Steered into|Queued) message to '[^\r\n]*'\n", stdout):
+            return "delivered", stdout
+        refusals = {
+            f"Session is not running. Start it first with: aoe session start {recipient}",
+            "Verified idle agent unavailable; retain or copy feedback and retry when ready",
+            f"Someone has typed text into {recipient}'s input box and not sent it. Send or clear it in the terminal, then retry.",
+        }
+        error = stderr.removeprefix("Error: ").removesuffix("\n")
+        if result.returncode != 0 and not stdout and error in refusals:
+            return "pending", None
+        return "uncertain", None
+
+
+def read_status(root):
+    root = Path(root)
+    if not root.exists() and not root.is_symlink():
+        return empty_status()
+    with read_locked(root):
+        mac = Mac(root, readonly=True)
+        snapshot = load_json(root / "status.json")
+        if not isinstance(snapshot, dict) or type(snapshot.get("connected")) is not bool:
+            raise Stop("status-invalid-preserved")
+        mac.connected = snapshot.get("connected") is True and active_lock(root, "serve.lock")
+        return mac.status()
 
 
 def main():
@@ -584,7 +710,7 @@ def main():
     commands.add_parser("status")
     args = parser.parse_args()
     if args.command == "status":
-        print(json.dumps(load_json(args.root / "status.json"), sort_keys=True))
+        print(json.dumps(read_status(args.root), sort_keys=True))
         return
     argv = args.ssh[1:] if args.ssh[:1] == ["--"] else args.ssh
     if argv != SSH:

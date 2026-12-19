@@ -97,6 +97,50 @@ def locked(root, name="lock", nonblocking=False):
         os.close(fd)
 
 
+
+def existing_directory(path):
+    path = Path(path).absolute()
+    for parent in (path, *path.parents):
+        if parent.is_symlink() and parent.lstat().st_uid == os.getuid():
+            raise Stop("symlink-directory-refused")
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise Stop("nonprivate-directory-refused")
+
+
+@contextlib.contextmanager
+def read_locked(root):
+    existing_directory(root)
+    path = root / "lock"
+    private_file(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)
+
+
+def active_lock(root, name):
+    path = root / name
+    if not path.exists() and not path.is_symlink():
+        return False
+    private_file(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+    finally:
+        os.close(fd)
+
+
+def empty_status():
+    return {"initialized": False, "connected": False, "waiting_cove_to_mac": 0, "waiting_mac_to_cove": 0, "pending": 0, "uncertain": 0, "nack": 0, "durable_cursor": 0, "last_good_exchange": None, "oldest_age_seconds": 0, "catchup": "incomplete"}
+
+
 def strict_json(data):
     def pairs(values):
         result = {}
@@ -291,13 +335,16 @@ def mint_ulid():
 
 
 class Cove:
-    def __init__(self, root):
+    def __init__(self, root, readonly=False):
         self.root = Path(root)
+        check_directory = existing_directory if readonly else directory
         if self.root.parent.name == "aoe-cove-stream":
-            directory(self.root.parent)
-        directory(self.root)
+            check_directory(self.root.parent)
+        check_directory(self.root)
         for name in ("out", "sent"):
-            directory(self.root / name)
+            check_directory(self.root / name)
+        if readonly:
+            return
         with locked(self.root):
             refused = {(row["seq"], row["id"]) for row in self.rows() if row.get("state") == "nack"}
             for seq, mid in refused:
@@ -344,6 +391,17 @@ class Cove:
         return key
 
     def serve(self, readfd, writefd, watcher=None):
+        with contextlib.ExitStack() as stack:
+            with locked(self.root):
+                stack.enter_context(locked(self.root, "serve.lock", nonblocking=True))
+                atomic(self.root / "connection.json", canonical({"connected": False}))
+            try:
+                self._serve(readfd, writefd, watcher)
+            finally:
+                with locked(self.root):
+                    atomic(self.root / "connection.json", canonical({"connected": False}))
+
+    def _serve(self, readfd, writefd, watcher=None):
         owned = watcher is None
         if owned:
             if not sys.platform.startswith("linux"):
@@ -377,6 +435,7 @@ class Cove:
                     raise Stop("invalid-peer-hello")
                 peer = frame["cursor"]
                 with locked(self.root):
+                    atomic(self.root / "connection.json", canonical({"connected": True}))
                     atomic(self.root / "cursor.json", canonical({"cursor": peer}))
                     append(self.root, {"state": "exchange", "at": time.time()})
                 return []
@@ -454,17 +513,36 @@ class Cove:
             return result
 
     def status(self):
-        with locked(self.root):
+        with read_locked(self.root):
             rows = self.rows()
             records = self.records()
-            stopped = (self.root / "writers-stopped.json").exists() or (self.root / "writers-stopped.json").is_symlink()
+            for row in rows:
+                if row.get("state") not in {"exchange", "fetched", "nack"} or type(row.get("at")) not in (int, float):
+                    raise Stop("ledger-state-invalid-preserved")
+                if row["state"] in {"fetched", "nack"}:
+                    seq = valid_seq(row.get("seq"))
+                    if seq not in records or any(row.get(k) != records[seq][2][k] for k in ("seq", "id", "sha256")):
+                        raise Stop("ledger-identity-invalid-preserved")
+            marker = self.root / "writers-stopped.json"
+            stopped = marker.exists() or marker.is_symlink()
+            if stopped:
+                value = load_json(marker)
+                if not isinstance(value, dict) or set(value) != {"v", "at", "highest_seq"} or value["v"] != 0 or type(value["highest_seq"]) is not int or value["highest_seq"] < 0 or type(value["at"]) not in (int, float):
+                    raise Stop("writer-stop-invalid-preserved")
+            connection = self.root / "connection.json"
+            connected = False
+            if connection.exists() or connection.is_symlink():
+                value = load_json(connection)
+                if not isinstance(value, dict) or set(value) != {"connected"} or type(value["connected"]) is not bool:
+                    raise Stop("connection-invalid-preserved")
+                connected = value["connected"] and active_lock(self.root, "serve.lock")
         refused = {row["seq"] for row in rows if row.get("state") == "nack"}
         waiting = [value[1]["record"] for seq, value in records.items() if value[0].parent.name == "out"]
         fetched = {seq for seq, value in records.items() if value[0].parent.name == "sent"} | {row["seq"] for row in rows if row.get("state") == "fetched"}
         cursor = 0
         while cursor + 1 in fetched:
             cursor += 1
-        return {"writer_stopped": stopped, "highest_staged_seq": max(records, default=0), "last_good_exchange": max((r["at"] for r in rows if r.get("state") == "exchange"), default=None), "waiting_cove_to_mac": len(waiting), "waiting_mac_to_cove": 0, "oldest_age_seconds": max([0] + [time.time() - datetime.datetime.fromisoformat(r["created_at"].replace("Z", "+00:00")).timestamp() for r in waiting]), "durable_cursor": cursor, "pending": len(waiting), "uncertain": 0, "nack": len(refused)}
+        return {"initialized": True, "connected": connected, "writer_stopped": stopped, "highest_staged_seq": max(records, default=0), "last_good_exchange": max((r["at"] for r in rows if r.get("state") == "exchange"), default=None), "waiting_cove_to_mac": len(waiting), "waiting_mac_to_cove": 0, "oldest_age_seconds": max([0] + [time.time() - datetime.datetime.fromisoformat(r["created_at"].replace("Z", "+00:00")).timestamp() for r in waiting]), "durable_cursor": cursor, "pending": len(waiting), "uncertain": 0, "nack": len(refused)}
 
 
 def main():
@@ -477,6 +555,13 @@ def main():
     commands.add_parser("status")
     commands.add_parser("stop-writer")
     args = parser.parse_args()
+    if args.command == "status":
+        if not args.root.exists() and not args.root.is_symlink():
+            result = empty_status()
+        else:
+            result = Cove(args.root, readonly=True).status()
+        print(json.dumps(result, sort_keys=True))
+        return
     cove = Cove(args.root)
     if args.command == "post":
         raw = sys.stdin.buffer.read(16385)
@@ -486,8 +571,7 @@ def main():
             raise Stop("invalid-body-utf8") from None
         print(json.dumps(cove.post(args.to, os.environ.get("AOE_INSTANCE_ID", ""), body)))
     elif args.command == "serve":
-        with locked(cove.root, "serve.lock", nonblocking=True):
-            cove.serve(sys.stdin.fileno(), sys.stdout.fileno())
+        cove.serve(sys.stdin.fileno(), sys.stdout.fileno())
     elif args.command == "stop-writer":
         print(json.dumps(cove.stop_writer(), sort_keys=True))
     else:

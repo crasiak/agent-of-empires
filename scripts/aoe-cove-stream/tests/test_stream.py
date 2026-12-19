@@ -47,71 +47,7 @@ class Clock:
         self.now += seconds
 
 
-class SyntheticAoE(M.AoE):
-    """Models only fake_aoe.py's box, not a qualified native harness widget."""
-
-    def capture(self, recipient):
-        value = self.query(["session", "capture", recipient, "--json", "--strip-ansi", "--lines", "200"])
-        if not isinstance(value, dict) or value.get("id") != recipient or not isinstance(value.get("content"), str) or value.get("tool") != "pi" or value.get("status") not in {"idle", "waiting"}:
-            return None
-        return value["content"]
-
-    @staticmethod
-    def empty_pi(content):
-        lines = content.rstrip("\n").splitlines()
-        rules = [i for i, line in enumerate(lines) if re.fullmatch(r"\s*─{3,}\s*", line)]
-        if len(rules) < 2 or rules[-1] < len(lines) - 4:
-            return None
-        top, bottom = rules[-2:]
-        editor = [line.strip() for line in lines[top + 1:bottom] if line.strip()]
-        if editor not in ([">"], ["pi>"]):
-            return None
-        if any(line.strip() for line in lines[bottom + 1:]):
-            return None
-        return "\n".join(lines[:top])
-
-    def identity(self, recipient):
-        value = self.query(["session", "show", recipient, "--json"])
-        if not isinstance(value, dict) or value.get("id") != recipient or value.get("profile") != M.PROFILE or value.get("tool") != "pi" or value.get("state") != "live":
-            return None
-        launch = value.get("launch_identity")
-        if not isinstance(launch, dict) or launch.get("account") != "work" or not isinstance(value.get("agent_session_id"), str) or not value["agent_session_id"]:
-            return None
-        return {"agent_session_id": value["agent_session_id"], "launch_identity": launch}
-
-    def ready(self, recipient):
-        rows = self.query(["list", "--json"])
-        if not isinstance(rows, list):
-            return None
-        matches = [row for row in rows if isinstance(row, dict) and row.get("id") == recipient and row.get("profile") == M.PROFILE]
-        if len(matches) != 1:
-            return "refused"
-        if matches[0].get("state") != "live":
-            return None
-        who = self.identity(recipient)
-        content = self.capture(recipient)
-        if who is None or content is None or self.empty_pi(content) is None:
-            return None
-        again = self.query(["list", "--json"])
-        if not isinstance(again, list):
-            return None
-        if sum(isinstance(row, dict) and row.get("id") == recipient and row.get("profile") == M.PROFILE and row.get("state") == "live" for row in again) != 1:
-            return "refused"
-        return who
-
-    def send(self, recipient, line):
-        raw = self.command(["send", recipient, "--exact", "--require-idle", "--no-revive", "--stdin"], line.encode("utf-8"))
-        return raw is not None and raw.startswith(b"Sent message to ")
-
-    def confirm(self, recipient, line, who):
-        if self.identity(recipient) != who:
-            return False
-        content = self.capture(recipient)
-        transcript = self.empty_pi(content) if content is not None else None
-        return transcript is not None and line in transcript
-
-
-class PersistentAoE(SyntheticAoE):
+class PersistentAoE(M.AoE):
     """Use a real fake-aoe PATH process with a pipe RPC to avoid 8,000 startups."""
     def __init__(self, clock=None):
         super().__init__()
@@ -126,7 +62,7 @@ class PersistentAoE(SyntheticAoE):
         if not raw:
             raise AssertionError("synthetic aoe exited unexpectedly")
         response = json.loads(raw)
-        return response["stdout"].encode() if response["code"] == 0 and not response["stderr"] else None
+        return subprocess.CompletedProcess(args, response["code"], response["stdout"].encode(), response["stderr"].encode())
 
     def send(self, recipient, line):
         result = super().send(recipient, line)
@@ -166,8 +102,12 @@ class Tests(unittest.TestCase):
         self.cove = C.Cove(self.root / "cove")
         self.mac = M.Mac(self.root / "mac", clock=self.clock)
 
-    def mode(self, mode):
-        (self.fake / "state.json").write_text(json.dumps({"recipient": RECIPIENT, "mode": mode, "baseline": len(self.sends())}))
+    def mode(self, mode, **kwargs):
+        (self.fake / "state.json").write_text(json.dumps({"recipient": RECIPIENT, "mode": mode, **kwargs}))
+
+    def attempts(self):
+        path = self.fake / "attempts.jsonl"
+        return len(path.read_text().splitlines()) if path.exists() else 0
 
     def aoe(self, advance=False):
         fake = PersistentAoE(self.clock if advance else None)
@@ -279,8 +219,8 @@ class Tests(unittest.TestCase):
             raise errors.get()
 
     def test_delivery_real_subprocess_and_live_wakeup(self):
-        # The synthetic widget adapter executes the fake CLI per request.
-        self.pipe_stream(1, SyntheticAoE(), live_post=lambda: self.post("synthetic delivery"))
+        # Execute the production backend against the fake CLI per request.
+        self.pipe_stream(1, M.AoE(), live_post=lambda: self.post("synthetic delivery"))
         self.assertEqual(len(self.sends()), 1)
         self.assertEqual(self.mac.items[1]["state"], "delivered")
 
@@ -379,21 +319,42 @@ class Tests(unittest.TestCase):
         self.assertEqual(len(self.mac.items), 1000)
         self.assertEqual(list((self.cove.root / "out").glob("*.json")), [])
 
-    def test_draft_dialog_structured_and_unknown_widget_wait_without_attempt(self):
-        self.stage()
-        adapter = self.aoe()
-        for mode in ("draft", "dialog", "structured"):
-            self.mode(mode)
-            self.mac.tick_delivery(adapter)
-            self.assertEqual(self.mac.items[1]["state"], "pending")
-        self.assertIsNone(SyntheticAoE.empty_pi("unknown widget"))
-        self.assertEqual(self.sends(), [])
-        self.mode("ready")
-        self.mac.tick_delivery(adapter)
-        self.assertEqual(len(self.sends()), 1)
+    def test_all_tools_and_structured_successes_persist_exact_stdout(self):
+        for tool, verb in (("pi", "Sent"), ("claude", "Steered into"), ("codex", "Queued")):
+            with self.subTest(tool=tool, verb=verb):
+                self.mode("ready", tool=tool, verb=verb, view="structured")
+                self.stage()
+                self.mac.tick_delivery(self.aoe())
+                row = M.ledger_read(self.mac.root)[-1]
+                self.assertEqual(row["state"], "delivered")
+                self.assertEqual(row["stdout"], verb + " message to 'synthetic'\n")
+                self.assertNotIn("stdout", self.mac.status())
 
-    def test_uncertain_never_retried_absent_capture_or_unsent_echo(self):
-        for mode in ("fail-after-send", "absent", "unsent"):
+    def test_refusals_backoff_survives_restart_and_caps_at_300(self):
+        for mode in ("draft", "busy", "notrunning", "notidle"):
+            with self.subTest(mode=mode):
+                self.mac = M.Mac(self.root / ("refusal-" + mode), clock=self.clock)
+                frame = self.post(mode)
+                frame["seq"] = 1
+                self.mac.receive(frame)
+                self.mode(mode)
+                adapter = self.aoe()
+                for delay in (5, 10, 20, 40, 80, 160, 300, 300):
+                    before = self.attempts()
+                    self.assertTrue(self.mac.tick_delivery(adapter))
+                    item = self.mac.items[1]
+                    self.assertEqual(item["state"], "pending")
+                    self.assertEqual(item["retry_at"], self.clock() + delay)
+                    self.mac = M.Mac(self.mac.root, clock=self.clock)
+                    self.mac.tick_delivery(adapter)
+                    self.assertEqual(self.attempts(), before + 1)
+                    self.clock.advance(delay)
+                self.mode("ready")
+                self.mac.tick_delivery(adapter)
+                self.assertEqual(self.mac.items[1]["state"], "delivered")
+
+    def test_uncertain_never_retried_across_replay_and_restart(self):
+        for mode in ("fail-after-send", "http500", "mixed-busy-500", "mutation-unknown", "unknown-result", "timeout"):
             with self.subTest(mode=mode):
                 self.mac = M.Mac(self.root / ("mac-" + mode), clock=self.clock)
                 frame = self.post(mode)
@@ -403,12 +364,51 @@ class Tests(unittest.TestCase):
                 adapter = self.aoe()
                 before = len(self.sends())
                 self.mac.tick_delivery(adapter)
-                self.assertEqual(self.mac.items[frame["seq"]]["state"], "uncertain")
+                self.assertEqual(self.mac.items[1]["state"], "uncertain")
                 self.mode("ready")
+                self.clock.advance(10000)
                 self.mac = M.Mac(self.mac.root, clock=self.clock)
                 self.mac.receive(frame)
                 self.mac.tick_delivery(adapter)
                 self.assertEqual(len(self.sends()), before + 1)
+                self.assertEqual(self.mac.status()["uncertain_records"], [{"seq": 1, "id": frame["record"]["id"], "recipient": RECIPIENT}])
+
+    def test_outcome_classifier_requires_complete_unambiguous_output(self):
+        adapter = M.AoE()
+        busy = "Verified idle agent unavailable; retain or copy feedback and retry when ready"
+        cases = [
+            (1, "", busy, "pending"),
+            (1, "", "Error: " + busy + "\n", "pending"),
+            (1, "", busy + "\nHTTP 500", "uncertain"),
+            (1, "", "HTTP 500\n" + busy, "uncertain"),
+            (1, "", busy + "; mutation outcome may be unknown", "uncertain"),
+            (1, "ambiguous stdout", busy, "uncertain"),
+            (0, "", busy, "uncertain"),
+            (0, "Sent message to 'synthetic'\n", "warning", "uncertain"),
+            (0, "Sent message to 'synthetic'\nextra", "", "uncertain"),
+            (0, "unrecognized success", "", "uncertain"),
+            (1, "Sent message to 'synthetic'\n", "", "uncertain"),
+        ]
+        for code, stdout, stderr, expected in cases:
+            with self.subTest(code=code, stdout=stdout, stderr=stderr):
+                result = subprocess.CompletedProcess([], code, stdout.encode(), stderr.encode())
+                with mock.patch.object(adapter, "command", return_value=result):
+                    self.assertEqual(adapter.send(RECIPIENT, "synthetic")[0], expected)
+
+    def test_real_command_timeout_is_uncertain(self):
+        self.stage()
+        adapter = M.AoE()
+        original = subprocess.run
+        def run(argv, **kwargs):
+            if "send" in argv:
+                raise subprocess.TimeoutExpired(argv, 130)
+            return original(argv, **kwargs)
+        with mock.patch.object(M.subprocess, "run", side_effect=run):
+            self.mac.tick_delivery(adapter)
+        self.assertEqual(self.mac.items[1]["state"], "uncertain")
+        self.mac = M.Mac(self.mac.root, clock=self.clock)
+        self.mac.tick_delivery(adapter)
+        self.assertEqual(self.attempts(), 0)
 
     def test_attempt_fsync_precedes_side_effect_and_crash_does_not_retry(self):
         self.stage()
@@ -621,18 +621,129 @@ class Tests(unittest.TestCase):
     def test_status_works_while_runner_lock_held_and_production_does_not_capture(self):
         self.stage()
         production = M.AoE()
-        with mock.patch.object(production, "send", side_effect=AssertionError("production send forbidden")), mock.patch.object(production, "command", wraps=production.command) as commands:
+        with mock.patch.object(production, "command", wraps=production.command) as commands:
             self.mac.tick_delivery(production)
-        self.assertEqual(commands.call_args_list, [mock.call(["list", "--json"])])
+        self.assertEqual([call.args[0] for call in commands.call_args_list], [["list", "--json"], ["send", RECIPIENT, "--exact", "--no-revive", "--stdin"]])
         self.assertFalse(hasattr(production, "capture"))
-        self.assertEqual(self.mac.items[1]["state"], "pending")
+        self.assertEqual(self.mac.items[1]["state"], "delivered")
         with M.locked(self.mac.root, "runner.lock", nonblocking=True):
-            result = subprocess.run([sys.executable, str(BASE / "aoe-cove-stream-mac"), "--root", str(self.mac.root), "status"], capture_output=True)
-        self.assertEqual(result.returncode, 0)
-        self.assertEqual(json.loads(result.stdout)["delivery_mode"], "held-unqualified")
-        self.mode("unknown")
-        self.mac.tick_delivery(production)
-        self.assertEqual(self.mac.items[1]["state"], "nack")
+            result = self.cli_status("mac", self.mac.root)
+        self.assertEqual(result["delivery_mode"], "aoe-cli-handoff")
+        self.assertFalse(result["connected"])
+
+    def cli_status(self, side, root):
+        result = subprocess.run([sys.executable, "-B", str(BASE / ("aoe-cove-stream-" + side)), "--root", str(root), "status"], capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_status_default_root_uses_synthetic_home_without_writing(self):
+        home = self.root / "synthetic-home"
+        home.mkdir(mode=0o700)
+        for side in ("mac", "cove"):
+            result = subprocess.run([sys.executable, "-B", str(BASE / ("aoe-cove-stream-" + side)), "status"], capture_output=True, env={**os.environ, "HOME": str(home)})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(json.loads(result.stdout)["initialized"])
+            self.assertEqual(list(home.iterdir()), [])
+
+    def test_readonly_status_fresh_partial_poisoned_and_nack_no_recovery(self):
+        for side in ("cove", "mac"):
+            root = self.root / ("absent-" + side) / "state"
+            result = self.cli_status(side, root)
+            self.assertFalse(result["initialized"])
+            self.assertFalse(result["connected"])
+            self.assertEqual(result["durable_cursor"], 0)
+            self.assertFalse(root.parent.exists())
+            root.mkdir(parents=True, mode=0o700)
+            before = list(root.iterdir())
+            result = subprocess.run([sys.executable, "-B", str(BASE / ("aoe-cove-stream-" + side)), "--root", str(root), "status"], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(list(root.iterdir()), before)
+        frame = self.stage()
+        key = M.identity(frame["seq"], frame["record"])
+        source = self.cove.root / "out" / C.filename(key["seq"], key["id"])
+        sent = self.cove.root / "sent" / source.name
+        os.replace(source, sent)
+        C.append(self.cove.root, {**key, "state": "nack", "at": self.clock()})
+        before = {str(p): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        self.assertEqual(self.cli_status("cove", self.cove.root)["nack"], 1)
+        self.cli_status("mac", self.mac.root)
+        after = {str(p): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        self.assertEqual(before, after)
+        self.assertTrue(sent.exists())
+        with (self.mac.root / "ledger.jsonl").open("ab") as stream:
+            stream.write(b'{"state":')
+        before = (self.mac.root / "ledger.jsonl").read_bytes()
+        with self.assertRaises(M.Stop):
+            M.read_status(self.mac.root)
+        self.assertEqual((self.mac.root / "ledger.jsonl").read_bytes(), before)
+
+    def test_status_before_during_after_valid_hello_and_stale_metadata(self):
+        for side, obj, codec in (("mac", self.mac, M), ("cove", self.cove, C)):
+            with self.subTest(side=side):
+                self.assertFalse(self.cli_status(side, obj.root)["connected"])
+                readfd, peerwrite = os.pipe()
+                peerread, writefd = os.pipe()
+                wr, ww = os.pipe()
+                errors = []
+                connected = threading.Event()
+                real_atomic = codec.atomic
+                def atomic(path, data):
+                    real_atomic(path, data)
+                    if path.name in {"status.json", "connection.json"} and json.loads(data).get("connected"):
+                        connected.set()
+                def run():
+                    try:
+                        if side == "mac":
+                            obj.serve(readfd, writefd, self.aoe(), interval=0.01)
+                        else:
+                            obj.serve(readfd, writefd, watcher=wr)
+                    except BaseException as error:
+                        errors.append(error)
+                    finally:
+                        os.close(readfd)
+                        os.close(writefd)
+                with mock.patch.object(codec, "atomic", side_effect=atomic):
+                    thread = threading.Thread(target=run)
+                    thread.start()
+                    try:
+                        self.assertEqual(self.read_frame(peerread)["type"], "HELLO")
+                        self.assertFalse(self.cli_status(side, obj.root)["connected"])
+                        hello = {"type": "HELLO", "v": 0, "host": "cove", "highest_staged_seq": 0} if side == "mac" else {"type": "HELLO", "v": 0, "host": "yakyak", "cursor": 0}
+                        os.write(peerwrite, codec.encode(hello))
+                        self.assertTrue(connected.wait(10))
+                        self.assertTrue(self.cli_status(side, obj.root)["connected"])
+                    finally:
+                        os.write(peerwrite, codec.encode({"type": "BYE"}))
+                        thread.join(10)
+                        for fd in (peerwrite, peerread, wr, ww):
+                            os.close(fd)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(errors, [])
+                self.assertFalse(self.cli_status(side, obj.root)["connected"])
+                if side == "mac":
+                    value = M.load_json(obj.root / "status.json")
+                    value["connected"] = True
+                    M.atomic(obj.root / "status.json", M.canonical(value))
+                else:
+                    C.atomic(obj.root / "connection.json", C.canonical({"connected": True}))
+                self.assertFalse(self.cli_status(side, obj.root)["connected"])
+
+    def test_refusals_count_toward_persistent_rate_cap(self):
+        self.stage()
+        adapter = self.aoe()
+        # Distinct pending records avoid exponential backoff hiding the rate cap.
+        for _ in range(10):
+            self.stage()
+        self.mode("busy")
+        for _ in range(11):
+            self.mac.tick_delivery(adapter)
+        self.assertEqual(self.attempts(), 10)
+        self.mac = M.Mac(self.mac.root, clock=self.clock)
+        self.mac.tick_delivery(adapter)
+        self.assertEqual(self.attempts(), 10)
+        self.clock.advance(60)
+        self.mac.tick_delivery(adapter)
+        self.assertEqual(self.attempts(), 11)
 
     def test_fetched_flushes_while_delivery_is_causally_blocked(self):
         frame = self.post()
@@ -915,6 +1026,8 @@ class Tests(unittest.TestCase):
         args = plist["ProgramArguments"]
         self.assertEqual(args[args.index("--") + 1:], M.SSH)
         self.assertEqual(plist["Label"], "net.crasiak.aoe-cove-stream")
+        self.assertEqual(args[args.index("ServerAliveInterval=15") - 1], "-o")
+        self.assertEqual(args[args.index("ServerAliveCountMax=4") - 1], "-o")
 
 
 if __name__ == "__main__":
