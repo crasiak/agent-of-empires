@@ -251,12 +251,25 @@ async fn send_terminal_message_inner(
                     instance.send_keys_enter_delay(),
                 )?;
             } else {
+                let session = instance.tmux_session()?;
+                // Preserve the checked original's typed refusal before inventory loses it.
+                if target.checked.is_some() {
+                    match session
+                        .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())
+                    {
+                        Err(error) if crate::tmux::is_agent_pane_not_running(&error) => {
+                            return Err(TerminalNotRunning.into());
+                        }
+                        Err(error) if crate::tmux::is_agent_pane_refusal(&error) => {
+                            return Err(error)
+                        }
+                        _ => {}
+                    }
+                }
                 anyhow::ensure!(
                     super::ensure::ready_agent_session(&instance)?.is_some(),
                     TerminalNotRunning
                 );
-                let session = instance.tmux_session()?;
-                // Readiness, the draft check and the keys all address this one pane.
                 let pane = match target.checked {
                     Some(pane) => pane,
                     None => session
