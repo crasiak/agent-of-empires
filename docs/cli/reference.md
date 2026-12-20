@@ -107,6 +107,7 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe worktree cleanup`↴](#aoe-worktree-cleanup)
 * [`aoe tmux`↴](#aoe-tmux)
 * [`aoe tmux status`↴](#aoe-tmux-status)
+* [`aoe tmux profile`↴](#aoe-tmux-profile)
 * [`aoe sounds`↴](#aoe-sounds)
 * [`aoe sounds test`↴](#aoe-sounds-test)
 * [`aoe theme`↴](#aoe-theme)
@@ -918,6 +919,7 @@ Restart session (or all sessions with `--all`)
   Default value: `3`
 * `--tool <TOOL>` — Restart as this tool, through the Daemon. Swapping between tools that run the same agent under different `[session.agent_config_dir]` accounts keeps the conversation (Claude). Any other swap starts a fresh conversation. Use `aoe acp switch-account` to refuse instead
 * `--to-profile <TO_PROFILE>` — Move the session to this existing profile while restarting, through the Daemon
+* `--extra-args <EXTRA_ARGS>` — Replace the session's stored extra arguments with one shell-quoted string. An empty value clears them; omission keeps them unchanged
 
 
 
@@ -1805,6 +1807,7 @@ tmux integration utilities
 ###### **Subcommands:**
 
 * `status` — Output session info for use in custom tmux status bar
+* `profile` — Select a shell-free lean bar or the existing detailed bar, and update live sessions
 
 
 
@@ -1821,6 +1824,26 @@ Add this to your ~/.tmux.conf: set -g status-right "#(aoe tmux status)"
 * `-f`, `--format <FORMAT>` — Output format (text or json)
 
   Default value: `text`
+
+
+
+## `aoe tmux profile`
+
+Select a shell-free lean bar or the existing detailed bar, and update live sessions
+
+**Usage:** `aoe tmux profile [OPTIONS] <SELECTION>`
+
+###### **Arguments:**
+
+* `<SELECTION>`
+
+  Possible values: `lean`, `detailed`, `inherit`
+
+
+###### **Options:**
+
+* `--session <SESSION>` — Stable session ID in the selected AoE profile
+* `--group <GROUP>` — Group path, including its descendants. Session overrides still win
 
 
 

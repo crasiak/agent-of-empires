@@ -374,6 +374,10 @@
         "mouse": "string",
         "socket_name": "string",
         "status_bar": "string",
+        "status_profile": "string",
+        "status_profile_rules": [
+          "string"
+        ],
         "stop_grace_secs": "number",
         "vt_live": "boolean"
       },

@@ -31,6 +31,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         // Explicit browser visibility heartbeat. Ordinary API requests do not
         // imply the dashboard is foregrounded, so they must not suppress push.
         .route("/api/presence", post(api::post_dashboard_presence))
+        .route(
+            "/api/tmux/status-profile",
+            post(api::set_status_profile).layer(read_only.clone()),
+        )
         // Sessions
         .route(
             "/api/sessions",

@@ -444,6 +444,9 @@ async fn run(
             use cli::tmux::TmuxCommands;
             return exit_zero(match command {
                 TmuxCommands::Status(args) => cli::tmux::run_status(args),
+                TmuxCommands::Profile(args) => {
+                    cli::tmux::run_profile(cli.profile.as_deref().unwrap_or_default(), args).await
+                }
             });
         }
         Some(Commands::Agents { command }) => {

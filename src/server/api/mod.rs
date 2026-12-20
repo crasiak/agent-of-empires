@@ -30,6 +30,8 @@ mod suggestions;
 pub(crate) mod suggestions_tests;
 pub(crate) mod system;
 mod telemetry;
+mod tmux;
+pub use tmux::set_status_profile;
 
 pub(crate) use acp::structured_spawn_error_message;
 pub use acp::{
@@ -542,6 +544,7 @@ mod tests {
 
     // Write handlers and their existing rejection/extractor boundaries.
     const MUTATING_HANDLERS: &[(&str, &str, &[&str])] = &[
+        ("tmux.rs", include_str!("tmux.rs"), &["set_status_profile"]),
         (
             "sessions/create.rs",
             include_str!("sessions/create.rs"),
