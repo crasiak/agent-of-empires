@@ -51,9 +51,8 @@
             # every other compile-time embedded asset has to be unioned in
             # explicitly: the acp-worker/adapters manifests that
             # src/acp/adapters.rs reads with include_bytes! (#3204), and
-            # assets/session, the identity and bounded AFK extensions, and
-            # docker/Dockerfile, which the agent_compat test embeds to pin the
-            # sandbox npm floor, and acp-worker/aoe-agent (manifest, lock and
+            # assets/session, the identity and bounded AFK extensions,
+            # embedded Docker and test fixtures, and acp-worker/aoe-agent (manifest, lock and
             # sources), which src/acp/adapters.rs embeds to install the
             # in-tree agent and the acp::node test reads to pin `engines.node`
             # to the Node floor, and src/session/afk/answer/testdata, the Pi
@@ -138,7 +137,7 @@
             pname = "agent-of-empires-web";
             version = "0";
             src = ./web;
-            npmDepsHash = "sha256-a2zKOyObhPmGkzpoN+ifH8ZcDMZeTMXm+XE9M5zDaXs=";
+            npmDepsHash = "sha256-JDbqWSWY1cRdef1OKypCTdlo7LyXyVqadCSjgDd2Xd8=";
             # tsc -b && vite build; output goes to web/dist
             installPhase = ''
               mkdir $out

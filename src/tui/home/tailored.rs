@@ -133,6 +133,7 @@ impl TailoredStart {
             fork_seed: None,
             structured: false,
             intake: false,
+            mcp_access: aoe_daemon_client::McpAccess::Inherit,
         })
     }
 }

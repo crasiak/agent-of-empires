@@ -202,6 +202,7 @@ mod tests {
                 let temp = tempfile::tempdir()?;
                 let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
                 let root = crate::session::get_app_dir()?;
+                crate::migrations::synthetic_fork_fixture(&root)?;
                 std::fs::write(root.join(".schema_version"), version.to_string())?;
                 if version >= 36 {
                     crate::session::purge_owners::initialize(&root)?;
@@ -346,6 +347,7 @@ mod tests {
             let temp = tempfile::tempdir()?;
             let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
             let app = crate::session::get_app_dir()?;
+            crate::migrations::synthetic_fork_fixture(&app)?;
             fs::write(app.join(".schema_version"), version.to_string())?;
             let seeded = matches!(version, 36 | 37 | 42 | 43);
             update_app_state(|state| {
@@ -479,6 +481,7 @@ mod tests {
                 let temp = tempfile::tempdir()?;
                 let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
                 let app = crate::session::get_app_dir()?;
+                crate::migrations::synthetic_fork_fixture(&app)?;
                 fs::write(app.join(".schema_version"), "58")?;
                 let old = json!({"schema":2,"pid":42,"instance_id":"retained-instance","auth_mode":auth,"remote":false});
                 let mut current = old.clone();
@@ -535,6 +538,7 @@ mod tests {
             let temp = tempfile::tempdir()?;
             let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
             let app = crate::session::get_app_dir()?;
+            crate::migrations::synthetic_fork_fixture(&app)?;
             fs::write(app.join(".schema_version"), version.to_string())?;
             let committed = json!({"schema":crate::cli::serve::SERVE_LAUNCH_SCHEMA,"pid":42,"instance_id":"committed","auth_mode":"token","has_passphrase":true}).to_string();
             fs::write(app.join("serve.launch"), &committed)?;
@@ -600,6 +604,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
         let app = crate::session::get_app_dir()?;
+        crate::migrations::synthetic_fork_fixture(&app)?;
         fs::write(app.join(".schema_version"), "58")?;
         let current = json!({"schema":crate::cli::serve::SERVE_LAUNCH_SCHEMA,"pid":42,"instance_id":"current","auth_mode":"none","has_passphrase":false});
         let rollback = json!({"schema":2,"pid":99,"instance_id":"unrelated","auth_mode":"token","remote":false});

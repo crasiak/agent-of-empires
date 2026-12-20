@@ -140,6 +140,7 @@ fn shared_build_finalizes_before_return_and_cleans_partial_scratch_on_failure() 
         session_id: None,
         title: "Document".into(),
         title_typed: false,
+        titled_by_prompt: false,
         path: String::new(),
         group: "Tailored".into(),
         tool: "pi".into(),

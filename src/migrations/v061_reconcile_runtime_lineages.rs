@@ -62,6 +62,7 @@ mod tests {
         let home = tempfile::tempdir()?;
         let _home = crate::session::test_support::isolate_app_dir_at(home.path());
         let app = crate::session::get_app_dir()?;
+        crate::migrations::synthetic_fork_fixture(&app)?;
         std::fs::write(app.join(".schema_version"), "40")?;
         let healthy = crate::session::Storage::new_unwatched("healthy")?;
         let damaged = crate::session::Storage::new_unwatched("damaged")?;
@@ -162,6 +163,7 @@ mod tests {
         let home = tempfile::tempdir()?;
         let _home = crate::session::test_support::isolate_app_dir_at(home.path());
         let app = crate::session::get_app_dir()?;
+        crate::migrations::synthetic_fork_fixture(&app)?;
         std::fs::write(app.join(".schema_version"), "59")?;
         let mut row =
             serde_json::to_value(crate::session::Instance::new("invalid proof", "/tmp/repo"))?;
@@ -195,6 +197,7 @@ mod tests {
             let home = tempfile::TempDir::with_prefix_in("aoe-lineage-", "/tmp")?;
             let _home = crate::session::test_support::isolate_app_dir_at(home.path());
             let app = crate::session::get_app_dir()?;
+            crate::migrations::synthetic_fork_fixture(&app)?;
             std::fs::write(app.join(".schema_version"), version.to_string())?;
             let config = app.join("config.toml");
             std::fs::write(

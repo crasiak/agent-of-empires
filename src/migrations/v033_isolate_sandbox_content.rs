@@ -4716,6 +4716,7 @@ mod tests {
             container_workdir: None,
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
+            workspace_root_identity: None,
         });
         drop(admit_fresh_instance(&instance).unwrap());
         let storage = crate::session::Storage::new_unwatched("default").unwrap();
@@ -5237,6 +5238,7 @@ mod tests {
             serde_json::to_vec(&vec![row]).unwrap(),
         )
         .unwrap();
+        crate::migrations::synthetic_fork_fixture(&app).unwrap();
         std::fs::write(app.join(".schema_version"), "28").unwrap();
 
         let _probes =
@@ -5310,6 +5312,7 @@ mod tests {
             serde_json::to_vec(&vec![row]).unwrap(),
         )
         .unwrap();
+        crate::migrations::synthetic_fork_fixture(&app).unwrap();
         std::fs::write(app.join(".schema_version"), "28").unwrap();
         let original: Vec<Value> =
             serde_json::from_slice(&fs::read(app.join("sessions.json")).unwrap()).unwrap();
@@ -5410,6 +5413,7 @@ mod tests {
         let app = crate::session::get_app_dir().unwrap();
         let project = temporary.path().join("project");
         fs::create_dir_all(&project).unwrap();
+        crate::migrations::synthetic_fork_fixture(&app).unwrap();
         let mut instance = crate::session::Instance::new("hermes", project.to_str().unwrap());
         instance.tool = "hermes".to_owned();
         let config = crate::session::Config::default();
@@ -5509,6 +5513,7 @@ mod tests {
             b"LEGACY_PRIVATE_CONTEXT",
         )
         .unwrap();
+        crate::migrations::synthetic_fork_fixture(&app).unwrap();
         fs::write(legacy.join("config.toml"), b"model = 'fixture-model'\n").unwrap();
         let mut row = serde_json::to_value(&instance).unwrap();
         row["sandbox_store_generation"] = serde_json::json!(1);
@@ -5620,6 +5625,7 @@ mod tests {
         row["sandbox_info"] = serde_json::json!({"enabled": true, "image": "img", "container_name": "aoe-sandbox-fixture"});
         let registry = serde_json::to_vec(&vec![row]).unwrap();
         fs::write(app.join("sessions.json"), &registry).unwrap();
+        crate::migrations::synthetic_fork_fixture(&app).unwrap();
         fs::write(app.join(".schema_version"), "28").unwrap();
         let _probes = install_test_reconcile_probes(
             |_| panic!("startup must not inspect pending containers"),

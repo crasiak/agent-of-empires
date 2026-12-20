@@ -18,6 +18,7 @@ pub mod hooks;
 pub mod json_probe;
 pub mod ledger_run;
 pub mod logging;
+pub mod mcp_oauth;
 pub mod migrations;
 pub mod plugin;
 pub mod process;

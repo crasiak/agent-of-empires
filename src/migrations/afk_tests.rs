@@ -62,6 +62,8 @@ fn reporter() -> (progress::Reporter, Arc<Mutex<Vec<u32>>>) {
 }
 
 fn legacy_roots(app: &Path) {
+    // Synthetic maintained-fork state, not inferred provenance from these namespaces.
+    lineage::publish(app).unwrap();
     afk::initialize().unwrap();
     afk::delegation::initialize().unwrap();
     afk::delegation::initialize_settlement().unwrap();
@@ -75,6 +77,7 @@ fn frozen_development_layouts_are_refused_before_any_migration_body_or_cursor_wr
     for version in 36..=43 {
         let _home = crate::session::test_support::isolate_app_dir();
         let app = crate::session::get_app_dir().unwrap();
+        lineage::publish(&app).unwrap();
         let _cleanup = CleanupRoots(app.clone());
         drop(runner_lock::acquire(std::time::Duration::ZERO).unwrap());
         fs::write(app.join(VERSION_FILE), version.to_string()).unwrap();
@@ -114,6 +117,7 @@ fn canonical_main_and_every_afk_cursor_boundary_resume_to_review_without_renumbe
     for version in [0, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48] {
         let _home = crate::session::test_support::isolate_app_dir();
         let app = crate::session::get_app_dir().unwrap();
+        lineage::publish(&app).unwrap();
         let _cleanup = CleanupRoots(app.clone());
         if version >= afk_schema::QUESTIONS {
             legacy_roots(&app);

@@ -463,16 +463,21 @@ pub(crate) fn write_atomic(dir: BorrowedFd<'_>, name: &str, bytes: &[u8]) -> Res
     Ok(())
 }
 
-pub(crate) fn session_id_leaf(source: Option<&str>) -> Result<std::borrow::Cow<'static, str>> {
-    let Some(source) = source else {
-        return Ok(std::borrow::Cow::Borrowed("session_id"));
-    };
+pub(super) fn validate_session_source(source: &str) -> Result<()> {
     let uuid = uuid::Uuid::parse_str(source).context("invalid session source UUID")?;
     let mut canonical = [0; 36];
     anyhow::ensure!(
         uuid.hyphenated().encode_lower(&mut canonical) == source,
         "session source UUID is not canonical"
     );
+    Ok(())
+}
+
+pub(crate) fn session_id_leaf(source: Option<&str>) -> Result<std::borrow::Cow<'static, str>> {
+    let Some(source) = source else {
+        return Ok(std::borrow::Cow::Borrowed("session_id"));
+    };
+    validate_session_source(source)?;
     Ok(std::borrow::Cow::Owned(format!("session_id.{source}")))
 }
 
@@ -486,23 +491,19 @@ pub(crate) fn write_session_id_via_guard(
     write_atomic(dir.as_fd(), &leaf, session_id.as_bytes())
 }
 
-/// Write the `attention` summary a waiting agent shows.
+/// Write the waiting agent's attention summary through its guarded directory.
 pub(crate) fn write_attention_via_guard(instance_id: &str, summary: &str) -> Result<()> {
     let dir = open_instance_dir(instance_id)?;
     write_atomic(dir.as_fd(), "attention", summary.as_bytes())
 }
 
-/// Delete the `session_id` sidecar with `unlinkat` against a verified
-/// per-instance dirfd, so deletion runs under the same discipline as every
-/// other hook write. Idempotent; `Err` only on guard validation or a hard
-/// `unlinkat` failure, and callers treat that as best-effort.
+/// Delete the `session_id` sidecar.
 pub(crate) fn unlink_session_id_via_guard(instance_id: &str) -> Result<()> {
     unlink_leaves_via_guard(instance_id, &["session_id"])
 }
 
-/// [`unlink_session_id_via_guard`] for any set of leaves. A symlinked leaf is
-/// removed itself, never its target. Every leaf is attempted, so one that
-/// cannot be removed leaves no other behind; the first failure is returned.
+/// Attempt every guarded unlink, removing symlink leaves rather than their targets.
+/// Return the first failure only after all leaves have been attempted.
 pub(crate) fn unlink_leaves_via_guard(instance_id: &str, leaves: &[&str]) -> Result<()> {
     let Some(dir) = open_instance_dir_read_only(instance_id)? else {
         return Ok(());

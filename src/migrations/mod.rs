@@ -4,13 +4,19 @@
 #[cfg(test)]
 mod afk_tests;
 mod config_file;
+#[cfg(test)]
+mod cursor_recovery_tests;
 mod legacy_scope_recovery;
+mod lineage;
+#[cfg(test)]
+mod lineage_tests;
 #[cfg(test)]
 mod persisted_shapes;
 pub mod progress;
 pub(crate) mod recovery;
 mod runner_lock;
 mod sessions_file;
+pub(crate) mod setting_notices;
 mod store_fs;
 #[cfg(test)]
 mod test_cases;
@@ -100,6 +106,15 @@ mod v083_shared_custom_order;
 mod v084_favorite_to_pin;
 mod v085_mcp_section;
 mod v086_default_instructions_sent;
+mod v087_suggestion_dismissal_trigger;
+mod v088_live_attach_default;
+mod v089_elicitation_mode_tag;
+mod v090_retire_web_tour_seen;
+mod v091_auto_start_in_flight;
+mod v092_auto_start_attribution;
+mod v093_agent_hooks_setting;
+mod v094_projects_more_options;
+mod v095_cursor_agent_command;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -142,7 +157,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 86;
+const CURRENT_VERSION: u32 = 95;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -423,6 +438,23 @@ const MIGRATIONS: &[Migration] = &[
         "default_instructions_sent",
         v086_default_instructions_sent::run,
     ),
+    (
+        87,
+        "suggestion_dismissal_trigger",
+        v087_suggestion_dismissal_trigger::run,
+    ),
+    (88, "live_attach_default", v088_live_attach_default::run),
+    (89, "elicitation_mode_tag", v089_elicitation_mode_tag::run),
+    (90, "retire_web_tour_seen", v090_retire_web_tour_seen::run),
+    (91, "auto_start_in_flight", v091_auto_start_in_flight::run),
+    (
+        92,
+        "auto_start_attribution",
+        v092_auto_start_attribution::run,
+    ),
+    (93, "agent_hooks_setting", v093_agent_hooks_setting::run),
+    (94, "projects_more_options", v094_projects_more_options::run),
+    (95, "cursor_agent_command", v095_cursor_agent_command::run),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
@@ -440,8 +472,13 @@ pub fn has_pending_migrations() -> bool {
 
 /// Check compatibility before changing or stopping a managed daemon.
 pub(crate) fn ensure_schema_supported() -> Result<u32> {
-    let current = get_current_version();
+    let app = crate::session::get_app_dir_path()?;
+    if !app.try_exists()? {
+        return Ok(0);
+    }
+    let current = afk_schema::read_cursor(&app)?;
     ensure_supported_version(current, CURRENT_VERSION)?;
+    lineage::admit(&app, current, false)?;
     Ok(current)
 }
 
@@ -538,6 +575,28 @@ pub(crate) fn run_migrations_under_exclusion(
     run_migrations_inner(reporter, announce, Some(transaction), Some(serve))
 }
 
+/// Establish lineage before logging or any other persistent startup write.
+/// The marker identifies history; only the schema cursor records migration progress.
+pub fn admit_startup_store() -> Result<()> {
+    let _admitted = lock_admitted_store()?;
+    Ok(())
+}
+
+fn lock_admitted_store() -> Result<(std::path::PathBuf, std::fs::File, u32)> {
+    let app = crate::session::get_app_dir()?;
+    // Refuse ambiguous stores before creating even the runner's lock file.
+    let current = afk_schema::read_cursor(&app)?;
+    ensure_supported_version(current, CURRENT_VERSION)?;
+    lineage::admit(&app, current, false)?;
+    let runner_lock = runner_lock::acquire(std::time::Duration::from_secs(30))?;
+    let current = afk_schema::read_cursor(&app)?;
+    ensure_supported_version(current, CURRENT_VERSION)?;
+    lineage::admit(&app, current, true)?;
+    afk_schema::ensure_mainline(&app, current)?;
+    lineage::publish(&app)?;
+    Ok((app, runner_lock, current))
+}
+
 fn run_migrations_inner(
     reporter: Option<progress::Reporter>,
     announce: bool,
@@ -546,12 +605,7 @@ fn run_migrations_inner(
 ) -> Result<()> {
     let _installed = progress::install(reporter);
     let _announced = progress::install_announced(announce);
-    let _runner_lock = runner_lock::acquire(std::time::Duration::from_secs(30))?;
-    let app = crate::session::get_app_dir()?;
-    // Refuse unsupported state before the lifecycle transaction writes its lock files.
-    let current = afk_schema::read_cursor(&app)?;
-    ensure_supported_version(current, CURRENT_VERSION)?;
-    afk_schema::ensure_mainline(&app, current)?;
+    let (app, _runner_lock, current) = lock_admitted_store()?;
     // Older daemons know serve.lock but not the lifecycle transaction. Hold
     // both before the first schema write; standalone callers include the TUI.
     let owned_transaction;
@@ -633,6 +687,19 @@ fn run_migrations_inner(
     Ok(())
 }
 
+/// Carry pending Cursor command work before a profile directory moves.
+pub(crate) fn profile_renaming(app_dir: &std::path::Path, old: &str, new: &str) -> Result<()> {
+    v095_cursor_agent_command::profile_renaming(app_dir, old, new)
+        .context("Cannot carry unfinished migration work to the new profile name")
+}
+
+/// Retire pending work only after the old profile directory is gone.
+pub(crate) fn profile_gone(app_dir: &std::path::Path, name: &str) {
+    if let Err(error) = v095_cursor_agent_command::profile_gone(app_dir, name) {
+        tracing::warn!(target: "migrations.v095", %error, name, "Cursor commands stay owed under a profile name that is gone");
+    }
+}
+
 fn ensure_supported_version(current: u32, supported: u32) -> Result<()> {
     if current > supported {
         anyhow::bail!(
@@ -693,7 +760,8 @@ fn run_explicit_recovery(
         // Explicit recovery also retries repaired handoff metadata after the schema pass.
         v075_terminal_handoff_outcome::run()?;
         v083_shared_custom_order::recover()?;
-        v084_favorite_to_pin::recover()
+        v084_favorite_to_pin::recover()?;
+        v095_cursor_agent_command::recover()
     })?;
     legacy_scope_recovery::run_under_exclusion(transaction, serve)
 }
@@ -716,10 +784,23 @@ fn set_version(version: u32) -> Result<()> {
     Ok(())
 }
 
+/// Explicit provenance for hand-built fork fixtures, never release captures or runtime inference.
+#[cfg(any(test, debug_assertions))]
+pub(crate) fn synthetic_fork_fixture(app: &std::path::Path) -> Result<()> {
+    lineage::publish(app)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // These hand-built fixtures model maintained-fork histories, not release captures.
+    fn set_version(version: u32) -> Result<()> {
+        lineage::publish(&crate::session::get_app_dir()?)?;
+        super::set_version(version)
+    }
+
+    /// Synthetic fork-73 fixture retained from the v1.27 integration tests.
     #[test]
     #[serial_test::serial]
     fn deployed73_upgrade_appends_upstream_migrations_and_preserves_fork_state() {
@@ -811,6 +892,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    // Synthetic fork-68 fixture retained from the v1.27 integration tests.
     fn fork68_upgrade_preserves_history_and_promotes_the_served_worker_cap() {
         let _home = crate::session::test_support::isolate_app_dir();
         let app = crate::session::get_app_dir().unwrap();
@@ -901,6 +983,7 @@ mod tests {
         let original = serde_json::to_vec(&json!([row])).unwrap();
         let path = profile.join("sessions.json");
         fs::write(&path, &original).unwrap();
+        synthetic_fork_fixture(&app).unwrap();
         fs::write(app.join(VERSION_FILE), "54").unwrap();
         let sentinels = [
             "afk-control",
@@ -970,6 +1053,7 @@ mod tests {
         fs::remove_dir_all(&app).unwrap();
         fs::create_dir(&real).unwrap();
         std::os::unix::fs::symlink(&real, &app).unwrap();
+        synthetic_fork_fixture(&real).unwrap();
         // Start just below the AFK schema: the runner lock and AFK migrations
         // still anchor the symlinked app dir, but no historical host-hook
         // migration (agent homes, /tmp/aoe-hooks) runs from this test.
@@ -996,6 +1080,7 @@ mod tests {
         use std::time::Duration;
         let _home = crate::session::test_support::isolate_app_dir();
         let app = crate::session::get_app_dir().unwrap();
+        synthetic_fork_fixture(&app).unwrap();
         fs::write(app.join(VERSION_FILE), "35").unwrap();
         let held = runner_lock::acquire(Duration::ZERO).unwrap();
         let (sent, received) = std::sync::mpsc::channel();
@@ -1036,6 +1121,7 @@ mod tests {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let _home = crate::session::test_support::isolate_app_dir();
         let app = crate::session::get_app_dir().unwrap();
+        synthetic_fork_fixture(&app).unwrap();
         crate::session::afk::authority::migration_v2::initialize_test(&app);
         crate::session::afk::authority::migration_v3::run_at(&app).unwrap();
         let root = app.join("afk-authority-v3/automatic-wake");
@@ -1129,6 +1215,7 @@ mod tests {
         let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
         let app = crate::session::get_app_dir().unwrap();
         fs::create_dir_all(&app).unwrap();
+        synthetic_fork_fixture(&app).unwrap();
         fs::write(app.join(VERSION_FILE), "1").unwrap();
         let _held = crate::cli::serve::try_lock_serve().unwrap().unwrap();
 
@@ -1165,6 +1252,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let app = crate::session::get_app_dir().unwrap();
         fs::create_dir_all(&app).unwrap();
+        synthetic_fork_fixture(&app).unwrap();
         fs::write(app.join(VERSION_FILE), "51").unwrap();
         let mut instance = crate::session::Instance::new("Document", "/managed/scratch/document");
         instance.tool = "pi".into();
@@ -1290,6 +1378,7 @@ mod tests {
         let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
         let app = crate::session::get_app_dir().unwrap();
         fs::create_dir_all(&app).unwrap();
+        synthetic_fork_fixture(&app).unwrap();
         fs::write(app.join(VERSION_FILE), "34").unwrap();
         let state = "sort_order = \"name\"\n";
         fs::write(app.join("state.toml"), state).unwrap();
@@ -1329,6 +1418,7 @@ mod tests {
         let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
         let app = crate::session::get_app_dir().unwrap();
         fs::create_dir_all(&app).unwrap();
+        synthetic_fork_fixture(&app).unwrap();
         fs::write(app.join(VERSION_FILE), "31").unwrap();
         fs::write(
             app.join("sessions.json"),
@@ -1358,6 +1448,7 @@ mod tests {
         let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
         let app = crate::session::get_app_dir().unwrap();
         fs::create_dir_all(&app).unwrap();
+        synthetic_fork_fixture(&app).unwrap();
         fs::write(app.join(VERSION_FILE), "33").unwrap();
 
         run_migrations().unwrap();
@@ -1402,6 +1493,7 @@ mod tests {
         let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
         let app = crate::session::get_app_dir().unwrap();
         fs::create_dir_all(&app).unwrap();
+        synthetic_fork_fixture(&app).unwrap();
         fs::write(app.join(VERSION_FILE), "28").unwrap();
         fs::write(
             app.join("sessions.json"),

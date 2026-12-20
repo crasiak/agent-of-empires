@@ -317,6 +317,8 @@ mod tests {
             // `codex exec` under a Claude pane, and `claude -p` under a Codex pane.
             (Some("codex"), Some("claude"), false),
             (Some("claude"), Some("codex"), false),
+            (Some("cursor-agent"), Some("agent"), true),
+            (Some("grok"), Some("agent"), false),
             // Panes launched before `AOE_AGENT_BIN`, and installs predating `--agent`.
             (Some("codex"), None, true),
             (Some("codex"), Some(""), true),

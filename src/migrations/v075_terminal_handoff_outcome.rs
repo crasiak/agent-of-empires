@@ -385,6 +385,7 @@ mod tests {
             let bytes = serde_json::to_vec(&json!([written_before(&row, &intent)?]))?;
             std::fs::write(storage.sessions_path(), &bytes)?;
             assert!(storage.load().is_err(), "the field is required");
+            crate::migrations::synthetic_fork_fixture(&app)?;
             std::fs::write(app.join(".schema_version"), version)?;
 
             crate::migrations::run_migrations()?;
@@ -420,6 +421,7 @@ mod tests {
         let intent = pending(&row, TerminalHandoffContext::Discard);
         let bytes = serde_json::to_vec(&json!([written_before(&row, &intent)?]))?;
         std::fs::write(storage.sessions_path(), &bytes)?;
+        crate::migrations::synthetic_fork_fixture(&app)?;
         std::fs::write(app.join(".schema_version"), "60")?;
         // Whether the handoff has its outcome as each migration finishes.
         let finished = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -456,6 +458,7 @@ mod tests {
         let app = crate::session::get_app_dir()?;
         let storage = crate::session::Storage::new_unwatched("default")?;
         std::fs::write(storage.sessions_path(), b"{")?;
+        crate::migrations::synthetic_fork_fixture(&app)?;
         std::fs::write(app.join(".schema_version"), "58")?;
         crate::migrations::run_migrations()?;
         assert_eq!(

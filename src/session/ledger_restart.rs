@@ -162,9 +162,12 @@ pub fn current_ledger_run(instance: &super::Instance) -> Option<String> {
     owned_prior(instance).map(|(_, ledger)| ledger.run_id)
 }
 
-pub(crate) fn seal_before_failed_resume_cleanup(instance: &super::Instance) {
+pub(crate) fn seal_before_failed_resume_cleanup(instance: &super::Instance, expected_pane: &str) {
     let seal = || {
         let (_, ledger) = owned_prior(instance)?;
+        if ledger.pane_id != expected_pane {
+            return None;
+        }
         bounded_output(
             Command::new("ledger").args(["incident", "seal", "--run", &ledger.run_id, "--json"]),
             Duration::from_secs(3),

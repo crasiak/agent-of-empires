@@ -24,6 +24,7 @@ mod tests {
                     |_| Ok(Vec::new()),
                 );
             let app = crate::session::get_app_dir()?;
+            crate::migrations::synthetic_fork_fixture(&app)?;
             std::fs::write(app.join(".schema_version"), version.to_string())?;
             let profile = app.join("profiles/default");
             std::fs::create_dir_all(&profile)?;

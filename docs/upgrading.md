@@ -2,6 +2,14 @@
 
 What to do when an upgrade stops at a schema or Daemon check, how to back up before one, and how to recover ownership records. Installing and `aoe update` are in [Installation](installation.md#updating).
 
+## Supported fork histories
+
+This maintained-fork build does not import raw upstream application data. The two projects used the same schema numbers for different transformations. A supported cursor of 82 or above identifies the fork through this release; newer-than-supported cursors still refuse. An existing cursor of 81 or below, or existing data without a cursor, requires an explicit `crasiak-fork` lineage marker. AFK directories, settings and the installed binary do not prove an individual data directory's history.
+
+The marker lives beside the schema cursor, normally at `~/.agent-of-empires/.schema_lineage` on macOS or `~/.config/agent-of-empires/.schema_lineage` on Linux. It contains `lineage = "crasiak-fork"`. Migration records proven lineage under the runner lock before transformations, so an interrupted upgrade can resume. The cursor records progress; the lineage marker is not a completion or process-ownership receipt.
+
+A directory with no schema file and no existing app data is a fresh fork installation. A populated directory with an ambiguous history refuses before creating migration locks or changing its data. Preserve it and ask the maintainer to establish its history. Restore a missing marker only from original, verified fork evidence; do not fabricate one or lower the cursor. Raw upstream import needs a separate reconciliation workflow and is not supported here.
+
 ## Schema upgrades and the Daemon
 
 A schema upgrade refuses to run while a daemon is still writing the old data layout. The TUI and ordinary commands stop before migration and tell you how to continue. With the new binary installed, run `aoe serve --restart` to retain the managed daemon's launch settings and authentication, stop its original process, migrate under exclusion, and start its replacement. Alternatively, run `aoe serve --stop`, then reopen the TUI. Stop a service-supervised daemon through its service manager before migrating and restart it there afterwards. Do not remove PID files or schema markers to bypass this gate.

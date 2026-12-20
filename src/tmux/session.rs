@@ -22,6 +22,19 @@ pub struct Session {
     name: String,
 }
 
+/// How [`Session::wait_until_ready_in_unless`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadyIn {
+    /// A ready marker, or two stable captures with no marker, said the pane is ready.
+    Ready,
+    /// The screen showed a dialog the caller passed.
+    Blocked,
+    /// The pane was gone or dead.
+    PaneGone,
+    /// The budget ran out with neither.
+    TimedOut,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaneEnvMutation {
     Set { key: String, value: String },
@@ -528,6 +541,7 @@ impl Session {
         extra_env: &[PaneEnvMutation],
     ) -> Result<()> {
         self.create_with_size_env_inner(working_dir, command, size, profile, extra_env, &[], None)
+            .map(|_| ())
     }
 
     /// Create a pane whose container runtime reads target environment values
@@ -543,7 +557,7 @@ impl Session {
         extra_env: &[PaneEnvMutation],
         container_env: &[(String, String)],
         scope: Option<&crate::process::systemd::ScopePrefix>,
-    ) -> Result<()> {
+    ) -> Result<Option<crate::session::LegacyToolObservation>> {
         self.create_with_size_env_inner(
             working_dir,
             command,
@@ -566,9 +580,9 @@ impl Session {
         extra_env: &[PaneEnvMutation],
         container_env: &[(String, String)],
         scope: Option<&crate::process::systemd::ScopePrefix>,
-    ) -> Result<()> {
+    ) -> Result<Option<crate::session::LegacyToolObservation>> {
         if self.exists_live() {
-            return Ok(());
+            return Ok(None);
         }
 
         // tmux silently falls back to $HOME for a missing `-c` directory.
@@ -635,11 +649,35 @@ impl Session {
             Some(&wrapped_command),
             size,
         );
+        args.splice(
+            1..1,
+            [
+                "-P".to_owned(),
+                "-F".to_owned(),
+                "#{session_id}|#{pane_id}|#{pane_pid}|#{pid}|#{socket_path}".to_owned(),
+            ],
+        );
         let target = format!("={}:", self.name);
         append_session_setup_args(&mut args, &target, &config, None);
         crate::tmux::append_session_kind_args(&mut args, &target, crate::tmux::SessionKind::Agent);
+        if let Some(source) = extra_env.iter().find_map(|mutation| match mutation {
+            PaneEnvMutation::Set { key, value } if key == crate::hooks::SESSION_SOURCE_ENV => {
+                uuid::Uuid::parse_str(value).ok().map(|_| value)
+            }
+            _ => None,
+        }) {
+            args.extend([
+                ";".into(),
+                "set-option".into(),
+                "-pF".into(),
+                "-t".into(),
+                target,
+                "@aoe-hook-launch".into(),
+                format!("#{{pane_pid}}:{source}"),
+            ]);
+        }
 
-        let output = crate::tmux::tmux_command().args(&args).output()?;
+        let output = crate::tmux::tmux_command().arg("-u").args(&args).output()?;
 
         // Never log argv: the pane command can contain legacy credentials.
         tracing::debug!(
@@ -663,7 +701,15 @@ impl Session {
         env_file.disarm();
         super::refresh_session_cache();
 
-        Ok(())
+        Ok(
+            match super::utils::created_pane_observation(&output.stdout) {
+                Ok(pane) => Some(pane),
+                Err(error) => {
+                    tracing::warn!(target: "tmux.command", session = %self.name, error = %format_args!("{error:#}"), "created pane identity is unproven");
+                    None
+                }
+            },
+        )
     }
 
     pub fn is_pane_dead(&self) -> bool {
@@ -1009,32 +1055,43 @@ impl Session {
         })
     }
 
-    /// [`Self::wait_until_ready`] reading only `pane`, a `#{pane_id}`. `Err` as soon as the
-    /// pane is gone or dead, rather than at the deadline.
-    pub fn wait_until_ready_in(
+    /// [`Self::wait_until_ready`] reading only `pane`, a `#{pane_id}`, and stopping at once
+    /// when `blocked` recognizes the plain-text screen as a dialog, which can replace the ready
+    /// caption a marker wait looks for. A pane that is gone or dead is reported rather than
+    /// waited out.
+    pub fn wait_until_ready_in_unless(
         &self,
         pane: &str,
         max_wait: std::time::Duration,
         ready_markers: &[impl AsRef<str>],
-    ) -> Result<bool> {
-        Self::poll_until_ready(
+        blocked: impl Fn(&str) -> bool,
+    ) -> ReadyIn {
+        let waited = Self::poll_until_ready(
             std::time::Instant::now() + max_wait,
             ready_markers,
-            |_| None,
+            |screen| blocked(screen).then_some(ReadyIn::Blocked),
             |deadline| {
                 let mut probe = crate::tmux::tmux_command();
                 probe.args(["display-message", "-p", "-t", pane, "#{pane_dead}"]);
                 let live = match deadline.run(&mut probe) {
                     Ok(live) => live,
+                    // A probe the budget cut off says nothing about the pane yet.
                     Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Ok(None),
-                    Err(e) => return Err(e.into()),
+                    Err(_) => return Err(ReadyIn::PaneGone),
                 };
                 if !live.status.success() || String::from_utf8_lossy(&live.stdout).trim() != "0" {
-                    bail!("tmux pane '{pane}' is gone or dead");
+                    return Err(ReadyIn::PaneGone);
                 }
-                self.capture_target(pane, 0, deadline)
+                // An unreadable capture is "nothing to see yet", like a pane that has not
+                // drawn its caption.
+                Ok(self.capture_target(pane, 0, deadline).ok().flatten())
             },
-        )
+        );
+        match waited {
+            Ok(true) => ReadyIn::Ready,
+            Ok(false) => ReadyIn::TimedOut,
+            Err(outcome) => outcome,
+        }
     }
 
     fn poll_until_ready<B>(
@@ -2300,6 +2357,19 @@ impl Session {
             }
             if ch == '#' {
                 quoted.push('#');
+            }
+            quoted.push(ch);
+        }
+        quoted.push('"');
+        quoted
+    }
+
+    pub(super) fn tmux_command_format_string(value: &str) -> String {
+        let mut quoted = String::with_capacity(value.len() + 2);
+        quoted.push('"');
+        for ch in value.chars() {
+            if matches!(ch, '\\' | '"' | '$') {
+                quoted.push('\\');
             }
             quoted.push(ch);
         }
@@ -5912,7 +5982,7 @@ mod tests {
             "80",
             "-y",
             "24",
-            "sleep 30",
+            "exec sleep 30",
         ]
         .iter()
         .map(|arg| arg.to_string())
@@ -7061,17 +7131,31 @@ mod tests {
         );
     }
 
-    /// A readiness wait on one pane reads only that pane, and ends with `Err` once the pane is
-    /// gone, well inside its budget.
+    /// A readiness wait on one pane reads only that pane, and ends without waiting out its
+    /// budget once the pane is gone or shows a dialog the caller passed.
     #[test]
-    fn wait_until_ready_in_reads_its_pane_and_stops_when_it_dies() {
+    fn wait_until_ready_in_reports_its_pane_and_its_blockers() {
         if !tmux_available() {
             crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let budget = std::time::Duration::from_secs(5);
-        // (case, whether the pane is killed at its first capture)
-        for (case, kill) in [("marker", false), ("killed", true)] {
+        // (case, script, whether the pane is killed at its first capture, expected outcome)
+        for (case, script, kill, expected) in [
+            (
+                "marker",
+                "echo 'ask anything'; exec cat",
+                false,
+                ReadyIn::Ready,
+            ),
+            (
+                "blocked",
+                "echo 'reached the limit'; exec cat",
+                false,
+                ReadyIn::Blocked,
+            ),
+            ("killed", "exec cat", true, ReadyIn::PaneGone),
+        ] {
             let session = TmuxTestSession::new("ready_in");
             let name = session.name();
             let mut args: Vec<String> = ["new-session", "-d", "-s", name, "sh", "-c", "exec cat"]
@@ -7083,11 +7167,6 @@ mod tests {
                 .status()
                 .unwrap()
                 .success());
-            let script = if kill {
-                "exec cat"
-            } else {
-                "echo 'ask anything'; exec cat"
-            };
             let pane = super::super::test_helpers::split_pane(name, script);
             let (captured_tx, captured_rx) = std::sync::mpsc::channel();
             let (resume_tx, resume_rx) = std::sync::mpsc::channel();
@@ -7099,7 +7178,12 @@ mod tests {
                         captured: captured_tx,
                         resume: resume_rx,
                     });
-                    Session::from_name(name).wait_until_ready_in(pane, budget, &["ask anything"])
+                    Session::from_name(name).wait_until_ready_in_unless(
+                        pane,
+                        budget,
+                        &["ask anything"],
+                        |screen| screen.contains("reached the limit"),
+                    )
                 });
                 while captured_rx.recv_timeout(budget).is_ok() {
                     if kill {
@@ -7115,15 +7199,9 @@ mod tests {
                 drop((captured_rx, resume_tx));
                 waiter.join().unwrap()
             });
-            if kill {
-                assert!(result.is_err(), "{case}: {result:?}");
+            assert_eq!(result, expected, "{case}");
+            if kill || expected == ReadyIn::Blocked {
                 assert!(started.elapsed() < budget, "{case}: ran to the deadline");
-            } else {
-                assert_eq!(
-                    result.ok(),
-                    Some(true),
-                    "{case}: the first pane has no marker"
-                );
             }
         }
     }

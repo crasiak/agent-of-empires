@@ -436,6 +436,10 @@ pub async fn track_cli_command(name: &str) {
     if !crate::session::app_dir_exists() || !is_opted_in() {
         return;
     }
+    // App-data-free commands may reach telemetry without ordinary startup admission.
+    if crate::migrations::admit_startup_store().is_err() {
+        return;
+    }
     state::record_cli_command(name);
     if !cli_usage_due(CLI_USAGE_MIN_GAP, CLI_USAGE_RETRY_GAP) {
         return;

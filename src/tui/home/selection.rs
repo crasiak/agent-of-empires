@@ -34,6 +34,7 @@ impl HomeView {
             self.selected_group = None;
             self.selected_group_profile = None;
             self.needs_you_kept = None;
+            self.sessions_filter_kept = None;
             return;
         }
         let restored = match (&selected_session, &selected_group) {
@@ -201,13 +202,25 @@ impl HomeView {
                 }
             }
         }
-        // A session asked for by name must show, so the needs-you filter steps aside.
-        if self.needs_you_only
+        // A session asked for by name must show, so the needs-you filter and the Filter
+        // dialog's picks step aside.
+        let hidden_by_needs_you = self.needs_you_only
             && self
                 .get_instance(id)
-                .is_some_and(|inst| !self.listed_by_needs_you(inst))
-        {
+                .is_some_and(|inst| !self.listed_by_needs_you(inst));
+        let hidden_by_sessions_filter = self.sessions_filter.is_active()
+            && self
+                .get_instance(id)
+                .is_some_and(|inst| !self.sessions_filter.keeps(inst));
+        if hidden_by_needs_you {
             self.needs_you_only = false;
+        }
+        if hidden_by_sessions_filter {
+            self.sessions_filter.clear();
+            self.sessions_filter_kept = None;
+            self.session_filter_dialog = None;
+        }
+        if hidden_by_needs_you || hidden_by_sessions_filter {
             self.flash_status("Showing every session");
         }
         self.rebuild_flat_items();

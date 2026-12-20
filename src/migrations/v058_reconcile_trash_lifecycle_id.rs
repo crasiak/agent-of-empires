@@ -75,6 +75,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let _guard = crate::session::test_support::isolate_app_dir_at(dir.path());
             let app = crate::session::get_app_dir().unwrap();
+            crate::migrations::synthetic_fork_fixture(&app).unwrap();
             fs::write(app.join(".schema_version"), version.to_string()).unwrap();
             let existing = uuid::Uuid::new_v4().to_string();
             let stamp = "2026-10-11T00:00:00Z";

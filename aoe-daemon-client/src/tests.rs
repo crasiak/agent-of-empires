@@ -270,6 +270,81 @@ async fn pin_requires_a_newer_receipt_in_the_selected_epoch() {
 }
 
 #[tokio::test]
+async fn group_move_does_not_repeat_a_refusal_or_an_unconfirmed_write() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    for (status, reply_epoch) in [
+        (422, None),
+        (200, None),
+        (200, Some("replaced-epoch")),
+        (200, Some("epoch-1")),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let captured = calls.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let captured = captured.clone();
+                serve_stream(stream, move |request| async move {
+                    assert_eq!(request.method(), "PATCH");
+                    captured.fetch_add(1, Ordering::Relaxed);
+                    let body = request.into_body().collect().await.unwrap().to_bytes();
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                        serde_json::json!({
+                            "destination": {"profile": "work", "path": "team/new"},
+                            "identifier": "session",
+                        })
+                    );
+                    if let Some(epoch) = reply_epoch {
+                        reply(
+                            status,
+                            [
+                                (RUNTIME_EPOCH_HEADER, epoch),
+                                (RUNTIME_REVISION_HEADER, "8"),
+                            ],
+                            r#"{"previous_group":"before"}"#,
+                        )
+                    } else {
+                        reply(status, [], "")
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        });
+        let result = DaemonClient::new(&base, None)
+            .unwrap()
+            .move_session_group(
+                "session",
+                GroupLocation {
+                    profile: "work".into(),
+                    path: "team/new".into(),
+                },
+                "session".into(),
+                "epoch-1",
+            )
+            .await;
+        server.abort();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        match (status, reply_epoch) {
+            (422, _) => assert!(matches!(
+                result,
+                Err(DaemonClientError::Status { status, .. }) if status == StatusCode::UNPROCESSABLE_ENTITY
+            )),
+            (_, Some("epoch-1")) => assert_eq!(result.unwrap().outcome.previous_group, "before"),
+            _ => assert!(matches!(
+                result,
+                Err(DaemonClientError::InvalidMutationReceipt)
+            )),
+        }
+    }
+}
+
+#[tokio::test]
 async fn strict_set_base_requires_a_matching_commit_receipt() {
     let baseline = RuntimeCursor {
         epoch: "one".into(),
@@ -680,6 +755,65 @@ async fn restart_request_encodes_the_session_id_as_one_path_segment() {
     let captured = next_request(rx).await;
     assert_eq!(captured.path, "/api/sessions/sess%2Fa%3Fb/restart");
 }
+
+#[tokio::test]
+async fn launch_indeterminate_does_not_wait_for_anonymous_response_body() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client =
+        DaemonClient::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+    let (headers_sent, headers_seen) = tokio::sync::oneshot::channel();
+    let (release_body, body_released) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 409 Conflict\r\n{ERROR_CODE_HEADER}: launch_indeterminate\r\nContent-Length: 100\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        headers_sent.send(()).unwrap();
+        let _ = body_released.await;
+    });
+    let mut request = tokio::spawn(async move {
+        client
+            .mutate_session(
+                "session",
+                &SessionMutation::Start(StartSessionBody::default()),
+                "epoch",
+            )
+            .await
+    });
+    headers_seen.await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(1), &mut request).await;
+    let _ = release_body.send(());
+    server.await.unwrap();
+    if result.is_err() {
+        request.abort();
+        let _ = request.await;
+    }
+    assert!(
+        matches!(
+            result,
+            Ok(Ok(Err(DaemonClientError::Status {
+                status: StatusCode::CONFLICT,
+                code: Some(ApiErrorCode::LaunchIndeterminate),
+                ref body,
+                truncated: false,
+            }))) if body.is_empty()
+        ),
+        "finite refusal must precede response-body release: {result:?}"
+    );
+}
+
 #[tokio::test]
 async fn conflict_lifecycle_locked_maps_without_reading_body() {
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -803,6 +937,24 @@ async fn committed_mutation_errors_require_finite_code_and_matching_cursor() {
     for (status, code, epoch, revision, committed, invalid) in [
         (500, "start_failed", "epoch-1", "3", true, false),
         (409, "resume_failed", "epoch-1", "3", true, false),
+        (409, "launch_indeterminate", "epoch-1", "3", true, false),
+        (409, "launch_indeterminate", "foreign", "3", false, true),
+        (
+            409,
+            "launch_indeterminate",
+            "epoch-1",
+            "absent",
+            false,
+            true,
+        ),
+        (
+            409,
+            "launch_indeterminate",
+            "absent",
+            "absent",
+            false,
+            false,
+        ),
         (409, "purge_failed", "epoch-1", "3", true, false),
         (409, "managed_resume_refused", "epoch-1", "3", true, false),
         (
@@ -960,6 +1112,30 @@ async fn committed_mutation_errors_require_finite_code_and_matching_cursor() {
         matches!(error, DaemonClientError::Status { .. }),
         "a non-mutation request cannot adopt an error ACK"
     );
+}
+
+#[test]
+fn indeterminate_launch_never_reflects_private_probe_diagnostics() {
+    let error = DaemonClientError::Status {
+        status: StatusCode::CONFLICT,
+        code: Some(ApiErrorCode::LaunchIndeterminate),
+        body: "private-path=/secret/store credential=secret-token".into(),
+        truncated: false,
+    };
+    let public = error.to_string();
+    assert!(public.contains("could not be verified"));
+    assert!(!public.contains("committed"));
+    assert!(!public.contains("secret"));
+    let committed = DaemonClientError::Committed {
+        cursor: RuntimeCursor {
+            epoch: "epoch-1".into(),
+            revision: 3,
+        },
+        code: ApiErrorCode::LaunchIndeterminate,
+    };
+    let committed = committed.to_string();
+    assert!(committed.contains("committed"));
+    assert!(committed.contains("preserved"));
 }
 
 #[test]

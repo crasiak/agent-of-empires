@@ -1,6 +1,4 @@
 //! Remote home screen for cross-machine structured-session attach.
-//!
-//! Each session row carries its daemon-derived context-resume state.
 mod render;
 
 use crate::session::repo_appearance::{RepoAppearances, MULTI_REPO_ID, SCRATCH_REPO_ID};
@@ -441,7 +439,7 @@ mod tests {
             color: None,
             trashed: false,
             status: "Stopped".to_string(),
-            context_resume: Some(ContextResumeAvailability::Available),
+            context_resume: None,
         }
     }
 
@@ -452,7 +450,6 @@ mod tests {
             "project_path": format!("/tmp/{id}"),
             "status": "Stopped",
             "view": view,
-            "context_resume": { "state": "available" },
         }))
         .unwrap()
     }

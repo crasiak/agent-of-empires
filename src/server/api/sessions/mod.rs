@@ -18,9 +18,10 @@ use crate::daemon::{
     ContextResumeUnavailableReason, CreateSessionBody, DeleteSessionBody, ListSessionsQuery,
     PendingApproval, PlanSummary, PurgeOutcome, ReclaimOwnershipBody, SessionResponse,
     TrashSessionBody, Tristate, UpdateArchiveBody, UpdateColorBody, UpdateDiffBaseBody,
-    UpdateGroupBody, UpdateIgnoredBody, UpdateNotificationsBody, UpdatePinBody, UpdateSnoozeBody,
-    UpdateUnreadBody, WorkspaceRepoSummary,
+    UpdateGroupBody, UpdateIgnoredBody, UpdateMcpAccessBody, UpdateNotificationsBody,
+    UpdatePinBody, UpdateSnoozeBody, UpdateUnreadBody, WorkspaceRepoSummary,
 };
+use aoe_daemon_client::ResolveAccessRequestBody;
 
 use crate::git::error::GitError;
 use crate::session::config::SessionConfig;
@@ -47,13 +48,16 @@ mod rename;
 mod research;
 mod search;
 mod send;
+mod surfaces;
 mod tailored;
 mod update;
 mod usage;
 mod workshop;
 
 pub use artifacts::*;
-pub(crate) use cli_create::resolve_cli_parent;
+pub(crate) use cli_create::{
+    default_sandbox, resolve_cli_parent, resolve_offer_tool, unknown_agent_message,
+};
 pub use create::*;
 pub use delete::*;
 pub use diff::*;
@@ -68,6 +72,7 @@ pub use rename::*;
 pub use research::*;
 pub use search::*;
 pub use send::*;
+pub use surfaces::*;
 pub use tailored::*;
 pub use update::*;
 pub use usage::*;
@@ -100,4 +105,4 @@ pub(super) fn normalize_extra_args(raw: &str, local_owner: bool) -> Result<Strin
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

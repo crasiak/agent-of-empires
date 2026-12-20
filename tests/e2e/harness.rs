@@ -232,7 +232,7 @@ pub fn pid_alive(pid: i32) -> bool {
 }
 
 /// Poll until the daemon accepts a TCP connection on `port`. The parent
-/// `aoe serve --daemon` returns as soon as it has spawned the child, so a
+/// `aoe serve` returns as soon as it has spawned the child, so a
 /// successful exit doesn't prove the child bound the port; this is the
 /// real signal that the daemon is up.
 pub fn wait_for_port(port: u16, timeout: Duration) -> bool {
@@ -682,7 +682,7 @@ last_seen_version = "{}"
     }
 
     /// Install the shared Node fake-ACP agent as the `fake-agent`, `claude`,
-    /// `claude-agent-acp`, and `aoe-agent` commands on PATH. The structured view
+    /// `claude-agent-acp`, and `aoe-agent` commands on PATH, and as the prebuilt adapters. The structured view
     /// supervisor resolves a tool key to its ACP command via `AgentRegistry`
     /// (`fake-agent` falls back to `claude-agent-acp`), so every name must
     /// point at the fake. `FAKE_ACP_SCRIPT` / `FAKE_ACP_DEBUG_LOG` are baked into the
@@ -750,6 +750,8 @@ last_seen_version = "{}"
                     .expect("chmod acp shim");
             }
         }
+        // aoe runs pinned adapters only from its own install or a prebuilt dir.
+        self.set_env("AOE_ACP_ADAPTERS_DIR", bin.as_os_str());
         self.extra_path_dirs.push(bin);
         self.set_env("FAKE_ACP_DEBUG_LOG", debug_log.as_os_str());
         self.set_env("AOE_ACP_RUNNER_SOCKET_TIMEOUT_MS", "60000");
@@ -769,6 +771,9 @@ last_seen_version = "{}"
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
                 .expect("chmod path command");
+        }
+        if agent_of_empires::acp::adapters::is_bundled(name) {
+            self.set_env("AOE_ACP_ADAPTERS_DIR", bin.as_os_str());
         }
         self.extra_path_dirs.push(bin.clone());
         bin
@@ -822,7 +827,7 @@ last_seen_version = "{}"
         self.stop_daemon_on_drop = true;
     }
 
-    /// Start `aoe serve --daemon --no-auth` on a free port and wait for it to bind.
+    /// Start `aoe serve --no-auth` in the background on a free port and wait for it to bind.
     pub fn start_daemon(&self) -> u16 {
         self.start_daemon_with(&["--no-auth", "--behind-proxy", "--allowed-host", "127.0.0.1"])
     }
@@ -831,7 +836,7 @@ last_seen_version = "{}"
     pub fn start_daemon_with(&self, args: &[&str]) -> u16 {
         let port = pick_free_port();
         let port_s = port.to_string();
-        self.run_cli_ok(&[&["serve", "--daemon", "--port", &port_s], args].concat());
+        self.run_cli_ok(&[&["serve", "--port", &port_s], args].concat());
         assert!(
             wait_for_port(port, Duration::from_secs(10)),
             "daemon never bound port {port}"
@@ -980,22 +985,26 @@ last_seen_version = "{}"
         self.spawn(&[]);
     }
 
-    /// `env` arguments pinning autostart and daemon discovery in the pane. A
-    /// running tmux server keeps the environment of the client that started
-    /// it, so the policy goes on the command line: `set_env` values win and
-    /// everything else is unset. `env` needs every `-u` before the first
-    /// assignment.
+    /// `env` arguments pinning autostart, daemon discovery and the serve port
+    /// in the pane. A running tmux server keeps the environment of the client
+    /// that started it, so the policy goes on the command line: `set_env`
+    /// values win and everything else is unset. `env` needs every `-u` before
+    /// the first assignment.
     fn pane_env_policy(&self) -> String {
-        let (set, unset): (Vec<_>, Vec<_>) =
-            ["AOE_NO_AUTOSTART", "AOE_DAEMON_URL", "AOE_DAEMON_TOKEN"]
-                .into_iter()
-                .map(|name| {
-                    (
-                        name,
-                        self.extra_env.iter().rev().find(|(key, _)| key == name),
-                    )
-                })
-                .partition(|(_, value)| value.is_some());
+        let (set, unset): (Vec<_>, Vec<_>) = [
+            "AOE_NO_AUTOSTART",
+            "AOE_DAEMON_URL",
+            "AOE_DAEMON_TOKEN",
+            "AOE_SERVE_PORT",
+        ]
+        .into_iter()
+        .map(|name| {
+            (
+                name,
+                self.extra_env.iter().rev().find(|(key, _)| key == name),
+            )
+        })
+        .partition(|(_, value)| value.is_some());
         let unset = unset.into_iter().map(|(name, _)| format!("-u {name}"));
         let set = set.into_iter().map(|(name, value)| {
             let value = value
@@ -1143,7 +1152,7 @@ last_seen_version = "{}"
     /// later client cannot override them. A bare `Command::new("tmux")`
     /// pre-create therefore pins the *real* environment onto the server and
     /// `spawn`'s env is silently ignored: the TUI reads the real `$HOME`
-    /// (no seeded `config.toml` or `sessions.json`, so a first-run intro over
+    /// (no seeded `config.toml` or `sessions.json`, so a first-run welcome over
     /// an empty list) and talks to the wrong tmux socket.
     pub fn tmux_new_detached(&self, name: &str, cmd: &str) {
         let output = Command::new("tmux")
@@ -1610,6 +1619,14 @@ last_seen_version = "{}"
             .env_remove("AGENT_OF_EMPIRES_PROFILE")
             // AoE reads the Claude store from this before `$HOME/.claude`.
             .env_remove("CLAUDE_CONFIG_DIR")
+            // Host supervisor markers would hold `aoe serve` in the foreground.
+            .env_remove("NOTIFY_SOCKET")
+            .env_remove("XPC_SERVICE_NAME")
+            // `aoe serve` opens a browser by default; record it instead of launching one.
+            .env(
+                "AOE_OPEN_URL_TO",
+                self.home_dir.path().join("browser-opens.txt"),
+            )
             .envs(self.extra_env.iter().map(|(key, value)| (key, value)));
         for key in &self.extra_env_remove {
             command.env_remove(key);
@@ -1868,14 +1885,14 @@ fn tui_input_barrier_survives_escape_in_same_read() {
     harness.spawn_tui();
     harness.wait_for("No sessions yet");
     harness.send_keys("n");
-    harness.wait_for("Title");
+    harness.wait_for(" New Session ");
 
     // One send-keys is one write, so the TUI reads Escape and the fence together.
     let f12 = ["1b", "5b", "32", "34", "7e"];
     let sequence = harness.input_sequence() + 1;
     harness.send_hex_keys(&[ESCAPE_CSI_U, &f12].concat());
     harness.wait_for_input_ack(sequence, Duration::from_secs(10));
-    assert!(!harness.capture_screen().contains("Title"));
+    assert!(!harness.capture_screen().contains(" New Session "));
 }
 
 #[cfg(unix)]

@@ -95,11 +95,6 @@ fn selected_row_style(style: Style, theme: &Theme) -> Style {
     }
 }
 
-/// The picker lists structured rows only, so the reachable values are
-/// `agent_handshake_required`, `fork_pending`, `no_target`, and absent (older
-/// daemon). The rest are terminal-only and stay unreachable here until the
-/// daemon can answer `session/load` capability for a structured row the way
-/// `structured_fork_capable` answers `session/fork`.
 fn context_resume_summary(availability: Option<ContextResumeAvailability>) -> &'static str {
     match availability {
         Some(ContextResumeAvailability::Available) => "ctx:yes",
@@ -131,6 +126,7 @@ fn context_resume_detail(availability: Option<ContextResumeAvailability>) -> &'s
         None => "not reported",
     }
 }
+
 pub fn render(frame: &mut Frame, area: Rect, theme: &Theme, state: &RemoteHomeState) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -302,7 +298,6 @@ fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme, state: &RemoteHom
             Style::default().fg(theme.hint),
         ));
     }
-    let selected = state.sessions.get(state.cursor);
     spans.push(Span::styled(
         " j/k=navigate · Enter=open · F4=highlights · r=refresh · q=quit ",
         Style::default().fg(theme.hint),
@@ -317,11 +312,11 @@ fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme, state: &RemoteHom
             Style::default().fg(theme.hint),
         ));
     }
-    if let Some(session) = selected {
+    if let Some(session) = state.sessions.get(state.cursor) {
         spans.push(Span::styled(
             format!(
                 " · context resume: {} ",
-                context_resume_detail(session.context_resume),
+                context_resume_detail(session.context_resume)
             ),
             Style::default().fg(theme.dimmed),
         ));
@@ -357,9 +352,7 @@ mod tests {
                 color: None,
                 trashed: false,
                 status: "idle".to_string(),
-                context_resume: Some(ContextResumeAvailability::Indeterminate {
-                    reason: ContextResumeIndeterminateReason::AgentHandshakeRequired,
-                }),
+                context_resume: None,
             })
             .collect();
         state.plugin_ui = serde_json::from_value(json!({

@@ -1534,6 +1534,23 @@ pub(super) fn hook_session_observation(
     Some(observation)
 }
 
+/// Names the file a direct sandbox launch runs, for the session-id hook's nested-agent check. A wrapper's
+/// file is not the agent's, so it names none.
+fn set_sandbox_agent_exe(
+    docker_env: &mut crate::session::environment::DockerExecEnv,
+    environment: &mut std::collections::HashMap<String, String>,
+    program: &std::path::Path,
+    direct_capture: bool,
+) {
+    const KEY: &str = "AOE_AGENT_EXE";
+    docker_env.env.retain(|(key, _)| key != KEY);
+    environment.remove(KEY);
+    if let Some(exe) = program.to_str().filter(|_| direct_capture) {
+        docker_env.env.push((KEY.into(), exe.to_owned()));
+        environment.insert(KEY.into(), exe.to_owned());
+    }
+}
+
 impl Instance {
     pub(super) fn sandbox_launch_environment(
         &self,
@@ -1572,7 +1589,7 @@ impl Instance {
                 .push((crate::hooks::SESSION_SOURCE_ENV.into(), source.to_owned()));
         }
         // The container has no launch pid, so the session-id hook identifies a
-        // nested agent by this binary name instead.
+        // nested agent by this binary name, and by the file a managed launch resolves.
         if let Some(agent) = agent {
             environment
                 .env
@@ -2244,6 +2261,14 @@ impl Instance {
                     .to_str()
                     .context("Ledger native store is not UTF-8")?
                     .to_owned(),
+            );
+        }
+        if let Some(docker_env) = inputs.docker_env.as_mut() {
+            set_sandbox_agent_exe(
+                docker_env,
+                &mut inputs.environment,
+                &program,
+                direct_capture,
             );
         }
         let mut prime = None;
@@ -3213,6 +3238,14 @@ fn managed_argument_policy(agent: &AgentDef<'_>) -> ManagedArgumentPolicy {
     }
 }
 
+/// Whether a managed agent reads a bare word as a turn, by the same rule
+/// `managed_argument_policy` applies: its declared capture backend first, then its name.
+/// Session launch filtering and managed validation share this so a launch is validated under
+/// one grammar and rewritten under the same one.
+pub(super) fn follows_omp_argv_contract(agent: &AgentDef<'_>) -> bool {
+    managed_argument_policy(agent) == ManagedArgumentPolicy::Omp
+}
+
 /// The resume contract a recorded binding answers to: whether its identity
 /// declares resume, and the capture backend that identity names.
 fn resume_contract(
@@ -3255,6 +3288,12 @@ pub(super) fn validate_managed_arguments(
     let mut session_dir = None;
     while index < words.len() {
         let word = &words[index];
+        // OMP sends a bare word as a turn and selects no store with it, so a
+        // positional startup prompt stays attestable.
+        if policy == ManagedArgumentPolicy::Omp && !word.starts_with('-') {
+            index += 1;
+            continue;
+        }
         let (key, inline) = word
             .split_once('=')
             .map_or((word.as_str(), None), |(key, value)| (key, Some(value)));
@@ -3603,10 +3642,34 @@ impl ConversationState {
     }
 
     pub(crate) fn matches(&self, instance: &Instance) -> bool {
+        self.intent == instance.resume_intent && self.matches_context(instance)
+    }
+
+    pub(super) fn matches_launch_observation(&self, instance: &Instance) -> bool {
+        let confirmed = match self.active.as_ref() {
+            Some(ActiveExecution {
+                binding,
+                capture: Some(CaptureContext::Omp(metadata)),
+                ..
+            }) => {
+                if binding.agent != "omp"
+                    || instance.omp_capture_generation.as_deref()
+                        != Some(metadata.launch_id.as_str())
+                {
+                    return false;
+                }
+                matches!(&self.intent, ResumeIntent::Use(sid) if self.session_id.as_ref() == Some(sid))
+                    && instance.resume_intent == ResumeIntent::Default
+            }
+            _ => false,
+        };
+        (self.intent == instance.resume_intent || confirmed) && self.matches_context(instance)
+    }
+
+    fn matches_context(&self, instance: &Instance) -> bool {
         self.tool == instance.tool
             && self.session_id == instance.agent_session_id
             && self.binding == instance.agent_session_binding
-            && self.intent == instance.resume_intent
             && self.resume_binding == instance.resume_binding
             && self.active == instance.active_execution
             && self.pi_session_path == instance.pi_session_path
@@ -3619,6 +3682,13 @@ impl ConversationState {
             ResumeIntent::Use(_) | ResumeIntent::Fork { .. } => true,
             ResumeIntent::Default => self.session_id.is_some(),
         }
+    }
+
+    /// Whether this launch re-delivers a startup prompt that a conversation
+    /// already received. An explicit `Use` or `Fork` target has not been launched
+    /// with it yet, so its positional word is a new turn, not a replay.
+    pub(crate) fn replays_startup_prompt(&self) -> bool {
+        matches!(self.intent, ResumeIntent::Default) && self.session_id.is_some()
     }
 }
 
@@ -3883,6 +3953,29 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The session-id hook finds a nested agent by this path, so a wrapper must not be named, and no
+    /// configured value may stand in for it.
+    #[test]
+    fn a_sandbox_launch_names_its_agents_file_only_when_it_runs_it() {
+        for (direct, want) in [(true, Some("/opt/claude/versions/2.1.347")), (false, None)] {
+            let mut docker_env = crate::session::environment::DockerExecEnv {
+                docker_args: String::new(),
+                env: vec![("AOE_AGENT_EXE".into(), "/configured".into())],
+            };
+            let mut environment: std::collections::HashMap<String, String> =
+                docker_env.env.iter().cloned().collect();
+            set_sandbox_agent_exe(
+                &mut docker_env,
+                &mut environment,
+                std::path::Path::new("/opt/claude/versions/2.1.347"),
+                direct,
+            );
+            let set: Vec<&str> = docker_env.env.iter().map(|(_, v)| v.as_str()).collect();
+            assert_eq!(set, Vec::from_iter(want), "{direct}");
+            assert_eq!(environment.get("AOE_AGENT_EXE").map(String::as_str), want);
+        }
+    }
 
     #[test]
     #[serial_test::serial]
@@ -5404,6 +5497,7 @@ sandbox = "pane_scoped"
                             manifest.as_bytes(),
                         ),
                         capabilities: Vec::new(),
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -5781,6 +5875,7 @@ sandbox = "unsupported"
                             manifest.as_bytes(),
                         ),
                         capabilities: Vec::new(),
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -6377,6 +6472,7 @@ sandbox = "unsupported"
             container_workdir: Some("/workspace/link".into()),
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
+            workspace_root_identity: None,
         });
         let store = &inst.active_execution.as_ref().unwrap().binding.stores[0];
         let project =
@@ -6648,6 +6744,29 @@ sandbox = "unsupported"
             assert!(
                 validate_managed_arguments(agent, &[String::from("--verbose=x")]).is_err(),
                 "{name} must refuse a valued verbosity override"
+            );
+        }
+    }
+
+    #[test]
+    fn managed_omp_startup_message_is_attested() {
+        let agent = crate::agents::get_agent("omp").unwrap();
+        for (arguments, allowed) in [
+            ("--model haiku 'Reply with exactly: ok'", true),
+            ("hello there", true),
+            // A delimiter is not a managed argument, so a stored command or argument list
+            // that carries one is refused before launch filtering can read a word after it
+            // as a turn.
+            ("-- 'Reply with exactly: ok'", false),
+            ("--resume abc123", false),
+            ("--no-session", false),
+            ("--settings foreign.json", false),
+        ] {
+            let words = shell_words::split(arguments).unwrap();
+            assert_eq!(
+                validate_managed_arguments(agent, &words).is_ok(),
+                allowed,
+                "{arguments}"
             );
         }
     }

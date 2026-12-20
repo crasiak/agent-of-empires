@@ -285,6 +285,7 @@ mod tests {
         let journal_path = app.join(crate::session::purge_owners::FILE_NAME);
         let malformed = br#"{"version":2,"owners":[{"token":"not-a-complete-owner"}]}"#;
         std::fs::write(&journal_path, malformed)?;
+        crate::migrations::synthetic_fork_fixture(&app)?;
         std::fs::write(app.join(".schema_version"), b"59")?;
         assert!(crate::migrations::run_migrations().is_err());
         assert_eq!(std::fs::read(app.join(".schema_version"))?, b"59");

@@ -45,6 +45,8 @@ mod profile_selection_scope;
 mod recovery_hook_timeout;
 mod repo_config;
 mod session_id_acquisition;
+#[cfg(debug_assertions)]
+mod startup_lineage;
 mod status_detection;
 #[cfg(debug_assertions)]
 mod storage_concurrency;
@@ -56,6 +58,8 @@ mod update_command;
 mod worktree_integration;
 
 mod acp_mcp;
+#[cfg(debug_assertions)]
+mod mcp_oauth;
 
 mod acp_smoke;
 

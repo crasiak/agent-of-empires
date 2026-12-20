@@ -3,11 +3,12 @@ import { TerminalSessionStack } from "./TerminalSessionStack";
 import { SessionInfo } from "./SessionInfo";
 import { PairedShellPane, ShellModeToggle, type ShellMode } from "./PairedTerminal";
 import { shellLabel } from "../lib/pairedShells";
+import { linkPeerAccess, linkPeerTitle } from "../lib/aoeTools";
 import type { FileRevision } from "../lib/diffSelection";
 import type { AgentFocus } from "./acp/BackgroundAgentsPanel";
 import { hasStartedBefore } from "./acp/startupWait";
 import { recreateContainer } from "./sidebar/sessionActionTargets";
-import type { NewSessionLike } from "./acp/ContainerGoneBanner";
+import type { NewSessionLike } from "./acp/ContainerGoneCard";
 import { FilesPane } from "./FilesPane";
 import { DiffFileList } from "./diff/DiffFileList";
 import { FileContentViewer } from "./diff/FileContentViewer";
@@ -19,7 +20,7 @@ import type { RepoBase, RichDiffFile, SessionResponse } from "../lib/types";
 import type { useDiffComments } from "../hooks/useDiffComments";
 import type { WebSettings } from "../hooks/useWebSettings";
 import type { FileRef } from "../lib/fileRef";
-import type { ServerAbout } from "../lib/api";
+import type { ServerAbout, SessionMutation } from "../lib/api";
 import { autoResumeSettingsHref } from "../lib/autoResumeSettingsHref";
 import { agentDefaultsHref } from "../lib/agentModelDefault";
 import { lazyView } from "../lib/lazyView";
@@ -40,7 +41,11 @@ interface Props {
   cityhall: boolean;
   /** Start a Session, for a queued row's "Start and send". */
   onStartSession?: (sessionId: string) => void;
+  /** Opens the delete confirmation, for a Session whose create's outcome is unknown. */
+  onDeleteSession?: (sessionIds: string[]) => void;
   onRestoreTrashed?: (sessionId: string) => Promise<boolean> | void;
+  /** Applies a session the Daemon returned for an answer given in the view. */
+  onSessionMutation?: (mutation: SessionMutation) => void;
   readOnly: boolean;
   view: RightPanelView;
   pluginPanes: PluginPane[];
@@ -105,7 +110,9 @@ function layerClass(active: boolean): string {
 export function MobileMainPane({
   cityhall,
   onStartSession,
+  onDeleteSession,
   onRestoreTrashed,
+  onSessionMutation,
   readOnly,
   view,
   pluginPanes,
@@ -159,7 +166,7 @@ export function MobileMainPane({
           data-testid="mobile-paired-bar"
           className="flex items-center gap-2 h-8 px-3 border-b border-surface-700/40 bg-surface-900 shrink-0"
         >
-          <span className="text-xs text-text-dim truncate">
+          <span className="text-meta text-text-secondary truncate">
             {pairedShell.session ? `${pairedShell.session.title} · ${pairedShell.index + 1}` : "Paired terminal"}
           </span>
           {pairedShell.session?.is_sandboxed && (
@@ -178,6 +185,7 @@ export function MobileMainPane({
           {!cityhall && view === "agent" && activeSession && <SessionInfo session={activeSession} />}
           {activeSession?.view === "structured" ? (
             <StructuredSessionStack
+              onDeleteCreating={onDeleteSession}
               active={view === "agent"}
               activeSessionId={activeSessionId!}
               sessions={sessions.filter((session) => session.view === "structured")}
@@ -191,6 +199,10 @@ export function MobileMainPane({
                   acpWorkerState={session.acp_worker_state ?? "absent"}
                   rateLimitAutoResume={session.rate_limit_auto_resume}
                   rateLimitFailoverTo={session.rate_limit_failover_to}
+                  accessRequest={session.access_request}
+                  accessPeerTitle={linkPeerTitle(sessions, session.access_request)}
+                  accessPeerLevel={linkPeerAccess(sessions, session.access_request)}
+                  onSessionMutation={onSessionMutation}
                   settingsHref={autoResumeSettingsHref(session.profile, serverAbout)}
                   agentDefaultsHref={agentDefaultsHref(session.profile, serverAbout)}
                   onOpenSettings={onOpenSettings}
@@ -222,6 +234,7 @@ export function MobileMainPane({
             <div className="home-indicator-clearance flex-1 flex flex-col min-h-0 overflow-hidden">
               <TerminalSessionStack
                 readOnly={readOnly}
+                onDeleteCreating={onDeleteSession}
                 active={view === "agent"}
                 activeSessionId={activeSessionId!}
                 sessions={sessions.filter((session) => session.view !== "structured")}
