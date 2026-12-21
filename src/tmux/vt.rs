@@ -4419,7 +4419,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn seed_guard_failure_stays_revoked_after_the_observation_recovers() {
-        use crate::tmux::test_helpers::require_tmux;
+        use crate::tmux::test_helpers::{pane_field, require_tmux};
         require_tmux!();
         for failure in ["receipt", "owner", "unreadable", "direct", "continuation"] {
             let dir = tempfile::tempdir().unwrap();
