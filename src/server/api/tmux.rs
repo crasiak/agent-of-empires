@@ -112,7 +112,7 @@ pub async fn set_status_profile(
                 Ok(())
             }) {
                 Ok(()) => applied.push(row.id),
-                Err(error) if error.is::<crate::tmux::status_profile::SessionGone>() => skipped.push(row.id),
+                Err(error) if error.is::<crate::tmux::status_profile::TargetGone>() => skipped.push(row.id),
                 Err(error) => {
                     failed.push(serde_json::json!({"id": row.id, "error": error.to_string()}))
                 }
