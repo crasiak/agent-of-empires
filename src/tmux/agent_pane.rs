@@ -1867,8 +1867,13 @@ mod tests {
                 && error.contains("restart")
         );
         tmux(&["kill-pane", "-t", &second]);
-        tmux(&["respawn-pane", "-k", "-t", &agent, "sh"]);
-        wait_for_pane_command(&agent, "sh");
+        tmux(&["respawn-pane", "-k", "-t", &agent, "/bin/sh"]);
+        let shell_command = if cfg!(target_os = "macos") {
+            "bash"
+        } else {
+            "sh"
+        };
+        wait_for_pane_command(&agent, shell_command);
         let error = session.try_capture_pane(20).unwrap_err().to_string();
         assert!(error.contains("no matching") && error.contains("lost with tmux server"));
         // A retained tuple is never discarded to adopt a different matching pane.

@@ -2190,6 +2190,24 @@ pub(super) fn process_start_id(pid: u32) -> anyhow::Result<Option<String>> {
     Ok(audit_token(pid)?.as_ref().map(audit_start_id))
 }
 
+/// Physical birth survives exec; audit tokens retain execution-specific signal authority.
+pub(super) fn process_birth_id(pid: u32) -> anyhow::Result<Option<String>> {
+    let Some(info) = process_membership(pid)? else {
+        return Ok(None);
+    };
+    if info.pbi_status == libc::SZOMB {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        info.pbi_start_tvsec > 0 && info.pbi_start_tvusec < 1_000_000,
+        "invalid process creation time"
+    );
+    Ok(Some(format!(
+        "bsd:{pid}:{}:{}",
+        info.pbi_start_tvsec, info.pbi_start_tvusec
+    )))
+}
+
 #[repr(C)]
 struct UniqueIdentifierInfo {
     _uuid: [u8; 16],
@@ -3809,7 +3827,7 @@ mod tests {
             .expect("live leader has a birth identity");
         let root = super::super::PrimeProcessIdentity {
             pid,
-            start_id: birth.start_id.clone(),
+            start_id: process_start_id(pid).unwrap().unwrap(),
         };
         assert!(
             runner_group_identities(pid).unwrap().contains(&root),

@@ -1613,10 +1613,10 @@ impl CapturedProcess {
             if process_birth_identity(pid)?.as_ref() != Some(expected) {
                 return Ok(None);
             }
-            let identity = PrimeProcessIdentity {
-                pid,
-                start_id: expected.start_id.clone(),
+            let Some(start_id) = platform::process_start_id(pid)? else {
+                return Ok(None);
             };
+            let identity = PrimeProcessIdentity { pid, start_id };
             let Some(handle) = platform::ProcessHandle::capture(&identity)? else {
                 return Ok(None);
             };
@@ -1657,6 +1657,7 @@ impl CapturedProcess {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod captured_process_tests {
     use super::*;
+    use std::io::Write;
 
     struct ChildGuard(Child);
 
@@ -1683,6 +1684,51 @@ mod captured_process_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         child
+    }
+
+    #[test]
+    fn physical_birth_survives_exec_but_not_exit() {
+        let state = tempfile::tempdir().unwrap();
+        let mut child = ChildGuard(
+            Command::new("sh")
+                .args([
+                    "-c",
+                    ": > ready; IFS= read -r line; exec sh -c ': > advanced; IFS= read -r line; :'",
+                ])
+                .current_dir(state.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let observe = |name| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !state.path().join(name).exists() {
+                assert!(Instant::now() < deadline, "child did not publish {name}");
+                std::thread::yield_now();
+            }
+        };
+        observe("ready");
+        let pid = child.0.id();
+        let birth = process_birth_identity(pid).unwrap().unwrap();
+        assert!(process_birth_is_live(pid, &birth).unwrap());
+        child
+            .0
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"advance\n")
+            .unwrap();
+        observe("advanced");
+        assert_eq!(process_birth_identity(pid).unwrap().as_ref(), Some(&birth));
+        assert!(process_birth_is_live(pid, &birth).unwrap());
+        let mut stale = birth.clone();
+        stale.start_id.push_str("-not-this-birth");
+        assert!(!process_birth_is_live(pid, &stale).unwrap());
+        drop(child.0.stdin.take());
+        assert!(child.0.wait().unwrap().success());
+        assert!(!process_birth_is_live(pid, &birth).unwrap());
     }
 
     #[test]
@@ -1859,10 +1905,15 @@ impl RunnerProcessGuard {
             return Ok(());
         }
         let mut identities = runner_group_identities(self.pid)?;
-        if let Some(birth) = before.as_ref().filter(|_| root_attested) {
+        let root_start_id = if root_attested {
+            platform::process_start_id(self.pid)?
+        } else {
+            None
+        };
+        if let Some(start_id) = root_start_id {
             let root = PrimeProcessIdentity {
                 pid: self.pid,
-                start_id: birth.start_id.clone(),
+                start_id,
             };
             if !identities.contains(&root) {
                 identities.push(root);
@@ -2054,7 +2105,11 @@ fn identity_from_ps(
 pub(crate) fn process_birth_identity(pid: u32) -> anyhow::Result<Option<ProcessBirthIdentity>> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        let Some(start_id) = platform::process_start_id(pid)? else {
+        #[cfg(target_os = "linux")]
+        let start_id = platform::process_start_id(pid)?;
+        #[cfg(target_os = "macos")]
+        let start_id = platform::process_birth_id(pid)?;
+        let Some(start_id) = start_id else {
             return Ok(None);
         };
         let boot_id =
@@ -2080,11 +2135,19 @@ pub(crate) fn process_birth_is_live(
         if &current != expected {
             return Ok(false);
         }
-        let identity = PrimeProcessIdentity {
-            pid,
-            start_id: current.start_id,
-        };
-        Ok(platform::ProcessHandle::capture(&identity)?.is_some())
+        #[cfg(target_os = "linux")]
+        {
+            let identity = PrimeProcessIdentity {
+                pid,
+                start_id: current.start_id,
+            };
+            Ok(platform::ProcessHandle::capture(&identity)?.is_some())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // The BSD birth sample already excludes zombies; exec is not identity loss.
+            Ok(true)
+        }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -2119,8 +2182,21 @@ impl CapturedProcessTreeReceipt {
             .processes
             .first()
             .ok_or_else(|| anyhow::anyhow!("captured tool root is missing"))?;
-        Ok(process_birth_identity(root.pid)?
-            .is_some_and(|birth| birth.boot_id == self.boot_id && birth.start_id == root.start_id))
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            // Retirement remains fenced to the captured execution, even across a live birth.
+            let Some(start_id) = platform::process_start_id(root.pid)? else {
+                return Ok(false);
+            };
+            let boot_id =
+                boot_id().ok_or_else(|| anyhow::anyhow!("process boot identity unavailable"))?;
+            Ok(boot_id == self.boot_id && start_id == root.start_id)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = root;
+            anyhow::bail!("incarnation-bound process control unsupported on this platform")
+        }
     }
 
     pub(crate) fn validate(&self, root_pid: u32) -> anyhow::Result<()> {
