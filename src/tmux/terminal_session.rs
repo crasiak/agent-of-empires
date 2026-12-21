@@ -954,10 +954,10 @@ mod tests {
             let argv = std::fs::read_to_string(&argv_log).unwrap();
             assert!(argv.contains("new-session"), "{name}: {argv}");
             assert!(!argv.contains(secret), "{name} leaked into argv: {argv}");
+            // The launch script is its own argv word, so tmux execs it without a shell.
             let script = argv
                 .lines()
-                .find(|line| line.starts_with("exec "))
-                .and_then(|line| line.rsplit('\'').nth(1))
+                .find(|line| line.contains(crate::tmux::utils::PANE_ENV_FILE_PREFIX))
                 .unwrap_or_else(|| panic!("{name}: no launch script in argv: {argv}"));
             assert!(
                 !std::path::Path::new(script).exists(),
