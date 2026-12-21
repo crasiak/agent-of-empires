@@ -1291,7 +1291,9 @@ fn seed_parser(
 ) -> VtRefreshResult {
     let binding = fence.binding;
     let owner = fence.owner;
-    let condition = owner.map(output_owner_condition).unwrap_or_else(|| "1".into());
+    let condition = owner
+        .map(output_owner_condition)
+        .unwrap_or_else(|| "1".into());
     let result = seed_parser_with(sink, guarded, size, chunk, fence, |sample| {
         let capture = capture_seed_stream(target, binding, owner, size, deadline, sample)?;
         if let Some(binding) = binding {
@@ -1568,7 +1570,9 @@ fn capture_seed_snapshot<S>(
                 .split(|arg| *arg == ";")
                 .map(|args| args.iter().map(|arg| (*arg).to_owned()).collect())
                 .collect::<Vec<_>>();
-            let condition = owner.map(output_owner_condition).unwrap_or_else(|| "1".into());
+            let condition = owner
+                .map(output_owner_condition)
+                .unwrap_or_else(|| "1".into());
             binding.run_if(&commands, &condition, deadline).ok()
         } else {
             deadline.run(&mut command).ok()
@@ -2178,7 +2182,9 @@ fn verify_output(
         return false;
     }
     if binding.is_some_and(|target| {
-        target.verify_if(&output_owner_condition(owner), deadline).is_err()
+        target
+            .verify_if(&output_owner_condition(owner), deadline)
+            .is_err()
     }) {
         revoked.store(true, Ordering::Release);
         return false;
@@ -2725,7 +2731,12 @@ impl VtChannel {
         &self,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> bool {
-        if verify_output(self.binding.as_deref(), &self.owner_id, &self.revoked, deadline) {
+        if verify_output(
+            self.binding.as_deref(),
+            &self.owner_id,
+            &self.revoked,
+            deadline,
+        ) {
             return true;
         }
         let _snapshot = self.snapshot.lock().unwrap();
@@ -2882,12 +2893,22 @@ impl VtChannel {
         };
         let Some((sock_path, listener, control_path, control_listener)) = setup() else {
             let _ = std::fs::remove_dir_all(&sock_dir);
-            session.release_vt_pipe_for_target_with_deadline(&owner, &target, Some(&bound), deadline);
+            session.release_vt_pipe_for_target_with_deadline(
+                &owner,
+                &target,
+                Some(&bound),
+                deadline,
+            );
             return Err(VtUnavailable::Other);
         };
         let Some(exe) = std::env::current_exe().ok() else {
             let _ = std::fs::remove_dir_all(&sock_dir);
-            session.release_vt_pipe_for_target_with_deadline(&owner, &target, Some(&bound), deadline);
+            session.release_vt_pipe_for_target_with_deadline(
+                &owner,
+                &target,
+                Some(&bound),
+                deadline,
+            );
             return Err(VtUnavailable::Other);
         };
         let wakeup: Arc<Mutex<Option<ChangeWakeup>>> = Arc::new(Mutex::new(None));
@@ -2935,15 +2956,19 @@ impl VtChannel {
         // The grid needs the pipe, so it replaces any existing pipe-pane. Release closes
         // it only when the recorded pid matches, so the replaced pipe is not restored.
         // The observer can poll instead, so it refuses to arm over one.
-        let armed = session.arm_vt_pipe_for_target_with_deadline(
-            &owner, &bound, flags, &pipe_cmd, deadline,
-        );
+        let armed = session
+            .arm_vt_pipe_for_target_with_deadline(&owner, &bound, flags, &pipe_cmd, deadline);
         if !armed {
             tracing::warn!(%target, "vt: tmux pipe-pane failed; falling back to capture");
             stop_and_wake_reader(&stop, &sock_path);
             // Free the owner lock we claimed above so another process can arm
             // right away instead of waiting out the TTL on our failed attempt.
-            session.release_vt_pipe_for_target_with_deadline(&owner, &target, Some(&bound), deadline);
+            session.release_vt_pipe_for_target_with_deadline(
+                &owner,
+                &target,
+                Some(&bound),
+                deadline,
+            );
             let _ = reader.join();
             let _ = std::fs::remove_dir_all(&sock_dir);
             return Err(VtUnavailable::Other);
@@ -2964,7 +2989,12 @@ impl VtChannel {
                 tracing::warn!(%target, "vt: forwarder did not connect; falling back to capture");
                 stop_and_wake_reader(&stop, &sock_path);
                 let _ = UnixStream::connect(&control_path);
-                session.release_vt_pipe_for_target_with_deadline(&owner, &target, Some(&bound), deadline);
+                session.release_vt_pipe_for_target_with_deadline(
+                    &owner,
+                    &target,
+                    Some(&bound),
+                    deadline,
+                );
                 let _ = reader.join();
                 let _ = std::fs::remove_dir_all(&sock_dir);
                 return Err(VtUnavailable::Other);
@@ -3016,7 +3046,12 @@ impl VtChannel {
             );
             stop_and_wake_reader(&stop, &sock_path);
             let _ = UnixStream::connect(&control_path);
-            session.release_vt_pipe_for_target_with_deadline(&owner, &target, Some(&bound), deadline);
+            session.release_vt_pipe_for_target_with_deadline(
+                &owner,
+                &target,
+                Some(&bound),
+                deadline,
+            );
             let _ = reader.join();
             let _ = std::fs::remove_dir_all(&sock_dir);
             return Err(VtUnavailable::Other);
@@ -3085,7 +3120,8 @@ impl VtChannel {
         drop(guard);
         let session = crate::tmux::Session::from_name(&self.name);
         if let Some(binding) = self.binding.as_deref() {
-            if !session.refresh_vt_owner_for_target_with_deadline(&self.owner_id, binding, deadline) {
+            if !session.refresh_vt_owner_for_target_with_deadline(&self.owner_id, binding, deadline)
+            {
                 self.revoked.store(true, Ordering::Release);
                 self.validate_output_with_deadline(deadline);
             }
@@ -3344,7 +3380,8 @@ impl VtChannel {
         want_rows: u16,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Option<VtRowsSample> {
-        let sample = self.sample_rows_padded_with_clock(want_cols, want_rows, deadline, chunk_now_ms);
+        let sample =
+            self.sample_rows_padded_with_clock(want_cols, want_rows, deadline, chunk_now_ms);
         self.validate_output_with_deadline(deadline)
             .then_some(sample)
             .flatten()
@@ -3603,7 +3640,8 @@ impl VtChannel {
     /// and empty writes are filtered out at the scanner, so a taken value is
     /// always non-empty text.
     pub(crate) fn take_clipboard(&self) -> Option<String> {
-        let text = self.clipboard
+        let text = self
+            .clipboard
             .lock()
             .ok()
             .and_then(|mut guard| guard.take());
@@ -3638,7 +3676,12 @@ impl VtChannel {
 
     fn write_input(&self, bytes: &[u8]) -> bool {
         use std::io::Write;
-        if !self.input || self.binding.as_ref().is_some_and(|target| target.is_bound_agent()) {
+        if !self.input
+            || self
+                .binding
+                .as_ref()
+                .is_some_and(|target| target.is_bound_agent())
+        {
             return false;
         }
         let mut guard = self.stream.lock().unwrap();
@@ -4048,20 +4091,39 @@ pub(crate) fn bound_output_for_test(
     settle_server();
     let guard = TmuxTestSession::new("aoe_test_bound_output");
     let session = super::Session::from_name(guard.name());
-    session.create(dir.to_str().unwrap(), Some("exec cat"), "default").unwrap();
+    session
+        .create(dir.to_str().unwrap(), Some("exec cat"), "default")
+        .unwrap();
     let deadline = crate::tmux::TmuxCommandDeadline::new();
     let target = session.pane_target(None, &deadline).unwrap();
     assert!(target.is_bound_agent());
     wait_for_pane_command(&target.identity.pane_id, "cat");
-    let (mut channel, lifecycle) = dummy_channel_with_input(guard.name(), &dir.join("channel"), false);
+    let (mut channel, lifecycle) =
+        dummy_channel_with_input(guard.name(), &dir.join("channel"), false);
     let held = Arc::get_mut(&mut channel).unwrap();
     held.target = target.identity.pane_id.clone();
     held.server_pid = target.identity.server.pid.to_string();
-    assert_eq!(session.claim_vt_owner_with_deadline(&held.owner_id, super::session::VT_OWNER_TTL, &deadline), OwnerClaim::Claimed);
-    assert!(session.arm_vt_pipe_for_target_with_deadline(&held.owner_id, &target, "-O", "cat >/dev/null", &deadline));
+    assert_eq!(
+        session.claim_vt_owner_with_deadline(
+            &held.owner_id,
+            super::session::VT_OWNER_TTL,
+            &deadline
+        ),
+        OwnerClaim::Claimed
+    );
+    assert!(session.arm_vt_pipe_for_target_with_deadline(
+        &held.owner_id,
+        &target,
+        "-O",
+        "cat >/dev/null",
+        &deadline
+    ));
     held.binding = Some(Arc::new(target));
     VtLifecycle::Live.store(&lifecycle);
-    REGISTRY.lock().unwrap().insert(guard.name().to_owned(), Arc::downgrade(&channel));
+    REGISTRY
+        .lock()
+        .unwrap()
+        .insert(guard.name().to_owned(), Arc::downgrade(&channel));
     (guard, channel)
 }
 
@@ -4211,7 +4273,12 @@ mod tests {
             let pane = channel.target.clone();
             let receipt = pane_field(&pane, "#{@aoe_agent_pane}");
             let set_option = |option: &str, value: &str| {
-                assert!(crate::tmux::tmux_command().args(["set-option", "-t", guard.name(), option, value]).output().unwrap().status.success());
+                assert!(crate::tmux::tmux_command()
+                    .args(["set-option", "-t", guard.name(), option, value])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success());
             };
             channel.parser.lock().unwrap().process(b"original-grid");
             assert!(channel.sample(4).content.contains("original-grid"));
@@ -4225,7 +4292,10 @@ mod tests {
                     assert!(!channel.validate_output_with_deadline(&expired));
                 }
                 "respawn" => {
-                    let output = crate::tmux::tmux_command().args(["respawn-pane", "-k", "-t", &pane, "cat"]).output().unwrap();
+                    let output = crate::tmux::tmux_command()
+                        .args(["respawn-pane", "-k", "-t", &pane, "cat"])
+                        .output()
+                        .unwrap();
                     assert!(output.status.success());
                     wait_for_pane_command(&pane, "cat");
                     assert_eq!(pane_field(&pane, "#{@aoe_agent_pane}"), receipt);
@@ -4233,17 +4303,44 @@ mod tests {
                     assert!(session.send_raw_bytes(b"refused-input").is_err());
                 }
                 "window" => {
-                    let output = crate::tmux::tmux_command().args(["new-window", "-d", "-t", guard.name(), "-P", "-F", "#{pane_id}", "cat"]).output().unwrap();
+                    let output = crate::tmux::tmux_command()
+                        .args([
+                            "new-window",
+                            "-d",
+                            "-t",
+                            guard.name(),
+                            "-P",
+                            "-F",
+                            "#{pane_id}",
+                            "cat",
+                        ])
+                        .output()
+                        .unwrap();
                     assert!(output.status.success());
                     let other = String::from_utf8(output.stdout).unwrap();
-                    assert!(crate::tmux::tmux_command().args(["move-pane", "-d", "-s", &pane, "-t", other.trim()]).output().unwrap().status.success());
+                    assert!(crate::tmux::tmux_command()
+                        .args(["move-pane", "-d", "-s", &pane, "-t", other.trim()])
+                        .output()
+                        .unwrap()
+                        .status
+                        .success());
                     assert_eq!(pane_field(&pane, "#{@aoe_agent_pane}"), receipt);
                 }
                 "session" => {
-                    assert!(crate::tmux::tmux_command().args(["kill-session", "-t", guard.name()]).output().unwrap().status.success());
+                    assert!(crate::tmux::tmux_command()
+                        .args(["kill-session", "-t", guard.name()])
+                        .output()
+                        .unwrap()
+                        .status
+                        .success());
                     crate::tmux::test_helpers::settle_server();
-                    session.create(dir.path().to_str().unwrap(), Some("exec cat"), "default").unwrap();
-                    assert_ne!(pane_field(guard.name(), "#{session_id}"), channel.binding.as_ref().unwrap().identity.session_id);
+                    session
+                        .create(dir.path().to_str().unwrap(), Some("exec cat"), "default")
+                        .unwrap();
+                    assert_ne!(
+                        pane_field(guard.name(), "#{session_id}"),
+                        channel.binding.as_ref().unwrap().identity.session_id
+                    );
                 }
                 _ => unreachable!(),
             }
@@ -4259,7 +4356,10 @@ mod tests {
             assert_eq!(input_mode(guard.name()), None);
             if change == "nonce" {
                 set_option("@aoe_agent_pane", &receipt);
-                assert!(!channel.validate_output(), "restoring metadata cannot un-revoke a generation");
+                assert!(
+                    !channel.validate_output(),
+                    "restoring metadata cannot un-revoke a generation"
+                );
             }
             if change == "owner" {
                 channel.shutdown_with_deadline(&crate::tmux::TmuxCommandDeadline::new());
@@ -4271,8 +4371,8 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn bound_agents_never_write_the_vt_socket_even_with_an_input_flag() {
-        use std::io::Read;
         use crate::tmux::test_helpers::require_tmux;
+        use std::io::Read;
         require_tmux!();
         let dir = tempfile::tempdir().unwrap();
         let (guard, channel) = bound_output_for_test(dir.path());
@@ -4283,15 +4383,20 @@ mod tests {
         *channel.stream.lock().unwrap() = Some(socket);
         assert!(!channel.write_input(b"never-raw-agent-input"));
         peer.set_nonblocking(true).unwrap();
-        assert_eq!(peer.read(&mut [0u8; 1]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
-        assert!(super::super::Session::from_name(guard.name()).send_raw_bytes(b"guarded-input").is_ok());
+        assert_eq!(
+            peer.read(&mut [0u8; 1]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(super::super::Session::from_name(guard.name())
+            .send_raw_bytes(b"guarded-input")
+            .is_ok());
     }
 
     #[test]
     #[serial_test::serial]
     fn bound_reader_discards_private_old_chunk_and_fresh_replacement_bytes() {
-        use std::io::Write;
         use crate::tmux::test_helpers::{require_tmux, wait_for_pane_command};
+        use std::io::Write;
         require_tmux!();
         let dir = tempfile::tempdir().unwrap();
         let (guard, channel) = bound_output_for_test(dir.path());
@@ -4322,34 +4427,61 @@ mod tests {
         let reader = std::thread::spawn(move || {
             let mut reads = 0;
             let mut private = Some(private);
-            run_reader_with_ingest_fence(listener, ctx, chunk_now_ms,
-                |fd| unsafe { libc::poll(fd, 1, 200) }, || {
+            run_reader_with_ingest_fence(
+                listener,
+                ctx,
+                chunk_now_ms,
+                |fd| unsafe { libc::poll(fd, 1, 200) },
+                || {
                     reads += 1;
                     if reads == 2 {
                         assert!(private.take().unwrap().hold());
                     }
-                });
+                },
+            );
         });
         let mut writer = UnixStream::connect(dir.path().join("reader.sock")).unwrap();
-        writer.write_all(b"verified-grid\x1b]52;c;b2xkLWNvcHk=\x07").unwrap();
+        writer
+            .write_all(b"verified-grid\x1b]52;c;b2xkLWNvcHk=\x07")
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while channel.grid_gen.load(Ordering::Acquire) == 0 {
-            assert!(Instant::now() < deadline, "verified original chunk did not settle");
+            assert!(
+                Instant::now() < deadline,
+                "verified original chunk did not settle"
+            );
             std::thread::yield_now();
         }
         let original = channel.sample(4);
         assert!(original.content.contains("verified-grid"));
-        writer.write_all(b"private-old-frame\x1b]52;c;cXVldWVkLWNvcHk=\x07").unwrap();
+        writer
+            .write_all(b"private-old-frame\x1b]52;c;cXVldWVkLWNvcHk=\x07")
+            .unwrap();
         observed.recv_timeout(Duration::from_secs(5)).unwrap();
-        let output = crate::tmux::tmux_command().args(["respawn-pane", "-k", "-t", &channel.target, "cat"]).output().unwrap();
+        let output = crate::tmux::tmux_command()
+            .args(["respawn-pane", "-k", "-t", &channel.target, "cat"])
+            .output()
+            .unwrap();
         assert!(output.status.success());
         wait_for_pane_command(&channel.target, "cat");
-        writer.write_all(b"fresh-replacement-frame\x1b]52;c;bmV3LWNvcHk=\x07").unwrap();
+        writer
+            .write_all(b"fresh-replacement-frame\x1b]52;c;bmV3LWNvcHk=\x07")
+            .unwrap();
         release.send(()).unwrap();
         reader.join().unwrap();
         assert!(channel.revoked.load(Ordering::Acquire));
-        assert_eq!(channel.chunk_seq.load(Ordering::Acquire), 1, "neither stale read may enter the grid");
-        assert!(channel.parser.lock().unwrap().screen().contents().is_empty());
+        assert_eq!(
+            channel.chunk_seq.load(Ordering::Acquire),
+            1,
+            "neither stale read may enter the grid"
+        );
+        assert!(channel
+            .parser
+            .lock()
+            .unwrap()
+            .screen()
+            .contents()
+            .is_empty());
         assert!(channel.sample_cache.lock().unwrap().is_none());
         assert!(channel.clipboard.lock().unwrap().is_none());
         assert!(channel.signals.clipboard_latest.lock().unwrap().is_none());

@@ -1529,8 +1529,7 @@ impl LiveCaptureWorker {
                 // channel, and resetting the arm latch lets a later re-enable arm afresh for
                 // the same target instead of waiting for a retarget.
                 #[cfg(unix)]
-                let vt_enabled = !scripted_capture
-                    && vt_enabled_cell.load(Ordering::Relaxed);
+                let vt_enabled = !scripted_capture && vt_enabled_cell.load(Ordering::Relaxed);
                 #[cfg(unix)]
                 let clipboard_capture_enabled = !scripted_capture
                     && !guarded_preview
@@ -2197,10 +2196,16 @@ impl LiveCaptureWorker {
         #[cfg(unix)]
         let frame = {
             let mut frame = frame;
-            if frame.source.as_ref().is_some_and(|source| !source.validate_output()) {
+            if frame
+                .source
+                .as_ref()
+                .is_some_and(|source| !source.validate_output())
+            {
                 frame.source = None;
                 frame.invalidates_cache = true;
-                frame.content = "Preview unavailable: retained pane identity changed or could not be verified".into();
+                frame.content =
+                    "Preview unavailable: retained pane identity changed or could not be verified"
+                        .into();
                 frame.cursor = None;
             }
             frame
@@ -2263,7 +2268,11 @@ impl LiveCaptureWorker {
     pub(in crate::tui) fn take_agent_clipboard(&self) -> Option<String> {
         let frame = self.clipboard.lock().ok()?.take()?;
         #[cfg(unix)]
-        if frame.source.as_ref().is_some_and(|source| !source.validate_output()) {
+        if frame
+            .source
+            .as_ref()
+            .is_some_and(|source| !source.validate_output())
+        {
             return None;
         }
         self.capture_identity_is_current(&frame.target, frame.generation)
@@ -3614,7 +3623,18 @@ mod tests {
             target: guard.name().into(),
             text: "queued-original-copy".into(),
         });
-        assert!(crate::tmux::tmux_command().args(["set-option", "-t", guard.name(), "@aoe_agent_pane", "changed-receipt"]).output().unwrap().status.success());
+        assert!(crate::tmux::tmux_command()
+            .args([
+                "set-option",
+                "-t",
+                guard.name(),
+                "@aoe_agent_pane",
+                "changed-receipt"
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success());
         let frame = worker.take_latest().unwrap();
         assert!(frame.content.starts_with("Preview unavailable:"));
         assert!(!frame.content.contains("queued-original-frame"));

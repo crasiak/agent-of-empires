@@ -2689,13 +2689,26 @@ impl Session {
         let session = &checked.identity.session_id;
         let commands = vec![
             vec![
-                "pipe-pane".into(), flags.into(), "-t".into(), pane.clone(), pipe_command.into(),
+                "pipe-pane".into(),
+                flags.into(),
+                "-t".into(),
+                pane.clone(),
+                pipe_command.into(),
             ],
             vec![
-                "set-option".into(), "-t".into(), session.clone(), VT_PIPE_OWNER_OPT.into(), owner_id.into(),
+                "set-option".into(),
+                "-t".into(),
+                session.clone(),
+                VT_PIPE_OWNER_OPT.into(),
+                owner_id.into(),
             ],
             vec![
-                "set-option".into(), "-F".into(), "-t".into(), pane.clone(), VT_PIPE_PID_OPT.into(), "#{pane_pipe_pid}".into(),
+                "set-option".into(),
+                "-F".into(),
+                "-t".into(),
+                pane.clone(),
+                VT_PIPE_PID_OPT.into(),
+                "#{pane_pipe_pid}".into(),
             ],
         ];
         checked.run_if(&commands, &condition, deadline).is_ok()
@@ -2765,7 +2778,10 @@ impl Session {
                 .to_vec();
             checked.run(&[command], deadline).map(|_| ())
         } else {
-            deadline.run(&mut command).map(|_| ()).map_err(anyhow::Error::from)
+            deadline
+                .run(&mut command)
+                .map(|_| ())
+                .map_err(anyhow::Error::from)
         };
         if let Err(error) = result {
             tracing::debug!(target: "tmux.command", %error, "owner release failed");

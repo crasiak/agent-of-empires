@@ -1112,7 +1112,11 @@ struct TestHooks {
 }
 
 #[cfg(test)]
-struct CaptureCycleWitness(Option<tokio::sync::mpsc::OwnedPermit<LiveOutput>>, bool, bool);
+struct CaptureCycleWitness(
+    Option<tokio::sync::mpsc::OwnedPermit<LiveOutput>>,
+    bool,
+    bool,
+);
 
 #[cfg(test)]
 impl Drop for CaptureCycleWitness {
@@ -1322,7 +1326,9 @@ async fn handle_live_ws_inner(
                     .unwrap_or(false)
                 {
                     let unavailable = frame_json("Preview unavailable: retained pane identity changed or could not be verified", None, 0, &[]);
-                    let _ = capture_tx.send(Message::Text(unavailable.into()).into()).await;
+                    let _ = capture_tx
+                        .send(Message::Text(unavailable.into()).into())
+                        .await;
                     break;
                 }
             }
@@ -2070,7 +2076,9 @@ async fn handle_live_ws_inner(
                         // sources, and carry their own scrollback depth with it.
                         last_sent = None;
                         if capture_tx
-                            .send(Message::Text(transport_json(announce.0, announce.1).into()).into())
+                            .send(
+                                Message::Text(transport_json(announce.0, announce.1).into()).into(),
+                            )
                             .await
                             .is_err()
                         {
@@ -2124,7 +2132,8 @@ async fn handle_live_ws_inner(
                             None => Message::Text(json.into()),
                         };
                         #[cfg(unix)]
-                        let msg = LiveOutput::from_grid(msg, capture_vt.clone().filter(|_| grid_frame));
+                        let msg =
+                            LiveOutput::from_grid(msg, capture_vt.clone().filter(|_| grid_frame));
                         #[cfg(not(unix))]
                         let msg = LiveOutput::from(msg);
                         if capture_tx.send(msg).await.is_err() {
@@ -2140,10 +2149,13 @@ async fn handle_live_ws_inner(
                     dead_probes += 1;
                     if dead_probes >= 3 {
                         let _ = capture_tx
-                            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                                code: CLOSE_CODE_PTY_DEAD,
-                                reason: "pty_dead".into(),
-                            })).into())
+                            .send(
+                                Message::Close(Some(axum::extract::ws::CloseFrame {
+                                    code: CLOSE_CODE_PTY_DEAD,
+                                    reason: "pty_dead".into(),
+                                }))
+                                .into(),
+                            )
                             .await;
                         break;
                     }
@@ -2822,12 +2834,36 @@ mod tests {
         require_tmux!();
         let dir = tempfile::tempdir().unwrap();
         let (guard, source) = crate::tmux::vt::bound_output_for_test(dir.path());
-        let verified = LiveOutput::from_grid(Message::Text("original-frame".into()), Some(source.clone()));
+        let verified =
+            LiveOutput::from_grid(Message::Text("original-frame".into()), Some(source.clone()));
         assert!(verified.verified().await.is_some());
         let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-        assert!(tx.send(LiveOutput::from_grid(Message::Text("queued-original-frame".into()), Some(source.clone()))).await.is_ok());
-        assert!(tx.send(LiveOutput::from_grid(Message::Text(clipboard_json("queued-original-copy").into()), Some(source.clone()))).await.is_ok());
-        assert!(crate::tmux::tmux_command().args(["set-option", "-t", guard.name(), "@aoe_agent_pane", "changed-receipt"]).output().unwrap().status.success());
+        assert!(tx
+            .send(LiveOutput::from_grid(
+                Message::Text("queued-original-frame".into()),
+                Some(source.clone())
+            ))
+            .await
+            .is_ok());
+        assert!(tx
+            .send(LiveOutput::from_grid(
+                Message::Text(clipboard_json("queued-original-copy").into()),
+                Some(source.clone())
+            ))
+            .await
+            .is_ok());
+        assert!(crate::tmux::tmux_command()
+            .args([
+                "set-option",
+                "-t",
+                guard.name(),
+                "@aoe_agent_pane",
+                "changed-receipt"
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success());
         for _ in 0..2 {
             assert!(rx.recv().await.unwrap().verified().await.is_none());
         }

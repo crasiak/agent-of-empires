@@ -2531,31 +2531,61 @@ fn refusal_clears_a_frozen_preview_and_pending_copy() {
         env.view.selected_session = Some(id.clone());
         let target = "aoe_test_frozen_refusal".to_string();
         env.view.sync_preview_capture_worker(Some(target.clone()));
-        env.view.preview_capture_worker.as_mut().unwrap().stop_for_test();
+        env.view
+            .preview_capture_worker
+            .as_mut()
+            .unwrap()
+            .stop_for_test();
         env.view.preview_cache.store_capture(
-            "previous pane bytes\n".repeat(captured_lines), id, target, 1, (80, 24), None,
+            "previous pane bytes\n".repeat(captured_lines),
+            id,
+            target,
+            1,
+            (80, 24),
+            None,
         );
         env.view.preview_cache.ensure_parsed();
         env.view.preview_visible_rows = 20;
         env.view.preview_scroll_offset = 40;
         env.view.preview_selection = Some(crate::tui::home::preview::PreviewSelection {
-            anchor: (0, 0), extent: (4, 0), finalized: true,
+            anchor: (0, 0),
+            extent: (4, 0),
+            finalized: true,
         });
         env.view.preview_copy_pending = true;
         env.view.preview_copy_text = Some("previous pane bytes".into());
-        env.view.preview_capture_worker.as_ref().unwrap().inject_frame_for_test(
-            200, "Preview unavailable: retained pane identity changed or could not be verified",
-        );
+        env.view
+            .preview_capture_worker
+            .as_ref()
+            .unwrap()
+            .inject_frame_for_test(
+                200,
+                "Preview unavailable: retained pane identity changed or could not be verified",
+            );
         env.view.refresh_preview_cache_if_needed(80, 24);
-        assert!(env.view.preview_cache.content.starts_with("Preview unavailable:"));
-        assert!(!env.view.preview_cache.content.contains("previous pane bytes"));
+        assert!(env
+            .view
+            .preview_cache
+            .content
+            .starts_with("Preview unavailable:"));
+        assert!(!env
+            .view
+            .preview_cache
+            .content
+            .contains("previous pane bytes"));
         assert!(env.view.preview_cache.parsed_text.is_none());
         assert!(env.view.preview_cache.links.is_empty());
         assert!(env.view.preview_selection.is_none());
         assert!(!env.view.preview_copy_pending);
         assert!(env.view.take_preview_copy_text().is_none());
         assert_eq!(env.view.preview_scroll_offset, 0);
-        assert!(env.view.preview_capture_worker.as_ref().unwrap().take_latest().is_none());
+        assert!(env
+            .view
+            .preview_capture_worker
+            .as_ref()
+            .unwrap()
+            .take_latest()
+            .is_none());
     }
 }
 

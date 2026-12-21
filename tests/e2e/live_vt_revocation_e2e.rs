@@ -60,7 +60,8 @@ fn stale_pending_vt_arm_is_fenced_after_disconnect() {
         serde_json::from_slice(&std::fs::read(app.join("profiles/default/sessions.json")).unwrap())
             .unwrap();
     let row = rows.iter().find(|row| row.title == "VT Fence").unwrap();
-    let session = agent_of_empires::tmux::ToolSession::generate_name(&row.id, &row.title, "vtfence");
+    let session =
+        agent_of_empires::tmux::ToolSession::generate_name(&row.id, &row.title, "vtfence");
     let target = format!("={session}:^.0");
 
     h.spawn_tui();
@@ -82,7 +83,9 @@ fn stale_pending_vt_arm_is_fenced_after_disconnect() {
         "the gate held an unrelated preview target"
     );
     assert_eq!(tmux_field(&h, &target, "#{@aoe_kind}").unwrap(), "tool");
-    assert!(tmux_field(&h, &target, "#{@aoe_agent_pane}").unwrap().is_empty());
+    assert!(tmux_field(&h, &target, "#{@aoe_agent_pane}")
+        .unwrap()
+        .is_empty());
     assert_eq!(tmux_field(&h, &target, "#{pane_pipe}").unwrap(), "0");
     let pane_id = tmux_field(&h, &target, "#{pane_id}").unwrap();
     let original_pid = tmux_field(&h, &target, "#{pane_pid}").unwrap();
