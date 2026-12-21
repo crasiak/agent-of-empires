@@ -134,6 +134,7 @@ pub(super) struct Target {
     window_id: String,
     encoded: Option<String>,
     name: String,
+    vt_revoked: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -305,6 +306,33 @@ pub(crate) fn is_refusal(error: &anyhow::Error) -> bool {
 }
 
 impl Target {
+    pub(super) fn track_vt_failures(
+        &mut self,
+        revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        self.vt_revoked = Some(revoked);
+    }
+
+    pub(super) fn record_vt_failure(&self) {
+        if let Some(revoked) = &self.vt_revoked {
+            revoked.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    pub(super) fn vt_revoked(&self) -> bool {
+        self.vt_revoked
+            .as_ref()
+            .is_some_and(|revoked| revoked.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    // Observe failures without suppressing guarded cleanup on this retained target.
+    fn observe_vt_result<T>(&self, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            self.record_vt_failure();
+        }
+        result
+    }
+
     pub fn is_bound_agent(&self) -> bool {
         self.encoded.is_some()
     }
@@ -350,6 +378,7 @@ impl Target {
                     window_id: pane.window_id,
                     encoded: self.encoded.clone(),
                     name: self.name.clone(),
+                    vt_revoked: None,
                 })
             })
             .collect()
@@ -370,14 +399,16 @@ impl Target {
         additional: &str,
         deadline: &TmuxCommandDeadline,
     ) -> Result<std::process::Output> {
-        self.run_if_inner(commands, additional, deadline, false)
+        self.observe_vt_result(self.run_if_inner(commands, additional, deadline, false))
     }
 
     pub(super) fn verify_if(&self, condition: &str, deadline: &TmuxCommandDeadline) -> Result<()> {
         self.run_if(&[], condition, deadline)?;
-        self.identity
-            .check_births()
-            .map_err(|error| unavailable_with_cause(&self.name, error, self.is_bound_agent()))
+        self.observe_vt_result(
+            self.identity
+                .check_births()
+                .map_err(|error| unavailable_with_cause(&self.name, error, self.is_bound_agent())),
+        )
     }
 
     pub fn submit_enter(&self, deadline: &TmuxCommandDeadline) -> Result<()> {
@@ -914,6 +945,7 @@ pub(super) fn resolve(
                 window_id: pane.window_id.clone(),
                 encoded: Some(encoded),
                 name: name.into(),
+                vt_revoked: None,
             }
         } else if agent {
             if let Some((pid, birth)) = hint.and_then(|hint| hint.process.as_ref()) {
@@ -948,6 +980,7 @@ pub(super) fn resolve(
                 window_id: pane.window_id.clone(),
                 encoded: Some(encoded),
                 name: name.into(),
+                vt_revoked: None,
             }
         } else {
             let pane = match explicit {
@@ -966,6 +999,7 @@ pub(super) fn resolve(
                 window_id: pane.window_id.clone(),
                 encoded: None,
                 name: name.into(),
+                vt_revoked: None,
             }
         };
         if explicit.is_some_and(|id| id != target.identity.pane_id) {

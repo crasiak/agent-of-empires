@@ -1290,6 +1290,9 @@ fn seed_parser(
     fence: SeedInstallFence<'_>,
 ) -> VtRefreshResult {
     let binding = fence.binding;
+    if binding.is_some_and(|binding| binding.vt_revoked()) {
+        return VtRefreshResult::Failed;
+    }
     let owner = fence.owner;
     let condition = owner
         .map(output_owner_condition)
@@ -1297,14 +1300,21 @@ fn seed_parser(
     let result = seed_parser_with(sink, guarded, size, chunk, fence, |sample| {
         let capture = capture_seed_stream(target, binding, owner, size, deadline, sample)?;
         if let Some(binding) = binding {
-            binding.verify_if(&condition, deadline).ok()?;
+            if binding.verify_if(&condition, deadline).is_err() {
+                binding.record_vt_failure();
+                return None;
+            }
         }
         Some(capture)
     });
     if let Some(binding) = binding {
         if binding.verify_if(&condition, deadline).is_err() {
+            binding.record_vt_failure();
             return VtRefreshResult::Failed;
         }
+    }
+    if binding.is_some_and(|binding| binding.vt_revoked()) {
+        return VtRefreshResult::Failed;
     }
     result
 }
@@ -1326,6 +1336,9 @@ fn seed_parser_with(
             chunk.map(|(received, _)| received.load(Ordering::Acquire)),
         )
     };
+    if fence.binding.is_some_and(|binding| binding.vt_revoked()) {
+        return VtRefreshResult::Failed;
+    }
     let Some((stream, (since, expected))) = capture(&mut sample) else {
         return VtRefreshResult::Failed;
     };
@@ -1348,6 +1361,9 @@ fn install_seeded_parser(
     guard: SeedGuard<'_>,
     fence: SeedInstallFence<'_>,
 ) -> VtRefreshResult {
+    if fence.binding.is_some_and(|binding| binding.vt_revoked()) {
+        return VtRefreshResult::Failed;
+    }
     let (Some(snapshot), Some(socket), Some(control)) =
         (fence.snapshot, fence.socket, fence.control)
     else {
@@ -1529,8 +1545,12 @@ fn capture_seed_snapshot<S>(
         if attempt > 0 {
             std::thread::sleep(SEED_RETRY_SETTLE);
         }
-        // A failure mid-retry falls back to the last self-consistent snapshot.
+        // Only an unbound capture may fall back after an unreadable retry.
         let Some(pre) = pane_seed_state(target, deadline) else {
+            if let Some(binding) = binding {
+                binding.record_vt_failure();
+                return None;
+            }
             break;
         };
         // The alternate screen has no scrollback; `-N` keeps styled trailing fills.
@@ -1573,20 +1593,38 @@ fn capture_seed_snapshot<S>(
             let condition = owner
                 .map(output_owner_condition)
                 .unwrap_or_else(|| "1".into());
-            binding.run_if(&commands, &condition, deadline).ok()
+            match binding.run_if(&commands, &condition, deadline) {
+                Ok(output) => Some(output),
+                Err(_) => {
+                    binding.record_vt_failure();
+                    return None;
+                }
+            }
         } else {
             deadline.run(&mut command).ok()
         };
         let Some(out) = out.filter(|out| out.status.success()) else {
+            if let Some(binding) = binding {
+                binding.record_vt_failure();
+                return None;
+            }
             break;
         };
         let (captured, probe_line) = split_seed_capture(&out.stdout);
         // A chained invocation can exit 0 with the probe dropped.
         if !is_probe_line(probe_line) {
+            if let Some(binding) = binding {
+                binding.record_vt_failure();
+                return None;
+            }
             break;
         }
         let Some((body, joined)) = crate::tmux::wraps::split_at_sentinel(captured, &joined_mark)
         else {
+            if let Some(binding) = binding {
+                binding.record_vt_failure();
+                return None;
+            }
             break;
         };
         let wraps = crate::tmux::wraps::soft_wraps(
@@ -2837,11 +2875,12 @@ impl VtChannel {
         if !tmux_supports_pipe_pane_io(deadline) {
             return Err(VtUnavailable::Other);
         }
-        let bound = super::Session::from_name(name)
+        let mut bound = super::Session::from_name(name)
             .pane_target(None, deadline)
             .map_err(|_| VtUnavailable::Other)?;
-        let bound = Arc::new(bound);
         let revoked = Arc::new(AtomicBool::new(false));
+        bound.track_vt_failures(revoked.clone());
+        let bound = Arc::new(bound);
         let target = bound.identity.pane_id.clone();
         // Arming only needs the geometry; the cursor rides along because the
         // probe is shared with `reconcile_grid` and costs one fork either way.
@@ -4096,7 +4135,7 @@ pub(crate) fn bound_output_for_test(
         .create(dir.to_str().unwrap(), Some("exec cat"), "default")
         .unwrap();
     let deadline = crate::tmux::TmuxCommandDeadline::new();
-    let target = session.pane_target(None, &deadline).unwrap();
+    let mut target = session.pane_target(None, &deadline).unwrap();
     assert!(target.is_bound_agent());
     wait_for_pane_command(&target.identity.pane_id, "cat");
     let (mut channel, lifecycle) =
@@ -4119,6 +4158,7 @@ pub(crate) fn bound_output_for_test(
         "cat >/dev/null",
         &deadline
     ));
+    target.track_vt_failures(held.revoked.clone());
     held.binding = Some(Arc::new(target));
     VtLifecycle::Live.store(&lifecycle);
     REGISTRY
@@ -4374,6 +4414,179 @@ mod tests {
                 assert_eq!(pane_field(&pane, "#{@aoe_vt_pipe_owner}"), "successor");
             }
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn seed_guard_failure_stays_revoked_after_the_observation_recovers() {
+        use crate::tmux::test_helpers::require_tmux;
+        require_tmux!();
+        for failure in ["receipt", "owner", "unreadable", "direct", "continuation"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (guard, channel) = bound_output_for_test(dir.path());
+            let binding = channel.binding.as_deref().unwrap();
+            let deadline = crate::tmux::TmuxCommandDeadline::new();
+            let condition = output_owner_condition(&channel.owner_id);
+            let option = if failure == "owner" {
+                "@aoe_vt_pipe_owner"
+            } else {
+                "@aoe_agent_pane"
+            };
+            let original = pane_field(&channel.target, &format!("#{{{option}}}"));
+            let set_option = |value: &str| {
+                assert!(crate::tmux::tmux_command()
+                    .args(["set-option", "-t", guard.name(), option, value])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success());
+            };
+            channel.parser.lock().unwrap().process(b"original-seed-grid");
+            assert!(channel.sample(4).content.contains("original-seed-grid"));
+            channel.signals.publish_clipboard("old-copy");
+            *channel.clipboard.lock().unwrap() = Some("old-copy".into());
+            let result = seed_parser_with(
+                SeedSink {
+                    parser: &channel.parser,
+                    app_cursor: &channel.app_cursor,
+                    grid_gen: &channel.grid_gen,
+                },
+                true,
+                (80, 24),
+                Some((&channel.chunk_seq, &channel.settled_chunk_seq)),
+                SeedInstallFence {
+                    owner: Some(&channel.owner_id),
+                    binding: Some(binding),
+                    snapshot: None,
+                    socket: None,
+                    control: None,
+                },
+                |sample| {
+                    let captured = match failure {
+                        "direct" => {
+                            set_option("changed-during-seed");
+                            assert!(binding.verify_if(&condition, &deadline).is_err());
+                            None
+                        }
+                        "continuation" => {
+                            let captured = capture_seed_stream(
+                                &channel.target,
+                                Some(binding),
+                                Some(&channel.owner_id),
+                                (80, 24),
+                                &deadline,
+                                sample,
+                            );
+                            assert!(captured.is_some());
+                            set_option("changed-during-seed");
+                            let mut body = b"\x1b]8;;https://example.test/\x1b\\wrapped\x1b]8;;\x1b\\\ncontinuation\n".to_vec();
+                            assert!(crate::tmux::wraps::relink_continuations(
+                                &channel.target,
+                                &mut body,
+                                &[0],
+                                2,
+                                Some(binding),
+                                &deadline,
+                            ).is_err());
+                            None
+                        }
+                        _ => {
+                            let expired =
+                                crate::tmux::TmuxCommandDeadline::with_timeout(Duration::ZERO);
+                            capture_seed_stream(
+                                &channel.target,
+                                Some(binding),
+                                Some(&channel.owner_id),
+                                (80, 24),
+                                &deadline,
+                                || {
+                                    // This runs after the seed probe, inside the guarded capture.
+                                    if failure == "unreadable" {
+                                        assert!(binding.run_if(&[], &condition, &expired).is_err());
+                                    } else {
+                                        set_option("changed-during-seed");
+                                    }
+                                    sample()
+                                },
+                            )
+                        }
+                    };
+                    assert!(channel.revoked.load(Ordering::Acquire), "{failure}");
+                    set_option(&original);
+                    assert!(
+                        binding.verify_if(&condition, &deadline).is_ok(),
+                        "recovered {failure}"
+                    );
+                    captured
+                },
+            );
+            assert_eq!(result, VtRefreshResult::Failed, "{failure}");
+            assert!(!channel.validate_output(), "{failure}");
+            assert!(channel.parser.lock().unwrap().screen().contents().is_empty());
+            assert!(channel.sample_cache.lock().unwrap().is_none());
+            assert!(channel.sample(4).content.is_empty());
+            assert!(channel.take_clipboard().is_none());
+            let mut seen = 0;
+            assert!(channel.clipboard_after(&mut seen).is_none());
+            assert!(channel.clipboard.lock().unwrap().is_none());
+            assert!(channel.signals.clipboard_latest.lock().unwrap().is_none());
+            assert!(VtChannel::acquire(guard.name()).is_none());
+            assert!(Arc::ptr_eq(&lookup(guard.name()).unwrap(), &channel));
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn ordinary_seed_contention_does_not_revoke_the_retained_channel() {
+        use crate::tmux::test_helpers::require_tmux;
+        require_tmux!();
+        let dir = tempfile::tempdir().unwrap();
+        let (guard, channel) = bound_output_for_test(dir.path());
+        channel.parser.lock().unwrap().process(b"keep-live-grid");
+        let result = seed_parser_with(
+            SeedSink {
+                parser: &channel.parser,
+                app_cursor: &channel.app_cursor,
+                grid_gen: &channel.grid_gen,
+            },
+            true,
+            (80, 24),
+            Some((&channel.chunk_seq, &channel.settled_chunk_seq)),
+            SeedInstallFence {
+                owner: Some(&channel.owner_id),
+                binding: channel.binding.as_deref(),
+                snapshot: None,
+                socket: None,
+                control: None,
+            },
+            |sample| {
+                let captured = capture_seed_stream(
+                    &channel.target,
+                    channel.binding.as_deref(),
+                    Some(&channel.owner_id),
+                    (80, 24),
+                    &crate::tmux::TmuxCommandDeadline::new(),
+                    sample,
+                );
+                assert!(captured.is_some());
+                channel.grid_gen.fetch_add(1, Ordering::Relaxed);
+                captured
+            },
+        );
+        assert_eq!(result, VtRefreshResult::Busy);
+        assert!(!channel.revoked.load(Ordering::Acquire));
+        assert!(channel.validate_output());
+        assert!(channel
+            .parser
+            .lock()
+            .unwrap()
+            .screen()
+            .contents()
+            .contains("keep-live-grid"));
+        assert!(Arc::ptr_eq(
+            &VtChannel::acquire(guard.name()).unwrap(),
+            &channel
+        ));
     }
 
     #[test]
