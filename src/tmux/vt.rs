@@ -3621,12 +3621,9 @@ impl VtChannel {
         self.signals.hold_active()
     }
 
-    /// Whether the forwarder is connected and the reader loop is running. A
-    /// channel that never connected, or whose pipe has since closed, reports
-    /// `false` so input and capture fall back to the legacy tmux path instead
-    /// of writing into a dead socket or sampling a frozen grid.
+    /// Nonblocking connection state, not authorization to release output.
     pub(crate) fn is_alive(&self) -> bool {
-        self.lifecycle() == VtLifecycle::Live && self.validate_output()
+        self.lifecycle() == VtLifecycle::Live && !self.revoked.load(Ordering::Acquire)
     }
 
     pub(crate) fn lifecycle(&self) -> VtLifecycle {
@@ -4377,6 +4374,27 @@ mod tests {
                 assert_eq!(pane_field(&pane, "#{@aoe_vt_pipe_owner}"), "successor");
             }
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn liveness_is_nonblocking_and_not_output_authority() {
+        use crate::tmux::test_helpers::require_tmux;
+        require_tmux!();
+        let dir = tempfile::tempdir().unwrap();
+        let (guard, channel) = bound_output_for_test(dir.path());
+        assert!(crate::tmux::tmux_command()
+            .args(["set-option", "-t", guard.name(), "@aoe_agent_pane", "changed-receipt"])
+            .output().unwrap().status.success());
+        crate::tmux::fork_probe::take();
+        {
+            let _probe = crate::tmux::fork_probe::arm();
+            assert!(channel.is_alive());
+            assert_eq!(crate::tmux::fork_probe::take(), 0);
+        }
+        assert!(!channel.validate_output());
+        assert!(!channel.is_alive());
+        assert!(channel.sample(4).content.is_empty());
     }
 
     #[test]

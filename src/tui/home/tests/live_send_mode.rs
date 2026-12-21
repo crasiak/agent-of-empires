@@ -639,6 +639,17 @@ fn refresh_preserves_cache_when_live_capture_fails() {
             break receipt;
         }
     };
+    let worker = env.view.preview_capture_worker.as_ref().unwrap();
+    loop {
+        if let Some(frame) = worker.take_latest() {
+            assert_eq!(frame.generation, generation);
+            assert_eq!(frame.content, "hello from a successful capture");
+            worker.restore_latest(frame);
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "capture was not released");
+        std::thread::yield_now();
+    }
     env.view.refresh_preview_cache_if_needed(80, 24);
     assert_eq!(
         env.view.preview_cache.content,

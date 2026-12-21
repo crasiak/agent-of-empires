@@ -1958,7 +1958,22 @@ async fn handle_live_ws_inner(
                                 }
                                 source.clipboard_after(&mut osc52_seen)
                             }
-                            (None, Some(ch)) => ch.clipboard_after(&mut vt_clipboard_seen),
+                            (None, Some(ch)) => {
+                                let source = Arc::clone(ch);
+                                let mut seen = vt_clipboard_seen;
+                                match tokio::task::spawn_blocking(move || {
+                                    let clipboard = source.clipboard_after(&mut seen);
+                                    (clipboard, seen)
+                                })
+                                .await
+                                {
+                                    Ok((clipboard, seen)) => {
+                                        vt_clipboard_seen = seen;
+                                        clipboard
+                                    }
+                                    Err(_) => None,
+                                }
+                            }
                             (None, None) => None,
                         };
                         if clipboard_forward && capture_settings.is_owner.load(Ordering::Relaxed) {
