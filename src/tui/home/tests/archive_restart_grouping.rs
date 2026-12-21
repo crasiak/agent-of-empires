@@ -2527,61 +2527,93 @@ fn paint_never_forks_tmux_even_with_empty_absent_or_expired_caches() {
         use std::time::Duration;
         let timeout = Duration::from_secs(5);
         env.view.view_mode = ViewMode::Structured;
-        env.view.mutate_instance(&id, |inst| inst.status = Status::Running);
+        env.view
+            .mutate_instance(&id, |inst| inst.status = Status::Running);
         let inst = env.view.get_instance(&id).unwrap();
         let target = crate::tmux::Session::generate_name(&inst.id, &inst.title);
         session_guard.force_present(&[&target]);
         let dir = tempfile::tempdir().unwrap();
-        let (source, _) = crate::tmux::vt::dummy_channel_with_input(
-            &target, &dir.path().join("channel"), false,
-        );
+        let (source, _) =
+            crate::tmux::vt::dummy_channel_with_input(&target, &dir.path().join("channel"), false);
         let retained = Arc::as_ptr(&source) as usize;
         let weak = Arc::downgrade(&source);
         let paint_thread = std::thread::current().id();
         let (entered, dequeued) = channel();
         let (release, resume) = channel();
-        let (worker, ready) = crate::tui::home::live_send::LiveCaptureWorker::spawn_with_publication_for_test(
-            move |source| {
-                assert_ne!(std::thread::current().id(), paint_thread);
-                assert_eq!(Arc::as_ptr(source) as usize, retained);
-                entered.send(()).unwrap();
-                resume.recv_timeout(timeout).unwrap();
-                true
-            },
-        );
+        let (worker, ready) =
+            crate::tui::home::live_send::LiveCaptureWorker::spawn_with_publication_for_test(
+                move |source| {
+                    assert_ne!(std::thread::current().id(), paint_thread);
+                    assert_eq!(Arc::as_ptr(source) as usize, retained);
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(timeout).unwrap();
+                    true
+                },
+            );
         worker.set_target(target.clone());
         env.view.preview_capture_worker = Some(worker);
         env.view.preview_capture_target = Some(target);
         env.view.preview_cache = Default::default();
         env.view.agent_clipboard_forward = false;
-        env.view.preview_capture_worker.as_ref().unwrap().queue_source_for_test(
-            source, "source-tagged-release", "source-tagged-copy",
-        );
+        env.view
+            .preview_capture_worker
+            .as_ref()
+            .unwrap()
+            .queue_source_for_test(source, "source-tagged-release", "source-tagged-copy");
         dequeued.recv_timeout(timeout).unwrap();
         {
             let _armed = crate::tmux::fork_probe::arm();
             crate::tmux::fork_probe::take();
             let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
-            terminal.draw(|f| env.view.render(f, f.area(), &theme, None)).unwrap();
+            terminal
+                .draw(|f| env.view.render(f, f.area(), &theme, None))
+                .unwrap();
             assert_eq!(crate::tmux::fork_probe::take(), 0);
         }
-        assert!(!env.view.preview_cache.content.contains("source-tagged-release"));
-        assert!(env.view.preview_capture_worker.as_ref().unwrap().take_latest().is_none());
-        assert!(env.view.preview_capture_worker.as_ref().unwrap().take_agent_clipboard().is_none());
+        assert!(!env
+            .view
+            .preview_cache
+            .content
+            .contains("source-tagged-release"));
+        assert!(env
+            .view
+            .preview_capture_worker
+            .as_ref()
+            .unwrap()
+            .take_latest()
+            .is_none());
+        assert!(env
+            .view
+            .preview_capture_worker
+            .as_ref()
+            .unwrap()
+            .take_agent_clipboard()
+            .is_none());
         release.send(()).unwrap();
         dequeued.recv_timeout(timeout).unwrap();
         release.send(()).unwrap();
         ready.recv_timeout(timeout).unwrap();
-        assert!(weak.upgrade().is_none(), "ready mailboxes cannot retain a channel for paint to drop");
+        assert!(
+            weak.upgrade().is_none(),
+            "ready mailboxes cannot retain a channel for paint to drop"
+        );
         {
             let _armed = crate::tmux::fork_probe::arm();
             crate::tmux::fork_probe::take();
             let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
-            terminal.draw(|f| env.view.render(f, f.area(), &theme, None)).unwrap();
+            terminal
+                .draw(|f| env.view.render(f, f.area(), &theme, None))
+                .unwrap();
             assert_eq!(crate::tmux::fork_probe::take(), 0);
         }
         assert_eq!(env.view.preview_cache.content, "source-tagged-release");
-        assert!(env.view.preview_capture_worker.as_ref().unwrap().take_agent_clipboard().is_none());
+        assert!(env
+            .view
+            .preview_capture_worker
+            .as_ref()
+            .unwrap()
+            .take_agent_clipboard()
+            .is_none());
     }
 }
 

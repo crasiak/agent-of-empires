@@ -1002,8 +1002,14 @@ struct PublicationDrain<'a>(&'a PublicationGate);
 impl Drop for PublicationDrain<'_> {
     fn drop(&mut self) {
         let pending = {
-            let mut pending = self.0.pending.lock().unwrap_or_else(|error| error.into_inner());
-            self.0.stop.store(true, std::sync::atomic::Ordering::Release);
+            let mut pending = self
+                .0
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            self.0
+                .stop
+                .store(true, std::sync::atomic::Ordering::Release);
             std::mem::take(&mut *pending)
         };
         drop(pending);
@@ -1011,7 +1017,8 @@ impl Drop for PublicationDrain<'_> {
 }
 
 #[cfg(all(test, unix))]
-type PublicationVerifier = Box<dyn FnMut(&std::sync::Arc<crate::tmux::vt::VtChannel>) -> bool + Send>;
+type PublicationVerifier =
+    Box<dyn FnMut(&std::sync::Arc<crate::tmux::vt::VtChannel>) -> bool + Send>;
 #[cfg(all(test, unix))]
 type PublicationTest = (PublicationVerifier, std::sync::mpsc::Sender<()>);
 
@@ -1076,7 +1083,8 @@ impl PublicationGate {
         loop {
             let (batch, stopped) = {
                 let mut pending = self.pending.lock().unwrap();
-                while pending.capture.is_none() && pending.clipboard.is_none()
+                while pending.capture.is_none()
+                    && pending.clipboard.is_none()
                     && !self.stop.load(Ordering::Relaxed)
                 {
                     pending = self.changed.wait(pending).unwrap();
@@ -1143,7 +1151,8 @@ impl PublicationGate {
                     #[cfg(not(unix))]
                     let valid = true;
                     let target = self.target.lock().unwrap();
-                    if valid && *target == pending.frame.target
+                    if valid
+                        && *target == pending.frame.target
                         && self.generation.load(Ordering::Relaxed) == pending.frame.generation
                         && !self.stop.load(Ordering::Relaxed)
                     {
@@ -1503,10 +1512,15 @@ impl LiveCaptureWorker {
         verify: impl FnMut(&std::sync::Arc<crate::tmux::vt::VtChannel>) -> bool + Send + 'static,
     ) -> (Self, std::sync::mpsc::Receiver<()>) {
         let (done, ready) = channel();
-        (Self::spawn_inner(
-            std::sync::Arc::new(tokio::sync::Notify::new()),
-            Some(Box::new(|| (None, None))), None, Some((Box::new(verify), done)),
-        ), ready)
+        (
+            Self::spawn_inner(
+                std::sync::Arc::new(tokio::sync::Notify::new()),
+                Some(Box::new(|| (None, None))),
+                None,
+                Some((Box::new(verify), done)),
+            ),
+            ready,
+        )
     }
 
     #[cfg(test)]
@@ -1516,7 +1530,10 @@ impl LiveCaptureWorker {
     ) -> (Self, std::sync::mpsc::Receiver<(u64, usize)>) {
         let (tx, rx) = std::sync::mpsc::channel();
         (
-            Self::spawn_inner(wake, Some(Box::new(capture)), Some(tx),
+            Self::spawn_inner(
+                wake,
+                Some(Box::new(capture)),
+                Some(tx),
                 #[cfg(unix)]
                 None,
             ),
@@ -1568,10 +1585,12 @@ impl LiveCaptureWorker {
             wake,
         });
         let gate = publication.clone();
-        let publication_thread = std::thread::spawn(move || gate.run(
-            #[cfg(all(test, unix))]
-            publication_test,
-        ));
+        let publication_thread = std::thread::spawn(move || {
+            gate.run(
+                #[cfg(all(test, unix))]
+                publication_test,
+            )
+        });
         #[cfg(not(test))]
         drop(publication_thread);
         let producer_gate = publication.clone();
@@ -2450,9 +2469,11 @@ impl LiveCaptureWorker {
         #[cfg(unix)]
         let frame = {
             let mut frame = frame;
-            if frame.revoked.as_ref().is_some_and(|revoked| {
-                revoked.load(std::sync::atomic::Ordering::Acquire)
-            }) {
+            if frame
+                .revoked
+                .as_ref()
+                .is_some_and(|revoked| revoked.load(std::sync::atomic::Ordering::Acquire))
+            {
                 frame.refuse();
             }
             frame
@@ -2558,14 +2579,20 @@ impl LiveCaptureWorker {
             frame: CaptureFrame {
                 revoked: None,
                 invalidates_cache: false,
-                generation, target: target.clone(), budget: 200,
-                content: content.into(), cursor: None,
+                generation,
+                target: target.clone(),
+                budget: 200,
+                content: content.into(),
+                cursor: None,
             },
         });
         pending.clipboard = Some(PendingClipboard {
             source: Some(source),
             frame: ClipboardFrame {
-                revoked: None, generation, target, text: clipboard.into(),
+                revoked: None,
+                generation,
+                target,
+                text: clipboard.into(),
             },
         });
         self.publication.changed.notify_one();
@@ -3889,13 +3916,21 @@ mod tests {
             if first {
                 first = false;
                 entered.send(()).unwrap();
-                resume.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                resume
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
             }
             source.validate_output()
         });
         worker.set_target(guard.name().into());
-        worker.queue_source_for_test(source.clone(), "queued-original-frame", "queued-original-copy");
-        dequeued.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        worker.queue_source_for_test(
+            source.clone(),
+            "queued-original-frame",
+            "queued-original-copy",
+        );
+        dequeued
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
         assert!(worker.take_latest().is_none());
         assert!(worker.take_agent_clipboard().is_none());
         assert!(crate::tmux::tmux_command()
@@ -3911,7 +3946,9 @@ mod tests {
             .status
             .success());
         release.send(()).unwrap();
-        ready.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
         let frame = worker.take_latest().unwrap();
         assert!(frame.invalidates_cache);
         assert!(frame.content.starts_with("Preview unavailable:"));
@@ -3929,10 +3966,14 @@ mod tests {
         let timeout = Duration::from_secs(5);
         let dir = tempfile::tempdir().unwrap();
         let (original, _) = crate::tmux::vt::dummy_channel_with_input(
-            "aoe_test_gate_original", &dir.path().join("original"), false,
+            "aoe_test_gate_original",
+            &dir.path().join("original"),
+            false,
         );
         let (newer, _) = crate::tmux::vt::dummy_channel_with_input(
-            "aoe_test_gate_newer", &dir.path().join("newer"), false,
+            "aoe_test_gate_newer",
+            &dir.path().join("newer"),
+            false,
         );
         let original_ptr = Arc::as_ptr(&original) as usize;
         let newer_ptr = Arc::as_ptr(&newer) as usize;
@@ -3941,10 +3982,11 @@ mod tests {
         let revoked = original.revocation_token();
         let (entered, dequeued) = channel();
         let (release, resume) = channel();
-        let (mut worker, ready) = LiveCaptureWorker::spawn_with_publication_for_test(move |source| {
-            entered.send(Arc::as_ptr(source) as usize).unwrap();
-            resume.recv_timeout(timeout).unwrap()
-        });
+        let (mut worker, ready) =
+            LiveCaptureWorker::spawn_with_publication_for_test(move |source| {
+                entered.send(Arc::as_ptr(source) as usize).unwrap();
+                resume.recv_timeout(timeout).unwrap()
+            });
         worker.set_target("a".into());
         worker.queue_source_for_test(original.clone(), "released-original", "copy-original");
         assert_eq!(dequeued.recv_timeout(timeout).unwrap(), original_ptr);
@@ -3959,31 +4001,51 @@ mod tests {
         assert_eq!(dequeued.recv_timeout(timeout).unwrap(), newer_ptr);
         let frame = worker.take_latest().unwrap();
         assert_eq!(frame.content, "released-original");
-        assert_eq!(worker.take_agent_clipboard().as_deref(), Some("copy-original"));
+        assert_eq!(
+            worker.take_agent_clipboard().as_deref(),
+            Some("copy-original")
+        );
         worker.restore_latest(frame);
         revoked.store(true, std::sync::atomic::Ordering::Release);
         let refused = worker.take_latest().unwrap();
-        assert!(refused.invalidates_cache, "restored ready bytes honor sticky revocation");
+        assert!(
+            refused.invalidates_cache,
+            "restored ready bytes honor sticky revocation"
+        );
         assert!(refused.content.starts_with("Preview unavailable:"));
         worker.set_target("b".into());
         worker.set_target("a".into());
         release.send(true).unwrap();
         ready.recv_timeout(timeout).unwrap();
-        assert!(worker.take_latest().is_none(), "ABA rejects an in-flight verified frame");
+        assert!(
+            worker.take_latest().is_none(),
+            "ABA rejects an in-flight verified frame"
+        );
         assert!(worker.take_agent_clipboard().is_none());
         worker.queue_source_for_test(original, "stopping-inflight", "stopping-copy");
         assert_eq!(dequeued.recv_timeout(timeout).unwrap(), original_ptr);
         worker.queue_source_for_test(newer, "stopping-pending", "pending-copy");
-        worker.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        worker
+            .stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         worker.publication.nudge();
         release.send(true).unwrap();
         worker.stop_for_test();
         assert!(worker.take_latest().is_none());
         assert!(worker.take_agent_clipboard().is_none());
         assert!(original_weak.upgrade().is_none());
-        assert!(newer_weak.upgrade().is_none(), "stop drains source-owning pending slots");
+        assert!(
+            newer_weak.upgrade().is_none(),
+            "stop drains source-owning pending slots"
+        );
         assert!(worker.publication.pending.lock().unwrap().capture.is_none());
-        assert!(worker.publication.pending.lock().unwrap().clipboard.is_none());
+        assert!(worker
+            .publication
+            .pending
+            .lock()
+            .unwrap()
+            .clipboard
+            .is_none());
     }
 
     #[test]
