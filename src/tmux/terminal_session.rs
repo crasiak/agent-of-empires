@@ -73,6 +73,17 @@ fn host_pane_inputs(
     (pairs, cmd)
 }
 
+/// The argv for a container terminal's command string, run by aoe's POSIX
+/// shell. Three words make tmux exec it directly; a single string would go
+/// through tmux's `default-shell -c`, which may be a non-POSIX login shell.
+fn container_pane_argv(command: String) -> Vec<String> {
+    vec![
+        crate::session::environment::user_posix_shell(),
+        "-c".to_string(),
+        command,
+    ]
+}
+
 /// Resolve a shell name or path to an absolute path via a PATH lookup.
 ///
 /// tmux's `default-shell` rejects a bare name ("not a suitable shell: bash"),
@@ -270,7 +281,7 @@ impl PairedTerminal {
         // Claude Code's child environment inherited from the tmux server.
         let host = matches!(self.kind, TerminalKind::Host);
         let (mut env_file, pane_command) = if env_pairs.is_empty() && !host {
-            (None, effective_cmd)
+            (None, effective_cmd.map(container_pane_argv))
         } else {
             let file = EphemeralEnvFile::create(&launch_script_env(env_pairs), &[])?;
             let wrapped = file.wrap_command(effective_cmd.as_deref(), None)?;
@@ -762,6 +773,17 @@ mod tests {
         }
     }
 
+    /// A container command stays one `-c` argument behind aoe's POSIX shell,
+    /// so tmux execs that shell instead of its own `default-shell -c`.
+    #[test]
+    fn container_pane_argv_runs_the_command_under_the_posix_shell() {
+        let _env = crate::session::test_support::EnvGuard::set(&[("SHELL", "/usr/bin/fish")]);
+        assert_eq!(
+            container_pane_argv("docker exec -it c 'bash' -l".to_string()),
+            vec!["bash", "-c", "docker exec -it c 'bash' -l"]
+        );
+    }
+
     #[test]
     fn host_pane_inputs_inject_env_and_a_login_shell_only_on_the_host() {
         let env = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
@@ -932,10 +954,10 @@ mod tests {
             let argv = std::fs::read_to_string(&argv_log).unwrap();
             assert!(argv.contains("new-session"), "{name}: {argv}");
             assert!(!argv.contains(secret), "{name} leaked into argv: {argv}");
+            // The launch script is its own argv word, so tmux execs it without a shell.
             let script = argv
                 .lines()
-                .find(|line| line.starts_with("exec "))
-                .and_then(|line| line.rsplit('\'').nth(1))
+                .find(|line| line.contains(crate::tmux::utils::PANE_ENV_FILE_PREFIX))
                 .unwrap_or_else(|| panic!("{name}: no launch script in argv: {argv}"));
             assert!(
                 !std::path::Path::new(script).exists(),

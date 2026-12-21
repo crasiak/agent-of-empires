@@ -167,7 +167,8 @@ impl Instance {
                 PaneProbe::Alive => {}
                 PaneProbe::Dead => {
                     let shell = crate::session::environment::user_shell();
-                    if let Err(error) = session.respawn_dead_pane(&self.project_path, Some(&shell)) {
+                    let argv = crate::tmux::exec_shell_argv(&shell);
+                    if let Err(error) = session.respawn_dead_pane(&self.project_path, Some(argv.as_slice())) {
                         tracing::warn!(target: "session.store", %error, "respawn_dead_pane failed before teardown");
                     }
                 }

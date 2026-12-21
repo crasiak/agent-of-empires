@@ -931,7 +931,7 @@ impl ToolSession {
         // pane would otherwise inherit from the tmux server.
         let mut env_file = super::session::EphemeralEnvFile::create(&[], &[])?;
         let launch = tool_launch(&crate::session::environment::user_shell(), command);
-        args.push(env_file.wrap_command(Some(&launch), None)?);
+        args.extend(env_file.wrap_command(Some(&launch), None)?);
 
         let target = format!("={}:", self.name);
         append_session_setup_args(&mut args, &target, &config, None);
