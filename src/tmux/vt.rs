@@ -2727,6 +2727,10 @@ impl std::fmt::Debug for VtChannel {
 }
 
 impl VtChannel {
+    pub(crate) fn revocation_token(&self) -> Arc<AtomicBool> {
+        self.revoked.clone()
+    }
+
     pub(crate) fn validate_output_with_deadline(
         &self,
         deadline: &crate::tmux::TmuxCommandDeadline,
@@ -4327,6 +4331,13 @@ mod tests {
                     assert_eq!(pane_field(&pane, "#{@aoe_agent_pane}"), receipt);
                 }
                 "session" => {
+                    // Keep the server alive so recreation cannot reset session IDs.
+                    let witness = crate::tmux::test_helpers::TmuxTestSession::new(
+                        "aoe_test_bound_output_witness",
+                    );
+                    super::super::Session::from_name(witness.name())
+                        .create(dir.path().to_str().unwrap(), Some("exec cat"), "default")
+                        .unwrap();
                     assert!(crate::tmux::tmux_command()
                         .args(["kill-session", "-t", guard.name()])
                         .output()
