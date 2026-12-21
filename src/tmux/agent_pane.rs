@@ -729,6 +729,75 @@ fn run_guarded(
     Ok(output)
 }
 
+struct DiagnosticPane {
+    session_id: String,
+    pane_id: String,
+    window_id: String,
+    reported_pid: Option<u32>,
+    dead: bool,
+}
+
+fn parse_diagnostic_snapshot(output: &str) -> Result<(Vec<DiagnosticPane>, String)> {
+    let mut panes = Vec::new();
+    let mut state = None;
+    for line in output.lines() {
+        let fields = line.split('\t').collect::<Vec<_>>();
+        anyhow::ensure!(fields.len() == 8, "invalid diagnostic pane snapshot");
+        let current = (fields[5].to_owned(), fields[6].to_owned());
+        anyhow::ensure!(
+            state.as_ref().is_none_or(|old| old == &current),
+            "inconsistent diagnostic binding snapshot"
+        );
+        state = Some(current);
+        anyhow::ensure!(
+            crate::session::launch_identity::valid_pane_id(fields[1])
+                && matches!(fields[3], "0" | "1")
+                && fields[7]
+                    .strip_prefix('@')
+                    .is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit())),
+            "invalid diagnostic pane identity"
+        );
+        let dead = fields[3] == "1";
+        let reported_pid = if dead && fields[2].is_empty() {
+            None
+        } else {
+            Some(fields[2].parse()?)
+        };
+        panes.push(DiagnosticPane {
+            session_id: fields[0].into(),
+            pane_id: fields[1].into(),
+            window_id: fields[7].into(),
+            reported_pid,
+            dead,
+        });
+    }
+    let (encoded, _) = state.ok_or_else(|| binding_error("no diagnostic session panes"))?;
+    Ok((panes, encoded))
+}
+
+fn ended_condition(identity: &Identity, option: &str, encoded: &str) -> Result<String> {
+    anyhow::ensure!(
+        Identity::decode(encoded)? == *identity,
+        "diagnostic record does not match the retained identity"
+    );
+    let mut condition = "1".to_owned();
+    for (field, value) in [
+        ("pid", identity.server.pid.to_string()),
+        ("socket_path", identity.server.socket.clone()),
+        ("session_id", identity.session_id.clone()),
+        ("pane_id", identity.pane_id.clone()),
+        ("pane_dead", "1".into()),
+        (option, encoded.into()),
+    ] {
+        let value = Session::tmux_format_literal(&value);
+        condition = format!("#{{&&:{condition},#{{==:#{{{field}}},{value}}}}}");
+    }
+    let pid = Session::tmux_format_literal(&identity.pid.to_string());
+    Ok(format!(
+        "#{{&&:{condition},#{{||:#{{==:#{{pane_pid}},}},#{{==:#{{pane_pid}},{pid}}}}}}}"
+    ))
+}
+
 /// Frozen diagnostic authority, never a live target or an adoption hint.
 pub(crate) struct EndedPaneReceipt {
     identity: Identity,
@@ -757,9 +826,7 @@ impl EndedPaneReceipt {
             self.identity.session_id, self.window_id, self.identity.pane_id
         );
         let window = Session::tmux_format_literal(&self.window_id);
-        let binding = self
-            .identity
-            .condition_at(self.option, Some(&self.encoded), true);
+        let binding = ended_condition(&self.identity, self.option, &self.encoded)?;
         let condition = format!("#{{&&:{binding},#{{==:#{{window_id}},{window}}}}}");
         let capture = [
             "capture-pane",
@@ -772,8 +839,7 @@ impl EndedPaneReceipt {
         ]
         .map(str::to_owned)
         .to_vec();
-        // The dead process birth cannot be rechecked. PID reuse is an accepted diagnostic-only
-        // residual; the original server birth and non-reused pane ID still fence this receipt.
+        // On tmux 3.8 this proves the retained record, not the last exited child.
         let output = run_guarded(
             Some(&self.identity.server.socket),
             &scoped,
@@ -793,7 +859,17 @@ impl EndedPaneReceipt {
 
 pub(super) fn ended_receipt(name: &str, option: &'static str) -> Result<EndedPaneReceipt> {
     let deadline = TmuxCommandDeadline::new();
-    let (panes, encoded, _) = snapshot_at_option(name, option, &deadline)?;
+    let format = SNAPSHOT_FORMAT.replace(&format!("#{{{OPTION}}}"), &format!("#{{{option}}}"));
+    let output = deadline.run(super::tmux_query_command().args([
+        "list-panes",
+        "-s",
+        "-t",
+        &format!("={name}:"),
+        "-F",
+        &format,
+    ]))?;
+    anyhow::ensure!(output.status.success(), "cannot list diagnostic panes");
+    let (panes, encoded) = parse_diagnostic_snapshot(&String::from_utf8_lossy(&output.stdout))?;
     anyhow::ensure!(!encoded.is_empty(), "no retained original diagnostic tuple");
     let identity = Identity::decode(&encoded)?;
     anyhow::ensure!(
@@ -811,7 +887,7 @@ pub(super) fn ended_receipt(name: &str, option: &'static str) -> Result<EndedPan
         .find(|pane| {
             pane.session_id == identity.session_id
                 && pane.pane_id == identity.pane_id
-                && pane.pid == identity.pid
+                && pane.reported_pid.is_none_or(|pid| pid == identity.pid)
         })
         .ok_or_else(|| anyhow::anyhow!("retained diagnostic tuple no longer names this pane"))?;
     if !pane.dead {
@@ -2219,6 +2295,37 @@ mod tests {
             diagnostic.starts_with("Output from ended pane:\n")
                 && diagnostic.contains("ENDED_MARKER")
         );
+        let mut wrong_pid = identity.clone();
+        wrong_pid.pid = wrong_pid.pid.checked_add(1).unwrap();
+        run(&[
+            "set-option",
+            "-t",
+            &born.session_id,
+            OPTION,
+            &wrong_pid.encode().unwrap(),
+        ]);
+        assert!(
+            receipt.capture_diagnostic(20).is_err(),
+            "the original recorded PID remains part of the frozen receipt"
+        );
+        run(&["set-option", "-t", &born.session_id, OPTION, &encoded]);
+        let inconsistent = EndedPaneReceipt {
+            identity: wrong_pid,
+            encoded: encoded.clone(),
+            option: OPTION,
+            window_id: receipt.window_id.clone(),
+            name: "ended".into(),
+        };
+        assert!(inconsistent.capture_diagnostic(20).is_err());
+        let mut wrong_window = EndedPaneReceipt {
+            identity: receipt.identity.clone(),
+            encoded: encoded.clone(),
+            option: OPTION,
+            window_id: receipt.window_id.clone(),
+            name: "ended".into(),
+        };
+        wrong_window.window_id.push('0');
+        assert!(wrong_window.capture_diagnostic(20).is_err());
         let mut changed = identity;
         changed.nonce = uuid::Uuid::new_v4();
         run(&[
@@ -2257,6 +2364,77 @@ mod tests {
             receipt.capture_diagnostic(20).is_err(),
             "a restarted private server cannot satisfy the old receipt"
         );
+    }
+
+    #[test]
+    fn diagnostic_pid_fallback_never_relaxes_live_snapshots() {
+        for (dead, diagnostic_allowed) in [("0", false), ("1", true)] {
+            let snapshot = format!("$1\t%2\t\t{dead}\tcat\trecord\tagent\t@3\n");
+            assert_eq!(
+                parse_diagnostic_snapshot(&snapshot).is_ok(),
+                diagnostic_allowed
+            );
+            assert!(parse_snapshot(&snapshot).is_err());
+        }
+        assert!(parse_diagnostic_snapshot("$1\t%2\tinvalid\t1\tcat\trecord\tagent\t@3\n").is_err());
+    }
+
+    #[test]
+    fn ended_receipt_recovers_the_recorded_pane_not_its_live_neighbor() {
+        use super::super::test_helpers::{pane_field, require_tmux};
+        require_tmux!();
+        let (guard, born) = newborn_fixture();
+        born.record(guard.name()).unwrap();
+        let live = ended_receipt(guard.name(), OPTION).unwrap();
+        assert!(live.capture_diagnostic(20).is_err());
+        tmux(&[
+            "set-option",
+            "-p",
+            "-t",
+            &born.pane_id,
+            "remain-on-exit",
+            "on",
+        ]);
+        tmux(&[
+            "send-keys",
+            "-l",
+            "-t",
+            &born.pane_id,
+            "ENDED_LOOKUP_MARKER",
+        ]);
+        tmux(&["send-keys", "-t", &born.pane_id, "Enter", "C-d"]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pane_field(&born.pane_id, "#{pane_dead}") != "1" {
+            assert!(std::time::Instant::now() < deadline, "owned pane must end");
+            std::thread::yield_now();
+        }
+        let neighbor = tmux(&[
+            "split-window",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-t",
+            &born.pane_id,
+            "sh",
+            "-c",
+            "printf AUX_NOT_DIAGNOSTIC; exec cat",
+        ]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !tmux(&["capture-pane", "-p", "-t", &neighbor]).contains("AUX_NOT_DIAGNOSTIC") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "neighbor must produce its marker"
+            );
+            std::thread::yield_now();
+        }
+        tmux(&["select-pane", "-t", &neighbor]);
+        let recovered = ended_receipt(guard.name(), OPTION).unwrap();
+        assert_eq!(recovered.identity, live.identity);
+        assert_eq!(recovered.window_id, live.window_id);
+        let diagnostic = recovered.capture_diagnostic(20).unwrap();
+        assert!(diagnostic.contains("ENDED_LOOKUP_MARKER"));
+        assert!(!diagnostic.contains("AUX_NOT_DIAGNOSTIC"));
     }
 
     #[test]

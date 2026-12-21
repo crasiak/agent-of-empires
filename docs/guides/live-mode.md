@@ -81,6 +81,8 @@ Zero or multiple matches refuse with an actionable error. Loss of the tmux serve
 
 Launch errors may include labelled output from an ended pane, checked against its retained original receipt and server identity. This diagnostic text never establishes status, readiness or input authority. Tool creation records a separate optional diagnostic receipt only while the original process is live. A missing or changed receipt, a live pane or a replaced server makes the diagnostic unavailable; AoE does not read another pane instead.
 
+When tmux omits a dead pane's PID, diagnostics match the PID AoE recorded while it was alive, together with the original server identity, session and pane IDs, nonce, dead flag and the receipt's window fence. A native PID, when available, must still agree. This proves the retained record, not which process last exited after an unmanaged same-pane respawn that kept the record. Live capture and input still require the original live PID and process birth.
+
 ## Configuration
 
 Both chords are editable under Settings (Interaction) and in `config.toml`:
