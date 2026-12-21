@@ -73,6 +73,17 @@ fn host_pane_inputs(
     (pairs, cmd)
 }
 
+/// The argv for a container terminal's command string, run by aoe's POSIX
+/// shell. Three words make tmux exec it directly; a single string would go
+/// through tmux's `default-shell -c`, which may be a non-POSIX login shell.
+fn container_pane_argv(command: String) -> Vec<String> {
+    vec![
+        crate::session::environment::user_posix_shell(),
+        "-c".to_string(),
+        command,
+    ]
+}
+
 /// Resolve a shell name or path to an absolute path via a PATH lookup.
 ///
 /// tmux's `default-shell` rejects a bare name ("not a suitable shell: bash"),
@@ -270,7 +281,7 @@ impl PairedTerminal {
         // Claude Code's child environment inherited from the tmux server.
         let host = matches!(self.kind, TerminalKind::Host);
         let (mut env_file, pane_command) = if env_pairs.is_empty() && !host {
-            (None, effective_cmd)
+            (None, effective_cmd.map(container_pane_argv))
         } else {
             let file = EphemeralEnvFile::create(&launch_script_env(env_pairs), &[])?;
             let wrapped = file.wrap_command(effective_cmd.as_deref(), None)?;
@@ -760,6 +771,17 @@ mod tests {
             let pane = crate::tmux::test_helpers::only_pane_id(guard.name());
             crate::tmux::test_helpers::wait_for_pane_command(&pane, "cat");
         }
+    }
+
+    /// A container command stays one `-c` argument behind aoe's POSIX shell,
+    /// so tmux execs that shell instead of its own `default-shell -c`.
+    #[test]
+    fn container_pane_argv_runs_the_command_under_the_posix_shell() {
+        let _env = crate::session::test_support::EnvGuard::set(&[("SHELL", "/usr/bin/fish")]);
+        assert_eq!(
+            container_pane_argv("docker exec -it c 'bash' -l".to_string()),
+            vec!["bash", "-c", "docker exec -it c 'bash' -l"]
+        );
     }
 
     #[test]
