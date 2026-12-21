@@ -5631,7 +5631,7 @@ mod tests {
     fn expired_deadline_bounds_worker_owned_channel_shutdown() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (channel, _) = dummy_channel("aoe_test_vt_shutdown", dir.path());
-        let channel = Arc::try_unwrap(channel).ok().expect("sole channel owner");
+        let channel = Arc::try_unwrap(channel).expect("sole channel owner");
         let deadline = crate::tmux::TmuxCommandDeadline::with_timeout(Duration::from_millis(1));
         std::thread::sleep(Duration::from_millis(5));
         let started = Instant::now();
