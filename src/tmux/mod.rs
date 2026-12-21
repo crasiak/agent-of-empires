@@ -1771,7 +1771,7 @@ fn parse_pane_inventory(output: &str) -> PaneInventory {
     }
 }
 
-/// Fetch only readable identities, never a proof that omitted sessions are absent.
+/// Fetch readable pane metadata, never proof that omitted sessions are absent.
 pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
     batch_pane_inventory().map(|inventory| inventory.metadata)
 }
@@ -1869,11 +1869,12 @@ fn parse_pane_metadata(output: &str) -> HashMap<String, PaneMetadata> {
         let Some((pane_start_command, pane_pid)) = rest.rsplit_once(FIELD_SEP) else {
             continue;
         };
+        let missing_dead_pid = pane_dead == "1" && pane_pid.is_empty();
         let pane_pid = pane_pid.trim().parse().ok();
         if binding.as_ref().is_some_and(|binding| {
             binding.pane_id != pane_id
                 || binding.session_id != session_id
-                || Some(binding.pid) != pane_pid
+                || (Some(binding.pid) != pane_pid && !missing_dead_pid)
         }) {
             continue;
         }

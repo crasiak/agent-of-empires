@@ -266,7 +266,7 @@ fn original_pane_is_not_running(
     Ok((!found || dead) && original_server_matches(identity, deadline)?)
 }
 
-/// Reconcile an Error explanation from an exact retained dead tuple, never live evidence.
+/// Reconcile an Error explanation from fresh dead-pane metadata, never live evidence.
 pub(super) fn confirms_retained_dead_pane(
     name: &str,
     metadata: &super::PaneMetadata,
@@ -275,7 +275,12 @@ pub(super) fn confirms_retained_dead_pane(
     if !metadata.pane_dead {
         return Ok(false);
     }
-    let (panes, encoded, _) = snapshot(name, deadline)?;
+    let output = snapshot_output(name, OPTION, deadline)?;
+    anyhow::ensure!(
+        output.stderr.is_empty(),
+        "cannot inspect retained dead pane"
+    );
+    let (panes, encoded) = parse_diagnostic_snapshot(&String::from_utf8_lossy(&output.stdout))?;
     if encoded.is_empty() {
         return Ok(false);
     }
@@ -286,7 +291,7 @@ pub(super) fn confirms_retained_dead_pane(
         .is_some_and(|server| server != &identity.server)
         || metadata.session_id != identity.session_id
         || metadata.pane_id != identity.pane_id
-        || metadata.pane_pid != Some(identity.pid)
+        || metadata.pane_pid.is_some_and(|pid| pid != identity.pid)
         || !original_server_matches(&identity, deadline)?
     {
         return Ok(false);
@@ -295,7 +300,8 @@ pub(super) fn confirms_retained_dead_pane(
         pane.dead
             && pane.session_id == identity.session_id
             && pane.pane_id == identity.pane_id
-            && pane.pid == identity.pid
+            && pane.reported_pid == metadata.pane_pid
+            && pane.reported_pid.is_none_or(|pid| pid == identity.pid)
     }) && original_server_matches(&identity, deadline)?)
 }
 
@@ -914,6 +920,15 @@ fn snapshot_at_option(
     option: &str,
     deadline: &TmuxCommandDeadline,
 ) -> Result<(Vec<Candidate>, String, String)> {
+    let output = snapshot_output(name, option, deadline)?;
+    parse_snapshot(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn snapshot_output(
+    name: &str,
+    option: &str,
+    deadline: &TmuxCommandDeadline,
+) -> Result<std::process::Output> {
     let format = SNAPSHOT_FORMAT.replace(&format!("#{{{OPTION}}}"), &format!("#{{{option}}}"));
     let output = deadline.run(super::tmux_query_command().args([
         "list-panes",
@@ -924,7 +939,7 @@ fn snapshot_at_option(
         &format,
     ]))?;
     anyhow::ensure!(output.status.success(), "cannot list session panes");
-    parse_snapshot(&String::from_utf8_lossy(&output.stdout))
+    Ok(output)
 }
 
 fn parse_snapshot(output: &str) -> Result<(Vec<Candidate>, String, String)> {
@@ -946,6 +961,10 @@ fn parse_snapshot(output: &str) -> Result<(Vec<Candidate>, String, String)> {
                     .is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit())),
             "invalid pane identity"
         );
+        // A PID-less dead row cannot be a live candidate.
+        if fields[3] == "1" && fields[2].is_empty() {
+            continue;
+        }
         let pane = Candidate {
             session_id: fields[0].into(),
             pane_id: fields[1].into(),
@@ -962,6 +981,7 @@ fn parse_snapshot(output: &str) -> Result<(Vec<Candidate>, String, String)> {
         }
     }
     let (encoded, kind) = state.ok_or_else(|| binding_error("no session panes"))?;
+    anyhow::ensure!(!panes.is_empty(), "no identifiable session panes");
     Ok((panes, encoded, kind))
 }
 
@@ -2377,6 +2397,78 @@ mod tests {
             assert!(parse_snapshot(&snapshot).is_err());
         }
         assert!(parse_diagnostic_snapshot("$1\t%2\tinvalid\t1\tcat\trecord\tagent\t@3\n").is_err());
+    }
+
+    #[test]
+    fn live_inventory_never_promotes_a_pidless_dead_neighbor() {
+        let ended = "$1\t%1\t\t1\tcat\trecord\tagent\t@3\n";
+        let live = "$1\t%2\t42\t0\tcat\trecord\tagent\t@3\n";
+        let (panes, encoded, kind) = parse_snapshot(&format!("{ended}{live}")).unwrap();
+        assert_eq!((encoded.as_str(), kind.as_str()), ("record", "agent"));
+        assert_eq!(panes.len(), 1);
+        assert_eq!(
+            (panes[0].pane_id.as_str(), panes[0].pid, panes[0].dead),
+            ("%2", 42, false)
+        );
+        assert!(parse_snapshot(ended).is_err());
+        for (dead, pid, record, window) in [
+            ("0", "", "record", "@3"),
+            ("1", "invalid", "record", "@3"),
+            ("1", " ", "record", "@3"),
+            ("1", "", "changed", "@3"),
+            ("1", "", "record", "invalid"),
+        ] {
+            let unreadable = format!("$1\t%1\t{pid}\t{dead}\tcat\t{record}\tagent\t{window}\n");
+            assert!(parse_snapshot(&format!("{unreadable}{live}")).is_err());
+        }
+    }
+
+    #[test]
+    fn bound_status_metadata_allows_only_a_native_empty_dead_pid() {
+        let birth = crate::process::ProcessBirthIdentity {
+            boot_id: "fixture-boot".into(),
+            start_id: "fixture-start".into(),
+        };
+        let identity = Identity {
+            server: crate::session::TmuxServerIdentity {
+                socket: "/tmp/bound-status-fixture".into(),
+                pid: 99,
+                birth: birth.clone(),
+            },
+            session_id: "$1".into(),
+            pane_id: "%2".into(),
+            pid: 42,
+            birth,
+            nonce: uuid::Uuid::from_u128(42),
+        };
+        let encoded = identity.encode().unwrap();
+        let name = format!("{}bound_status", super::super::SESSION_PREFIX);
+        for (dead, pid, session, pane, readable) in [
+            ("0", "42", "$1", "%2", true),
+            ("1", "42", "$1", "%2", true),
+            ("1", "", "$1", "%2", true),
+            ("0", "", "$1", "%2", false),
+            ("1", "43", "$1", "%2", false),
+            ("1", "invalid", "$1", "%2", false),
+            ("1", " ", "$1", "%2", false),
+            ("1", "0", "$1", "%2", false),
+            ("1", "", "$9", "%2", false),
+            ("1", "", "$1", "%9", false),
+        ] {
+            let row = format!(
+                "binding={encoded}|{name}|{session}|{pane}|agent|0|0|{dead}|80|24|cat|cat|{pid}\n"
+            );
+            let metadata = super::super::parse_pane_metadata(&row);
+            assert_eq!(
+                metadata.contains_key(&name),
+                readable,
+                "dead={dead} pid={pid:?} session={session} pane={pane}"
+            );
+            if let Some(metadata) = metadata.get(&name) {
+                assert_eq!(metadata.pane_pid, pid.parse().ok());
+                assert_eq!(metadata.pane_dead, dead == "1");
+            }
+        }
     }
 
     #[test]

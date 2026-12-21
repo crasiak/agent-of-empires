@@ -3322,13 +3322,10 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
             let metadata = tmux::batch_pane_metadata().unwrap().remove(&name).unwrap();
             assert_eq!(metadata.pane_dead, dead);
             assert_eq!(metadata.pane_id, pane);
-            assert_eq!(
-                metadata.pane_pid,
-                Some(
-                    crate::tmux::test_helpers::pane_field(&pane, "#{pane_pid}")
-                        .parse()
-                        .unwrap()
-                )
+            let native_pid = crate::tmux::test_helpers::pane_field(&pane, "#{pane_pid}");
+            assert_eq!(metadata.pane_pid, native_pid.parse().ok());
+            assert!(
+                metadata.pane_pid.is_some_and(|pid| pid > 1) || (dead && native_pid.is_empty())
             );
             if dead {
                 assert!(session.confirms_retained_dead_pane(&metadata));
@@ -4118,7 +4115,14 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
             let metadata = tmux::batch_pane_metadata().unwrap().remove(&name).unwrap();
             assert!(metadata.pane_dead);
             assert_eq!(metadata.pane_id, live.pane_id);
-            assert_eq!(metadata.pane_pid, live.pane_pid);
+            let native_pid = crate::tmux::test_helpers::pane_field(&pane, "#{pane_pid}");
+            assert!(live.pane_pid.is_some_and(|pid| pid > 1));
+            if native_pid.is_empty() {
+                assert_eq!(metadata.pane_pid, None);
+            } else {
+                assert_eq!(metadata.pane_pid, live.pane_pid);
+                assert_eq!(metadata.pane_pid, Some(native_pid.parse().unwrap()));
+            }
             assert!(inst
                 .tmux_session()
                 .unwrap()
