@@ -4441,7 +4441,11 @@ mod tests {
                     .status
                     .success());
             };
-            channel.parser.lock().unwrap().process(b"original-seed-grid");
+            channel
+                .parser
+                .lock()
+                .unwrap()
+                .process(b"original-seed-grid");
             assert!(channel.sample(4).content.contains("original-seed-grid"));
             channel.signals.publish_clipboard("old-copy");
             *channel.clipboard.lock().unwrap() = Some("old-copy".into());
@@ -4487,7 +4491,8 @@ mod tests {
                                 2,
                                 Some(binding),
                                 &deadline,
-                            ).is_err());
+                            )
+                            .is_err());
                             None
                         }
                         _ => {
@@ -4522,7 +4527,13 @@ mod tests {
             );
             assert_eq!(result, VtRefreshResult::Failed, "{failure}");
             assert!(!channel.validate_output(), "{failure}");
-            assert!(channel.parser.lock().unwrap().screen().contents().is_empty());
+            assert!(channel
+                .parser
+                .lock()
+                .unwrap()
+                .screen()
+                .contents()
+                .is_empty());
             assert!(channel.sample_cache.lock().unwrap().is_none());
             assert!(channel.sample(4).content.is_empty());
             assert!(channel.take_clipboard().is_none());
@@ -4597,8 +4608,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (guard, channel) = bound_output_for_test(dir.path());
         assert!(crate::tmux::tmux_command()
-            .args(["set-option", "-t", guard.name(), "@aoe_agent_pane", "changed-receipt"])
-            .output().unwrap().status.success());
+            .args([
+                "set-option",
+                "-t",
+                guard.name(),
+                "@aoe_agent_pane",
+                "changed-receipt"
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success());
         crate::tmux::fork_probe::take();
         {
             let _probe = crate::tmux::fork_probe::arm();

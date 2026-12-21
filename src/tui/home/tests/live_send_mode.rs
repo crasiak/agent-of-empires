@@ -647,7 +647,10 @@ fn refresh_preserves_cache_when_live_capture_fails() {
             worker.restore_latest(frame);
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "capture was not released");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "capture was not released"
+        );
         std::thread::yield_now();
     }
     env.view.refresh_preview_cache_if_needed(80, 24);
