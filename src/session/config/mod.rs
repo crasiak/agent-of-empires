@@ -4072,16 +4072,15 @@ pub struct TmuxConfig {
     )]
     pub socket_name: Option<String>,
 
-    /// Enable eligible auxiliary VT channels. Bound agent previews use guarded
-    /// capture because the pipe cannot fence each output chunk. Paired shells
-    /// retain rendered snapshots and raw clipboard/output observers.
+    /// Enable VT streaming, with identity-fenced output-only channels for bound
+    /// agents. Paired shells retain snapshots and raw output observers.
     #[serde(default = "default_true")]
     #[setting(
         label = "Live terminal stream",
         widget = "toggle",
         advanced,
         global_only,
-        summary = "VT streaming for eligible auxiliary panes. Bound agent previews always use guarded capture. Applies to the next terminal you open."
+        summary = "Stream live terminal output. Bound agents keep identity-fenced tmux input. Applies on the next TUI capture cycle or web reconnect."
     )]
     pub vt_live: bool,
 

@@ -373,6 +373,13 @@ impl Target {
         self.run_if_inner(commands, additional, deadline, false)
     }
 
+    pub(super) fn verify_if(&self, condition: &str, deadline: &TmuxCommandDeadline) -> Result<()> {
+        self.run_if(&[], condition, deadline)?;
+        self.identity
+            .check_births()
+            .map_err(|error| unavailable_with_cause(&self.name, error, self.is_bound_agent()))
+    }
+
     pub fn submit_enter(&self, deadline: &TmuxCommandDeadline) -> Result<()> {
         let command = vec![
             "send-keys".into(),

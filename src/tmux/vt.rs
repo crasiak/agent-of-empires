@@ -874,6 +874,9 @@ pub(crate) fn channel_pane_id(
     deadline: &crate::tmux::TmuxCommandDeadline,
 ) -> Option<String> {
     let channel = lookup(session)?;
+    if !channel.validate_output_with_deadline(deadline) {
+        return None;
+    }
     crate::tmux::utils::session_holds_pane(
         session,
         Some(&channel.server_pid),
@@ -1251,6 +1254,7 @@ struct SeedGuard<'a> {
 type SeedFenceSample = (Option<u64>, Option<u64>);
 
 struct SeedInstallFence<'a> {
+    owner: Option<&'a str>,
     binding: Option<&'a super::agent_pane::Target>,
     snapshot: Option<&'a Mutex<()>>,
     socket: Option<&'a Mutex<Option<UnixStream>>>,
@@ -1286,9 +1290,21 @@ fn seed_parser(
     fence: SeedInstallFence<'_>,
 ) -> VtRefreshResult {
     let binding = fence.binding;
-    seed_parser_with(sink, guarded, size, chunk, fence, |sample| {
-        capture_seed_stream(target, binding, size, deadline, sample)
-    })
+    let owner = fence.owner;
+    let condition = owner.map(output_owner_condition).unwrap_or_else(|| "1".into());
+    let result = seed_parser_with(sink, guarded, size, chunk, fence, |sample| {
+        let capture = capture_seed_stream(target, binding, owner, size, deadline, sample)?;
+        if let Some(binding) = binding {
+            binding.verify_if(&condition, deadline).ok()?;
+        }
+        Some(capture)
+    });
+    if let Some(binding) = binding {
+        if binding.verify_if(&condition, deadline).is_err() {
+            return VtRefreshResult::Failed;
+        }
+    }
+    result
 }
 
 /// Capture through `capture` and install behind the fence. `guarded` enables
@@ -1369,13 +1385,14 @@ fn install_seeded_parser(
 fn capture_seed_stream<S>(
     target: &str,
     binding: Option<&super::agent_pane::Target>,
+    owner: Option<&str>,
     size: (u16, u16),
     deadline: &crate::tmux::TmuxCommandDeadline,
     sample: impl FnMut() -> S,
 ) -> Option<(Vec<u8>, S)> {
     let (cols, rows) = size;
     let (mut body, state, sampled) =
-        capture_seed_snapshot(target, binding, (cols, rows), deadline, sample)?;
+        capture_seed_snapshot(target, binding, owner, (cols, rows), deadline, sample)?;
     crate::tmux::wraps::relink_continuations(
         target,
         &mut body.rows,
@@ -1498,6 +1515,7 @@ const SEED_INSTALL_RETRY: Duration = Duration::from_millis(20);
 fn capture_seed_snapshot<S>(
     target: &str,
     binding: Option<&super::agent_pane::Target>,
+    owner: Option<&str>,
     want: (u16, u16),
     deadline: &crate::tmux::TmuxCommandDeadline,
     mut sample: impl FnMut() -> S,
@@ -1550,7 +1568,8 @@ fn capture_seed_snapshot<S>(
                 .split(|arg| *arg == ";")
                 .map(|args| args.iter().map(|arg| (*arg).to_owned()).collect())
                 .collect::<Vec<_>>();
-            binding.run(&commands, deadline).ok()
+            let condition = owner.map(output_owner_condition).unwrap_or_else(|| "1".into());
+            binding.run_if(&commands, &condition, deadline).ok()
         } else {
             deadline.run(&mut command).ok()
         };
@@ -2143,11 +2162,39 @@ fn grid_content(parser: &mut Grid, max_lines: usize, cols: u16, rows: u16) -> Gr
     out
 }
 
+fn output_owner_condition(owner: &str) -> String {
+    let owner = super::Session::tmux_format_literal(owner);
+    format!("#{{&&:#{{==:#{{@aoe_vt_owner}},{owner}}},#{{==:#{{@aoe_vt_pipe_owner}},{owner}}}}}")
+}
+
+// This observation authorizes buffered output, not atomic delivery with process lifetime.
+fn verify_output(
+    binding: Option<&super::agent_pane::Target>,
+    owner: &str,
+    revoked: &AtomicBool,
+    deadline: &crate::tmux::TmuxCommandDeadline,
+) -> bool {
+    if revoked.load(Ordering::Acquire) {
+        return false;
+    }
+    if binding.is_some_and(|target| {
+        target.verify_if(&output_owner_condition(owner), deadline).is_err()
+    }) {
+        revoked.store(true, Ordering::Release);
+        return false;
+    }
+    !revoked.load(Ordering::Acquire)
+}
+
 /// Shared state the reader thread owns for a channel's lifetime. A named
 /// struct (rather than closure captures) so the reader loop is a plain
 /// function tests can drive against a raw socket without arming a real
 /// `pipe-pane`.
 struct ReaderCtx {
+    sample_cache: Arc<Mutex<Option<SampleCache>>>,
+    binding: Option<Arc<super::agent_pane::Target>>,
+    owner_id: String,
+    revoked: Arc<AtomicBool>,
     #[cfg(test)]
     snapshot_contended: Option<std::sync::mpsc::Sender<()>>,
     parser: Arc<Mutex<Grid>>,
@@ -2205,11 +2252,39 @@ impl ReaderCtx {
         self.snapshot.lock()
     }
 
+    fn verify_output(&self) -> bool {
+        if verify_output(
+            self.binding.as_deref(),
+            &self.owner_id,
+            &self.revoked,
+            &crate::tmux::TmuxCommandDeadline::new(),
+        ) {
+            return true;
+        }
+        if let Ok(mut parser) = self.parser.lock() {
+            *parser = new_parser(1, 1, 0);
+        }
+        *self.sample_cache.lock().unwrap() = None;
+        *self.clipboard.lock().unwrap() = None;
+        *self.signals.clipboard_latest.lock().unwrap() = None;
+        self.app_cursor.store(false, Ordering::Relaxed);
+        if let Some(stream) = self.stream.lock().unwrap().take() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        self.signals.end_hold();
+        VtLifecycle::fail(&self.lifecycle);
+        self.notify_viewers();
+        false
+    }
+
     /// Give the grid a link mark held for a read that has not come.
     fn flush_idle(&self) {
         let Ok(_snapshot) = self.lock_snapshot() else {
             return;
         };
+        if !self.verify_output() {
+            return;
+        }
         let Ok(mut p) = self.parser.lock() else {
             return;
         };
@@ -2244,7 +2319,17 @@ fn run_reader_with_wait(
     listener: UnixListener,
     ctx: ReaderCtx,
     clock: impl Fn() -> u64,
+    wait: impl FnMut(&mut libc::pollfd) -> i32,
+) {
+    run_reader_with_ingest_fence(listener, ctx, clock, wait, || {});
+}
+
+fn run_reader_with_ingest_fence(
+    listener: UnixListener,
+    ctx: ReaderCtx,
+    clock: impl Fn() -> u64,
     mut wait: impl FnMut(&mut libc::pollfd) -> i32,
+    mut after_read: impl FnMut(),
 ) {
     let Ok((conn, _)) = listener.accept() else {
         VtLifecycle::fail(&ctx.lifecycle);
@@ -2260,7 +2345,7 @@ fn run_reader_with_wait(
     let mut osc52 = Osc52Scanner::new();
     let mut sync = SyncOutputScanner::new();
     let mut sync_events: Vec<bool> = Vec::new();
-    while !ctx.stop.load(Ordering::Relaxed) {
+    while !ctx.stop.load(Ordering::Relaxed) && !ctx.revoked.load(Ordering::Acquire) {
         let mut fd = libc::pollfd {
             fd: conn.as_raw_fd(),
             events: libc::POLLIN,
@@ -2296,6 +2381,11 @@ fn run_reader_with_wait(
             0 => break,
             n if n > 0 => {
                 let n = n as usize;
+                // The private read precedes the final tuple/owner and birth observation.
+                after_read();
+                if !ctx.verify_output() {
+                    break;
+                }
                 // Track 2026 brackets before anything can publish this chunk.
                 sync_events.clear();
                 sync.feed(&buf[..n], &mut sync_events);
@@ -2374,7 +2464,8 @@ fn run_reader_with_wait(
 pub(crate) struct VtChannel {
     /// tmux session name; the registry key.
     name: String,
-    binding: Option<super::agent_pane::Target>,
+    binding: Option<Arc<super::agent_pane::Target>>,
+    revoked: Arc<AtomicBool>,
     /// Armed `-IO` (keystrokes ride the socket) rather than `-O` only (input
     /// stays on `send-keys`); see `tmux_supports_pipe_pane_input`.
     input: bool,
@@ -2437,7 +2528,7 @@ pub(crate) struct VtChannel {
     /// frame is never sent. Keyed per window rather than per viewer because
     /// the common case is one viewer, and a map would outlive the connections
     /// that populated it.
-    sample_cache: Mutex<Option<SampleCache>>,
+    sample_cache: Arc<Mutex<Option<SampleCache>>>,
     /// Shared with the reader thread; see [`ViewerSignals`].
     signals: Arc<ViewerSignals>,
     /// When this channel armed; a fresh seed may have caught a repaint
@@ -2621,7 +2712,41 @@ pub(crate) struct VtRowsSample {
     pub(crate) incomplete: bool,
 }
 
+impl std::fmt::Debug for VtChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VtChannel")
+            .field("target", &self.target)
+            .finish_non_exhaustive()
+    }
+}
+
 impl VtChannel {
+    pub(crate) fn validate_output_with_deadline(
+        &self,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> bool {
+        if verify_output(self.binding.as_deref(), &self.owner_id, &self.revoked, deadline) {
+            return true;
+        }
+        let _snapshot = self.snapshot.lock().unwrap();
+        *self.parser.lock().unwrap() = new_parser(1, 1, 0);
+        *self.sample_cache.lock().unwrap() = None;
+        *self.clipboard.lock().unwrap() = None;
+        *self.signals.clipboard_latest.lock().unwrap() = None;
+        self.app_cursor.store(false, Ordering::Relaxed);
+        if let Some(stream) = self.stream.lock().unwrap().take() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        self.signals.end_hold();
+        VtLifecycle::fail(&self.lifecycle);
+        self.signals.bump_changed();
+        false
+    }
+
+    pub(crate) fn validate_output(&self) -> bool {
+        self.validate_output_with_deadline(&crate::tmux::TmuxCommandDeadline::new())
+    }
+
     pub(crate) fn pane_id(&self) -> &str {
         &self.target
     }
@@ -2641,6 +2766,9 @@ impl VtChannel {
     ) -> Result<Arc<VtChannel>, VtUnavailable> {
         // A dead entry (the session was recreated) must not be reused.
         if let Some(ch) = lookup(session) {
+            if !ch.validate_output_with_deadline(deadline) {
+                return Err(VtUnavailable::Other);
+            }
             if ch.lifecycle() == VtLifecycle::Live {
                 return Ok(ch);
             }
@@ -2655,7 +2783,9 @@ impl VtChannel {
         let result = {
             let _armed = arm_lock.lock().unwrap();
             if let Some(ch) = lookup(session) {
-                if ch.lifecycle() == VtLifecycle::Live {
+                if !ch.validate_output_with_deadline(deadline) {
+                    Err(VtUnavailable::Other)
+                } else if ch.lifecycle() == VtLifecycle::Live {
                     Ok(ch)
                 } else {
                     Self::arm_and_register(session, deadline)
@@ -2695,10 +2825,8 @@ impl VtChannel {
         let bound = super::Session::from_name(name)
             .pane_target(None, deadline)
             .map_err(|_| VtUnavailable::Other)?;
-        // The VT pipe is not tuple-fenced per output chunk; bound agent previews use guarded capture.
-        if bound.is_bound_agent() {
-            return Err(VtUnavailable::Other);
-        }
+        let bound = Arc::new(bound);
+        let revoked = Arc::new(AtomicBool::new(false));
         let target = bound.identity.pane_id.clone();
         // Arming only needs the geometry; the cursor rides along because the
         // probe is shared with `reconcile_grid` and costs one fork either way.
@@ -2754,12 +2882,12 @@ impl VtChannel {
         };
         let Some((sock_path, listener, control_path, control_listener)) = setup() else {
             let _ = std::fs::remove_dir_all(&sock_dir);
-            session.release_vt_owner_with_deadline(&owner, deadline);
+            session.release_vt_pipe_for_target_with_deadline(&owner, &target, Some(&bound), deadline);
             return Err(VtUnavailable::Other);
         };
         let Some(exe) = std::env::current_exe().ok() else {
             let _ = std::fs::remove_dir_all(&sock_dir);
-            session.release_vt_owner_with_deadline(&owner, deadline);
+            session.release_vt_pipe_for_target_with_deadline(&owner, &target, Some(&bound), deadline);
             return Err(VtUnavailable::Other);
         };
         let wakeup: Arc<Mutex<Option<ChangeWakeup>>> = Arc::new(Mutex::new(None));
@@ -2769,8 +2897,13 @@ impl VtChannel {
         let prev_gap_ms = Arc::new(AtomicU64::new(u64::MAX));
         let grid_gen = Arc::new(AtomicU64::new(0));
         let signals = Arc::new(ViewerSignals::new());
+        let sample_cache = Arc::new(Mutex::new(None));
         let reader = {
             let ctx = ReaderCtx {
+                sample_cache: sample_cache.clone(),
+                binding: Some(bound.clone()),
+                owner_id: owner.clone(),
+                revoked: revoked.clone(),
                 #[cfg(test)]
                 snapshot_contended: None,
                 parser: parser.clone(),
@@ -2797,19 +2930,20 @@ impl VtChannel {
             sh_quote(&exe.to_string_lossy()),
             sh_quote(&sock_path.to_string_lossy())
         );
-        let input = tmux_supports_pipe_pane_input(deadline);
+        let input = !bound.is_bound_agent() && tmux_supports_pipe_pane_input(deadline);
         let flags = if input { "-IO" } else { "-O" };
         // The grid needs the pipe, so it replaces any existing pipe-pane. Release closes
         // it only when the recorded pid matches, so the replaced pipe is not restored.
         // The observer can poll instead, so it refuses to arm over one.
-        let armed = session
-            .arm_vt_pipe_if_owner_with_deadline(&owner, &target, flags, &pipe_cmd, false, deadline);
+        let armed = session.arm_vt_pipe_for_target_with_deadline(
+            &owner, &bound, flags, &pipe_cmd, deadline,
+        );
         if !armed {
             tracing::warn!(%target, "vt: tmux pipe-pane failed; falling back to capture");
             stop_and_wake_reader(&stop, &sock_path);
             // Free the owner lock we claimed above so another process can arm
             // right away instead of waiting out the TTL on our failed attempt.
-            session.release_vt_pipe_owner_with_deadline(&owner, &target, deadline);
+            session.release_vt_pipe_for_target_with_deadline(&owner, &target, Some(&bound), deadline);
             let _ = reader.join();
             let _ = std::fs::remove_dir_all(&sock_dir);
             return Err(VtUnavailable::Other);
@@ -2820,12 +2954,8 @@ impl VtChannel {
             run_drain_listener(control_listener, control_stop, control_drain)
         });
 
-        // Wait for the forwarder to actually connect before publishing the
-        // channel. `input_mode` treats a live channel as the single-writer and
-        // sends ALL pane input through the socket; if we returned during this
-        // startup gap, early keystrokes would hit a not-yet-connected socket
-        // and be dropped instead of falling back to `send-keys`. If the
-        // forwarder never connects, tear down and fall back to capture.
+        // Do not publish a grid or route auxiliary socket input before both
+        // forwarder connections are ready.
         let connect_deadline = (Instant::now() + Duration::from_millis(500)).min(deadline.deadline);
         while VtLifecycle::load(&lifecycle) != VtLifecycle::Live
             || drain.lock().unwrap().stream.is_none()
@@ -2834,7 +2964,7 @@ impl VtChannel {
                 tracing::warn!(%target, "vt: forwarder did not connect; falling back to capture");
                 stop_and_wake_reader(&stop, &sock_path);
                 let _ = UnixStream::connect(&control_path);
-                session.release_vt_pipe_owner_with_deadline(&owner, &target, deadline);
+                session.release_vt_pipe_for_target_with_deadline(&owner, &target, Some(&bound), deadline);
                 let _ = reader.join();
                 let _ = std::fs::remove_dir_all(&sock_dir);
                 return Err(VtUnavailable::Other);
@@ -2866,6 +2996,7 @@ impl VtChannel {
                 deadline,
                 Some((&chunk_seq, &settled_chunk_seq)),
                 SeedInstallFence {
+                    owner: Some(&owner),
                     binding: Some(&bound),
                     snapshot: Some(&snapshot),
                     socket: Some(&stream),
@@ -2885,7 +3016,7 @@ impl VtChannel {
             );
             stop_and_wake_reader(&stop, &sock_path);
             let _ = UnixStream::connect(&control_path);
-            session.release_vt_pipe_owner_with_deadline(&owner, &target, deadline);
+            session.release_vt_pipe_for_target_with_deadline(&owner, &target, Some(&bound), deadline);
             let _ = reader.join();
             let _ = std::fs::remove_dir_all(&sock_dir);
             return Err(VtUnavailable::Other);
@@ -2902,6 +3033,7 @@ impl VtChannel {
         Ok(Self {
             name: name.to_string(),
             binding: Some(bound),
+            revoked,
             input,
             owner_id: owner,
             target,
@@ -2916,7 +3048,7 @@ impl VtChannel {
             last_chunk_ms,
             prev_gap_ms,
             grid_gen,
-            sample_cache: Mutex::new(None),
+            sample_cache,
             signals,
             armed_at: Instant::now(),
             sock_dir,
@@ -2951,8 +3083,15 @@ impl VtChannel {
         }
         *guard = Instant::now();
         drop(guard);
-        let _ = crate::tmux::Session::from_name(&self.name)
-            .refresh_vt_owner_with_deadline(&self.owner_id, deadline);
+        let session = crate::tmux::Session::from_name(&self.name);
+        if let Some(binding) = self.binding.as_deref() {
+            if !session.refresh_vt_owner_for_target_with_deadline(&self.owner_id, binding, deadline) {
+                self.revoked.store(true, Ordering::Release);
+                self.validate_output_with_deadline(deadline);
+            }
+        } else {
+            session.refresh_vt_owner_with_deadline(&self.owner_id, deadline);
+        }
     }
 
     /// Reconcile the parser with the pane at most once a second (one
@@ -3053,6 +3192,9 @@ impl VtChannel {
         guarded: bool,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> VtRefreshResult {
+        if !self.validate_output_with_deadline(deadline) {
+            return VtRefreshResult::Failed;
+        }
         // Resize reseeds retry Busy: tmux's full repaint is almost always in flight.
         let attempts = if guarded { 1 } else { SEED_INSTALL_ATTEMPTS };
         let mut result = VtRefreshResult::Failed;
@@ -3072,7 +3214,8 @@ impl VtChannel {
                 deadline,
                 Some((&self.chunk_seq, &self.settled_chunk_seq)),
                 SeedInstallFence {
-                    binding: self.binding.as_ref(),
+                    owner: Some(&self.owner_id),
+                    binding: self.binding.as_deref(),
                     snapshot: Some(&self.snapshot),
                     socket: Some(&self.stream),
                     control: Some(&self.drain),
@@ -3081,6 +3224,9 @@ impl VtChannel {
             if result != VtRefreshResult::Busy {
                 break;
             }
+        }
+        if !self.validate_output_with_deadline(deadline) {
+            return VtRefreshResult::Failed;
         }
         if result == VtRefreshResult::Refreshed {
             self.clear_drift();
@@ -3117,7 +3263,12 @@ impl VtChannel {
         max_lines: usize,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> VtSample {
-        self.sample_with_clock(max_lines, deadline, chunk_now_ms)
+        let sample = self.sample_with_clock(max_lines, deadline, chunk_now_ms);
+        if self.validate_output_with_deadline(deadline) {
+            sample
+        } else {
+            VtSample::whole(GridWindow::default(), None)
+        }
     }
 
     fn sample_with_clock(
@@ -3126,6 +3277,9 @@ impl VtChannel {
         deadline: &crate::tmux::TmuxCommandDeadline,
         clock: impl Fn() -> u64,
     ) -> VtSample {
+        if !self.validate_output_with_deadline(deadline) {
+            return VtSample::whole(GridWindow::default(), None);
+        }
         // Both fork tmux and take the parser lock themselves, so they run
         // before this sampler takes it.
         self.reconcile_grid(deadline);
@@ -3190,7 +3344,10 @@ impl VtChannel {
         want_rows: u16,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Option<VtRowsSample> {
-        self.sample_rows_padded_with_clock(want_cols, want_rows, deadline, chunk_now_ms)
+        let sample = self.sample_rows_padded_with_clock(want_cols, want_rows, deadline, chunk_now_ms);
+        self.validate_output_with_deadline(deadline)
+            .then_some(sample)
+            .flatten()
     }
 
     fn sample_rows_padded_with_clock(
@@ -3256,11 +3413,12 @@ impl VtChannel {
     /// cursor. Non-consuming, unlike [`Self::take_clipboard`], so every viewer
     /// observes the event.
     pub(crate) fn clipboard_after(&self, seen: &mut u64) -> Option<String> {
-        osc52_clipboard_after(
+        let text = osc52_clipboard_after(
             &self.signals.clipboard_latest,
             &self.signals.clipboard_seq,
             seen,
-        )
+        );
+        self.validate_output().then_some(text).flatten()
     }
 
     /// Re-sync the grid to a new pane size right after the size owner ran
@@ -3273,7 +3431,7 @@ impl VtChannel {
         rows: u16,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> VtRefreshResult {
-        if cols == 0 || rows == 0 {
+        if cols == 0 || rows == 0 || !self.validate_output_with_deadline(deadline) {
             return VtRefreshResult::Failed;
         }
         if (cols, rows)
@@ -3427,7 +3585,7 @@ impl VtChannel {
     /// `false` so input and capture fall back to the legacy tmux path instead
     /// of writing into a dead socket or sampling a frozen grid.
     pub(crate) fn is_alive(&self) -> bool {
-        self.lifecycle() == VtLifecycle::Live
+        self.lifecycle() == VtLifecycle::Live && self.validate_output()
     }
 
     pub(crate) fn lifecycle(&self) -> VtLifecycle {
@@ -3445,10 +3603,11 @@ impl VtChannel {
     /// and empty writes are filtered out at the scanner, so a taken value is
     /// always non-empty text.
     pub(crate) fn take_clipboard(&self) -> Option<String> {
-        self.clipboard
+        let text = self.clipboard
             .lock()
             .ok()
-            .and_then(|mut guard| guard.take())
+            .and_then(|mut guard| guard.take());
+        self.validate_output().then_some(text).flatten()
     }
 
     /// Register the in-process poller wakeup this channel pokes on each grid
@@ -3479,7 +3638,7 @@ impl VtChannel {
 
     fn write_input(&self, bytes: &[u8]) -> bool {
         use std::io::Write;
-        if !self.input {
+        if !self.input || self.binding.as_ref().is_some_and(|target| target.is_bound_agent()) {
             return false;
         }
         let mut guard = self.stream.lock().unwrap();
@@ -3492,9 +3651,10 @@ impl VtChannel {
         if self.stop.swap(true, Ordering::Relaxed) {
             return;
         }
-        crate::tmux::Session::from_name(&self.name).release_vt_pipe_owner_with_deadline(
+        crate::tmux::Session::from_name(&self.name).release_vt_pipe_for_target_with_deadline(
             &self.owner_id,
             &self.target,
+            self.binding.as_deref(),
             deadline,
         );
         let _ = UnixStream::connect(&self.sock_path);
@@ -3844,6 +4004,7 @@ pub(crate) fn dummy_channel_with_input(
     let ch = Arc::new(VtChannel {
         name: name.to_string(),
         binding: None,
+        revoked: Arc::new(AtomicBool::new(false)),
         input,
         owner_id: new_pipe_owner_id(),
         target: format!("={name}:^"),
@@ -3863,7 +4024,7 @@ pub(crate) fn dummy_channel_with_input(
         grid_gen: Arc::new(AtomicU64::new(0)),
         signals: Arc::new(ViewerSignals::new()),
         armed_at: Instant::now(),
-        sample_cache: Mutex::new(None),
+        sample_cache: Arc::new(Mutex::new(None)),
         sock_dir: dir.to_path_buf(),
         sock_path: dir.join("s.sock"),
         stop: Arc::new(AtomicBool::new(false)),
@@ -3876,6 +4037,32 @@ pub(crate) fn dummy_channel_with_input(
         resize: Mutex::new(ResizeState::default()),
     });
     (ch, lifecycle)
+}
+
+/// A held output-only channel backed by a managed agent and a real owned pipe.
+#[cfg(test)]
+pub(crate) fn bound_output_for_test(
+    dir: &std::path::Path,
+) -> (crate::tmux::test_helpers::TmuxTestSession, Arc<VtChannel>) {
+    use crate::tmux::test_helpers::{settle_server, wait_for_pane_command, TmuxTestSession};
+    settle_server();
+    let guard = TmuxTestSession::new("aoe_test_bound_output");
+    let session = super::Session::from_name(guard.name());
+    session.create(dir.to_str().unwrap(), Some("exec cat"), "default").unwrap();
+    let deadline = crate::tmux::TmuxCommandDeadline::new();
+    let target = session.pane_target(None, &deadline).unwrap();
+    assert!(target.is_bound_agent());
+    wait_for_pane_command(&target.identity.pane_id, "cat");
+    let (mut channel, lifecycle) = dummy_channel_with_input(guard.name(), &dir.join("channel"), false);
+    let held = Arc::get_mut(&mut channel).unwrap();
+    held.target = target.identity.pane_id.clone();
+    held.server_pid = target.identity.server.pid.to_string();
+    assert_eq!(session.claim_vt_owner_with_deadline(&held.owner_id, super::session::VT_OWNER_TTL, &deadline), OwnerClaim::Claimed);
+    assert!(session.arm_vt_pipe_for_target_with_deadline(&held.owner_id, &target, "-O", "cat >/dev/null", &deadline));
+    held.binding = Some(Arc::new(target));
+    VtLifecycle::Live.store(&lifecycle);
+    REGISTRY.lock().unwrap().insert(guard.name().to_owned(), Arc::downgrade(&channel));
+    (guard, channel)
 }
 
 /// Publish a live test double for `name` with the given input capability and
@@ -4011,6 +4198,165 @@ pub(crate) fn unregister_for_test(name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn bound_output_refuses_held_and_registry_channels_after_identity_loss() {
+        use crate::tmux::test_helpers::{pane_field, require_tmux, wait_for_pane_command};
+        require_tmux!();
+        for change in ["nonce", "owner", "deadline", "respawn", "session", "window"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (guard, channel) = bound_output_for_test(dir.path());
+            let session = super::super::Session::from_name(guard.name());
+            let pane = channel.target.clone();
+            let receipt = pane_field(&pane, "#{@aoe_agent_pane}");
+            let set_option = |option: &str, value: &str| {
+                assert!(crate::tmux::tmux_command().args(["set-option", "-t", guard.name(), option, value]).output().unwrap().status.success());
+            };
+            channel.parser.lock().unwrap().process(b"original-grid");
+            assert!(channel.sample(4).content.contains("original-grid"));
+            channel.signals.publish_clipboard("old-copy");
+            *channel.clipboard.lock().unwrap() = Some("old-copy".into());
+            match change {
+                "nonce" => set_option("@aoe_agent_pane", "changed-receipt"),
+                "owner" => set_option("@aoe_vt_pipe_owner", "successor"),
+                "deadline" => {
+                    let expired = crate::tmux::TmuxCommandDeadline::with_timeout(Duration::ZERO);
+                    assert!(!channel.validate_output_with_deadline(&expired));
+                }
+                "respawn" => {
+                    let output = crate::tmux::tmux_command().args(["respawn-pane", "-k", "-t", &pane, "cat"]).output().unwrap();
+                    assert!(output.status.success());
+                    wait_for_pane_command(&pane, "cat");
+                    assert_eq!(pane_field(&pane, "#{@aoe_agent_pane}"), receipt);
+                    assert!(session.try_capture_pane(4).is_err());
+                    assert!(session.send_raw_bytes(b"refused-input").is_err());
+                }
+                "window" => {
+                    let output = crate::tmux::tmux_command().args(["new-window", "-d", "-t", guard.name(), "-P", "-F", "#{pane_id}", "cat"]).output().unwrap();
+                    assert!(output.status.success());
+                    let other = String::from_utf8(output.stdout).unwrap();
+                    assert!(crate::tmux::tmux_command().args(["move-pane", "-d", "-s", &pane, "-t", other.trim()]).output().unwrap().status.success());
+                    assert_eq!(pane_field(&pane, "#{@aoe_agent_pane}"), receipt);
+                }
+                "session" => {
+                    assert!(crate::tmux::tmux_command().args(["kill-session", "-t", guard.name()]).output().unwrap().status.success());
+                    crate::tmux::test_helpers::settle_server();
+                    session.create(dir.path().to_str().unwrap(), Some("exec cat"), "default").unwrap();
+                    assert_ne!(pane_field(guard.name(), "#{session_id}"), channel.binding.as_ref().unwrap().identity.session_id);
+                }
+                _ => unreachable!(),
+            }
+            assert!(!channel.validate_output(), "{change}");
+            assert!(channel.sample(4).content.is_empty(), "{change}");
+            assert!(channel.sample_cache.lock().unwrap().is_none());
+            assert!(channel.take_clipboard().is_none());
+            let mut seen = 0;
+            assert!(channel.clipboard_after(&mut seen).is_none());
+            assert!(VtChannel::acquire(guard.name()).is_none());
+            assert!(Arc::ptr_eq(&lookup(guard.name()).unwrap(), &channel));
+            assert!(!channel.write_input(b"never-raw-agent-input"));
+            assert_eq!(input_mode(guard.name()), None);
+            if change == "nonce" {
+                set_option("@aoe_agent_pane", &receipt);
+                assert!(!channel.validate_output(), "restoring metadata cannot un-revoke a generation");
+            }
+            if change == "owner" {
+                channel.shutdown_with_deadline(&crate::tmux::TmuxCommandDeadline::new());
+                assert_eq!(pane_field(&pane, "#{@aoe_vt_pipe_owner}"), "successor");
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn bound_agents_never_write_the_vt_socket_even_with_an_input_flag() {
+        use std::io::Read;
+        use crate::tmux::test_helpers::require_tmux;
+        require_tmux!();
+        let dir = tempfile::tempdir().unwrap();
+        let (guard, channel) = bound_output_for_test(dir.path());
+        unregister_for_test(guard.name());
+        let mut channel = Arc::try_unwrap(channel).unwrap();
+        channel.input = true;
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        *channel.stream.lock().unwrap() = Some(socket);
+        assert!(!channel.write_input(b"never-raw-agent-input"));
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(peer.read(&mut [0u8; 1]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert!(super::super::Session::from_name(guard.name()).send_raw_bytes(b"guarded-input").is_ok());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn bound_reader_discards_private_old_chunk_and_fresh_replacement_bytes() {
+        use std::io::Write;
+        use crate::tmux::test_helpers::{require_tmux, wait_for_pane_command};
+        require_tmux!();
+        let dir = tempfile::tempdir().unwrap();
+        let (guard, channel) = bound_output_for_test(dir.path());
+        let listener = UnixListener::bind(dir.path().join("reader.sock")).unwrap();
+        let ctx = ReaderCtx {
+            sample_cache: channel.sample_cache.clone(),
+            binding: channel.binding.clone(),
+            owner_id: channel.owner_id.clone(),
+            revoked: channel.revoked.clone(),
+            snapshot_contended: None,
+            parser: channel.parser.clone(),
+            stop: channel.stop.clone(),
+            seeded: Arc::new(AtomicBool::new(true)),
+            snapshot: channel.snapshot.clone(),
+            stream: channel.stream.clone(),
+            app_cursor: channel.app_cursor.clone(),
+            lifecycle: channel.lifecycle.clone(),
+            wakeup: channel.wakeup.clone(),
+            clipboard: channel.clipboard.clone(),
+            chunk_seq: channel.chunk_seq.clone(),
+            settled_chunk_seq: channel.settled_chunk_seq.clone(),
+            last_chunk_ms: channel.last_chunk_ms.clone(),
+            prev_gap_ms: channel.prev_gap_ms.clone(),
+            grid_gen: channel.grid_gen.clone(),
+            signals: channel.signals.clone(),
+        };
+        let (private, observed, release) = TestRendezvous::new();
+        let reader = std::thread::spawn(move || {
+            let mut reads = 0;
+            let mut private = Some(private);
+            run_reader_with_ingest_fence(listener, ctx, chunk_now_ms,
+                |fd| unsafe { libc::poll(fd, 1, 200) }, || {
+                    reads += 1;
+                    if reads == 2 {
+                        assert!(private.take().unwrap().hold());
+                    }
+                });
+        });
+        let mut writer = UnixStream::connect(dir.path().join("reader.sock")).unwrap();
+        writer.write_all(b"verified-grid\x1b]52;c;b2xkLWNvcHk=\x07").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while channel.grid_gen.load(Ordering::Acquire) == 0 {
+            assert!(Instant::now() < deadline, "verified original chunk did not settle");
+            std::thread::yield_now();
+        }
+        let original = channel.sample(4);
+        assert!(original.content.contains("verified-grid"));
+        writer.write_all(b"private-old-frame\x1b]52;c;cXVldWVkLWNvcHk=\x07").unwrap();
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        let output = crate::tmux::tmux_command().args(["respawn-pane", "-k", "-t", &channel.target, "cat"]).output().unwrap();
+        assert!(output.status.success());
+        wait_for_pane_command(&channel.target, "cat");
+        writer.write_all(b"fresh-replacement-frame\x1b]52;c;bmV3LWNvcHk=\x07").unwrap();
+        release.send(()).unwrap();
+        reader.join().unwrap();
+        assert!(channel.revoked.load(Ordering::Acquire));
+        assert_eq!(channel.chunk_seq.load(Ordering::Acquire), 1, "neither stale read may enter the grid");
+        assert!(channel.parser.lock().unwrap().screen().contents().is_empty());
+        assert!(channel.sample_cache.lock().unwrap().is_none());
+        assert!(channel.clipboard.lock().unwrap().is_none());
+        assert!(channel.signals.clipboard_latest.lock().unwrap().is_none());
+        assert!(channel.sample(4).content.is_empty());
+        assert!(channel.sample_cache.lock().unwrap().is_none());
+        assert!(VtChannel::acquire(guard.name()).is_none());
+    }
 
     #[test]
     fn paste_bytes_mirror_tmux_paste_buffer() {
@@ -4539,6 +4885,7 @@ mod tests {
                 &deadline,
                 None,
                 SeedInstallFence {
+                    owner: None,
                     binding: None,
                     snapshot: None,
                     socket: None,
@@ -5268,6 +5615,10 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let grid_gen = Arc::new(AtomicU64::new(0));
         let ctx = ReaderCtx {
+            sample_cache: Arc::new(Mutex::new(None)),
+            binding: None,
+            owner_id: String::new(),
+            revoked: Arc::new(AtomicBool::new(false)),
             snapshot_contended: None,
             parser: Arc::new(Mutex::new(new_parser(24, 80, 0))),
             stop: stop.clone(),
@@ -5309,6 +5660,10 @@ mod tests {
         let snapshot = Arc::new(Mutex::new(()));
         let (waiting, idle_rx, resume_tx) = TestRendezvous::new();
         let ctx = ReaderCtx {
+            sample_cache: Arc::new(Mutex::new(None)),
+            binding: None,
+            owner_id: String::new(),
+            revoked: Arc::new(AtomicBool::new(false)),
             snapshot_contended: None,
             parser: Arc::new(Mutex::new(new_parser(24, 80, 0))),
             stop: stop.clone(),
@@ -5363,6 +5718,10 @@ mod tests {
         let parser = Arc::new(Mutex::new(new_parser(2, 20, 0)));
         let grid_gen = Arc::new(AtomicU64::new(0));
         let ctx = ReaderCtx {
+            sample_cache: Arc::new(Mutex::new(None)),
+            binding: None,
+            owner_id: String::new(),
+            revoked: Arc::new(AtomicBool::new(false)),
             snapshot_contended: None,
             parser: parser.clone(),
             stop: stop.clone(),
@@ -5417,6 +5776,10 @@ mod tests {
         let lifecycle = Arc::new(AtomicU8::new(VtLifecycle::Starting as u8));
         let stream = Arc::new(Mutex::new(None));
         let ctx = ReaderCtx {
+            sample_cache: Arc::new(Mutex::new(None)),
+            binding: None,
+            owner_id: String::new(),
+            revoked: Arc::new(AtomicBool::new(false)),
             snapshot_contended: None,
             parser: Arc::new(Mutex::new(new_parser(24, 80, 0))),
             stop: stop.clone(),
@@ -5539,6 +5902,10 @@ mod tests {
         let chunk_seq = Arc::new(AtomicU64::new(0));
         let settled_chunk_seq = Arc::new(AtomicU64::new(0));
         let ctx = ReaderCtx {
+            sample_cache: Arc::new(Mutex::new(None)),
+            binding: None,
+            owner_id: String::new(),
+            revoked: Arc::new(AtomicBool::new(false)),
             snapshot_contended: None,
             parser: parser.clone(),
             stop: stop.clone(),
@@ -5645,6 +6012,10 @@ mod tests {
         let chunk_seq = Arc::new(AtomicU64::new(0));
         let settled_chunk_seq = Arc::new(AtomicU64::new(0));
         let ctx = ReaderCtx {
+            sample_cache: Arc::new(Mutex::new(None)),
+            binding: None,
+            owner_id: String::new(),
+            revoked: Arc::new(AtomicBool::new(false)),
             snapshot_contended: None,
             parser: parser.clone(),
             stop: stop.clone(),
@@ -5672,6 +6043,7 @@ mod tests {
             }
         };
         let no_fence = || SeedInstallFence {
+            owner: None,
             binding: None,
             snapshot: None,
             socket: None,
@@ -5925,6 +6297,7 @@ mod tests {
                     pipe: None,
                 },
                 SeedInstallFence {
+                    owner: None,
                     binding: None,
                     snapshot: Some(&snapshot),
                     socket: Some(&seed_socket),
@@ -6180,6 +6553,10 @@ mod tests {
         let lifecycle = Arc::new(AtomicU8::new(VtLifecycle::Starting as u8));
         let wakeup_slot: Arc<Mutex<Option<ChangeWakeup>>> = Arc::new(Mutex::new(None));
         let ctx = ReaderCtx {
+            sample_cache: Arc::new(Mutex::new(None)),
+            binding: None,
+            owner_id: String::new(),
+            revoked: Arc::new(AtomicBool::new(false)),
             snapshot_contended: None,
             parser: parser.clone(),
             stop: stop.clone(),
@@ -6302,6 +6679,10 @@ mod tests {
         let lifecycle = Arc::new(AtomicU8::new(VtLifecycle::Starting as u8));
         let clipboard: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let ctx = ReaderCtx {
+            sample_cache: Arc::new(Mutex::new(None)),
+            binding: None,
+            owner_id: String::new(),
+            revoked: Arc::new(AtomicBool::new(false)),
             snapshot_contended: None,
             parser: parser.clone(),
             stop: stop.clone(),
@@ -6368,6 +6749,10 @@ mod tests {
         let parser = Arc::new(Mutex::new(new_parser(24, 80, 0)));
         let stop = Arc::new(AtomicBool::new(false));
         let ctx = ReaderCtx {
+            sample_cache: Arc::new(Mutex::new(None)),
+            binding: None,
+            owner_id: String::new(),
+            revoked: Arc::new(AtomicBool::new(false)),
             snapshot_contended: None,
             parser: parser.clone(),
             stop: stop.clone(),
@@ -6493,7 +6878,7 @@ mod tests {
         // Seed a grid SHORTER than the pane, the racing shape: the body's top
         // rows scroll into history and take the prompt with them.
         let rows: u16 = 24;
-        let stream = capture_seed_stream(&target, None, (80, rows), &deadline, || ())
+        let stream = capture_seed_stream(&target, None, None, (80, rows), &deadline, || ())
             .expect("capture seed stream")
             .0;
         let mut p = new_parser(rows, 80, SCROLLBACK_LINES);
@@ -6564,7 +6949,7 @@ mod tests {
         let link = |text: &str| format!("\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\");
         let mut seen = (Vec::new(), String::new());
         for _ in 0..50 {
-            let stream = capture_seed_stream(&target, None, (30, 8), &deadline, || ())
+            let stream = capture_seed_stream(&target, None, None, (30, 8), &deadline, || ())
                 .map(|(stream, ())| stream)
                 .unwrap_or_default();
             let mut grid = new_parser(8, 30, SCROLLBACK_LINES);
@@ -6641,7 +7026,7 @@ mod tests {
         ];
         let mut content = String::new();
         for _ in 0..50 {
-            let stream = capture_seed_stream(&target, None, (20, 6), &deadline, || ())
+            let stream = capture_seed_stream(&target, None, None, (20, 6), &deadline, || ())
                 .map(|(stream, ())| stream)
                 .unwrap_or_default();
             let mut grid = new_parser(6, 20, SCROLLBACK_LINES);
@@ -6744,7 +7129,7 @@ mod tests {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         let mut stream = Vec::new();
         for _ in 0..50 {
-            stream = capture_seed_stream(&target, None, (80, 24), &deadline, || ())
+            stream = capture_seed_stream(&target, None, None, (80, 24), &deadline, || ())
                 .map(|(stream, ())| stream)
                 .unwrap_or_default();
             if links_of(&stream) == expected {
@@ -7139,6 +7524,10 @@ mod tests {
         let last_chunk_ms = Arc::new(AtomicU64::new(0));
         let prev_gap_ms = Arc::new(AtomicU64::new(u64::MAX));
         let ctx = ReaderCtx {
+            sample_cache: Arc::new(Mutex::new(None)),
+            binding: None,
+            owner_id: String::new(),
+            revoked: Arc::new(AtomicBool::new(false)),
             snapshot_contended: None,
             parser: parser.clone(),
             stop: stop.clone(),
@@ -7260,6 +7649,10 @@ mod tests {
         let chunk_seq = Arc::new(AtomicU64::new(0));
         let settled_chunk_seq = Arc::new(AtomicU64::new(0));
         let ctx = ReaderCtx {
+            sample_cache: Arc::new(Mutex::new(None)),
+            binding: None,
+            owner_id: String::new(),
+            revoked: Arc::new(AtomicBool::new(false)),
             snapshot_contended: None,
             parser: parser.clone(),
             stop: stop.clone(),
@@ -7763,6 +8156,10 @@ mod tests {
         let signals = Arc::new(ViewerSignals::new());
         let wakeup: ChangeWakeup = Arc::new((Mutex::new(0u64), Condvar::new()));
         let ctx = ReaderCtx {
+            sample_cache: Arc::new(Mutex::new(None)),
+            binding: None,
+            owner_id: String::new(),
+            revoked: Arc::new(AtomicBool::new(false)),
             snapshot_contended: None,
             parser: Arc::new(Mutex::new(new_parser(24, 80, 0))),
             stop: stop.clone(),
@@ -7846,6 +8243,10 @@ mod tests {
         let settled = Arc::new(AtomicU64::new(0));
         let signals = Arc::new(ViewerSignals::new());
         let ctx = ReaderCtx {
+            sample_cache: Arc::new(Mutex::new(None)),
+            binding: None,
+            owner_id: String::new(),
+            revoked: Arc::new(AtomicBool::new(false)),
             snapshot_contended: None,
             parser: Arc::new(Mutex::new(new_parser(24, 80, 0))),
             stop: stop.clone(),

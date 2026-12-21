@@ -2439,6 +2439,24 @@ impl Session {
         self.refresh_owner_at_with_deadline(VT_OWNER_OPT, VT_OWNER_HB_OPT, owner_id, deadline)
     }
 
+    pub(super) fn refresh_vt_owner_for_target_with_deadline(
+        &self,
+        owner_id: &str,
+        target: &super::agent_pane::Target,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> bool {
+        let owner = Self::tmux_format_literal(owner_id);
+        let condition = format!("#{{==:#{{{VT_OWNER_OPT}}},{owner}}}");
+        let command = vec![
+            "set-option".into(),
+            "-t".into(),
+            target.identity.session_id.clone(),
+            VT_OWNER_HB_OPT.into(),
+            next_owner_heartbeat(0).to_string(),
+        ];
+        target.run_if(&[command], &condition, deadline).is_ok()
+    }
+
     pub(super) fn tmux_format_literal(value: &str) -> String {
         let mut escaped = String::with_capacity(value.len());
         for ch in value.chars() {
@@ -2648,12 +2666,36 @@ impl Session {
                 session = %self.name,
                 expected_owner = owner_id,
                 status = ?output.status.code(),
-                stdout = %String::from_utf8_lossy(&output.stdout),
-                stderr = %String::from_utf8_lossy(&output.stderr),
                 "tmux pipe arm guard failed"
             );
         }
         armed
+    }
+
+    pub(super) fn arm_vt_pipe_for_target_with_deadline(
+        &self,
+        owner_id: &str,
+        checked: &super::agent_pane::Target,
+        flags: &str,
+        pipe_command: &str,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> bool {
+        let owner = Self::tmux_format_literal(owner_id);
+        let condition = format!("#{{==:#{{{VT_OWNER_OPT}}},{owner}}}");
+        let pane = &checked.identity.pane_id;
+        let session = &checked.identity.session_id;
+        let commands = vec![
+            vec![
+                "pipe-pane".into(), flags.into(), "-t".into(), pane.clone(), pipe_command.into(),
+            ],
+            vec![
+                "set-option".into(), "-t".into(), session.clone(), VT_PIPE_OWNER_OPT.into(), owner_id.into(),
+            ],
+            vec![
+                "set-option".into(), "-F".into(), "-t".into(), pane.clone(), VT_PIPE_PID_OPT.into(), "#{pane_pipe_pid}".into(),
+            ],
+        ];
+        checked.run_if(&commands, &condition, deadline).is_ok()
     }
 
     /// Release the lease and close the pane pipe iff this exact channel
@@ -2664,11 +2706,21 @@ impl Session {
     /// `pane_pipe_pid` the pipe is never closed here: the forwarder exits on
     /// EOF when the reader closes its socket and tmux clears the pipe itself,
     /// which older tmux does only at the pane's next output.
-    /// Markers are always cleared.
+    /// A retained target also fences teardown to the original tuple and births.
     pub(crate) fn release_vt_pipe_owner_with_deadline(
         &self,
         owner_id: &str,
         pane_id: &str,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) {
+        self.release_vt_pipe_for_target_with_deadline(owner_id, pane_id, None, deadline);
+    }
+
+    pub(super) fn release_vt_pipe_for_target_with_deadline(
+        &self,
+        owner_id: &str,
+        pane_id: &str,
+        checked: Option<&super::agent_pane::Target>,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) {
         let owner_format = Self::tmux_format_literal(owner_id);
@@ -2677,7 +2729,11 @@ impl Session {
         );
         let clear_lease_condition = format!("#{{==:#{{{VT_OWNER_OPT}}},{owner_format}}}");
         let target = Self::tmux_command_string_literal(pane_id);
-        let session_target = Self::tmux_command_string_literal(&format!("={}:", self.name));
+        let session_id = checked.map_or_else(
+            || format!("={}:", self.name),
+            |target| target.identity.session_id.clone(),
+        );
+        let session_target = Self::tmux_command_string_literal(&session_id);
         let clear_lease = format!(
             "set-option -u -t {session_target} {VT_OWNER_OPT} ; set-option -u -t {session_target} {VT_OWNER_HB_OPT}"
         );
@@ -2700,7 +2756,15 @@ impl Session {
             &condition,
             &release,
         ]);
-        if let Err(error) = deadline.run(&mut command) {
+        let result = if let Some(checked) = checked {
+            let command = ["if-shell", "-t", pane_id, "-F", &condition, &release]
+                .map(str::to_owned)
+                .to_vec();
+            checked.run(&[command], deadline).map(|_| ())
+        } else {
+            deadline.run(&mut command).map(|_| ()).map_err(anyhow::Error::from)
+        };
+        if let Err(error) = result {
             tracing::debug!(target: "tmux.command", %error, "owner release failed");
         }
     }

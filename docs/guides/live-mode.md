@@ -61,13 +61,15 @@ If the session's tmux window is split, by hand or by an agent that spawns a pane
 
 ## The VT live transport
 
-Bound agent previews deliberately use guarded `capture-pane` snapshots and guarded tmux input instead of a persistent VT pipe. The pipe cannot check the stored pane identity on every output chunk. Snapshots run no faster than once per 300 ms, or the slower configured refresh, even after an input wake. A refused capture replaces the preview with its reason rather than retaining the previous output. This boundary adds echo latency and has no synchronized-repaint hold or agent OSC 52 forwarding.
+Bound agent previews can stream an output-only VT grid, including synchronized repaints, resize updates and OSC 52 clipboard writes. Input stays on identity-guarded tmux send/paste, never the pipe socket. Arming, seeding, each received chunk and each frame or clipboard release check the same retained pane/process identity and pipe owner. A mismatch or unreadable identity invalidates that channel and clears its publishable state instead of following a replacement process. Queued frames are checked again at the viewer boundary.
+
+The final successful identity observation authorizes release of buffered original-process output. Delivery is not atomic with later process death, and bytes already verified and released cannot be withdrawn. When VT is disabled or unavailable, identity-guarded snapshots run no faster than once per 300 ms, or the slower configured refresh. Refusal replaces the previous output with an unavailable message.
 
 Auxiliary and Breakout transports keep their existing VT pipes and raw output observers. Eligible VT channels need tmux 3.4 or newer; input over the same socket needs tmux 3.8. Paired host and container shells use rendered snapshots with a raw observer for output wakes and OSC 52, falling back to timed polling when it cannot arm.
 
 To rule the transport in or out while troubleshooting, toggle **Live terminal stream** under Settings (Tmux tab, Advanced) or set `[tmux] vt_live = false`. The TUI applies a change on its next capture cycle; web connections pick it up when they reconnect.
 
-Without native access, the TUI does not re-arm pane input. After a disconnect, press `r` to reconnect. Renewed access can arm a fresh eligible auxiliary channel, never a pending arm from the old connection. Bound agents remain on guarded capture.
+Without native access, the TUI does not re-arm pane input. After a disconnect, press `r` to reconnect. Renewed access can arm a fresh eligible channel, never a pending arm from the old connection. Reconnect does not authorize replacing a bound agent process.
 
 ## Agent pane identity
 

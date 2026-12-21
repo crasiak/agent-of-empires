@@ -5,8 +5,8 @@
 //! bytes stream through `pipe-pane` into an in-process grid, frames publish
 //! the moment the grid changes (held while the app is inside a DEC 2026
 //! synchronized-output bracket, so a half-drawn repaint is never shipped),
-//! and on tmux 3.8 or newer keystrokes go back over the same socket
-//! (older tmux delivers them with `send-keys`). The paired host and
+//! while bound-agent input stays on tuple-fenced tmux send/paste. Eligible
+//! auxiliary panes can use socket input on tmux 3.8 or newer. The paired host and
 //! container shells, and every fallback, poll `tmux capture-pane` snapshots
 //! on a cadence and deliver input with `tmux send-keys -H`. Either way there
 //! is no PTY and no `tmux attach`: scrollback is just a bigger window the
@@ -679,10 +679,48 @@ async fn read_size_holder(tmux_name: &str) -> Option<String> {
         .map(|(id, _)| id)
 }
 
+struct LiveOutput {
+    message: Message,
+    #[cfg(unix)]
+    source: Option<Arc<crate::tmux::vt::VtChannel>>,
+}
+
+impl LiveOutput {
+    async fn verified(self) -> Option<Message> {
+        #[cfg(unix)]
+        if let Some(source) = self.source {
+            if !tokio::task::spawn_blocking(move || source.validate_output())
+                .await
+                .unwrap_or(false)
+            {
+                return None;
+            }
+        }
+        Some(self.message)
+    }
+}
+
+impl From<Message> for LiveOutput {
+    fn from(message: Message) -> Self {
+        Self {
+            message,
+            #[cfg(unix)]
+            source: None,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl LiveOutput {
+    fn from_grid(message: Message, source: Option<Arc<crate::tmux::vt::VtChannel>>) -> Self {
+        Self { message, source }
+    }
+}
+
 /// Sends [`size_owner_json`], reading the holder from tmux for a non-owner, and records the
 /// kind it named.
 async fn send_size_owner(
-    tx: &tokio::sync::mpsc::Sender<Message>,
+    tx: &tokio::sync::mpsc::Sender<LiveOutput>,
     settings: &LiveSettings,
     tmux_name: &str,
     is_owner: bool,
@@ -696,13 +734,13 @@ async fn send_size_owner(
     };
     *sent = Some(holder_kind(is_owner, holder.as_deref(), own_id));
     let json = size_owner_json(is_owner, holder.as_deref(), own_id);
-    let _ = tx.send(Message::Text(json.into())).await;
+    let _ = tx.send(Message::Text(json.into()).into()).await;
 }
 
 /// Tells a non-owner when the kind of window holding the lock changes, such as the TUI
 /// taking it from another tab or the lock going vacant.
 async fn refresh_size_holder(
-    tx: &tokio::sync::mpsc::Sender<Message>,
+    tx: &tokio::sync::mpsc::Sender<LiveOutput>,
     settings: &LiveSettings,
     tmux_name: &str,
     own_id: &str,
@@ -713,7 +751,7 @@ async fn refresh_size_holder(
     }
     let holder = read_size_holder(tmux_name).await;
     if let Some(json) = holder_update(&mut sent, holder.as_deref(), own_id) {
-        let _ = tx.send(Message::Text(json.into())).await;
+        let _ = tx.send(Message::Text(json.into()).into()).await;
     }
 }
 
@@ -1074,17 +1112,19 @@ struct TestHooks {
 }
 
 #[cfg(test)]
-struct CaptureCycleWitness(Option<tokio::sync::mpsc::OwnedPermit<Message>>, bool, bool);
+struct CaptureCycleWitness(Option<tokio::sync::mpsc::OwnedPermit<LiveOutput>>, bool, bool);
 
 #[cfg(test)]
 impl Drop for CaptureCycleWitness {
     fn drop(&mut self) {
         if let Some(permit) = self.0.take() {
-            permit.send(Message::Text(
-                serde_json::json!({"type": "test_cycle", "grid": self.1, "settled_seed": self.2})
-                    .to_string()
-                    .into(),
-            ));
+            permit.send(
+                Message::Text(
+                    serde_json::json!({"type": "test_cycle", "grid": self.1, "settled_seed": self.2})
+                        .to_string()
+                        .into(),
+                ).into(),
+            );
         }
     }
 }
@@ -1145,7 +1185,7 @@ async fn handle_live_ws_inner(
     #[cfg(unix)]
     let grid_requested = transport == LiveTransport::Grid && config.tmux.vt_live;
     #[cfg(unix)]
-    let vt_acquired = if !guarded_preview && grid_requested {
+    let vt_acquired = if grid_requested {
         let name = tmux_name.clone();
         tokio::task::spawn_blocking(move || {
             let deadline = crate::tmux::TmuxCommandDeadline::new();
@@ -1189,7 +1229,7 @@ async fn handle_live_ws_inner(
 
     // Frames and pings funnel through one channel so the sender task is
     // the only writer on the socket.
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Message>(8);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<LiveOutput>(8);
 
     // Capture loop.
     let capture_settings = Arc::clone(&settings);
@@ -1275,13 +1315,28 @@ async fn handle_live_ws_inner(
             if capture_cancelled.is_cancelled() {
                 break;
             }
+            #[cfg(unix)]
+            if let Some(source) = capture_vt.clone() {
+                if !tokio::task::spawn_blocking(move || source.validate_output())
+                    .await
+                    .unwrap_or(false)
+                {
+                    let unavailable = frame_json("Preview unavailable: retained pane identity changed or could not be verified", None, 0, &[]);
+                    let _ = capture_tx.send(Message::Text(unavailable.into()).into()).await;
+                    break;
+                }
+            }
             let screen = (capture_settings.screen_rows.load(Ordering::Relaxed) as usize)
                 .max(DEFAULT_WINDOW_LINES);
             let small = capture_settings.window_lines.load(Ordering::Relaxed) <= screen * 4;
             let interval =
                 capture_interval_ms(capture_settings.fast.load(Ordering::Relaxed), small, false)
                     .max(crate::tmux::GUARDED_PREVIEW_INTERVAL_MS);
-            if classification.guarded() {
+            #[cfg(unix)]
+            let guarded_capture = classification.guarded() && capture_vt.is_none();
+            #[cfg(not(unix))]
+            let guarded_capture = classification.guarded();
+            if guarded_capture {
                 let wait = last_guarded_sample
                     .map(|at| Duration::from_millis(interval).saturating_sub(at.elapsed()))
                     .unwrap_or_default();
@@ -1302,8 +1357,8 @@ async fn handle_live_ws_inner(
                 .and_then(Result::ok);
                 classification.observe(now, classified);
                 #[cfg(unix)]
-                if !classification.guarded() {
-                    // Retry the skipped initial transport choice, not a size-lock takeover.
+                if grid_requested || !classification.guarded() {
+                    // Retry classification without granting a size-lock takeover.
                     if grid_requested {
                         let name = capture_tmux.clone();
                         let acquired = tokio::task::spawn_blocking(move || {
@@ -1326,7 +1381,7 @@ async fn handle_live_ws_inner(
                             capture_vt = Some(ch);
                         }
                     }
-                    if observer_wanted && capture_vt.is_none() {
+                    if !classification.guarded() && observer_wanted && capture_vt.is_none() {
                         let name = capture_tmux.clone();
                         capture_osc52 = tokio::task::spawn_blocking(move || {
                             crate::tmux::vt::Osc52Channel::acquire(&name)
@@ -1903,7 +1958,10 @@ async fn handle_live_ws_inner(
                         if clipboard_forward && capture_settings.is_owner.load(Ordering::Relaxed) {
                             if let Some(text) = clipboard {
                                 if capture_tx
-                                    .send(Message::Text(clipboard_json(&text).into()))
+                                    .send(LiveOutput::from_grid(
+                                        Message::Text(clipboard_json(&text).into()),
+                                        capture_vt.clone(),
+                                    ))
                                     .await
                                     .is_err()
                                 {
@@ -2012,7 +2070,7 @@ async fn handle_live_ws_inner(
                         // sources, and carry their own scrollback depth with it.
                         last_sent = None;
                         if capture_tx
-                            .send(Message::Text(transport_json(announce.0, announce.1).into()))
+                            .send(Message::Text(transport_json(announce.0, announce.1).into()).into())
                             .await
                             .is_err()
                         {
@@ -2065,6 +2123,10 @@ async fn handle_live_ws_inner(
                             },
                             None => Message::Text(json.into()),
                         };
+                        #[cfg(unix)]
+                        let msg = LiveOutput::from_grid(msg, capture_vt.clone().filter(|_| grid_frame));
+                        #[cfg(not(unix))]
+                        let msg = LiveOutput::from(msg);
                         if capture_tx.send(msg).await.is_err() {
                             break; // socket gone
                         }
@@ -2081,7 +2143,7 @@ async fn handle_live_ws_inner(
                             .send(Message::Close(Some(axum::extract::ws::CloseFrame {
                                 code: CLOSE_CODE_PTY_DEAD,
                                 reason: "pty_dead".into(),
-                            })))
+                            })).into())
                             .await;
                         break;
                     }
@@ -2151,10 +2213,29 @@ async fn handle_live_ws_inner(
                             Some(message) => message,
                             None => break,
                         },
-                        _ = ping.tick() => Message::Ping(vec![].into()),
+                        _ = ping.tick() => Message::Ping(vec![].into()).into(),
+                    };
+                    // Reserve capacity before verification; enqueue without another await.
+                    if futures_util::future::poll_fn(|cx| ws_sender.poll_ready_unpin(cx))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let Some(message) = message.verified().await else {
+                        let unavailable = frame_json("Preview unavailable: retained pane identity changed or could not be verified", None, 0, &[]);
+                        let _ = ws_sender.send(Message::Text(unavailable.into())).await;
+                        let _ = ws_sender.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                            code: CLOSE_CODE_TRY_AGAIN_LATER,
+                            reason: "pane_identity_unavailable".into(),
+                        }))).await;
+                        break;
                     };
                     let closing = matches!(message, Message::Close(_));
-                    if ws_sender.send(message).await.is_err() || closing {
+                    if ws_sender.start_send_unpin(message).is_err()
+                        || ws_sender.flush().await.is_err()
+                        || closing
+                    {
                         break;
                     }
                 }
@@ -2732,6 +2813,27 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn queued_grid_frame_and_clipboard_revalidate_the_retained_source() {
+        use crate::tmux::test_helpers::require_tmux;
+        require_tmux!();
+        let dir = tempfile::tempdir().unwrap();
+        let (guard, source) = crate::tmux::vt::bound_output_for_test(dir.path());
+        let verified = LiveOutput::from_grid(Message::Text("original-frame".into()), Some(source.clone()));
+        assert!(verified.verified().await.is_some());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        assert!(tx.send(LiveOutput::from_grid(Message::Text("queued-original-frame".into()), Some(source.clone()))).await.is_ok());
+        assert!(tx.send(LiveOutput::from_grid(Message::Text(clipboard_json("queued-original-copy").into()), Some(source.clone()))).await.is_ok());
+        assert!(crate::tmux::tmux_command().args(["set-option", "-t", guard.name(), "@aoe_agent_pane", "changed-receipt"]).output().unwrap().status.success());
+        for _ in 0..2 {
+            assert!(rx.recv().await.unwrap().verified().await.is_none());
+        }
+        assert!(!source.is_alive());
+        assert!(source.take_clipboard().is_none());
+    }
 
     #[cfg(unix)]
     #[test]
