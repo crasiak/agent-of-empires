@@ -65,6 +65,8 @@ Bound agent previews can stream an output-only VT grid, including synchronized r
 
 The gate’s ready-mailbox commit after the final successful identity observation is the release boundary for buffered original-process output. Delivery is not atomic with later process death, and bytes already verified and released cannot be withdrawn. When VT is disabled or unavailable, identity-guarded snapshots run no faster than once per 300 ms, or the slower configured refresh. Refusal replaces the previous output with an unavailable message.
 
+The web dashboard samples the foreground live-edge grid at viewport height for bound agents, so growing history does not change the frame height. Explicit history requests and other pane transports keep their configured capture windows.
+
 Auxiliary and Breakout transports keep their existing VT pipes and raw output observers. Eligible VT channels need tmux 3.4 or newer; input over the same socket needs tmux 3.8. Paired host and container shells use rendered snapshots with a raw observer for output wakes and OSC 52, falling back to timed polling when it cannot arm.
 
 To rule the transport in or out while troubleshooting, toggle **Live terminal stream** under Settings (Tmux tab, Advanced) or set `[tmux] vt_live = false`. The TUI applies a change on its next capture cycle; web connections pick it up when they reconnect.
@@ -73,11 +75,11 @@ Without native access, the TUI does not re-arm pane input. After a disconnect, p
 
 ## Agent pane identity
 
-New agent sessions record their server, session, pane and process identities in tmux runtime options. Capture and input do not follow the active pane, window order or pane index. A stale stored tuple refuses live capture and input and names the session; restart it to record a new binding.
+Agent sessions record their server, session, pane and process identities in tmux runtime options while the original process is live. A process that exits before its birth can be sampled leaves a normally created, ended session without a binding. That unbound pane never gains capture or input authority and cannot be adopted, even after an unmanaged respawn; restart the session to create a fresh binding. Capture and input do not follow the active pane, window order or pane index. A stale stored tuple refuses live capture and input and names the session; restart it to record a new binding.
 
-An unbound existing session adopts only a unique live pane whose command matches the stored agent tool or a declared alias. AoE does not retain the original terminal-agent PID and birth on the Session instance, so production legacy adoption cannot use a recorded-PID hint. A wrapper reported as `node`, `docker` or another nonmatching command refuses capture, input and preview until a restart records its binding. Newly created sessions with a valid runtime binding are unaffected.
+An unbound legacy session without a managed-creation nonce adopts only a unique live pane whose command matches the stored agent tool or a declared alias. AoE does not retain the original terminal-agent PID and birth on the Session instance, so production legacy adoption cannot use a recorded-PID hint. A wrapper reported as `node`, `docker` or another nonmatching command refuses capture, input and preview until a restart records its binding. Newly created sessions with a valid runtime binding are unaffected.
 
-Zero or multiple matches refuse with an actionable error. Loss of the tmux server or its runtime options requires adoption again, even for the same session name. Adoption is logged with its reason and retained as `@aoe_agent_pane_reason`. Adopt-once is limited to the runtime receipt's lifetime; it is not a durable cross-server binding.
+Zero or multiple matches refuse with an actionable error. Loss of the tmux server requires legacy adoption again, even for the same session name. If the managed-creation nonce survives but its binding is missing, AoE refuses adoption and requires a restart. Adoption is logged with its reason and retained as `@aoe_agent_pane_reason`. Adopt-once is limited to the runtime receipt's lifetime; it is not a durable cross-server binding.
 
 Launch errors may include labelled output from an ended pane, checked against its retained original receipt and server identity. This diagnostic text never establishes status, readiness or input authority. Tool creation records a separate optional diagnostic receipt only while the original process is live. A missing or changed receipt, a live pane or a replaced server makes the diagnostic unavailable; AoE does not read another pane instead.
 

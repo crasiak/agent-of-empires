@@ -690,13 +690,14 @@ impl Session {
                     String::from_utf8_lossy(&output.stderr)
                 );
             }
-            created.record(&self.name)?;
-            // The pane unlinking the file acknowledges it; tmux -d can return first.
-            anyhow::ensure!(
-                env_file.wait_until_consumed(Duration::from_secs(5)),
-                "Pane did not consume its protected launch script"
-            );
-            env_file.disarm();
+            if created.record(&self.name)? == super::agent_pane::CreationState::Bound {
+                // The pane unlinking the file acknowledges it; tmux -d can return first.
+                anyhow::ensure!(
+                    env_file.wait_until_consumed(Duration::from_secs(5)),
+                    "Pane did not consume its protected launch script"
+                );
+                env_file.disarm();
+            }
             Ok(())
         })();
         let result = created.finish(&self.name, result);

@@ -3665,6 +3665,13 @@ impl VtChannel {
         self.lifecycle() == VtLifecycle::Live && !self.revoked.load(Ordering::Acquire)
     }
 
+    #[cfg(feature = "web")]
+    pub(crate) fn is_bound_agent(&self) -> bool {
+        self.binding
+            .as_ref()
+            .is_some_and(|target| target.is_bound_agent())
+    }
+
     pub(crate) fn lifecycle(&self) -> VtLifecycle {
         VtLifecycle::load(&self.lifecycle)
     }

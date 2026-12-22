@@ -1044,6 +1044,22 @@ pub(super) fn resolve(
                 vt_revoked: None,
             }
         } else if agent {
+            let creation = deadline.run(super::tmux_query_command().args([
+                "display-message",
+                "-p",
+                "-t",
+                &panes[0].pane_id,
+                &format!("#{{{CREATION_KEY}}}"),
+            ]))?;
+            anyhow::ensure!(
+                creation.status.success() && creation.stderr.is_empty(),
+                "cannot inspect unbound newborn state"
+            );
+            if !String::from_utf8_lossy(&creation.stdout).trim().is_empty() {
+                return Err(binding_error(
+                    "newborn pane is unbound; explicit restart required",
+                ));
+            }
             if let Some((pid, birth)) = hint.and_then(|hint| hint.process.as_ref()) {
                 if !crate::process::process_birth_is_live(*pid, birth)? {
                     return Err(binding_error("recorded agent PID is stale"));
@@ -1123,6 +1139,15 @@ struct Publication<'a> {
     option: &'static str,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("binding publication failed or is unconfirmed for session '{0}'")]
+struct PublicationUnconfirmed(String);
+
+fn may_recheck_ended_after_publication(error: &anyhow::Error) -> bool {
+    error.is::<PublicationUnconfirmed>()
+        || matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Binding(_)))
+}
+
 fn publish(
     name: &str,
     identity: &Identity,
@@ -1162,12 +1187,12 @@ fn publish(
     let output = deadline.run(
         super::tmux_query_command().args(["if-shell", "-t", &scoped, "-F", &condition, &effect]),
     )?;
-    anyhow::ensure!(
-        output.status.success()
-            && output.stderr.is_empty()
-            && String::from_utf8_lossy(&output.stdout).trim() == nonce,
-        "binding publication failed or is unconfirmed for session '{name}'"
-    );
+    if !(output.status.success()
+        && output.stderr.is_empty()
+        && String::from_utf8_lossy(&output.stdout).trim() == nonce)
+    {
+        return Err(PublicationUnconfirmed(name.to_owned()).into());
+    }
     Ok(())
 }
 
@@ -1185,6 +1210,12 @@ pub(super) struct Newborn {
     pane_id: String,
     pid: u32,
     nonce: uuid::Uuid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CreationState {
+    Bound,
+    EndedUnbound,
 }
 
 impl Newborn {
@@ -1222,21 +1253,65 @@ impl Newborn {
         })
     }
 
-    fn identity(&self) -> Result<Identity> {
-        Ok(Identity {
+    fn identity(&self) -> Result<Option<Identity>> {
+        let Some(birth) = crate::process::process_birth_identity(self.pid)? else {
+            return Ok(None);
+        };
+        Ok(Some(Identity {
             server: self.server.clone(),
             session_id: self.session_id.clone(),
             pane_id: self.pane_id.clone(),
             pid: self.pid,
-            birth: crate::process::process_birth_identity(self.pid)?
-                .ok_or_else(|| anyhow::anyhow!("newborn pane birth is unavailable"))?,
+            birth,
             nonce: self.nonce,
-        })
+        }))
     }
 
-    pub fn record(&self, name: &str) -> Result<()> {
-        let identity = self.identity()?;
-        publish(
+    fn verify_unbound_origin(&self) -> Result<()> {
+        let check_server = || -> Result<()> {
+            anyhow::ensure!(
+                crate::process::process_birth_is_live(self.server.pid, &self.server.birth)?,
+                "creation server was replaced"
+            );
+            Ok(())
+        };
+        check_server()?;
+        let format = format!("#{{pid}}\t#{{socket_path}}\t#{{session_id}}\t#{{pane_id}}\t#{{pane_pid}}\t#{{pane_dead}}\t#{{{CREATION_KEY}}}\t#{{{OPTION}}}");
+        let output = TmuxCommandDeadline::new().run(super::tmux_query_command().args([
+            "display-message",
+            "-p",
+            "-t",
+            &self.pane_id,
+            &format,
+        ]))?;
+        anyhow::ensure!(
+            output.status.success() && output.stderr.is_empty(),
+            "cannot verify ended newborn origin"
+        );
+        let text = std::str::from_utf8(&output.stdout)?;
+        let fields = text.trim_end_matches('\n').split('\t').collect::<Vec<_>>();
+        anyhow::ensure!(
+            fields.len() == 8
+                && fields[0] == self.server.pid.to_string()
+                && fields[1] == self.server.socket
+                && fields[2] == self.session_id
+                && fields[3] == self.pane_id
+                && matches!(fields[5], "0" | "1")
+                && (fields[4].parse::<u32>().ok() == Some(self.pid)
+                    || (fields[4].is_empty() && fields[5] == "1"))
+                && fields[6] == self.nonce.to_string()
+                && fields[7].is_empty(),
+            "ended newborn origin changed or acquired a binding"
+        );
+        check_server()
+    }
+
+    pub fn record(&self, name: &str) -> Result<CreationState> {
+        let Some(identity) = self.identity()? else {
+            self.verify_unbound_origin()?;
+            return Ok(CreationState::EndedUnbound);
+        };
+        let result = publish(
             name,
             &identity,
             &identity.encode()?,
@@ -1247,12 +1322,25 @@ impl Newborn {
                 option: OPTION,
             },
             &TmuxCommandDeadline::new(),
-        )
+        );
+        match result {
+            Ok(()) => Ok(CreationState::Bound),
+            Err(error) => {
+                if may_recheck_ended_after_publication(&error) && self.identity()?.is_none() {
+                    self.verify_unbound_origin()?;
+                    Ok(CreationState::EndedUnbound)
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 
     pub fn record_tool_diagnostic(&self, name: &str) -> Result<()> {
         let deadline = TmuxCommandDeadline::new();
-        let identity = self.identity()?;
+        let identity = self
+            .identity()?
+            .ok_or_else(|| anyhow::anyhow!("newborn pane birth is unavailable for diagnostics"))?;
         let (panes, _, kind) = snapshot_at_option(name, ENDED_OPTION, &deadline)?;
         anyhow::ensure!(
             SessionKind::from_marker(&kind) == Some(SessionKind::Tool),
@@ -2530,6 +2618,127 @@ mod tests {
     }
 
     #[test]
+    fn birth_read_errors_do_not_become_normal_ended_publications() {
+        let errors = [
+            (PublicationUnconfirmed("fixture".into()).into(), true),
+            (
+                binding_error("pane or tmux server process was replaced"),
+                true,
+            ),
+            (Refusal::Request("refused input".into()).into(), false),
+            (
+                std::io::Error::from(std::io::ErrorKind::PermissionDenied).into(),
+                false,
+            ),
+            (
+                std::io::Error::from(std::io::ErrorKind::InvalidData).into(),
+                false,
+            ),
+            (
+                anyhow::anyhow!("process membership unavailable").context("native birth read"),
+                false,
+            ),
+            (
+                anyhow::anyhow!(PublicationUnconfirmed("fixture".into()).to_string()),
+                false,
+            ),
+        ];
+        for (error, allowed) in errors {
+            assert_eq!(
+                may_recheck_ended_after_publication(&error),
+                allowed,
+                "{error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ended_unbound_newborn_never_becomes_an_adoption_hint() {
+        use super::super::test_helpers::{pane_field, require_tmux};
+        require_tmux!();
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (guard, born) = newborn_fixture();
+        tmux(&[
+            "set-option",
+            "-p",
+            "-t",
+            &born.pane_id,
+            "remain-on-exit",
+            "on",
+        ]);
+        tmux(&["send-keys", "-t", &born.pane_id, "C-d"]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pane_field(&born.pane_id, "#{pane_dead}") != "1"
+            || crate::process::process_birth_identity(born.pid)
+                .unwrap()
+                .is_some()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "original pane did not end"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            born.record(guard.name()).unwrap(),
+            CreationState::EndedUnbound
+        );
+        assert!(Session::from_name(guard.name()).exists_live());
+        assert!(pane_field(&born.pane_id, "#{@aoe_agent_pane}").is_empty());
+        assert!(born.record_tool_diagnostic(guard.name()).is_err());
+        let session = Session::from_name(guard.name()).with_agent_tool("cat");
+        assert!(session
+            .pane_target(None, &TmuxCommandDeadline::new())
+            .is_err());
+        tmux(&["respawn-pane", "-k", "-t", &born.pane_id, "cat"]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pane_field(&born.pane_id, "#{pane_dead}") != "0" {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "replacement did not start"
+            );
+            std::thread::yield_now();
+        }
+        assert!(session
+            .pane_target(None, &TmuxCommandDeadline::new())
+            .is_err());
+        assert!(pane_field(&born.pane_id, "#{@aoe_agent_pane}").is_empty());
+        tmux(&[
+            "set-environment",
+            "-u",
+            "-t",
+            &born.session_id,
+            CREATION_KEY,
+        ]);
+        assert!(born.verify_unbound_origin().is_err());
+    }
+
+    #[test]
+    fn a_fast_exit_keeps_the_created_session_without_live_authority() {
+        use super::super::test_helpers::{require_tmux, TmuxTestSession};
+        require_tmux!();
+        let _home = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let guard = TmuxTestSession::new("fast_exit_creation");
+        let session = Session::from_name(guard.name()).with_agent_tool("sh");
+        session
+            .create(dir.path().to_str().unwrap(), Some("exit 0"), "default")
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !session.is_pane_dead() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fast command did not exit"
+            );
+            std::thread::yield_now();
+        }
+        assert!(session.exists_live());
+        assert!(session
+            .pane_target(None, &TmuxCommandDeadline::new())
+            .is_err());
+    }
+
+    #[test]
     fn newborn_receipt_rejects_missing_malformed_or_foreign_creation_identity() {
         let nonce = uuid::Uuid::new_v4();
         let foreign = uuid::Uuid::new_v4();
@@ -2585,7 +2794,7 @@ mod tests {
             "remain-on-exit",
             "on",
         ]);
-        tmux(&["respawn-pane", "-k", "-t", &receipt.pane_id, "true"]);
+        tmux(&["send-keys", "-t", &receipt.pane_id, "C-d"]);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while pane_field(&receipt.pane_id, "#{pane_dead}") != "1" {
             assert!(
@@ -2594,7 +2803,11 @@ mod tests {
             );
             std::thread::yield_now();
         }
-        let recording = receipt.record(guard.name());
+        assert_eq!(
+            receipt.record(guard.name()).unwrap(),
+            CreationState::EndedUnbound
+        );
+        let recording = receipt.record_tool_diagnostic(guard.name());
         assert!(recording.is_err());
         let failure = receipt.finish(guard.name(), recording).unwrap_err();
         assert!(

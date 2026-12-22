@@ -523,6 +523,22 @@ fn grid_transport_eligible(pane_count: Option<u16>, window_lines: usize) -> bool
     pane_count == Some(1) && window_lines <= crate::tmux::vt::SCROLLBACK_LINES
 }
 
+#[cfg(unix)]
+fn grid_sample_lines(
+    bound_agent: bool,
+    fast: bool,
+    requested: usize,
+    viewport: Option<u16>,
+) -> usize {
+    if bound_agent && fast {
+        viewport
+            .filter(|rows| *rows > 0)
+            .map_or(requested, |rows| requested.min(usize::from(rows)))
+    } else {
+        requested
+    }
+}
+
 /// Resolve a pending resize expectation while the grid is out of service.
 ///
 /// Reconciling first is what ends it either way: tmux is asked for the pane's
@@ -1648,9 +1664,15 @@ async fn handle_live_ws_inner(
                     }
                     (None, Some(ch)) if grid_transport_eligible(pane_count.0, lines) => {
                         grid_frame = true;
+                        let sample_lines = grid_sample_lines(
+                            ch.is_bound_agent(),
+                            capture_settings.fast.load(Ordering::Relaxed),
+                            lines,
+                            pane_size.map(|(_, rows)| rows),
+                        );
                         match tokio::task::spawn_blocking(move || {
                             let deadline = crate::tmux::TmuxCommandDeadline::new();
-                            ch.sample_with_deadline(lines, &deadline)
+                            ch.sample_with_deadline(sample_lines, &deadline)
                         })
                         .await
                         {
@@ -4839,6 +4861,25 @@ mod tests {
                 .unwrap(),
             "accepted input must clear the canonical marker even if the tab closed"
         );
+    }
+
+    #[test]
+    fn bound_live_edge_sampling_does_not_change_other_capture_windows() {
+        for (bound, fast, requested, viewport, expected) in [
+            (true, true, 50, Some(18), 18),
+            (true, true, 50, Some(24), 24),
+            (true, true, 10, Some(18), 10),
+            (true, true, 50, None, 50),
+            (true, true, 50, Some(0), 50),
+            (true, false, 500, Some(18), 500),
+            (false, true, 50, Some(18), 50),
+            (false, false, 500, Some(18), 500),
+        ] {
+            assert_eq!(
+                grid_sample_lines(bound, fast, requested, viewport),
+                expected
+            );
+        }
     }
 
     #[test]
