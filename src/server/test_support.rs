@@ -685,21 +685,6 @@ pub async fn serve_owner_router_for_test(
     })
 }
 
-/// Only existing launch-failure messages from synthetic test fixtures.
-#[cfg(test)]
-pub(crate) fn enable_launch_failure_diagnostics_for_test() {
-    let filter = tracing_subscriber::EnvFilter::new("off,acp.switch=warn,http.api.sessions=warn");
-    if let Err(error) = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .without_time()
-        .with_ansi(false)
-        .with_test_writer()
-        .try_init()
-    {
-        eprintln!("[PR99-DIAG] targeted failure logging unavailable: {error}");
-    }
-}
-
 /// Everything `f` logs through a plain fmt layer, so tests can assert on the rendered line.
 #[cfg(test)]
 pub fn capture_log(f: impl FnOnce()) -> String {

@@ -15434,7 +15434,6 @@ async fn cli_post_commit_failure_preserves_creation_and_reports_unknown_on_repla
 #[tokio::test]
 #[serial_test::serial]
 async fn cli_shell_validation_preserves_owner_literals_and_remote_word_boundaries() {
-    crate::server::test_support::enable_launch_failure_diagnostics_for_test();
     use crate::server::peer::ConnectionPeer;
     use crate::server::test_support as support;
     use std::os::unix::fs::{symlink, PermissionsExt};

@@ -65,7 +65,7 @@ Bound agent previews can stream an output-only VT grid, including synchronized r
 
 The gate’s ready-mailbox commit after the final successful identity observation is the release boundary for buffered original-process output. Delivery is not atomic with later process death, and bytes already verified and released cannot be withdrawn. When VT is disabled or unavailable, identity-guarded snapshots run no faster than once per 300 ms, or the slower configured refresh. Refusal replaces the previous output with an unavailable message.
 
-The web dashboard samples the foreground live-edge grid at viewport height for bound agents, so growing history does not change the frame height. Explicit history requests and other pane transports keep their configured capture windows.
+The web dashboard preloads the configured history window for bound agents, then applies live-edge row updates to a separate viewport-sized baseline while retaining that history for display. Full-window samples verify the retained history without changing the patch height. A geometry change, resync or changed history prefix refreshes the preload. Explicit history requests and other pane transports keep their configured capture windows.
 
 Auxiliary and Breakout transports keep their existing VT pipes and raw output observers. Eligible VT channels need tmux 3.4 or newer; input over the same socket needs tmux 3.8. Paired host and container shells use rendered snapshots with a raw observer for output wakes and OSC 52, falling back to timed polling when it cannot arm.
 

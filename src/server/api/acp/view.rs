@@ -4895,7 +4895,6 @@ mod tests {
     #[serial_test::serial]
     async fn a_stored_conversation_the_launch_cannot_attest_switches_only_to_a_fresh_one(
     ) -> anyhow::Result<()> {
-        crate::server::test_support::enable_launch_failure_diagnostics_for_test();
         // The launch retries a stored ID after a failed probe, so the check does too.
         for probe_failed in [false, true] {
             unattested_conversation_switches_only_to_a_fresh_one(probe_failed).await?;
@@ -4963,17 +4962,8 @@ mod tests {
         }
 
         let (status, json) = switch(br#"{"conversation":"fresh"}"#).await?;
+        assert_eq!(status, StatusCode::OK, "{json}");
         let stored = stored()?;
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "{json}; stage={:?}; launch_error={:?}",
-            stored
-                .terminal_handoff
-                .as_ref()
-                .map(|handoff| handoff.stage),
-            stored.last_error,
-        );
         assert_eq!(stored.view, View::Terminal);
         assert_ne!(stored.agent_session_id.as_deref(), Some("codex-thread"));
         Ok(())

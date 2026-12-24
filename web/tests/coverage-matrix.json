@@ -521,7 +521,8 @@
       "kind": "vitest",
       "risk": "high",
       "specs": ["src/hooks/useLiveTerminal.test.ts"],
-      "components": ["web/src/hooks/useLiveTerminal.ts", "web/src/components/live-terminal/TermRow.tsx"]
+      "components": ["web/src/hooks/useLiveTerminal.ts", "web/src/components/live-terminal/TermRow.tsx"],
+      "notes": "Bound viewport patches retain the initial history preload separately from the wire baseline. Unit cases cover growth, wrapped rows, gaps, full refreshes, mode and geometry changes, unavailable frames and reconnects without history reuse; legacy whole-window patches remain covered."
     },
     {
       "id": "terminal.cell-rendering",
@@ -745,7 +746,7 @@
       "risk": "high",
       "specs": ["tests/live/live-terminal.spec.ts"],
       "components": ["web/src/components/MobileLiveTerminal.tsx", "web/src/hooks/useLiveTerminal.ts"],
-      "reason": "Covers the server-backed capture fallback when the requested browser history exceeds the VT cache."
+      "reason": "Checks the initial history preload and explicit server-backed capture fallback when requested browser history exceeds the VT cache."
     },
     {
       "id": "terminal.live-size-owner",

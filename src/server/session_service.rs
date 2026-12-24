@@ -4734,11 +4734,7 @@ mod tests {
             "on_launch did not run: {:?}",
             created.err()
         );
-        assert!(
-            storage.load()?.iter().any(|row| row.created_without_setup),
-            "launch_error={:?}",
-            created.as_ref().err().map(|error| format!("{error:#}")),
-        );
+        assert!(storage.load()?.iter().any(|row| row.created_without_setup));
         Ok(())
     }
 
