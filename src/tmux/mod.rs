@@ -22,7 +22,7 @@ pub(crate) mod wraps;
 
 pub use composite::PaneGeom;
 pub use detect::{HookObservation, InputLine, InputLineWait, Observation, ObservationKey};
-pub(crate) use session::{submit_text, InputPane, SubmitText};
+pub(crate) use session::{exec_shell_argv, submit_text, InputPane, SubmitText};
 pub use session::{
     PaneCursor, PaneEnvMutation, ReadyIn, Session, SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL,
     VT_OWNER_TTL,
@@ -4110,7 +4110,8 @@ pub(crate) mod tests {
             .raw()
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .args(["new-session", "-d", "-s", "pane", &wrapper])
+            .args(["new-session", "-d", "-s", "pane"])
+            .args(&wrapper)
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");

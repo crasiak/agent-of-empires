@@ -659,7 +659,7 @@ impl Session {
             &self.name,
             working_dir,
             &tmux_env,
-            Some(&wrapped_command),
+            Some(wrapped_command.as_slice()),
             size,
         );
         args.splice(
@@ -749,7 +749,10 @@ impl Session {
     /// respawned with `command` (using `working_dir` as the cwd). Returns
     /// `Ok(false)` if the pane is alive (no action taken) or the session
     /// does not exist. Returns `Err` if tmux respawn-pane fails.
-    pub fn respawn_dead_pane(&self, working_dir: &str, command: Option<&str>) -> Result<bool> {
+    ///
+    /// `command` is an argv. Pass two or more words: tmux execs those
+    /// directly, while a single word goes through tmux's `default-shell -c`.
+    pub fn respawn_dead_pane(&self, working_dir: &str, command: Option<&[String]>) -> Result<bool> {
         if !self.exists() {
             return Ok(false);
         }
@@ -769,8 +772,8 @@ impl Session {
             "-c".to_string(),
             working_dir.to_string(),
         ];
-        if let Some(cmd) = command {
-            args.push(cmd.to_string());
+        if let Some(argv) = command {
+            args.extend(argv.iter().cloned());
         }
 
         let output = crate::tmux::tmux_command().args(&args).output()?;
@@ -3423,11 +3426,18 @@ impl EphemeralEnvFile {
     /// launch in a heredoc on fd 4, still a child of the pane shell, so it
     /// stays out of every argv. `env` restores the pane's `INVOCATION_ID`,
     /// which `systemd-run` overwrites.
+    ///
+    /// Returns the pane command as two argv words, `<posix shell> <script>`.
+    /// tmux execs a command of two or more words directly. A single string
+    /// would instead run through tmux's `default-shell -c`, which is the
+    /// user's login shell when tmux took it from `$SHELL`, so a fish user
+    /// would start a full fish, read all of its config, and only then reach
+    /// this script.
     pub(super) fn wrap_command(
         &self,
         command: Option<&str>,
         scope: Option<&crate::process::systemd::ScopePrefix>,
-    ) -> Result<String> {
+    ) -> Result<Vec<String>> {
         let path = self
             .path
             .as_deref()
@@ -3483,12 +3493,8 @@ impl EphemeralEnvFile {
         file.flush()?;
 
         // The pane command is one short script invocation: exports and the launch
-        // stay in the file.
-        Ok(format!(
-            "exec {} {}",
-            crate::session::environment::shell_escape(&shell),
-            crate::session::environment::shell_escape(&path.to_string_lossy())
-        ))
+        // stay in the file. Separate words keep tmux's default shell out of it.
+        Ok(vec![shell, path.to_string_lossy().into_owned()])
     }
 
     pub(super) fn wait_until_consumed(&self, timeout: Duration) -> bool {
@@ -3560,15 +3566,32 @@ fn pad_slash_command_for_autocomplete(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// The argv that runs `shell` as a pane's process: aoe's POSIX shell execs it.
+/// Three words make tmux exec the command directly; passing `shell` alone
+/// would run it through tmux's `default-shell -c` first.
+pub(crate) fn exec_shell_argv(shell: &str) -> Vec<String> {
+    vec![
+        crate::session::environment::user_posix_shell(),
+        "-c".to_string(),
+        format!(
+            "exec {}",
+            crate::session::environment::shell_escape_script_word(shell)
+        ),
+    ]
+}
+
 /// Build the argument list for tmux new-session command. Shared by the
 /// agent session and the paired/container terminal sessions (their
 /// invocations are identical; only the session-name prefix differs).
 /// Extracted for testability.
+///
+/// `command` is an argv appended word by word. With two or more words tmux
+/// execs the command directly; with one it runs it through `default-shell -c`.
 pub(crate) fn build_create_args(
     session_name: &str,
     working_dir: &str,
     env: &[(&str, &str)],
-    command: Option<&str>,
+    command: Option<&[String]>,
     size: Option<(u16, u16)>,
 ) -> Vec<String> {
     let mut args = vec![
@@ -3594,8 +3617,8 @@ pub(crate) fn build_create_args(
         args.push(height.to_string());
     }
 
-    if let Some(cmd) = command {
-        args.push(cmd.to_string());
+    if let Some(argv) = command {
+        args.extend(argv.iter().cloned());
     }
 
     args
@@ -5338,7 +5361,13 @@ mod tests {
     fn test_build_create_args_empty_env_adds_no_e_flag() {
         // Byte-for-byte unchanged args when no env is supplied: the agent
         // session and container terminals must not regress.
-        let args = build_create_args("s", "/tmp/work", &[], Some("claude"), None);
+        let args = build_create_args(
+            "s",
+            "/tmp/work",
+            &[],
+            Some(["claude".to_string()].as_slice()),
+            None,
+        );
         assert!(!args.contains(&"-e".to_string()));
         assert_eq!(args.last().unwrap(), "claude");
     }
@@ -5352,7 +5381,7 @@ mod tests {
                 crate::tmux::env::AOE_OMP_LAUNCH_ID_KEY,
                 "non-secret-generation",
             )],
-            Some("omp"),
+            Some(["omp".to_string()].as_slice()),
             None,
         );
         let e_idx = args.iter().position(|arg| arg == "-e").unwrap();
@@ -5444,8 +5473,8 @@ mod tests {
                     shell_escape_script_word(&output.to_string_lossy())
                 );
                 let wrapper = file.wrap_command(Some(&command), None).unwrap();
-                let status = std::process::Command::new("sh")
-                    .args(["-c", &wrapper])
+                let status = std::process::Command::new(&wrapper[0])
+                    .args(&wrapper[1..])
                     .envs(inherited.iter().copied())
                     .status()
                     .unwrap();
@@ -5486,19 +5515,23 @@ mod tests {
         .unwrap();
         let path = file.path.as_ref().unwrap().clone();
         let wrapper = file.wrap_command(Some("omp --help"), None).unwrap();
-        let args = build_create_args("s", "/tmp/work", &[], Some(&wrapper), None);
-        assert!(wrapper.starts_with(&format!(
-            "exec {} ",
-            crate::session::environment::shell_escape(
-                &crate::session::environment::user_posix_shell()
-            )
-        )));
+        let args = build_create_args("s", "/tmp/work", &[], Some(wrapper.as_slice()), None);
+        // Two separate words, so tmux execs the POSIX shell directly rather
+        // than through its `default-shell -c` (the user's login shell).
+        assert_eq!(
+            wrapper,
+            vec![
+                crate::session::environment::user_posix_shell(),
+                path.to_string_lossy().into_owned(),
+            ]
+        );
+        assert_eq!(args[args.len() - 2..], wrapper[..]);
 
-        assert!(!wrapper.contains(secret));
-        assert!(!wrapper.contains("stale-profile-value"));
+        let joined = wrapper.join(" ");
+        assert!(!joined.contains(secret));
+        assert!(!joined.contains("stale-profile-value"));
         assert!(!args.iter().any(|arg| arg.contains(secret)));
-        assert!(!wrapper.contains("touch /tmp/injected"));
-        assert!(wrapper.contains(&path.to_string_lossy().to_string()));
+        assert!(!joined.contains("touch /tmp/injected"));
         let contents = std::fs::read_to_string(&path).unwrap();
 
         assert!(contents.find("rm -f").unwrap() < contents.find("omp --help").unwrap());
@@ -5544,8 +5577,8 @@ mod tests {
                 shell_escape_script_word(&output.to_string_lossy())
             );
             let wrapper = file.wrap_command(Some(&command), None).unwrap();
-            let run = std::process::Command::new("sh")
-                .args(["-c", &wrapper])
+            let run = std::process::Command::new(&wrapper[0])
+                .args(&wrapper[1..])
                 .output()
                 .unwrap();
             assert!(run.status.success(), "{shell}: {run:?}");
@@ -5554,6 +5587,39 @@ mod tests {
             file.disarm();
             std::fs::remove_file(output).unwrap();
         }
+    }
+
+    #[test]
+    fn test_protected_env_file_preserves_multiline_values() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("multiline");
+        let value = "line one\nline two\r\nquote ' intact";
+        let stale_output = temp.path().join("unset");
+        let mut file = EphemeralEnvFile::create(
+            &[
+                PaneEnvMutation::set("MULTILINE_SECRET".to_string(), value.to_string()),
+                PaneEnvMutation::unset("AOE_TEST_STALE".to_string()),
+            ],
+            &[],
+        )
+        .unwrap();
+        let command = format!(
+            "printf '%s' \"$MULTILINE_SECRET\" > {}; printf '%s' \"${{AOE_TEST_STALE+x}}\" > {}",
+            shell_escape_script_word(&output.to_string_lossy()),
+            shell_escape_script_word(&stale_output.to_string_lossy())
+        );
+        let wrapper = file.wrap_command(Some(&command), None).unwrap();
+        let status = std::process::Command::new(&wrapper[0])
+            .args(&wrapper[1..])
+            .env("AOE_TEST_STALE", "inherited")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::read(&output).unwrap(), value.as_bytes());
+        assert_eq!(std::fs::read_to_string(stale_output).unwrap(), "");
+        assert!(file.wait_until_consumed(Duration::ZERO));
+        file.disarm();
     }
 
     /// Holds `ENV_LOCK` across the `PATH` read it hands to a child.
@@ -5586,7 +5652,7 @@ mod tests {
 
         assert!(!script.contains("/repo-controlled/bin"));
         assert!(!script.contains("tcp://repo-controlled.example"));
-        assert!(!wrapper.contains("secret-value"));
+        assert!(!wrapper.join(" ").contains("secret-value"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -5608,8 +5674,8 @@ mod tests {
         // `unwrap_or_default` below would turn into an empty PATH rather than
         // a failure.
         let host_path = std::env::var_os("PATH").unwrap_or_default();
-        let status = std::process::Command::new("/bin/sh")
-            .args(["-c", &wrapper])
+        let status = std::process::Command::new(&wrapper[0])
+            .args(&wrapper[1..])
             .env("PATH", &host_path)
             .env_remove("DOCKER_HOST")
             .env_remove("BASH_ENV")
@@ -5700,7 +5766,7 @@ mod tests {
                 ),
                 "scoped launch must follow the rm line and must not be exec'd"
             );
-            assert!(!wrapper.contains(launch), "{wrapper}");
+            assert!(!wrapper.join(" ").contains(launch), "{wrapper:?}");
         }
     }
 
@@ -5765,8 +5831,8 @@ mod tests {
         let run = |prefix: Option<&crate::process::systemd::ScopePrefix>| {
             let f = EphemeralEnvFile::create(&[], &[]).unwrap();
             let wrapper = f.wrap_command(Some(launch), prefix).unwrap();
-            let out = std::process::Command::new("sh")
-                .args(["-c", &wrapper])
+            let out = std::process::Command::new(&wrapper[0])
+                .args(&wrapper[1..])
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{out:?}");
@@ -5779,6 +5845,191 @@ mod tests {
              AOE_SCOPED_LAUNCH-like\nnested\nfd4-closed\n"
         );
         assert_eq!(run(Some(&prefix)), unwrapped);
+    }
+
+    /// The launch stays out of argv, so the per-argument exec limit (128 KiB on
+    /// Linux) does not apply to it.
+    #[test]
+    #[serial_test::serial]
+    #[cfg(target_os = "linux")]
+    fn scoped_launch_larger_than_the_argument_limit_runs() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let prefix = fake_systemd_run(temp.path(), EXEC_AFTER_DASHES);
+        let launch = format!(": '{}'\necho big-ok", "x".repeat(300 * 1024));
+        for scope in [None, Some(&prefix)] {
+            let f = EphemeralEnvFile::create(&[], &[]).unwrap();
+            let wrapper = f.wrap_command(Some(&launch), scope).unwrap();
+            let out = std::process::Command::new(&wrapper[0])
+                .args(&wrapper[1..])
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "big-ok\n",
+                "scoped={} {out:?}",
+                scope.is_some()
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    #[cfg(target_os = "linux")]
+    fn scoped_launch_keeps_the_pane_invocation_id() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let injecting = format!("#!/bin/sh\nexport INVOCATION_ID=injected\n{EXEC_AFTER_DASHES}");
+        let prefix = fake_systemd_run(temp.path(), &injecting);
+        for pane_value in [None, Some(""), Some("example")] {
+            let f = EphemeralEnvFile::create(&[], &[]).unwrap();
+            let wrapper = f
+                .wrap_command(
+                    Some("printf '[%s]' \"${INVOCATION_ID-unset}\""),
+                    Some(&prefix),
+                )
+                .unwrap();
+            let mut cmd = std::process::Command::new(&wrapper[0]);
+            cmd.args(&wrapper[1..]);
+            match pane_value {
+                Some(v) => cmd.env("INVOCATION_ID", v),
+                None => cmd.env_remove("INVOCATION_ID"),
+            };
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("[{}]", pane_value.unwrap_or("unset")),
+                "pane INVOCATION_ID {pane_value:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    #[cfg(target_os = "linux")]
+    fn scoped_launch_keeps_container_env_fd() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let prefix = fake_systemd_run(temp.path(), EXEC_AFTER_DASHES);
+        let f =
+            EphemeralEnvFile::create(&[], &[("TOKEN".to_string(), "example".to_string())]).unwrap();
+        let launch = format!(
+            "cat <&{}",
+            crate::session::environment::CONTAINER_EXEC_ENV_FD
+        );
+        let wrapper = f.wrap_command(Some(&launch), Some(&prefix)).unwrap();
+        let out = std::process::Command::new(&wrapper[0])
+            .args(&wrapper[1..])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "TOKEN=example\n");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    #[cfg(target_os = "linux")]
+    fn scoped_pane_runs_target_and_dies_when_systemd_run_fails() {
+        require_tmux!();
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let start = |name: &str, wrapper: &[String]| {
+            let gate = temp.path().join(format!("gate-{name}"));
+            nix::unistd::mkfifo(&gate, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+            let words: Vec<String> = wrapper
+                .iter()
+                .map(|word| shell_escape_script_word(word))
+                .collect();
+            let command = format!(
+                "read _ < {}; exec {}",
+                shell_escape_script_word(&gate.to_string_lossy()),
+                words.join(" ")
+            );
+            let output = crate::tmux::tmux_command()
+                .args(["new-session", "-d", "-s", name, "-x", "80", "-y", "24"])
+                .arg(command)
+                .args([";", "set-option", "-p", "-t", name, "remain-on-exit", "on"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            std::fs::write(gate, b"release\n").unwrap();
+            output
+        };
+
+        let ok_dir = temp.path().join("ok");
+        std::fs::create_dir(&ok_dir).unwrap();
+        let prefix = fake_systemd_run(&ok_dir, EXEC_AFTER_DASHES);
+        let f = EphemeralEnvFile::create(&[], &[]).unwrap();
+        let marker = "aoe-launch-marker";
+        let launch = format!("# {marker}\nsleep 30");
+        let wrapper = f.wrap_command(Some(&launch), Some(&prefix)).unwrap();
+        let guard = TmuxTestSession::new("aoe_test_scoped_ok");
+        let output = start(guard.name(), wrapper.as_slice());
+        assert!(output.status.success(), "{output:?}");
+        // The pane shell stays in the foreground, so watch its descendants
+        // instead of `pane_current_command`.
+        let pane_pid = pane_field(&only_pane_id(guard.name()), "#{pane_pid}");
+        let descendants = || {
+            let mut found = Vec::new();
+            let mut queue = vec![pane_pid.clone()];
+            while let Some(pid) = queue.pop() {
+                let children = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+                    .unwrap_or_default();
+                queue.extend(children.split_whitespace().map(str::to_string));
+                found.push(pid);
+            }
+            found
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let tree = loop {
+            let tree = descendants();
+            let sleeping = tree.iter().any(|pid| {
+                std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .is_ok_and(|comm| comm.trim() == "sleep")
+            });
+            if sleeping {
+                break tree;
+            }
+            assert!(Instant::now() < deadline, "pane never ran the target");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        for pid in tree {
+            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            assert!(
+                !String::from_utf8_lossy(&cmdline).contains(marker),
+                "launch text in the argv of {pid}: {cmdline:?}"
+            );
+        }
+
+        let fail_dir = temp.path().join("fail");
+        std::fs::create_dir(&fail_dir).unwrap();
+        let prefix = fake_systemd_run(&fail_dir, "#!/bin/sh\nexit 1\n");
+        let f = EphemeralEnvFile::create(&[], &[]).unwrap();
+        let started = temp.path().join("started");
+        let launch = format!(
+            "touch {}\nsleep 30",
+            shell_escape_script_word(&started.to_string_lossy())
+        );
+        let wrapper = f.wrap_command(Some(&launch), Some(&prefix)).unwrap();
+        let failing = TmuxTestSession::new("aoe_test_scoped_fail");
+        let name = failing.name().to_string();
+        let output = start(&name, wrapper.as_slice());
+        assert!(output.status.success(), "{output:?}");
+        let pane = only_pane_id(&name);
+        // tmux can report the pane dead before it reaps the exit status, so
+        // the marker, not `pane_dead_status`, proves the target never ran.
+        wait_for_pane_dead(&pane);
+        assert!(!started.exists(), "the launch must not run unscoped");
+        drop(failing);
+        let exists = crate::tmux::tmux_command()
+            .args(["has-session", "-t", &format!("={name}")])
+            .output()
+            .unwrap();
+        assert!(
+            !exists.status.success(),
+            "failed pane session must be cleaned up"
+        );
     }
 
     #[test]
@@ -5855,6 +6106,88 @@ mod tests {
             !ps_text.contains(&secret_value),
             "the protected value must not appear in process arguments"
         );
+    }
+
+    #[test]
+    fn test_build_create_args_with_size() {
+        let args = build_create_args("test_session", "/tmp/work", &[], None, Some((120, 40)));
+        assert!(args.contains(&"-x".to_string()));
+        assert!(args.contains(&"120".to_string()));
+        assert!(args.contains(&"-y".to_string()));
+        assert!(args.contains(&"40".to_string()));
+
+        // Verify order: -x should come before width, -y before height
+        let x_idx = args.iter().position(|a| a == "-x").unwrap();
+        let y_idx = args.iter().position(|a| a == "-y").unwrap();
+        assert_eq!(args[x_idx + 1], "120");
+        assert_eq!(args[y_idx + 1], "40");
+    }
+
+    #[test]
+    fn test_build_create_args_with_command() {
+        let args = build_create_args(
+            "test_session",
+            "/tmp/work",
+            &[],
+            Some(["claude".to_string()].as_slice()),
+            None,
+        );
+        assert_eq!(args.last().unwrap(), "claude");
+    }
+
+    /// A multi-word command stays separate argv words, so tmux execs it
+    /// directly instead of joining it for `default-shell -c`.
+    #[test]
+    fn test_build_create_args_keeps_command_words_separate() {
+        let argv = ["bash".to_string(), "/tmp/aoe-pane-env-x y".to_string()];
+        let args = build_create_args("s", "/tmp/work", &[], Some(argv.as_slice()), None);
+        assert_eq!(
+            args,
+            vec![
+                "new-session",
+                "-d",
+                "-s",
+                "s",
+                "-c",
+                "/tmp/work",
+                "bash",
+                "/tmp/aoe-pane-env-x y",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_exec_shell_argv_execs_the_shell_without_tmux_default_shell() {
+        let _env = crate::session::test_support::EnvGuard::set(&[("SHELL", "/opt/my shell/fish")]);
+        assert_eq!(
+            exec_shell_argv("/opt/my shell/fish"),
+            vec![
+                crate::session::environment::user_posix_shell(),
+                "-c".to_string(),
+                "exec '/opt/my shell/fish'".to_string(),
+            ]
+        );
+        assert_eq!(crate::session::environment::user_posix_shell(), "bash");
+    }
+
+    #[test]
+    fn test_build_create_args_with_size_and_command() {
+        let args = build_create_args(
+            "test_session",
+            "/tmp/work",
+            &[],
+            Some(["claude".to_string()].as_slice()),
+            Some((80, 24)),
+        );
+
+        // Size args should be present
+        assert!(args.contains(&"-x".to_string()));
+        assert!(args.contains(&"80".to_string()));
+        assert!(args.contains(&"-y".to_string()));
+        assert!(args.contains(&"24".to_string()));
+
+        // Command should be last
+        assert_eq!(args.last().unwrap(), "claude");
     }
 
     #[test]
@@ -5949,7 +6282,10 @@ mod tests {
         );
 
         let respawned = session
-            .respawn_dead_pane("/tmp", Some("sleep 30"))
+            .respawn_dead_pane(
+                "/tmp",
+                Some(["sleep".to_string(), "30".to_string()].as_slice()),
+            )
             .expect("respawn_dead_pane should succeed");
         assert!(respawned, "respawn_dead_pane should report it acted");
 
@@ -5965,7 +6301,10 @@ mod tests {
         );
 
         let respawned_again = session
-            .respawn_dead_pane("/tmp", Some("sleep 30"))
+            .respawn_dead_pane(
+                "/tmp",
+                Some(["sleep".to_string(), "30".to_string()].as_slice()),
+            )
             .expect("respawn_dead_pane on live pane should not error");
         assert!(
             !respawned_again,
@@ -6039,8 +6378,20 @@ mod tests {
         );
     }
 
-    /// A readiness wait on one pane reads only that pane, and ends without waiting out its
-    /// budget once the pane is gone or shows a dialog the caller passed.
+    #[test]
+    #[serial_test::serial]
+    fn test_respawn_dead_pane_no_session() {
+        let session = Session::from_name("aoe_test_nonexistent_session_xyz");
+        let result = session
+            .respawn_dead_pane("/tmp", Some(["zsh".to_string()].as_slice()))
+            .expect("respawn_dead_pane should not error on missing session");
+        assert!(
+            !result,
+            "respawn_dead_pane should return false for missing session"
+        );
+    }
+
+    /// A readiness wait targets one pane and stops when it dies or shows a blocker.
     #[test]
     fn wait_until_ready_in_reports_its_pane_and_its_blockers() {
         if !tmux_available() {

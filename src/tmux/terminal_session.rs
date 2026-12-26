@@ -73,6 +73,17 @@ fn host_pane_inputs(
     (pairs, cmd)
 }
 
+/// The argv for a container terminal's command string, run by aoe's POSIX
+/// shell. Three words make tmux exec it directly; a single string would go
+/// through tmux's `default-shell -c`, which may be a non-POSIX login shell.
+fn container_pane_argv(command: String) -> Vec<String> {
+    vec![
+        crate::session::environment::user_posix_shell(),
+        "-c".to_string(),
+        command,
+    ]
+}
+
 /// Resolve a shell name or path to an absolute path via a PATH lookup.
 ///
 /// tmux's `default-shell` rejects a bare name ("not a suitable shell: bash"),
@@ -270,7 +281,7 @@ impl PairedTerminal {
         // Claude Code's child environment inherited from the tmux server.
         let host = matches!(self.kind, TerminalKind::Host);
         let (mut env_file, pane_command) = if env_pairs.is_empty() && !host {
-            (None, effective_cmd)
+            (None, effective_cmd.map(container_pane_argv))
         } else {
             let file = EphemeralEnvFile::create(&launch_script_env(env_pairs), &[])?;
             let wrapped = file.wrap_command(effective_cmd.as_deref(), None)?;
@@ -681,6 +692,132 @@ mod tests {
         );
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn physical_creators_ignore_stale_positive_session_cache() {
+        crate::tmux::test_helpers::require_tmux!();
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _shell = crate::session::test_support::EnvGuard::set(&[("SHELL", "/bin/sh")]);
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        for kind in [
+            None,
+            Some(TerminalKind::Host),
+            Some(TerminalKind::Container),
+        ] {
+            let guard = TmuxTestSession::new("aoe_stale_positive_claim");
+            cache.force_present(&[guard.name()]);
+            match kind {
+                None => Session::from_name(guard.name()).create_with_size(
+                    "/tmp",
+                    Some("exec cat"),
+                    Some((80, 24)),
+                    "default",
+                ),
+                Some(kind) => PairedTerminal {
+                    name: guard.name().to_string(),
+                    kind,
+                }
+                .create_with_size(
+                    "/tmp",
+                    Some("exec cat"),
+                    Some((80, 24)),
+                    "default",
+                ),
+            }
+            .expect("a stale cached positive must not suppress physical creation");
+            let pane = crate::tmux::test_helpers::only_pane_id(guard.name());
+            crate::tmux::test_helpers::wait_for_pane_command(&pane, "cat");
+        }
+    }
+
+    /// A container command stays one `-c` argument behind aoe's POSIX shell,
+    /// so tmux execs that shell instead of its own `default-shell -c`.
+    #[test]
+    fn container_pane_argv_runs_the_command_under_the_posix_shell() {
+        let _env = crate::session::test_support::EnvGuard::set(&[("SHELL", "/usr/bin/fish")]);
+        assert_eq!(
+            container_pane_argv("docker exec -it c 'bash' -l".to_string()),
+            vec!["bash", "-c", "docker exec -it c 'bash' -l"]
+        );
+    }
+
+    #[test]
+    fn host_pane_inputs_inject_env_and_a_login_shell_only_on_the_host() {
+        let env = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        // (shell, command, home, path) -> (env, command)
+        let cases = [
+            (
+                (Some("/bin/zsh"), None, "/Users/me", "/usr/bin:/bin"),
+                (
+                    env(&[
+                        ("HOME", "/Users/me"),
+                        ("PATH", "/usr/bin:/bin"),
+                        ("SHELL", "/bin/zsh"),
+                    ]),
+                    Some("'/bin/zsh' -l"),
+                ),
+            ),
+            (
+                (Some("/bin/zsh"), Some("htop"), "/Users/me", "/bin"),
+                (
+                    env(&[
+                        ("HOME", "/Users/me"),
+                        ("PATH", "/bin"),
+                        ("SHELL", "/bin/zsh"),
+                    ]),
+                    Some("htop"),
+                ),
+            ),
+            (
+                (Some("/bin/bash"), None, "", ""),
+                (env(&[("SHELL", "/bin/bash")]), Some("'/bin/bash' -l")),
+            ),
+            // A container pane (no host shell) is passed through untouched.
+            (
+                (None, Some("bash -lc enter"), "/Users/me", "/bin"),
+                (vec![], Some("bash -lc enter")),
+            ),
+            ((None, None, "/Users/me", "/bin"), (vec![], None)),
+        ];
+        for ((shell, command, home, path), (want_env, want_command)) in cases {
+            let (got_env, got_command) = host_pane_inputs(shell, command, home, path);
+            assert_eq!(got_env, want_env, "{shell:?} {command:?}");
+            assert_eq!(
+                got_command.as_deref(),
+                want_command,
+                "{shell:?} {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn absolute_shell_resolves_bare_name_and_rejects_missing() {
+        // Hermetic: resolve against a controlled directory rather than the
+        // process `$PATH`, so the result does not depend on which shells the
+        // host happens to have installed. tmux's `default-shell` needs an
+        // absolute path; an unknown name yields None so create_with_size skips
+        // the option instead of failing `new-session`.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("aoe-test-shell");
+        std::fs::write(&bin, b"#!/bin/sh\n").expect("write shim");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let paths = Some(dir.path().as_os_str());
+        // `which_in` returns the search dir joined with the name verbatim, so
+        // the resolved path equals the planted shim exactly.
+        let resolved = absolute_shell_in("aoe-test-shell", paths).expect("shim must resolve");
+        assert_eq!(std::path::Path::new(&resolved), bin);
+        assert_eq!(absolute_shell_in("aoe-not-a-real-shell-xyzzy", paths), None);
+    }
+
     /// #5499: inherited values reach the pane through the launch script, and
     /// tmux's argv carries only that script's path.
     #[cfg(unix)]
@@ -774,10 +911,10 @@ mod tests {
             let argv = std::fs::read_to_string(&argv_log).unwrap();
             assert!(argv.contains("new-session"), "{name}: {argv}");
             assert!(!argv.contains(secret), "{name} leaked into argv: {argv}");
+            // The launch script is its own argv word, so tmux execs it without a shell.
             let script = argv
                 .lines()
-                .find(|line| line.starts_with("exec "))
-                .and_then(|line| line.rsplit('\'').nth(1))
+                .find(|line| line.contains(crate::tmux::utils::PANE_ENV_FILE_PREFIX))
                 .unwrap_or_else(|| panic!("{name}: no launch script in argv: {argv}"));
             assert!(
                 !std::path::Path::new(script).exists(),

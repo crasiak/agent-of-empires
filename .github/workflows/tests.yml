@@ -307,6 +307,10 @@ jobs:
         # rather than passing as a green run with the guard gone.
         run: |
           echo "TMPDIR=${TMPDIR:-unset}"
+          for term in keeps_command_words_separate exec_shell_argv; do
+            listed="$(cargo nextest list --lib -E "test($term)" --message-format oneline)"
+            grep -q "$term" <<<"$listed" || { echo "missing shell-argv test: $term"; exit 1; }
+          done
           cargo nextest run --no-fail-fast
       - name: Exercise bounded plugin staging
         if: matrix.leg == 'core-rest' && github.event_name != 'push'
