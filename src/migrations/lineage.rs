@@ -38,20 +38,41 @@ fn marked(app: &AnchoredDir) -> Result<bool> {
     Ok(true)
 }
 
+/// The first fork migration (v042_afk_control) creates this private directory, and no
+/// upstream release creates it, so fork main stores at cursors 42 through 82 carry it even
+/// when no lineage marker was ever written.
+const FORK_AFK_ROOT: &str = "afk";
+const FORK_AFK_INTRODUCED: u32 = 42;
+
+fn fork_afk_root(app: &AnchoredDir) -> Result<bool> {
+    let Some(stat) = app.entry_stat(Path::new(FORK_AFK_ROOT))? else {
+        return Ok(false);
+    };
+    Ok(stat.st_mode & libc::S_IFMT == libc::S_IFDIR
+        && stat.st_uid == unsafe { libc::geteuid() }
+        && stat.st_mode & 0o077 == 0)
+}
+
 /// Bound to the published fork and upstream v1.30 histories. Version compatibility
 /// must be checked first; later upstream releases need a fresh collision review.
-pub(super) fn admit(app: &Path, cursor: u32, runner_held: bool) -> Result<()> {
+///
+/// Admitted without a marker:
+/// - cursors 83 and above, which only the fork wrote;
+/// - no `.schema_version` at all, even when Home Manager or Ledger seeded config first,
+///   because no release has run there yet (fork main migrated such a dir from 0);
+/// - cursors 42 through 82 holding the fork's private `afk` root, which is what a fork
+///   main run that stopped partway leaves behind.
+pub(super) fn admit(app: &Path, cursor: u32) -> Result<()> {
     let app = AnchoredDir::open(app)?;
     if marked(&app)? || cursor >= 83 {
         return Ok(());
     }
     let no_cursor = app.entry_stat(Path::new(".schema_version"))?.is_none();
-    let empty = app
-        .read_dir_complete(Path::new(""), 2)?
-        .iter()
-        .all(|name| runner_held && name == ".migration-runner.lock");
+    if cursor == 0 && no_cursor {
+        return Ok(());
+    }
     ensure!(
-        cursor == 0 && no_cursor && empty,
+        cursor >= FORK_AFK_INTRODUCED && fork_afk_root(&app)?,
         "data schema cursor {cursor}: the history cannot be identified as the maintained fork; \
          nothing was changed. Raw upstream imports are unsupported. Preserve the directory and \
          use the maintained-fork recovery workflow with verified history; do not lower the cursor \
@@ -78,18 +99,45 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
-    fn only_a_truly_empty_unversioned_app_is_fresh() {
+    fn an_unversioned_app_is_fresh_even_with_seeded_config() {
         let app = tempfile::tempdir().unwrap();
-        admit(app.path(), 0, false).unwrap();
+        admit(app.path(), 0).unwrap();
+        fs::write(app.path().join("config.toml"), b"[session]\n").unwrap();
+        fs::create_dir_all(app.path().join("profiles/personal")).unwrap();
+        fs::write(app.path().join("profiles/personal/config.toml"), b"").unwrap();
+        admit(app.path(), 0).unwrap();
         fs::write(app.path().join(".schema_version"), b"0").unwrap();
-        assert!(admit(app.path(), 0, false).is_err());
-        fs::remove_file(app.path().join(".schema_version")).unwrap();
-        fs::write(app.path().join("retained"), b"original bytes").unwrap();
-        assert!(admit(app.path(), 0, false).is_err());
+        assert!(admit(app.path(), 0).is_err());
         assert_eq!(
-            fs::read(app.path().join("retained")).unwrap(),
-            b"original bytes"
+            fs::read(app.path().join("config.toml")).unwrap(),
+            b"[session]\n"
         );
+    }
+
+    #[test]
+    fn a_partial_fork_main_run_is_identified_by_its_private_afk_root() {
+        use std::os::unix::fs::PermissionsExt;
+        for cursor in [41, 42, 61, 72, 82] {
+            let app = tempfile::tempdir().unwrap();
+            fs::write(app.path().join(".schema_version"), cursor.to_string()).unwrap();
+            let root = app.path().join(FORK_AFK_ROOT);
+            fs::create_dir(&root).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                admit(app.path(), cursor).is_err(),
+                "shared root, cursor {cursor}"
+            );
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(
+                admit(app.path(), cursor).is_ok(),
+                cursor >= 42,
+                "cursor {cursor}"
+            );
+        }
+        let app = tempfile::tempdir().unwrap();
+        fs::write(app.path().join(".schema_version"), b"61").unwrap();
+        fs::write(app.path().join(FORK_AFK_ROOT), b"not a directory").unwrap();
+        assert!(admit(app.path(), 61).is_err());
     }
 
     #[test]
@@ -97,9 +145,9 @@ mod tests {
         for cursor in [0, 40, 72, 79, 81, 82, 83, 86, 87, 95, 96] {
             let app = tempfile::tempdir().unwrap();
             fs::write(app.path().join(".schema_version"), cursor.to_string()).unwrap();
-            assert_eq!(admit(app.path(), cursor, false).is_ok(), cursor >= 83);
+            assert_eq!(admit(app.path(), cursor).is_ok(), cursor >= 83);
             publish(app.path()).unwrap();
-            admit(app.path(), cursor, false).unwrap();
+            admit(app.path(), cursor).unwrap();
             let before = fs::read(app.path().join(MARKER)).unwrap();
             publish(app.path()).unwrap();
             assert_eq!(fs::read(app.path().join(MARKER)).unwrap(), before);
@@ -111,14 +159,14 @@ mod tests {
         ] {
             let app = tempfile::tempdir().unwrap();
             fs::write(app.path().join(MARKER), body).unwrap();
-            assert!(admit(app.path(), 86, false).is_err());
+            assert!(admit(app.path(), 86).is_err());
             assert_eq!(fs::read_to_string(app.path().join(MARKER)).unwrap(), body);
         }
         let app = tempfile::tempdir().unwrap();
         let other = tempfile::NamedTempFile::new().unwrap();
         fs::write(other.path(), CONTENT).unwrap();
         symlink(other.path(), app.path().join(MARKER)).unwrap();
-        assert!(admit(app.path(), 86, false).is_err());
+        assert!(admit(app.path(), 86).is_err());
         assert_eq!(fs::read(other.path()).unwrap(), CONTENT);
     }
 }

@@ -1714,7 +1714,6 @@ mod tests {
         let temp = isolate_app_dir();
         let dir = app_dir(&temp);
         purge_owners::initialize(&dir).unwrap();
-        crate::session::test_support::mark_fork_lineage(&dir);
         let profiles = dir.join("profiles");
         let stray = "work 0123456789abcdef Some Title";
         fs::create_dir_all(profiles.join(stray)).unwrap();
@@ -1756,7 +1755,6 @@ mod tests {
             let temp = isolate_app_dir();
             let dir = app_dir(&temp);
             purge_owners::initialize(&dir).unwrap();
-            crate::session::test_support::mark_fork_lineage(&dir);
             for name in ["default", "alpha", "zeta"] {
                 fs::create_dir_all(dir.join("profiles").join(name)).unwrap();
             }
@@ -1785,7 +1783,6 @@ mod tests {
             let temp = isolate_app_dir();
             let dir = app_dir(&temp);
             purge_owners::initialize(&dir).unwrap();
-            crate::session::test_support::mark_fork_lineage(&dir);
             create_profile("source").unwrap();
             create_profile("keep").unwrap();
             let storage = Storage::new_unwatched("source").unwrap();
@@ -1968,7 +1965,6 @@ mod tests {
         let temp = isolate_app_dir();
         let dir = app_dir(&temp);
         purge_owners::initialize(&dir).unwrap();
-        crate::session::test_support::mark_fork_lineage(&dir);
         fs::create_dir_all(dir.join("profiles").join("real")).unwrap();
 
         let too_long = "a".repeat(65);

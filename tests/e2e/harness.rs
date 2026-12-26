@@ -529,8 +529,8 @@ last_seen_version = "{}"
             env!("CARGO_PKG_VERSION")
         );
         std::fs::write(config_dir.join("config.toml"), config_content).expect("write config.toml");
-        // The seeded config makes this app dir non-empty before its first run, so name it as
-        // fork history; otherwise migration admission refuses it as an unidentified import.
+        // Several e2e tests seed or lower the cursor below 83, where admission needs the fork
+        // marker; seeded config alone is admitted without it.
         std::fs::write(
             config_dir.join(".schema_lineage"),
             "lineage = \"crasiak-fork\"\n",

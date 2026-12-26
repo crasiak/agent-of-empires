@@ -184,14 +184,13 @@ fn snapshot(root: &Path) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>> {
 #[test]
 #[serial]
 fn frozen_upstream_v1_26_0_refuses_without_changing_the_store() -> Result<()> {
-    for missing_cursor in [false, true] {
+    // Without its cursor the store looks like a never-run dir, which is admitted as fresh
+    // (Home Manager and Ledger seed config first); only the cursor-63 store is checked.
+    {
         let _temp = hermetic_home();
         let app = agent_of_empires::session::get_app_dir()?;
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/app-dirs/v1.26.0");
         copy_tree(&fixture, &app)?;
-        if missing_cursor {
-            fs::remove_file(app.join(".schema_version"))?;
-        }
         let before = snapshot(&app)?;
         let error = agent_of_empires::migrations::run_migrations()
             .unwrap_err()
