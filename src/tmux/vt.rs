@@ -3345,6 +3345,13 @@ impl VtChannel {
             deadline,
         )
     }
+
+    #[cfg(test)]
+    pub(crate) fn sample(&self, max_lines: usize) -> VtSample {
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+        self.sample_with_deadline(max_lines, &deadline)
+    }
+
     pub(crate) fn sample_with_deadline(
         &self,
         max_lines: usize,

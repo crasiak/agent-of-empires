@@ -1891,12 +1891,6 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
     batch_pane_inventory().map(|inventory| inventory.metadata)
 }
 
-pub(crate) fn batch_pane_metadata_before(
-    deadline: &TmuxCommandDeadline,
-) -> anyhow::Result<HashMap<String, PaneMetadata>> {
-    batch_pane_inventory_before(deadline).map(|inventory| inventory.metadata)
-}
-
 fn parse_pane_metadata(output: &str) -> HashMap<String, PaneMetadata> {
     let mut map = HashMap::new();
     // Lowest window index per session, and the window each kept pane came from.

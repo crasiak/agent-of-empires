@@ -3625,7 +3625,10 @@ mod tests {
                 &mut prev,
                 &tracking,
                 &Default::default(),
-                Some(&metadata),
+                Some(&crate::tmux::PaneInventory {
+                    metadata,
+                    unavailable: Default::default(),
+                }),
                 &Default::default(),
             );
             let fresh = loaded

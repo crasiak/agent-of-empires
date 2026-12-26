@@ -3750,7 +3750,6 @@ mod tests {
         assert!(!worker.capture_identity_is_current("a", before));
     }
 
-    #[test]
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]

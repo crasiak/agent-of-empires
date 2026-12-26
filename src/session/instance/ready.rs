@@ -198,7 +198,7 @@ impl Instance {
     }
 
     pub(super) fn positive_pane_readiness(&self) -> Result<bool> {
-        let panes = crate::tmux::batch_pane_metadata()?;
+        let panes = crate::tmux::batch_pane_inventory()?;
         let Some((_, pane)) = crate::tmux::agent_pane_metadata_in(&panes, &self.id, &self.title)?
         else {
             return Ok(false);
@@ -319,7 +319,7 @@ impl Instance {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3000);
         let tmux_deadline = crate::tmux::TmuxCommandDeadline::until(deadline);
         loop {
-            let panes = crate::tmux::batch_pane_metadata_before(&tmux_deadline)
+            let panes = crate::tmux::batch_pane_inventory_before(&tmux_deadline)
                 .map_err(|error| self.probe_failure_cause(error))?;
             let Some((_, pane)) =
                 crate::tmux::agent_pane_metadata_in(&panes, &self.id, &self.title)
@@ -486,7 +486,7 @@ mod tests {
         let pane = crate::tmux::test_helpers::only_pane_id(&name);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            let panes = crate::tmux::batch_pane_metadata().unwrap();
+            let panes = crate::tmux::batch_pane_inventory().unwrap();
             let (_, observed) =
                 crate::tmux::agent_pane_metadata_in(&panes, &instance.id, &instance.title)
                     .expect("unambiguous boot-shell target")

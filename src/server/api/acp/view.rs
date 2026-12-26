@@ -4258,7 +4258,7 @@ mod tests {
                 "operator must explicitly close the exact unproven pane"
             );
             assert!(crate::tmux::agent_pane_metadata_in(
-                &crate::tmux::batch_pane_metadata()?,
+                &crate::tmux::batch_pane_inventory()?,
                 &source.id,
                 &source.title
             )?

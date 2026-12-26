@@ -2284,7 +2284,6 @@ impl Session {
         text: &str,
         enter_delay_ms: u64,
     ) -> Result<()> {
-        let target = input.id();
         let delivery = submit_text(text);
         tracing::debug!(target: "tmux.command",
             "send_keys_with_delay: bytes={} lines={} paste={} target={}",
