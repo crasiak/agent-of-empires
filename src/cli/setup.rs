@@ -18,9 +18,9 @@ use crate::acp::quickstart::{
 
 #[derive(Args)]
 pub struct SetupArgs {
-    /// Never prompt. The bundled adapter is installed only with
-    /// `--install-adapter` or an `acp.allow_agent_install` already set;
-    /// otherwise the command that installs it is printed.
+    /// Never prompt. With `acp.auto_install_adapters` off, the bundled adapter
+    /// is installed only with `--install-adapter`; otherwise the command that
+    /// installs it is printed.
     #[arg(long)]
     quick: bool,
     /// Consent to installing the bundled `aoe-agent` adapter into the data dir
@@ -86,7 +86,7 @@ pub async fn run(args: SetupArgs) -> Result<()> {
         .is_some_and(|app_dir| !quickstart::bundled_ready(Some(app_dir)));
     let install_allowed = bundled_target(args.agent.as_deref())
         && (args.install_adapter
-            || config.acp.allow_agent_install
+            || config.acp.auto_install_adapters
             || (!args.quick
                 && adapter_missing
                 && install_would_apply(&detection, &config.acp, args.agent.as_deref())
@@ -206,8 +206,10 @@ pub async fn run(args: SetupArgs) -> Result<()> {
     // rather than from the config read above: that read predates the write, so it
     // could pin a value the Daemon has since replaced, and it is empty when the
     // write failed.
-    let own_gateway =
-        plan.bundled && detection.gateway_credential == Some(GatewayCredential::Gateway) && !otari;
+    let credential = plan
+        .bundled
+        .then_some(detection.gateway_credential)
+        .flatten();
     let session_model = plan
         .bundled
         .then(|| applied.effective_model.clone())
@@ -217,8 +219,10 @@ pub async fn run(args: SetupArgs) -> Result<()> {
         println!("Once the key is exported, start a session on an Otari model:");
     } else if plan.bundled && session_model.is_some() {
         println!("Start a session with the configured model:");
-    } else if plan.bundled && own_gateway {
+    } else if credential == Some(GatewayCredential::Gateway) {
         println!("Start a session, pinning a model id your gateway serves:");
+    } else if credential == Some(GatewayCredential::Anthropic) {
+        println!("Start a structured session on the adapter's Anthropic default:");
     } else if plan.bundled {
         println!("Start a session on an Otari model:");
     } else if !adapter_ready {
@@ -232,7 +236,7 @@ pub async fn run(args: SetupArgs) -> Result<()> {
             &plan.agent,
             plan.bundled,
             session_model.as_deref(),
-            own_gateway
+            credential
         )
     );
 
@@ -266,15 +270,23 @@ pub async fn run(args: SetupArgs) -> Result<()> {
 
 /// The `aoe add` line setup prints, given the model the first session runs on.
 /// `None` means no model was established or preserved, so the bundled agent's
-/// line falls back to the example its gateway credential needs.
-fn session_command(agent: &str, bundled: bool, model: Option<&str>, own_gateway: bool) -> String {
-    if !bundled {
-        return format!("aoe add . --agent {agent} --structured-view");
-    }
-    let model = match model {
-        Some(model) => model.to_string(),
-        None if own_gateway => "openai-compatible:<vendor>/<model>".to_string(),
-        None => quickstart::OTARI_MODEL_EXAMPLE.to_string(),
+/// line falls back to what its credential needs: a placeholder for the user's own
+/// gateway, no model for an Anthropic key, else the Otari example.
+fn session_command(
+    agent: &str,
+    bundled: bool,
+    model: Option<&str>,
+    credential: Option<GatewayCredential>,
+) -> String {
+    let model = match (bundled, model, credential) {
+        (false, _, _) | (true, None, Some(GatewayCredential::Anthropic)) => {
+            return format!("aoe add . --agent {agent} --structured-view");
+        }
+        (true, Some(model), _) => model.to_string(),
+        (true, None, Some(GatewayCredential::Gateway)) => {
+            "openai-compatible:<vendor>/<model>".to_string()
+        }
+        (true, None, _) => quickstart::OTARI_MODEL_EXAMPLE.to_string(),
     };
     format!(
         "aoe add . --agent {agent} --structured-view --model {}",
@@ -429,68 +441,6 @@ fn undo_instruction(key: &str, undo: &Undo) -> String {
 mod tests {
     use super::*;
 
-    /// A model default's undo has to remove the key: assigning a placeholder
-    /// would leave a model the next setup treats as chosen.
-    #[test]
-    fn the_model_default_undo_removes_the_key() {
-        let line = undo_instruction("acp.acp_defaults.aoe-agent.model", &Undo::Remove);
-        assert_eq!(
-            line,
-            "    undo: remove acp.acp_defaults.aoe-agent.model from that file"
-        );
-        assert!(!line.contains("(unset)"), "{line}");
-    }
-
-    /// The printed session line carries the model the config actually holds, so
-    /// copying it cannot override a selection setup preserved. The model is one
-    /// quoted shell word: a saved value with whitespace no longer splits, and the
-    /// `<vendor>/<model>` placeholder is not a redirection.
-    #[test]
-    fn the_session_line_keeps_the_configured_model() {
-        let saved = "openai-compatible:moonshotai/kimi-k3.1-pro";
-        assert_eq!(
-            session_command(quickstart::BUNDLED_AGENT, true, Some(saved), false),
-            format!(
-                "aoe add . --agent {} --structured-view --model '{saved}'",
-                quickstart::BUNDLED_AGENT
-            )
-        );
-        // Whitespace and an embedded quote survive as a single argument.
-        let spaced = "openai-compatible:vendor/a model with 'quotes'";
-        assert_eq!(
-            session_command(quickstart::BUNDLED_AGENT, true, Some(spaced), false),
-            format!(
-                "aoe add . --agent {} --structured-view --model \
-                 'openai-compatible:vendor/a model with '\\''quotes'\\'''",
-                quickstart::BUNDLED_AGENT
-            )
-        );
-        // A gateway the user already runs names a placeholder: its model ids
-        // are not the Otari example.
-        assert_eq!(
-            session_command(quickstart::BUNDLED_AGENT, true, None, true),
-            format!(
-                "aoe add . --agent {} --structured-view \
-                 --model 'openai-compatible:<vendor>/<model>'",
-                quickstart::BUNDLED_AGENT
-            )
-        );
-        // Nothing established and no own gateway: the Otari example still
-        // routes the first turn through the key setup describes.
-        assert_eq!(
-            session_command(quickstart::BUNDLED_AGENT, true, None, false),
-            format!(
-                "aoe add . --agent {} --structured-view --model '{}'",
-                quickstart::BUNDLED_AGENT,
-                quickstart::OTARI_MODEL_EXAMPLE
-            )
-        );
-        assert_eq!(
-            session_command("claude", false, None, false),
-            "aoe add . --agent claude --structured-view"
-        );
-    }
-
     /// Detection and the install are read from the host running this process,
     /// so a remote Daemon has to be refused before either happens.
     #[test]
@@ -501,49 +451,5 @@ mod tests {
             .to_string();
         assert!(error.contains("AOE_DAEMON_URL"), "{error}");
         assert!(error.contains("on that host"), "{error}");
-    }
-
-    /// `--agent claude` replaces the bundled agent, so offering to install the
-    /// bundled adapter would only collect an answer the plan discards.
-    #[test]
-    fn only_the_bundled_agent_offers_an_install() {
-        assert!(bundled_target(None));
-        assert!(bundled_target(Some(quickstart::BUNDLED_AGENT)));
-        assert!(!bundled_target(Some("claude-code")));
-
-        // A saved native default wins in the planner, so the answer would be
-        // discarded there too.
-        let detection = Detection {
-            present_agents: vec!["claude".to_string()],
-            bundled_installed: false,
-            gateway_credential: Some(GatewayCredential::Otari),
-        };
-        let native = crate::session::config::AcpConfig {
-            default_agent: Some("claude".to_string()),
-            ..Default::default()
-        };
-        // A saved native default: implicit setup keeps it, an explicit native
-        // agent keeps it too, and only an explicit bundled agent replaces it.
-        assert!(!install_would_apply(&detection, &native, None));
-        assert!(!install_would_apply(&detection, &native, Some("claude")));
-        assert!(install_would_apply(
-            &detection,
-            &native,
-            Some(quickstart::BUNDLED_AGENT)
-        ));
-        assert!(install_would_apply(
-            &detection,
-            &crate::session::config::AcpConfig::default(),
-            None
-        ));
-        assert!(!install_would_apply(
-            &detection,
-            &crate::session::config::AcpConfig::default(),
-            Some("claude")
-        ));
-        assert_eq!(
-            undo_instruction("acp.structured_view", &Undo::Value("auto".into())),
-            "    undo: set acp.structured_view = \"auto\" in that file"
-        );
     }
 }

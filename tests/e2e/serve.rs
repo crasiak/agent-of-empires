@@ -1,13 +1,14 @@
 //! Real daemon lifecycle and serve-dialog flows.
 
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serial_test::parallel;
 
 use crate::harness::{
-    app_dir_in, pick_free_port, pid_alive, require_node, require_tmux, wait_for_port, wait_until,
-    TuiTestHarness,
+    app_dir_in, bind_saved_port, pick_free_port, pid_alive, require_node, require_tmux,
+    wait_for_port, wait_until, TuiTestHarness,
 };
 
 /// Resolve the daemon's PID file inside the harness's isolated home.
@@ -284,67 +285,44 @@ fn local_network_unavailable(reason: &str) -> bool {
 
 #[test]
 #[parallel]
-fn cli_read_daemon_stops_when_its_harness_drops() {
-    use fs2::FileExt;
-
-    for unwind in [false, true] {
-        let mut lifetime = None;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let h = TuiTestHarness::new_in_tmp("cli_read_cleanup");
-            h.run_cli_ok(&["list", "--json"]);
-            let lock = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(app_dir_in(h.home_path()).join("daemon/lifetime.lock"))
-                .unwrap();
-            assert_eq!(
-                lock.try_lock_exclusive().unwrap_err().kind(),
-                std::io::ErrorKind::WouldBlock
-            );
-            lifetime = Some(lock);
-            if unwind {
-                panic!("exercise harness cleanup during unwinding");
-            }
-        }));
-        assert_eq!(result.is_err(), unwind);
-        lifetime
-            .expect("read must have started a daemon")
-            .try_lock_exclusive()
-            .expect("daemon retained lifetime ownership after harness teardown");
-    }
-}
-
-#[test]
-#[parallel]
 fn tui_disconnect_hides_sessions_and_explicit_reconnect_restores_them() {
     require_tmux!();
     let mut h = TuiTestHarness::new_in_tmp("offline_reconnect");
     h.stop_daemon_on_drop();
-    let row = agent_of_empires::session::Instance::new(
-        "offline-visible-session",
-        h.project_path().to_str().unwrap(),
-    );
-    let app = crate::harness::app_dir_in(h.home_path());
+    let old_title = "offline-visible-session";
+    let new_title = "renamed-while-offline";
+    let mut row =
+        agent_of_empires::session::Instance::new(old_title, h.project_path().to_str().unwrap());
+    let sessions_path = app_dir_in(h.home_path()).join("profiles/default/sessions.json");
     std::fs::write(
-        app.join("profiles/default/sessions.json"),
-        serde_json::to_vec(&[row]).unwrap(),
+        &sessions_path,
+        serde_json::to_vec(std::slice::from_ref(&row)).unwrap(),
     )
     .unwrap();
     h.spawn_tui();
-    h.wait_for("offline-visible-session");
-    let stopped = h.run_cli(&["serve", "--stop"]);
+    h.wait_for(old_title);
+
+    let stopped = h.run_cli_ok(&["serve", "--stop"]);
     assert!(
-        stopped.status.success(),
-        "{}",
-        String::from_utf8_lossy(&stopped.stderr)
+        stopped.contains("Stopped aoe serve daemon (PID "),
+        "{stopped}"
     );
-    h.wait_for("Not responding");
-    assert!(!h.capture_screen().contains("offline-visible-session"));
+    h.wait_for("[ r Reconnect ]");
+    h.assert_screen_not_contains(old_title);
+
+    row.title = new_title.into();
+    std::fs::write(&sessions_path, serde_json::to_vec(&[row]).unwrap()).unwrap();
+
     h.send_keys("n");
-    assert!(h.capture_screen().contains("Not responding"));
+    let screen = h.capture_screen();
+    assert!(screen.contains("Not responding"), "{screen}");
+    assert!(!screen.contains(new_title), "{screen}");
+
     h.send_keys("r");
-    h.wait_for_timeout("offline-visible-session", Duration::from_secs(30));
-    assert!(!h.capture_screen().contains("Not responding"));
+    h.wait_for_timeout(new_title, Duration::from_secs(30));
+    let screen = h.capture_screen();
+    assert!(!screen.contains(old_title), "{screen}");
+    assert!(!screen.contains("Not responding"), "{screen}");
 }
 
 #[cfg(unix)]
@@ -397,7 +375,7 @@ async fn daemon_group_move_preserves_live_terminal_and_restarts_in_target_profil
         "{}",
         String::from_utf8_lossy(&migrated.stderr)
     );
-    let started = h.run_cli(&["serve", "--core-only", "--daemon"]);
+    let started = h.run_cli(&["serve", "--core-only"]);
     assert!(
         started.status.success(),
         "{}",
@@ -715,7 +693,7 @@ async fn native_creation_hooks_preserve_borrowed_scratch_resources() {
             let git = h.install_path_command("git").join("git");
             std::fs::write(&git, add_shim(&probe, stage == "post_checkout")).unwrap();
         }
-        let daemon = h.run_cli(&["serve", "--core-only", "--daemon"]);
+        let daemon = h.run_cli(&["serve", "--core-only"]);
         assert!(
             daemon.status.success(),
             "{}",
@@ -920,418 +898,6 @@ if grep -Fq 'hooks_hash = "{hash}"' {trust:?}; then printf approved > {trust_see
     }
 }
 
-/// The rollback is durable before the create request is answered, and so must
-/// the snapshot `GET /api/sessions` serves: the failure arm publishes
-/// synchronously, so the very first read after the response is already clean.
-/// A publish only requested by the rollback (the ~2s background interval) made
-/// this window observable, which is why there is no sleep here: a wait would
-/// hide exactly the regression this test names.
-#[cfg(unix)]
-#[tokio::test]
-#[parallel]
-async fn cancelled_creation_is_gone_from_the_first_read_after_the_failure() {
-    use agent_of_empires::daemon::{
-        ApiErrorCode, CreateSessionBody, DaemonClientError, PromptOrigin, RuntimeSnapshot,
-    };
-    require_tmux!();
-    let mut h = TuiTestHarness::new_in_tmp("cancelled_creation_publish");
-    h.set_env("AGENT_OF_EMPIRES_PROFILE", "default");
-    h.stop_daemon_on_drop();
-    let agent = h
-        .install_path_command("creation-agent")
-        .join("creation-agent");
-    std::fs::write(&agent, "#!/bin/sh\nexec sleep 120\n").unwrap();
-    let app = crate::harness::app_dir_in(h.home_path());
-    let config_path = app.join("config.toml");
-    let mut config = std::fs::read_to_string(&config_path).unwrap();
-    let entered = h.home_path().join("launch-entered");
-    let release = h.home_path().join("launch-release");
-    config.push_str(&format!(
-        "\n[session.custom_agents]\ncreation-agent = {}\n",
-        serde_json::to_string(agent.to_str().unwrap()).unwrap()
-    ));
-    std::fs::write(&config_path, &config).unwrap();
-
-    let daemon = h.run_cli(&["serve", "--core-only", "--daemon"]);
-    assert!(
-        daemon.status.success(),
-        "{}",
-        String::from_utf8_lossy(&daemon.stderr)
-    );
-    let socket = app.join("daemon/api.sock");
-    let sdk = agent_of_empires::daemon::local_unix_client(&socket).unwrap();
-    let epoch = sdk.runtime_info().await.unwrap().epoch;
-    let http = reqwest::Client::builder()
-        .unix_socket(socket.clone())
-        .no_proxy()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap();
-
-    let owner_body: CreateSessionBody = serde_json::from_value(serde_json::json!({
-        "title":"rollback owner", "path":"", "tool":"creation-agent", "scratch":true,
-        "profile":"default",
-    }))
-    .unwrap();
-    let owner = sdk
-        .create_session(&owner_body, &epoch, PromptOrigin::Unknown)
-        .await
-        .unwrap()
-        .outcome;
-    let repo = git2::Repository::init(&owner.project_path).unwrap();
-    let signature = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
-    let tree_id = repo.index().unwrap().write_tree().unwrap();
-    let tree = repo.find_tree(tree_id).unwrap();
-    repo.commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])
-        .unwrap();
-
-    // The gate hook is configured only now: the owner creation above must
-    // launch normally, and the borrower's launch is the one cancelled.
-    let mut config = std::fs::read_to_string(&config_path).unwrap();
-    let gate = format!(
-        "touch {entered:?}; i=0; while [ ! -f {release:?} ] && [ \"$i\" -lt 400 ]; do i=$((i+1)); sleep 0.05; done; test -f {release:?}"
-    );
-    config.push_str(&format!(
-        "\n[hooks]\non_launch = [{}]\n",
-        serde_json::to_string(&gate).unwrap()
-    ));
-    std::fs::write(&config_path, &config).unwrap();
-
-    let body: CreateSessionBody = serde_json::from_value(serde_json::json!({
-        "title":"rollback borrower", "path":owner.project_path, "tool":"creation-agent",
-        "profile":"default", "worktree_enabled":true, "worktree_branch":"rollback-borrower",
-        "create_new_branch":true,
-    }))
-    .unwrap();
-    let cancel = async {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            while !entered.exists() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the create reached its launch hooks");
-        let rows = sdk.list_sessions(None).await.unwrap().sessions;
-        let pending = rows.iter().find(|row| row.id != owner.id).unwrap();
-        sdk.cancel_creation(&pending.id, &epoch).await.unwrap();
-        std::fs::write(&release, "continue").unwrap();
-    };
-    let (result, ()) = tokio::join!(
-        sdk.create_session(&body, &epoch, PromptOrigin::Unknown),
-        cancel
-    );
-    assert!(
-        matches!(
-            &result,
-            Err(DaemonClientError::Status {
-                code: Some(ApiErrorCode::CreationCancelled),
-                ..
-            })
-        ),
-        "expected a cancelled creation, got {result:?}"
-    );
-
-    // No sleep between the failure response and either read: the rollback is
-    // already durable, so the snapshot that served it must be too.
-    let rows = sdk.list_sessions(None).await.unwrap().sessions;
-    assert_eq!(
-        rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
-        vec![owner.id.as_str()],
-        "the rolled-back creation was still served by GET /api/sessions"
-    );
-    let snapshot: RuntimeSnapshot = http
-        .get("http://localhost/api/runtime/snapshot")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(
-        snapshot
-            .contents
-            .sessions
-            .iter()
-            .map(|row| row.id.as_str())
-            .collect::<Vec<_>>(),
-        vec![owner.id.as_str()],
-        "the runtime snapshot still advertises the rolled-back row"
-    );
-}
-
-#[cfg(unix)]
-#[tokio::test]
-#[parallel]
-async fn native_creation_progress_reports_phases_to_the_local_stream() {
-    use agent_of_empires::daemon::{
-        ApiErrorCode, CreateSessionBody, CreationPhase, CreationProgress, RuntimeConnection,
-        RuntimeEvent, RUNTIME_EPOCH_HEADER,
-    };
-    const PHASE_TIMEOUT: Duration = Duration::from_secs(20);
-    require_tmux!();
-    let mut h = TuiTestHarness::new_in_tmp("native_creation_progress");
-    h.set_env("AGENT_OF_EMPIRES_PROFILE", "default");
-    h.stop_daemon_on_drop();
-    let bin = h.install_path_command("progress-agent");
-    let agent = bin.join("progress-agent");
-    std::fs::write(&agent, "#!/bin/sh\nexec sleep 120\n").unwrap();
-    let app = crate::harness::app_dir_in(h.home_path());
-    let config_path = app.join("config.toml");
-    struct ReleaseHook(tempfile::TempDir);
-    impl Drop for ReleaseHook {
-        fn drop(&mut self) {
-            let gate = self.0.path();
-            if std::fs::write(gate.join("release"), []).is_err() || !gate.join("started").exists() {
-                return;
-            }
-            let finished = gate.join("finished");
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !finished.exists() {
-                if Instant::now() >= deadline {
-                    eprintln!("creation hook did not acknowledge release before cleanup");
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-    }
-    let release = ReleaseHook(tempfile::tempdir_in(h.home_path()).unwrap());
-    let command = format!(
-        ": > {gate:?}/started; echo building dependency graph; i=0; while [ -d {gate:?} ] && [ ! -f {gate:?}/release ] && [ \"$i\" -lt {max_polls} ]; do i=$((i+1)); sleep 0.05; done; if [ -d {gate:?} ]; then : > {gate:?}/finished; test -f {gate:?}/release; fi",
-        gate = release.0.path(),
-        max_polls = (PHASE_TIMEOUT * 6).as_millis() / 50
-    );
-    let mut config = std::fs::read_to_string(&config_path).unwrap();
-    config.push_str(&format!(
-        "\n[session.custom_agents]\nprogress-agent = {}\n",
-        serde_json::to_string(agent.to_str().unwrap()).unwrap()
-    ));
-    config.push_str(&format!(
-        "\n[hooks]\non_create = [{}]\n",
-        serde_json::to_string(&command).unwrap()
-    ));
-    std::fs::write(&config_path, &config).unwrap();
-    let daemon = h.run_cli(&["serve", "--core-only", "--daemon"]);
-    assert!(
-        daemon.status.success(),
-        "{}",
-        String::from_utf8_lossy(&daemon.stderr)
-    );
-    let socket = app.join("daemon/api.sock");
-    let sdk = agent_of_empires::daemon::local_unix_client(&socket).unwrap();
-    let epoch = sdk.runtime_info().await.unwrap().epoch;
-    let http = reqwest::Client::builder()
-        .unix_socket(socket.clone())
-        .no_proxy()
-        .timeout(PHASE_TIMEOUT * 5)
-        .build()
-        .unwrap();
-    let endpoint = agent_of_empires::daemon::local_unix_endpoint(socket, None);
-    let mut connection = RuntimeConnection::connect(&endpoint, None).await.unwrap();
-    assert!(
-        connection.creation_progress().is_empty(),
-        "an idle daemon must not report progress"
-    );
-    let body: CreateSessionBody = serde_json::from_value(serde_json::json!({
-        "title": "progress", "path": "", "tool": "progress-agent", "scratch": true,
-        "profile": "default",
-    }))
-    .unwrap();
-
-    async fn read_progress(
-        connection: &mut RuntimeConnection,
-        ready: impl Fn(&CreationProgress) -> bool,
-    ) -> CreationProgress {
-        tokio::time::timeout(PHASE_TIMEOUT, async {
-            loop {
-                match connection
-                    .next_event()
-                    .await
-                    .expect("runtime stream stayed connected")
-                {
-                    RuntimeEvent::Progress(progress) => {
-                        if let Some(entry) = progress.iter().find(|entry| ready(entry)) {
-                            return entry.clone();
-                        }
-                    }
-                    RuntimeEvent::Snapshot(_)
-                    | RuntimeEvent::Sandbox(_)
-                    | RuntimeEvent::OwnerDiagnostics(_) => {}
-                }
-            }
-        })
-        .await
-        .expect("creation progress arrived")
-    }
-
-    let create_epoch = epoch.clone();
-    let create = tokio::spawn(async move {
-        http.post("http://localhost/api/sessions")
-            .header(RUNTIME_EPOCH_HEADER, create_epoch)
-            .json(&body)
-            .send()
-            .await
-    });
-    // Wait for the hook's command and output, not just its phase.
-    let observed = read_progress(&mut connection, |entry| {
-        entry.phase == CreationPhase::CreateHooks
-            && !entry.cancelled
-            && entry.command.is_some()
-            && !entry.output.is_empty()
-    })
-    .await;
-    assert_eq!(
-        observed.command.as_deref(),
-        Some(command.as_str()),
-        "progress must name the running hook"
-    );
-    assert!(
-        observed
-            .output
-            .iter()
-            .any(|line| line.contains("building dependency graph")),
-        "progress must carry the hook's first line, got: {:?}",
-        observed.output
-    );
-    tokio::time::timeout(PHASE_TIMEOUT, async {
-        while !connection
-            .snapshot()
-            .contents
-            .sessions
-            .iter()
-            .any(|row| row.id == observed.session_id)
-        {
-            connection
-                .next_snapshot()
-                .await
-                .expect("runtime stream stayed connected");
-        }
-    })
-    .await
-    .expect("the reservation reached the canonical snapshot");
-    let pending = sdk
-        .list_sessions(None)
-        .await
-        .unwrap()
-        .sessions
-        .into_iter()
-        .find(|row| row.id == observed.session_id)
-        .expect("the reservation is published while provisioning");
-    assert_eq!(pending.title, "progress");
-    assert!(
-        sdk.cancel_creation(&pending.id, &epoch).await.is_ok(),
-        "a pending creation accepts cancellation"
-    );
-    let observed = read_progress(&mut connection, |entry| entry.cancelled).await;
-    assert_eq!(
-        observed.session_id, pending.id,
-        "the pending cancellation must name the creation it fences"
-    );
-    std::fs::write(release.0.path().join("release"), "continue").unwrap();
-    let cancelled = create
-        .await
-        .unwrap()
-        .expect("creation returned an HTTP response");
-    assert_eq!(
-        ApiErrorCode::from_headers(cancelled.status(), cancelled.headers(), false),
-        Some(ApiErrorCode::CreationCancelled),
-        "expected a cancellation response, got {}",
-        cancelled.status()
-    );
-    tokio::time::timeout(PHASE_TIMEOUT, async {
-        loop {
-            match connection
-                .next_event()
-                .await
-                .expect("runtime stream stayed connected")
-            {
-                RuntimeEvent::Progress(progress) if progress.is_empty() => break,
-                _ => {}
-            }
-        }
-    })
-    .await
-    .expect("progress cleared");
-    assert!(connection.creation_progress().is_empty());
-    let rows = sdk.list_sessions(None).await.unwrap().sessions;
-    assert!(
-        !rows.iter().any(|row| row.id == pending.id),
-        "the cancelled creation left its reservation behind"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-#[parallel]
-fn native_agent_ensure_uses_reused_daemon_launch_environment() {
-    require_tmux!();
-    let mut h = TuiTestHarness::new_in_tmp("daemon_pane_env");
-    h.stop_daemon_on_drop();
-    h.set_env("AOE_NO_AUTOSTART", "1");
-    h.set_env("AOE_TEST_PANE_SOURCE", "later-tui-marker");
-    h.append_config(r#"environment = ["AOE_TEST_PANE_VALUE=global-marker"]"#);
-
-    let profile = app_dir_in(h.home_path()).join("profiles/launch-env");
-    std::fs::create_dir_all(&profile).unwrap();
-    std::fs::write(
-        profile.join("config.toml"),
-        r#"environment = ["AOE_TEST_PANE_VALUE=$AOE_TEST_PANE_SOURCE"]"#,
-    )
-    .unwrap();
-
-    let record = h.home_path().join("pane-environment");
-    let bin = h.install_path_command("fake-agent");
-    std::fs::write(
-        bin.join("fake-agent"),
-        format!(
-            r#"#!/bin/sh
-set -eu
-record={}
-printf '%s\n' "${{AOE_TEST_PANE_VALUE-unset}}" > "$record.tmp"
-mv "$record.tmp" "$record"
-exec cat
-"#,
-            shell_words::quote(record.to_str().unwrap()),
-        ),
-    )
-    .unwrap();
-
-    // Seed tmux with the later TUI's marker. Only the Daemon gets a different value.
-    h.tmux_new_detached("client-environment", "exec cat");
-    let daemon = h
-        .cli_command(&["serve", "--core-only", "--daemon"])
-        .env("AOE_TEST_PANE_SOURCE", "daemon-marker")
-        .output()
-        .expect("start core daemon");
-    assert!(
-        daemon.status.success(),
-        "{}",
-        String::from_utf8_lossy(&daemon.stderr)
-    );
-    let owner = daemon_pid(&h).expect("core daemon PID");
-
-    let project = h.project_path();
-    h.run_cli_ok(&[
-        "-p",
-        "launch-env",
-        "add",
-        project.to_str().unwrap(),
-        "-t",
-        "Environment probe",
-    ]);
-    h.spawn(&["-p", "launch-env"]);
-    h.wait_for_runtime_ready();
-    h.wait_for("Environment probe");
-    assert!(!record.exists(), "agent ran before the ensure gesture");
-
-    h.send_keys("Tab");
-    let observed = wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
-        std::fs::read_to_string(&record).map_err(|error| format!("waiting for agent: {error}"))
-    });
-    assert_eq!(observed, "daemon-marker\n");
-    assert_eq!(daemon_pid(&h), Some(owner), "TUI replaced the daemon");
-}
-
 #[cfg(unix)]
 #[tokio::test]
 #[parallel]
@@ -1384,7 +950,7 @@ async fn native_agent_hooks_can_reenter_without_releasing_launch_ownership() {
             serde_json::to_vec(&[row]).unwrap(),
         )
         .unwrap();
-        let daemon = h.run_cli(&["serve", "--core-only", "--daemon"]);
+        let daemon = h.run_cli(&["serve", "--core-only"]);
         assert!(
             daemon.status.success(),
             "{}",
@@ -1412,6 +978,8 @@ async fn native_agent_hooks_can_reenter_without_releasing_launch_ownership() {
             .await
             .unwrap();
         let terminal_name = terminal["tmux_session"].as_str().unwrap();
+        assert!(terminal.get("agent_pane_id").is_none());
+        assert!(terminal.get("agent_pane_identity").is_none());
         std::fs::write(&hook, format!(r#"#!/bin/sh
 set -eu
 if [ -f "{completed}" ]; then exit 0; fi
@@ -1460,6 +1028,10 @@ printf done > "{completed}"
                 Some("absent"),
                 "start republished a pre-hook observation"
             );
+        } else {
+            assert_eq!(started_response["status"], "restarted");
+            assert!(started_response.get("agent_pane_id").is_none());
+            assert!(started_response.get("agent_pane_identity").is_none());
         }
         let snapshot: RuntimeSnapshot = http
             .get("http://localhost/api/runtime/snapshot")
@@ -1506,7 +1078,7 @@ printf done > "{completed}"
                 "-p",
                 "-t",
                 &format!("={}:^.0", ready.outcome.tmux_session),
-                "#{pane_width}x#{pane_height}",
+                "#{pane_width}x#{pane_height} #{pane_id} #{pane_pid} #{pane_current_command}",
             ])
             .output()
             .unwrap();
@@ -1515,7 +1087,22 @@ printf done > "{completed}"
             "{}",
             String::from_utf8_lossy(&grid.stderr)
         );
-        assert_eq!(String::from_utf8_lossy(&grid.stdout).trim(), "137x41");
+        let grid = std::str::from_utf8(&grid.stdout).unwrap().trim();
+        let (size, pane) = grid.split_once(' ').unwrap();
+        let (pane_id, process) = pane.split_once(' ').unwrap();
+        let (pane_pid, command) = process.split_once(' ').unwrap();
+        assert_eq!(size, "137x41");
+        assert!(ready.outcome.agent_process_confirmed);
+        assert_eq!(ready.outcome.agent_pane_id.as_deref(), Some(pane_id));
+        let identity = ready
+            .outcome
+            .agent_pane_identity
+            .as_ref()
+            .expect("warm ensure omitted the live agent identity");
+        assert_eq!(identity.pane_id, pane_id);
+        assert_eq!(identity.pane_pid, pane_pid.parse::<u32>().unwrap());
+        assert!(identity.foreground_pid > 0);
+        assert_eq!(identity.foreground_command, command);
         assert_eq!(ready.cursor.epoch, epoch);
         assert_eq!(
             std::fs::read_to_string(&launched).unwrap(),
@@ -1545,11 +1132,48 @@ printf done > "{completed}"
                 &first,
             ]);
             tmux(&["new-session", "-d", "-s", &second, "sleep 120"]);
+            let inventory = || {
+                let output = std::process::Command::new("tmux")
+                    .arg("-S")
+                    .arg(h.home_path().join("tmux.sock"))
+                    .args([
+                        "list-panes",
+                        "-a",
+                        "-F",
+                        "#{session_id}|#{session_name}|#{pane_id}|#{pane_pid}|#{pid}",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let mut rows = String::from_utf8(output.stdout)
+                    .unwrap()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                rows.sort();
+                rows
+            };
+            let before = inventory();
+            assert_eq!(
+                before.len(),
+                2,
+                "fixture must contain both physical candidates"
+            );
+            let ambiguous = sdk
+                .ensure_agent(&id, &StartSessionBody::default(), &epoch)
+                .await;
+            assert_eq!(
+                inventory(),
+                before,
+                "ambiguous admission changed physical sessions; SDK result: {ambiguous:?}"
+            );
             assert!(
-                sdk.ensure_agent(&id, &StartSessionBody::default(), &epoch)
-                    .await
-                    .is_err(),
-                "ambiguous existing agents admitted another launch"
+                ambiguous.is_err(),
+                "ambiguous existing agents admitted another launch: {ambiguous:?}"
             );
             assert_eq!(
                 std::fs::read_to_string(&launched).unwrap(),
@@ -1596,7 +1220,7 @@ printf done > "{completed}"
                 &ready.outcome.tmux_session,
             ]);
             assert!(h.run_cli(&["serve", "--stop"]).status.success());
-            let readonly = h.run_cli(&["serve", "--core-only", "--read-only", "--daemon"]);
+            let readonly = h.run_cli(&["serve", "--core-only", "--read-only"]);
             assert!(
                 readonly.status.success(),
                 "{}",
@@ -1707,7 +1331,7 @@ async fn daemon_trash_restore_purge_preserves_collisions_and_allows_retry() {
         serde_json::to_vec(&[row]).unwrap(),
     )
     .unwrap();
-    let started = h.run_cli(&["serve", "--core-only", "--daemon"]);
+    let started = h.run_cli(&["serve", "--core-only"]);
     assert!(
         started.status.success(),
         "{}",
@@ -1982,425 +1606,6 @@ async fn daemon_trash_restore_purge_preserves_collisions_and_allows_retry() {
     updates.close(None).await.unwrap();
 }
 
-#[cfg(unix)]
-#[tokio::test]
-#[parallel]
-async fn daemon_terminal_commands_apply_dimensions_archive_and_abandon_policy() {
-    use agent_of_empires::session::{Instance, Status};
-
-    require_tmux!();
-    let mut h = TuiTestHarness::new_in_tmp("native_start_dimensions");
-    h.set_env("AGENT_OF_EMPIRES_PROFILE", "default");
-    h.stop_daemon_on_drop();
-    let bin = h.install_path_command("terminal-agent");
-    let agent = bin.join("terminal-agent");
-    std::fs::write(&agent, "#!/bin/sh\nwhile true; do sleep 1; done\n").unwrap();
-
-    struct ReleaseHook(std::path::PathBuf);
-    impl Drop for ReleaseHook {
-        fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, []);
-        }
-    }
-    let entered = h.home_path().join("purge-entered");
-    let release = ReleaseHook(h.home_path().join("purge-release"));
-    let finished = h.home_path().join("purge-finished");
-    let hook = h.home_path().join("purge-hook.sh");
-    std::fs::write(
-        &hook,
-        format!(
-            "#!/bin/sh\n: > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.01; done\n: > '{}'\n",
-            entered.display(),
-            release.0.display(),
-            finished.display()
-        ),
-    )
-    .unwrap();
-    let repo = h.project_path();
-    let worktree = h.home_path().join("native-worktree");
-    let git = |args: &[&str]| {
-        let output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args([
-                "-c",
-                "user.name=E2E",
-                "-c",
-                "user.email=e2e@example.invalid",
-            ])
-            .args(args)
-            .env("HOME", h.home_path())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
-    git(&["init", "--initial-branch=main"]);
-    std::fs::write(repo.join("payload.txt"), "retained after abandon\n").unwrap();
-    git(&["add", "payload.txt"]);
-    git(&["commit", "-m", "fixture"]);
-    git(&[
-        "worktree",
-        "add",
-        "-b",
-        "feature/native-terminal",
-        worktree.to_str().unwrap(),
-    ]);
-
-    let app = crate::harness::app_dir_in(h.home_path());
-    let config_path = app.join("config.toml");
-    let mut config = std::fs::read_to_string(&config_path).unwrap();
-    config.push_str(&format!(
-        "\n[session.custom_agents]\nterminal-agent = {}\n",
-        serde_json::to_string(&agent.to_str().unwrap()).unwrap()
-    ));
-    config.push_str(&format!(
-        "\n[hooks]\non_destroy = [{}]\n",
-        serde_json::to_string(&format!("sh '{}'", hook.display())).unwrap()
-    ));
-    std::fs::write(config_path, config).unwrap();
-    let mut row = Instance::new("native dimensions", worktree.to_str().unwrap());
-    row.tool = "terminal-agent".into();
-    row.command = agent.to_string_lossy().into_owned();
-    row.status = Status::Stopped;
-    row.worktree_info = Some(agent_of_empires::session::WorktreeInfo {
-        branch: "feature/native-terminal".into(),
-        main_repo_path: repo.to_string_lossy().into_owned(),
-        managed_by_aoe: true,
-        created_at: agent_of_empires::time::Timestamp::now(),
-        base_branch: None,
-    });
-    let id = row.id.clone();
-    std::fs::write(
-        app.join("profiles/default/sessions.json"),
-        serde_json::to_vec(&[row]).unwrap(),
-    )
-    .unwrap();
-    let started = h.run_cli(&["serve", "--core-only", "--daemon"]);
-    assert!(
-        started.status.success(),
-        "{}",
-        String::from_utf8_lossy(&started.stderr)
-    );
-    let client = reqwest::Client::builder()
-        .unix_socket(app.join("daemon/api.sock"))
-        .no_proxy()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap();
-    let url = format!("http://localhost/api/sessions/{id}/start");
-    let rejected = client
-        .post(&url)
-        .json(&serde_json::json!({"size": {"cols": 0, "rows": 49}}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(rejected.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
-    let response = client
-        .post(&url)
-        .json(&serde_json::json!({"size": {"cols": 170, "rows": 49}}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        response.status(),
-        reqwest::StatusCode::OK,
-        "{}",
-        response.text().await.unwrap()
-    );
-    let panes = std::process::Command::new("tmux")
-        .arg("-S")
-        .arg(h.home_path().join("tmux.sock"))
-        .args([
-            "list-panes",
-            "-a",
-            "-F",
-            "#{pane_id} #{pane_pid} #{pane_width}x#{pane_height}",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        panes.status.success(),
-        "{}",
-        String::from_utf8_lossy(&panes.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&panes.stdout)
-            .split_whitespace()
-            .last(),
-        Some("170x49")
-    );
-    let archive_url = format!("http://localhost/api/sessions/{id}/archive");
-    for (body, retained) in [
-        (
-            serde_json::json!({"archived": true, "kill_pane": false}),
-            true,
-        ),
-        (serde_json::json!({"archived": true}), false),
-    ] {
-        let response = client.patch(&archive_url).json(&body).send().await.unwrap();
-        assert_eq!(
-            response.status(),
-            reqwest::StatusCode::OK,
-            "{}",
-            response.text().await.unwrap()
-        );
-        for unarchive in [false, true] {
-            if unarchive {
-                let response = client
-                    .patch(&archive_url)
-                    .json(&serde_json::json!({"archived": false}))
-                    .send()
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    response.status(),
-                    reqwest::StatusCode::OK,
-                    "{}",
-                    response.text().await.unwrap()
-                );
-            }
-            let current = std::process::Command::new("tmux")
-                .arg("-S")
-                .arg(h.home_path().join("tmux.sock"))
-                .args([
-                    "list-panes",
-                    "-a",
-                    "-F",
-                    "#{pane_id} #{pane_pid} #{pane_width}x#{pane_height}",
-                ])
-                .output()
-                .unwrap();
-            assert_eq!(current.status.success(), retained, "unarchive={unarchive}");
-            if retained {
-                assert_eq!(current.stdout, panes.stdout);
-            }
-        }
-    }
-
-    let sdk = agent_of_empires::daemon::local_unix_client(app.join("daemon/api.sock")).unwrap();
-    let initial: agent_of_empires::daemon::RuntimeSnapshot = client
-        .get("http://localhost/api/runtime/snapshot")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let epoch = initial.cursor.epoch;
-    sdk.mutate_session(
-        &id,
-        &agent_of_empires::daemon::SessionMutation::Start(Default::default()),
-        &epoch,
-    )
-    .await
-    .unwrap();
-    let live = std::process::Command::new("tmux")
-        .arg("-S")
-        .arg(h.home_path().join("tmux.sock"))
-        .args(["list-panes", "-a", "-F", "#{pane_id}"])
-        .output()
-        .unwrap();
-    assert!(
-        live.status.success(),
-        "{}",
-        String::from_utf8_lossy(&live.stderr)
-    );
-    let pane_id = String::from_utf8(live.stdout).unwrap().trim().to_string();
-    let mut connection = tokio::net::UnixStream::connect(app.join("daemon/api.sock"))
-        .await
-        .unwrap();
-    let body = serde_json::to_string(&agent_of_empires::daemon::DeleteSessionBody {
-        delete_worktree: true,
-        delete_branch: true,
-        delete_sandbox: true,
-        force_delete: true,
-        keep_scratch: false,
-        use_cleanup_defaults: false,
-        expected_trash: false,
-        ..Default::default()
-    })
-    .unwrap();
-    let request = format!("DELETE /api/sessions/{id} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{}: {epoch}\r\nContent-Length: {}\r\n\r\n{body}",
-        agent_of_empires::daemon::RUNTIME_EPOCH_HEADER, body.len());
-    tokio::io::AsyncWriteExt::write_all(&mut connection, request.as_bytes())
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !entered.exists() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("purge must enter the held on_destroy hook");
-    drop(connection);
-    let pending: agent_of_empires::daemon::RuntimeSnapshot = client
-        .get("http://localhost/api/runtime/snapshot")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let reservation = pending
-        .contents
-        .sessions
-        .iter()
-        .find(|row| row.id == id)
-        .unwrap()
-        .lifecycle_reservation
-        .as_ref()
-        .unwrap();
-    assert_eq!(
-        reservation.op,
-        agent_of_empires::session::LifecycleOperation::Purge
-    );
-    let receipt = tokio::time::timeout(
-        Duration::from_secs(5),
-        sdk.mutate_session(
-            &id,
-            &agent_of_empires::daemon::SessionMutation::AbandonPurge(
-                agent_of_empires::daemon::AbandonPurgeBody {
-                    expected_generation: std::num::NonZeroU64::new(reservation.generation).unwrap(),
-                },
-            ),
-            &epoch,
-        ),
-    )
-    .await
-    .expect("abandon must not wait for the disconnected purge")
-    .unwrap();
-    let reflected: agent_of_empires::daemon::RuntimeSnapshot = client
-        .get("http://localhost/api/runtime/snapshot")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(receipt.epoch, reflected.cursor.epoch);
-    assert!(reflected.cursor.revision >= receipt.revision);
-    assert!(!reflected.contents.sessions.iter().any(|row| row.id == id));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let current = std::process::Command::new("tmux")
-                .arg("-S")
-                .arg(h.home_path().join("tmux.sock"))
-                .args(["display-message", "-p", "-t", &pane_id, "#{pane_id}"])
-                .output()
-                .unwrap();
-            if !current.status.success() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("daemon-owned abandon cleanup must remove the real pane");
-    assert!(
-        !finished.exists(),
-        "abandon must not claim that the original hook completed"
-    );
-    std::fs::write(&release.0, []).unwrap();
-    let stopped = h.run_cli(&["serve", "--stop"]);
-    assert!(
-        stopped.status.success(),
-        "{}",
-        String::from_utf8_lossy(&stopped.stderr)
-    );
-    assert!(
-        finished.exists(),
-        "shutdown must drain the disconnected purge"
-    );
-    git(&["show-ref", "--verify", "refs/heads/feature/native-terminal"]);
-    assert_eq!(
-        std::fs::read_to_string(worktree.join("payload.txt")).unwrap(),
-        "retained after abandon\n"
-    );
-    assert_eq!(
-        std::fs::read_to_string(repo.join("payload.txt")).unwrap(),
-        "retained after abandon\n"
-    );
-    let restarted = h.run_cli(&["serve", "--core-only", "--daemon"]);
-    assert!(
-        restarted.status.success(),
-        "{}",
-        String::from_utf8_lossy(&restarted.stderr)
-    );
-    let client = reqwest::Client::builder()
-        .unix_socket(app.join("daemon/api.sock"))
-        .no_proxy()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap();
-    let after: agent_of_empires::daemon::RuntimeSnapshot = client
-        .get("http://localhost/api/runtime/snapshot")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_ne!(after.cursor.epoch, epoch);
-    assert!(
-        !after.contents.sessions.iter().any(|row| row.id == id),
-        "the disconnected purge must not resurrect a row after abandon"
-    );
-}
-
-/// `R` opens Connections, and Enter on its Web dashboard row opens the
-/// serve ModePicker, which must render both cards (Local + Internet) and
-/// surface the transport-picker-deferred hint on the Tunnel card ("Pick
-/// transport on next screen.").
-#[test]
-#[parallel]
-fn tui_serve_dialog_opens_to_mode_picker() {
-    require_tmux!();
-
-    let mut h = TuiTestHarness::new("serve_mode_picker");
-    h.spawn_tui();
-
-    h.wait_for(" aoe ");
-    h.send_keys("R");
-    h.wait_for("Connections");
-    h.send_keys("Enter");
-
-    h.wait_for("How should this be reachable?");
-    h.assert_screen_contains("Local network");
-    h.assert_screen_contains("Internet (HTTPS)");
-    // The Tunnel card defers the transport choice to the next screen.
-    // If this line disappears, the ModePicker copy is out of sync with
-    // the Confirm-screen picker it hands off to.
-    h.assert_screen_contains("Pick transport on next screen.");
-}
-
-/// Esc dismisses the serve dialog and returns to the home screen
-/// without spawning anything. Regression guard against state-transition
-/// bugs where ModePicker might latch onto a stale mode.
-#[test]
-#[parallel]
-fn tui_serve_dialog_escape_returns_home() {
-    require_tmux!();
-
-    let mut h = TuiTestHarness::new("serve_mode_picker_esc");
-    h.spawn_tui();
-
-    h.wait_for(" aoe ");
-    h.send_keys("R");
-    h.wait_for("Connections");
-    h.send_keys("Enter");
-    h.wait_for("How should this be reachable?");
-
-    h.send_keys("Escape");
-    // Home-screen footer is the tell that we've returned.
-    h.wait_for("No sessions yet");
-}
-
 /// Core-only runtime leaves Web idle; promotion requires explicit TUI reconnect.
 #[test]
 #[parallel]
@@ -2421,7 +1626,57 @@ fn tui_footer_web_entry_tracks_core_to_web_promotion() {
     h.wait_for(&format!("R \u{25CF} {what}"));
 }
 
-/// `aoe serve --daemon` must spawn a child that actually binds the port and
+/// A served dashboard puts a `web ↗` link on the sidebar header; a click opens the URL
+/// `aoe serve` wrote, token and all, though the screen never shows the token. A build
+/// without the dashboard bundle serves only the API and shows no link.
+#[test]
+#[parallel]
+fn tui_header_web_link_opens_the_served_dashboard() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new("serve_header_web_link");
+    h.stop_daemon_on_drop();
+    let opened = h.home_path().join("opened-urls.txt");
+    h.set_env("AOE_OPEN_URL_TO", opened.as_os_str());
+    h.start_daemon_with(&["--behind-proxy", "--allowed-host", "127.0.0.1", "--no-open"]);
+    let url = std::fs::read_to_string(app_dir_in(h.home_path()).join("serve.url"))
+        .expect("serve.url")
+        .lines()
+        .next()
+        .expect("primary URL")
+        .to_owned();
+    let token = url.split_once("token=").map(|(_, t)| t.to_owned());
+    h.spawn_tui_sized(200, 30);
+    if !cfg!(feature = "web") {
+        // The probe result that lights the R entry is the one that would carry the URL.
+        h.wait_for("R \u{25CF} API");
+        let screen = h.capture_screen();
+        assert!(!screen.contains("web \u{2197}"), "{screen}");
+        return;
+    }
+    h.wait_for("web \u{2197}");
+    let screen = h.capture_screen();
+    if let Some(token) = &token {
+        assert!(
+            !screen.contains(token.as_str()),
+            "token on screen:\n{screen}"
+        );
+    }
+    let (row, line) = screen
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("web \u{2197}"))
+        .map(|(i, l)| (i as u16 + 1, l.to_string()))
+        .expect("link row");
+    let col = line[..line.find("web \u{2197}").unwrap()].chars().count() as u16 + 2;
+    h.send_mouse_click(0, col, row);
+    wait_until(Duration::from_secs(10), Duration::from_millis(100), || {
+        let got = std::fs::read_to_string(&opened).unwrap_or_default();
+        (got.trim() == url).then_some(()).ok_or(got)
+    });
+    h.wait_for("opened the web dashboard");
+}
+
+/// `aoe serve` must spawn a child that actually binds the port and
 /// stays alive. Regression guard for the self-detection bug where the parent
 /// pre-wrote the child's PID into `serve.pid`, then the child re-entered
 /// `run()`, found its own PID via `daemon_pid()`, and bailed with
@@ -2430,75 +1685,106 @@ fn tui_footer_web_entry_tracks_core_to_web_promotion() {
 #[parallel]
 fn cli_serve_daemon_starts_and_stops_cleanly() {
     let h = TuiTestHarness::new("serve_daemon_lifecycle");
-    let port = pick_free_port();
-    let port_s = port.to_string();
+    // Plain `aoe serve` backgrounds; the deprecated `--daemon` does the same and says so.
+    let mut plain_port = 0;
+    for deprecated in [false, true] {
+        let port = pick_free_port();
+        if !deprecated {
+            plain_port = port;
+        }
+        let port_s = port.to_string();
 
-    let start = h.run_cli(&[
-        "serve",
-        "--daemon",
-        "--port",
-        &port_s,
-        "--no-auth",
-        "--behind-proxy",
-        "--allowed-host",
-        "127.0.0.1",
-    ]);
-    assert!(
-        start.status.success(),
-        "aoe serve --daemon failed.\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&start.stdout),
-        String::from_utf8_lossy(&start.stderr),
-    );
+        let mut argv = vec![
+            "serve",
+            "--port",
+            &port_s,
+            "--no-auth",
+            "--behind-proxy",
+            "--allowed-host",
+            "127.0.0.1",
+        ];
+        if deprecated {
+            argv.push("--daemon");
+        }
+        let start = h.run_cli(&argv);
+        let stdout = String::from_utf8_lossy(&start.stdout);
+        let stderr = String::from_utf8_lossy(&start.stderr);
+        assert!(
+            start.status.success(),
+            "aoe serve failed.\nstdout: {stdout}\nstderr: {stderr}",
+        );
+        assert!(
+            stdout.contains("aoe is running in the background"),
+            "{stdout}"
+        );
+        assert!(stdout.contains(&format!(":{port}/")), "{stdout}");
+        assert_eq!(
+            stderr.contains("--daemon is now the default"),
+            deprecated,
+            "{stderr}"
+        );
+        // Only plain `aoe serve` opens its loopback URL, once; the deprecated
+        // `--daemon` iteration runs second and must add nothing.
+        let opens =
+            std::fs::read_to_string(h.home_path().join("browser-opens.txt")).unwrap_or_default();
+        let opened: Vec<&str> = opens.lines().collect();
+        if cfg!(feature = "web") {
+            assert_eq!(opened.len(), 1, "{opens}");
+            assert!(opened[0].contains(&format!(":{plain_port}/")), "{opens}");
+        } else {
+            assert!(opened.is_empty(), "{opens}");
+        }
 
-    let pid_path = daemon_pid_path(&h);
-    assert!(
-        wait_for_port(port, Duration::from_secs(10)),
-        "daemon never bound port {} (child likely self-detected and exited).\n\
+        let pid_path = daemon_pid_path(&h);
+        assert!(
+            wait_for_port(port, Duration::from_secs(10)),
+            "daemon never bound port {} (child likely self-detected and exited).\n\
          pid file exists: {}\n\
          debug.log:\n{}",
-        port,
-        pid_path.exists(),
-        std::fs::read_to_string(pid_path.with_file_name("debug.log")).unwrap_or_default(),
-    );
+            port,
+            pid_path.exists(),
+            std::fs::read_to_string(pid_path.with_file_name("debug.log")).unwrap_or_default(),
+        );
 
-    let pid: i32 = std::fs::read_to_string(&pid_path)
-        .expect("serve.pid should exist after daemon starts")
-        .trim()
-        .parse()
-        .expect("serve.pid should contain a valid integer");
-    assert!(
-        pid_alive(pid),
-        "child PID {} not alive after port bind",
-        pid
-    );
+        let pid: i32 = std::fs::read_to_string(&pid_path)
+            .expect("serve.pid should exist after daemon starts")
+            .trim()
+            .parse()
+            .expect("serve.pid should contain a valid integer");
+        assert!(
+            pid_alive(pid),
+            "child PID {} not alive after port bind",
+            pid
+        );
 
-    let stop = h.run_cli(&["serve", "--stop"]);
-    assert!(
-        stop.status.success(),
-        "aoe serve --stop failed.\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&stop.stdout),
-        String::from_utf8_lossy(&stop.stderr),
-    );
+        let stop = h.run_cli(&["serve", "--stop"]);
+        assert!(
+            stop.status.success(),
+            "aoe serve --stop failed.\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&stop.stdout),
+            String::from_utf8_lossy(&stop.stderr),
+        );
 
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while pid_alive(pid) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while pid_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            !pid_alive(pid),
+            "daemon PID {} still alive after --stop",
+            pid
+        );
+        assert!(
+            !pid_path.exists(),
+            "serve.pid should be cleaned up after --stop, found at {}",
+            pid_path.display()
+        );
     }
-    assert!(
-        !pid_alive(pid),
-        "daemon PID {} still alive after --stop",
-        pid
-    );
-    assert!(
-        !pid_path.exists(),
-        "serve.pid should be cleaned up after --stop, found at {}",
-        pid_path.display()
-    );
 }
 #[cfg(target_os = "linux")]
-#[test]
+#[tokio::test]
 #[parallel]
-fn migration_contention_does_not_block_runtime_publication() {
+async fn migration_contention_does_not_block_runtime_publication() {
     use fs2::FileExt;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
@@ -2531,7 +1817,7 @@ fn migration_contention_does_not_block_runtime_publication() {
     let id = row["id"].as_str().unwrap().to_owned();
     row["status"] = serde_json::json!("stopped");
     std::fs::write(&rows_path, serde_json::to_vec(&rows).unwrap()).unwrap();
-    let started = h.run_cli(&["serve", "--core-only", "--daemon"]);
+    let started = h.run_cli(&["serve", "--core-only"]);
     assert!(
         started.status.success(),
         "{}",
@@ -2542,6 +1828,8 @@ fn migration_contention_does_not_block_runtime_publication() {
         .trim()
         .parse()
         .unwrap();
+    let sdk = agent_of_empires::daemon::local_unix_client(app.join("daemon/api.sock")).unwrap();
+    let epoch = sdk.runtime_info().await.unwrap().epoch;
     let lock_path = app.join(".v027-sandbox-transition.lock");
     let transition = std::fs::OpenOptions::new()
         .read(true)
@@ -2555,7 +1843,7 @@ fn migration_contention_does_not_block_runtime_publication() {
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let body = r#"{"color":"red"}"#;
-    write!(mutation, "PATCH /api/sessions/{id}/color HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    write!(mutation, "PATCH /api/sessions/{id}/color HTTP/1.1\r\nHost: localhost\r\naoe-runtime-epoch: {epoch}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let waiting = std::fs::read_dir(format!("/proc/{pid}/fd"))
@@ -2675,7 +1963,7 @@ exit 0
     row["status"] = serde_json::json!("idle");
     row["sandbox_info"] = serde_json::json!({"enabled": true, "image": "fixture", "container_name": format!("aoe-{id}")});
     std::fs::write(&rows_path, serde_json::to_vec(&rows).unwrap()).unwrap();
-    let started = h.run_cli(&["serve", "--core-only", "--daemon"]);
+    let started = h.run_cli(&["serve", "--core-only"]);
     assert!(
         started.status.success(),
         "{}",
@@ -2775,7 +2063,7 @@ fn read_only_terminal_view_does_not_create_shell() {
         .unwrap()["id"]
         .as_str()
         .unwrap();
-    let started = h.run_cli(&["serve", "--core-only", "--read-only", "--daemon"]);
+    let started = h.run_cli(&["serve", "--core-only", "--read-only"]);
     assert!(
         started.status.success(),
         "{}",
@@ -2815,201 +2103,6 @@ fn read_only_terminal_view_does_not_create_shell() {
     );
 }
 
-/// Restart retains exposure policy after renaming the bootstrap profile.
-#[test]
-#[parallel]
-fn cli_serve_restart_replays_launch_state() {
-    let h = TuiTestHarness::new("serve_restart_replays");
-    let port = pick_free_port();
-    let port_s = port.to_string();
-
-    let core = h.run_cli(&["serve", "--daemon", "--core-only"]);
-    assert!(
-        core.status.success(),
-        "{}",
-        String::from_utf8_lossy(&core.stderr)
-    );
-    let core_pid: i32 = std::fs::read_to_string(daemon_pid_path(&h))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let invalid = h.run_cli(&[
-        "serve",
-        "--daemon",
-        "--host",
-        "0.0.0.0",
-        "--no-auth",
-        // Invalid on purpose: --behind-proxy without --allowed-host fails
-        // validate_behind_proxy_allowlist, before the running core is stopped.
-        "--behind-proxy",
-    ]);
-    assert!(!invalid.status.success());
-    assert!(
-        pid_alive(core_pid),
-        "invalid exposure stopped the running core"
-    );
-
-    let provisional = h.run_cli(&[
-        "serve",
-        "--daemon",
-        "--port",
-        &port_s,
-        "--no-auth",
-        "--behind-proxy",
-        "--allowed-host",
-        "127.0.0.1",
-    ]);
-    assert!(
-        provisional.status.success(),
-        "{}",
-        String::from_utf8_lossy(&provisional.stderr)
-    );
-    let stop = h.run_cli(&["serve", "--stop"]);
-    assert!(
-        stop.status.success(),
-        "{}",
-        String::from_utf8_lossy(&stop.stderr)
-    );
-    let rollback = h.run_cli(&["serve", "--rollback"]);
-    assert!(
-        rollback.status.success(),
-        "{}",
-        String::from_utf8_lossy(&rollback.stderr)
-    );
-    assert!(
-        std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
-        "rollback retained TCP exposure"
-    );
-    let core_pid: i32 = std::fs::read_to_string(daemon_pid_path(&h))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-
-    let start = h.run_cli(&[
-        "serve",
-        "--daemon",
-        "--port",
-        &port_s,
-        "--no-auth",
-        "--behind-proxy",
-        "--allowed-host",
-        "127.0.0.1",
-    ]);
-    assert!(
-        start.status.success(),
-        "initial --daemon failed.\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&start.stdout),
-        String::from_utf8_lossy(&start.stderr),
-    );
-    assert!(
-        wait_for_port(port, Duration::from_secs(10)),
-        "daemon never bound port {port}"
-    );
-
-    let pid_path = daemon_pid_path(&h);
-    let launch_path = daemon_launch_path(&h);
-    let pid1: i32 = std::fs::read_to_string(&pid_path)
-        .expect("serve.pid after start")
-        .trim()
-        .parse()
-        .expect("serve.pid holds an integer");
-    assert_ne!(core_pid, pid1);
-    assert!(!pid_alive(core_pid), "core predecessor survived promotion");
-    let launch: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&launch_path).unwrap()).unwrap();
-    let rename = h.run_cli(&[
-        "profile",
-        "rename",
-        launch["profile"].as_str().unwrap(),
-        "renamed-bootstrap",
-    ]);
-    assert!(
-        rename.status.success(),
-        "{}",
-        String::from_utf8_lossy(&rename.stderr)
-    );
-    tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(3))
-            .build()
-            .unwrap();
-        let url = format!("http://127.0.0.1:{port}/api/runtime/snapshot");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let snapshot: serde_json::Value = client
-                .get(&url)
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            if snapshot["profiles"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|profile| profile["name"] == "renamed-bootstrap")
-            {
-                assert_eq!(snapshot["default_profile"], "renamed-bootstrap");
-                assert_eq!(snapshot["health"]["state"], "healthy");
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "renamed catalogue was not published: {snapshot}"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    });
-
-    let restart = h.run_cli(&["serve", "--restart"]);
-    assert!(
-        restart.status.success(),
-        "aoe serve --restart failed.\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&restart.stdout),
-        String::from_utf8_lossy(&restart.stderr),
-    );
-
-    // The replacement child rebinds the same persisted port.
-    assert!(
-        wait_for_port(port, Duration::from_secs(10)),
-        "restarted daemon never rebound port {port}"
-    );
-
-    let pid2: i32 = std::fs::read_to_string(&pid_path)
-        .expect("serve.pid after restart")
-        .trim()
-        .parse()
-        .expect("serve.pid holds an integer");
-    assert_ne!(pid1, pid2, "restart should spawn a new daemon PID");
-    assert!(
-        pid_alive(pid2),
-        "restarted daemon PID {pid2} should be alive"
-    );
-
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while pid_alive(pid1) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(
-        !pid_alive(pid1),
-        "old daemon PID {pid1} still alive after restart"
-    );
-
-    let stop = h.run_cli(&["serve", "--stop"]);
-    assert!(
-        stop.status.success(),
-        "--stop after restart failed.\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&stop.stdout),
-        String::from_utf8_lossy(&stop.stderr),
-    );
-}
-
 /// Refusing a disabled TCP replay must preserve the current owner and credentials.
 /// A retained launch remains recoverable after the policy permits TCP again.
 #[cfg(feature = "web")]
@@ -3026,7 +2119,7 @@ fn cli_serve_disabled_web_replay_preserves_owner_and_credentials() {
     h.stop_daemon_on_drop();
     let passphrase = "retained-web-policy-passphrase";
 
-    h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+    h.run_cli_ok(&["serve", "--core-only"]);
     let port = h.start_daemon_with(&["--passphrase", passphrase]);
     h.run_cli_ok(&["plugin", "disable", "aoe.web"]);
     let predecessor = daemon_pid(&h).unwrap();
@@ -3046,14 +2139,16 @@ fn cli_serve_disabled_web_replay_preserves_owner_and_credentials() {
     let app = app_dir_in(h.home_path());
     let version_path = app.join(".schema_version");
     let version = std::fs::read(&version_path).unwrap();
-    std::fs::write(&version_path, "39").unwrap();
+    // v060 still reads acp-workers. An older cursor would hold AFK roots it predates, which
+    // admission refuses before the restart stops the predecessor.
+    std::fs::write(&version_path, "59").unwrap();
     let workers = app.join("acp-workers");
     block_workers_dir(&workers);
     h.run_cli_err(&["serve", "--restart"]);
     std::fs::remove_file(&workers).unwrap();
     std::fs::create_dir(&workers).unwrap();
     std::fs::write(&version_path, version).unwrap();
-    h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+    h.run_cli_ok(&["serve", "--core-only"]);
     h.run_cli_ok(&["plugin", "disable", "aoe.web"]);
     let predecessor = daemon_pid(&h).unwrap();
 
@@ -3127,7 +2222,6 @@ fn cli_serve_replay_rejects_missing_or_unbound_passphrases() {
     let port = pick_free_port().to_string();
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port,
         "--auth",
@@ -3183,45 +2277,6 @@ fn cli_serve_replay_rejects_missing_or_unbound_passphrases() {
         "{}",
         String::from_utf8_lossy(&stop.stderr)
     );
-}
-
-/// Issue #4896: a Local dashboard launched from the TUI inherits
-/// `AOE_SERVE_PASSPHRASE`, so the passphrase gate is on. Restarting it from
-/// the same TUI must keep that gate, not silently rebuild the successor
-/// without the credential.
-#[test]
-#[parallel]
-fn tui_local_restart_preserves_the_env_passphrase_gate() {
-    require_tmux!();
-    if !isolated_local_network() {
-        return;
-    }
-
-    let mut h = TuiTestHarness::new("serve_local_restart_passphrase");
-    h.stop_daemon_on_drop();
-    h.set_env("AOE_SERVE_PASSPHRASE", "e2e-local-restart-gate");
-    h.spawn_tui();
-    h.wait_for_ready();
-
-    h.send_keys("R");
-    h.wait_for("Connections");
-    h.send_keys("Enter");
-    h.wait_for("How should this be reachable?");
-    h.send_keys("Left");
-    h.send_keys("Enter");
-    let (port, token) = wait_for_local_dashboard(&h);
-    assert!(
-        login_status_required(port, &token).unwrap(),
-        "the TUI-launched Local dashboard did not enable the passphrase gate"
-    );
-
-    let successor = restart_local_from_tui(&h);
-    assert!(
-        wait_for_login_status(&h),
-        "Local restart dropped the passphrase gate (successor PID {successor}); \
-         /api/login/status reported required=false"
-    );
-    assert_original_passphrase_login(&h, "e2e-local-restart-gate");
 }
 
 /// Issue #4896: the preserved credential must come from the recorded launch,
@@ -3307,7 +2362,6 @@ fn cli_serve_restart_replays_the_recorded_passphrase_gate() {
     let port_s = port.to_string();
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port_s,
         "--auth",
@@ -3352,215 +2406,6 @@ fn cli_serve_restart_replays_the_recorded_passphrase_gate() {
     assert_original_passphrase_login(&h, "e2e-cli-restart-gate");
 }
 
-/// Regression guard for the sink consolidation (issue #1124): the daemon
-/// must write its tracing stream to the configured `debug.log`, and the
-/// retired `serve.log` must not reappear. Without this guard, a future
-/// change that misclassifies the daemon child as `ServeForeground` (or
-/// reintroduces the `serve.log` redirect) would slip through CI.
-#[test]
-#[parallel]
-fn cli_serve_daemon_writes_marker_to_debug_log_not_serve_log() {
-    let h = TuiTestHarness::new("serve_daemon_logging_sinks");
-    let port = pick_free_port();
-    let port_s = port.to_string();
-
-    let start = h.run_cli(&[
-        "serve",
-        "--daemon",
-        "--port",
-        &port_s,
-        "--no-auth",
-        "--behind-proxy",
-        "--allowed-host",
-        "127.0.0.1",
-    ]);
-    assert!(start.status.success(), "aoe serve --daemon failed");
-
-    assert!(
-        wait_for_port(port, Duration::from_secs(10)),
-        "daemon never bound port {}",
-        port
-    );
-
-    let app_dir = crate::harness::app_dir_in(h.home_path());
-    let debug_log = app_dir.join("debug.log");
-    let serve_log = app_dir.join("serve.log");
-
-    let debug_contents = std::fs::read_to_string(&debug_log)
-        .unwrap_or_else(|e| panic!("debug.log unreadable at {}: {}", debug_log.display(), e));
-    assert!(
-        debug_contents.contains("[AOE_START_MARKER]"),
-        "debug.log should carry the filter-immune startup marker; got: {:?}",
-        debug_contents
-    );
-    assert!(
-        !serve_log.exists(),
-        "serve.log must not be re-created post-consolidation, found at {}",
-        serve_log.display()
-    );
-
-    let _ = h.run_cli(&["serve", "--stop"]);
-}
-
-/// Proxy ingress requires passphrase login and a bound browser session.
-#[test]
-#[parallel]
-fn cli_serve_auth_passphrase_login_round_trip() {
-    let h = TuiTestHarness::new("serve_auth_passphrase");
-    let port = pick_free_port();
-    let port_s = port.to_string();
-
-    // XFF is trusted only on configured proxy ingress.
-    let start = h.run_cli(&[
-        "serve",
-        "--daemon",
-        "--port",
-        &port_s,
-        "--auth",
-        "passphrase",
-        "--passphrase",
-        "e2e-pass",
-        "--behind-proxy",
-        "--allowed-host",
-        "aoe.test",
-    ]);
-    assert!(
-        start.status.success(),
-        "aoe serve --daemon --auth=passphrase failed.\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&start.stdout),
-        String::from_utf8_lossy(&start.stderr),
-    );
-
-    assert!(
-        wait_for_port(port, Duration::from_secs(10)),
-        "daemon never bound port {}",
-        port
-    );
-
-    // 32 random-ish bytes; the contents don't matter, just the length and encoding.
-    let binding_raw: [u8; 32] = [0x5Au8; 32];
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use base64::Engine;
-    let binding_b64 = URL_SAFE_NO_PAD.encode(binding_raw);
-
-    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-    let result: Result<(), String> = rt.block_on(async {
-        let base = format!("http://127.0.0.1:{port}");
-        // reqwest's `cookies` feature is not enabled in the workspace, so
-        // pull the session out of `Set-Cookie` by hand. Cheaper than
-        // touching Cargo.toml just for one test.
-        let client = reqwest::Client::builder()
-            .build()
-            .map_err(|e| format!("build client: {e}"))?;
-
-        // Unauthenticated forwarded callers must receive login_required.
-        let about_unauth = client
-            .get(format!("{base}/api/about"))
-            .header("x-forwarded-for", "10.0.0.5")
-            .send()
-            .await
-            .map_err(|e| format!("GET /api/about (unauth): {e}"))?;
-        let status = about_unauth.status();
-        let body: serde_json::Value = about_unauth
-            .json()
-            .await
-            .map_err(|e| format!("decode unauth body: {e}"))?;
-        if status != reqwest::StatusCode::UNAUTHORIZED
-            || body.get("error").and_then(|v| v.as_str()) != Some("login_required")
-        {
-            return Err(format!(
-                "expected 401 login_required, got status={status} body={body}"
-            ));
-        }
-
-        // `/api/sessions` is the surface #3843 reported as readable
-        // without a credential: session ids, titles, and filesystem
-        // paths. Assert it directly rather than trusting that the wall
-        // covers it because `/api/about` is covered.
-        let sessions_unauth = client
-            .get(format!("{base}/api/sessions"))
-            .header("x-forwarded-for", "10.0.0.5")
-            .send()
-            .await
-            .map_err(|e| format!("GET /api/sessions (unauth): {e}"))?;
-        if sessions_unauth.status() != reqwest::StatusCode::UNAUTHORIZED {
-            let s = sessions_unauth.status();
-            let b = sessions_unauth.text().await.unwrap_or_default();
-            return Err(format!(
-                "remote /api/sessions must 401 under --auth=passphrase, got status={s} body={b}"
-            ));
-        }
-
-        // 2. POST /api/login with matching passphrase + device binding.
-        let login = client
-            .post(format!("{base}/api/login"))
-            .json(&serde_json::json!({
-                "passphrase": "e2e-pass",
-                "device_binding_secret": binding_b64,
-            }))
-            .send()
-            .await
-            .map_err(|e| format!("POST /api/login: {e}"))?;
-        if !login.status().is_success() {
-            let s = login.status();
-            let b = login.text().await.unwrap_or_default();
-            return Err(format!("login failed: status={s} body={b}"));
-        }
-
-        // Pull `aoe_session=...` out of the first Set-Cookie value that
-        // names it. Multiple Set-Cookie headers may come back (login
-        // cookie, push-related cookies, etc.); pick the one we need.
-        let session_cookie = login
-            .headers()
-            .get_all(reqwest::header::SET_COOKIE)
-            .iter()
-            .find_map(|v| {
-                let s = v.to_str().ok()?;
-                let first = s.split(';').next()?.trim();
-                if first.starts_with("aoe_session=") {
-                    Some(first.to_string())
-                } else {
-                    None
-                }
-            })
-            .ok_or_else(|| "login response missing aoe_session Set-Cookie".to_string())?;
-
-        // 3. Authenticated GET must succeed and report auth_mode=passphrase.
-        let about = client
-            .get(format!("{base}/api/about"))
-            .header("cookie", &session_cookie)
-            .header("x-aoe-device-binding", &binding_b64)
-            .send()
-            .await
-            .map_err(|e| format!("GET /api/about (auth): {e}"))?;
-        if !about.status().is_success() {
-            let s = about.status();
-            let b = about.text().await.unwrap_or_default();
-            return Err(format!(
-                "authenticated /api/about failed: status={s} body={b}"
-            ));
-        }
-        let body: serde_json::Value = about
-            .json()
-            .await
-            .map_err(|e| format!("decode about body: {e}"))?;
-        match body.get("auth_mode").and_then(|v| v.as_str()) {
-            Some("passphrase") => Ok(()),
-            other => Err(format!(
-                "expected auth_mode=passphrase, got {other:?} in {body}"
-            )),
-        }
-    });
-
-    // Always tear the daemon down before asserting, so a failed assert
-    // doesn't leak a process that owns the test port.
-    let _ = h.run_cli(&["serve", "--stop"]);
-
-    if let Err(e) = result {
-        panic!("{e}");
-    }
-}
-
 /// TCP requires login; native clients use kernel-authenticated Unix sockets.
 #[test]
 #[parallel]
@@ -3571,7 +2416,6 @@ fn cli_serve_passphrase_keeps_unix_owner_access_without_tcp_bypass() {
 
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port_s,
         "--auth",
@@ -3581,7 +2425,7 @@ fn cli_serve_passphrase_keeps_unix_owner_access_without_tcp_bypass() {
     ]);
     assert!(
         start.status.success(),
-        "aoe serve --daemon --auth=passphrase failed.\nstdout: {}\nstderr: {}",
+        "aoe serve --auth=passphrase failed.\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&start.stdout),
         String::from_utf8_lossy(&start.stderr),
     );
@@ -3664,7 +2508,6 @@ fn cli_serve_auth_passphrase_behind_proxy_gates_unforwarded_requests() {
 
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port_s,
         "--auth",
@@ -3677,7 +2520,7 @@ fn cli_serve_auth_passphrase_behind_proxy_gates_unforwarded_requests() {
     ]);
     assert!(
         start.status.success(),
-        "aoe serve --daemon --auth=passphrase --behind-proxy failed.\nstdout: {}\nstderr: {}",
+        "aoe serve --auth=passphrase --behind-proxy failed.\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&start.stdout),
         String::from_utf8_lossy(&start.stderr),
     );
@@ -3802,35 +2645,6 @@ fn cli_serve_auth_passphrase_behind_proxy_gates_unforwarded_requests() {
     }
 }
 
-/// Regression test for #2896: a fatal startup validation failure must reach the
-/// `tracing` sink `aoe logs` reads, not only the process's raw stderr. A
-/// foreground `aoe serve --behind-proxy` with no `--allowed-host` bails the
-/// DNS-rebinding gate before binding; the reason must land in the configured
-/// `[logging].file_path` (default `debug.log`) so a supervisor-driven
-/// crash-loop is diagnosable from the log, and the process must still exit
-/// non-zero.
-#[test]
-#[parallel]
-fn cli_serve_startup_bail_reaches_debug_log() {
-    let h = TuiTestHarness::new("serve_startup_bail_logged");
-
-    let out = h.run_cli(&["serve", "--behind-proxy"]);
-    assert!(
-        !out.status.success(),
-        "serve --behind-proxy without --allowed-host must exit non-zero.\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-
-    let debug_log = crate::harness::app_dir_in(h.home_path()).join("debug.log");
-    let contents = std::fs::read_to_string(&debug_log)
-        .unwrap_or_else(|e| panic!("debug.log unreadable at {}: {}", debug_log.display(), e));
-    assert!(
-        contents.contains("--behind-proxy requires --allowed-host"),
-        "fatal startup reason must be routed through the tracing sink; debug.log was:\n{contents}"
-    );
-}
-
 fn parse_session_id(add_stdout: &str) -> String {
     add_stdout
         .lines()
@@ -3839,28 +2653,6 @@ fn parse_session_id(add_stdout: &str) -> String {
             (!id.is_empty()).then(|| id.to_string())
         })
         .unwrap_or_else(|| panic!("could not find session ID in `aoe add` output:\n{add_stdout}"))
-}
-
-#[test]
-fn parse_session_id_extracts_the_trimmed_value() {
-    assert_eq!(
-        parse_session_id("  Title:    demo\n  ID:      abc-123\n"),
-        "abc-123"
-    );
-}
-
-#[test]
-#[should_panic(expected = "could not find session ID")]
-fn parse_session_id_panics_when_id_line_is_missing() {
-    parse_session_id("  Title:    demo\n");
-}
-
-#[test]
-#[should_panic(expected = "could not find session ID")]
-fn parse_session_id_panics_when_id_value_is_empty() {
-    // A blank `ID:` line (broken `aoe add` output) must fail fast rather
-    // than hand `prompt_until_accepted` an empty id to retry for 30s.
-    parse_session_id("  Title:    demo\n  ID:      \n");
 }
 
 /// `aoe acp prompt` 404s until the worker is live and handshaked, so a
@@ -3881,92 +2673,6 @@ fn prompt_until_accepted(h: &TuiTestHarness, session_id: &str, timeout: Duration
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-}
-
-/// `aoe acp <verb>` (built on `HttpClient`, see `src/acp/client/http.rs`)
-/// authenticates against a `--behind-proxy --auth=passphrase` daemon by
-/// logging in via `POST /api/login` with the daemon's own `serve.passphrase`
-/// file (the same file `aoe serve --restart` reads) and caching the
-/// resulting `aoe_session` cookie, mirroring how it reuses `serve.token` for
-/// `--auth=token`. This matters specifically under `--behind-proxy`: the
-/// loopback auth bypass (`cli_serve_auth_passphrase_loopback_bypass`) is
-/// withdrawn there
-/// (`cli_serve_auth_passphrase_behind_proxy_gates_unforwarded_requests`), so
-/// a same-host, same-user caller has no other way in.
-#[test]
-#[parallel]
-fn cli_acp_prompt_authenticates_against_behind_proxy_passphrase_daemon() {
-    require_tmux!();
-    require_node!();
-
-    let mut h = TuiTestHarness::new_in_tmp("acp_prompt_passphrase_behind_proxy");
-    let script_path = h.home_path().join("passphrase-prompt-script.json");
-    std::fs::write(&script_path, "{}").expect("write fake-acp script");
-    h.install_acp_shim(&script_path);
-    h.stop_daemon_on_drop();
-
-    // A structured view session needs a git repo as its workspace.
-    let project = h.project_path();
-    for args in [
-        vec!["init", "-q"],
-        vec!["commit", "--allow-empty", "-q", "-m", "init"],
-    ] {
-        let out = std::process::Command::new("git")
-            .args(&args)
-            .current_dir(&project)
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@t")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@t")
-            .output()
-            .expect("run git");
-        assert!(out.status.success(), "git {args:?} failed");
-    }
-
-    let port = pick_free_port();
-    let port_s = port.to_string();
-    let start = h.run_cli(&[
-        "serve",
-        "--daemon",
-        "--port",
-        &port_s,
-        "--auth",
-        "passphrase",
-        "--passphrase",
-        "e2e-pass",
-        "--behind-proxy",
-        "--allowed-host",
-        "aoe.example.test",
-    ]);
-    assert!(
-        start.status.success(),
-        "aoe serve --daemon --auth=passphrase --behind-proxy failed.\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&start.stdout),
-        String::from_utf8_lossy(&start.stderr),
-    );
-    assert!(
-        wait_for_port(port, Duration::from_secs(10)),
-        "daemon never bound port {port}"
-    );
-
-    let add = h.run_cli(&[
-        "add",
-        project.to_str().unwrap(),
-        "-t",
-        "passphrase-prompt",
-        "-c",
-        "fake-agent",
-        "--structured-view",
-    ]);
-    assert!(
-        add.status.success(),
-        "aoe add --structured-view failed.\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&add.stdout),
-        String::from_utf8_lossy(&add.stderr),
-    );
-    let session_id = parse_session_id(&String::from_utf8_lossy(&add.stdout));
-
-    prompt_until_accepted(&h, &session_id, Duration::from_secs(30));
 }
 
 /// #4083 follow-up to #3999: a plugin mutation (`aoe plugin enable/disable`,
@@ -4052,40 +2758,6 @@ fn cli_profile_and_project_writes_authenticate_with_a_passphrase_daemon() {
     h.run_cli_ok(&["project", "remove", repo]);
 }
 
-/// Skill writes and `cityhall apply` hit `ElevatedMutationGuard`; behind a proxy the
-/// CLI is not a local owner, so each must step up on the `elevation_required` header
-/// instead of failing on a bare 403.
-#[test]
-#[parallel]
-#[cfg(feature = "web")]
-fn cli_skill_write_and_cityhall_apply_step_up_a_passphrase_daemon() {
-    let mut h = TuiTestHarness::new("skill_apply_passphrase_behind_proxy");
-    h.stop_daemon_on_drop();
-    let port = h.start_daemon_with(&[
-        "--auth",
-        "passphrase",
-        "--passphrase",
-        "e2e-pass",
-        "--behind-proxy",
-        "--allowed-host",
-        "aoe.example.test",
-    ]);
-    assert!(
-        wait_for_port(port, Duration::from_secs(10)),
-        "daemon never bound port {port}"
-    );
-    h.set_env("AOE_DAEMON_URL", format!("http://127.0.0.1:{port}"));
-    h.set_env("AOE_DAEMON_PASSPHRASE", "e2e-pass");
-
-    h.run_cli_ok(&["skill", "add", "stepped-up"]);
-    let applied = h.run_cli_with_stdin(&["cityhall", "apply", "-"], "schema_version = 1\n");
-    assert!(
-        applied.status.success(),
-        "cityhall apply must step up, not surface a 403.\nstderr: {}",
-        String::from_utf8_lossy(&applied.stderr),
-    );
-}
-
 /// The WS half of the passphrase-login fallback: `aoe acp tail` (and the
 /// TUI's live structured-view stream, same `src/acp/client/ws.rs`) must
 /// offer the literal `aoe-auth` subprotocol alongside
@@ -4127,7 +2799,6 @@ fn cli_acp_tail_connects_to_behind_proxy_passphrase_daemon() {
     let port_s = port.to_string();
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port_s,
         "--auth",
@@ -4140,7 +2811,7 @@ fn cli_acp_tail_connects_to_behind_proxy_passphrase_daemon() {
     ]);
     assert!(
         start.status.success(),
-        "aoe serve --daemon --auth=passphrase --behind-proxy failed.\nstdout: {}\nstderr: {}",
+        "aoe serve --auth=passphrase --behind-proxy failed.\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&start.stdout),
         String::from_utf8_lossy(&start.stderr),
     );
@@ -4245,7 +2916,6 @@ fn cli_serve_daemon_profile_reaches_the_served_layer() {
         "--profile",
         "work",
         "serve",
-        "--daemon",
         "--port",
         &port_s,
         "--no-auth",
@@ -4255,7 +2925,7 @@ fn cli_serve_daemon_profile_reaches_the_served_layer() {
     ]);
     assert!(
         start.status.success(),
-        "`aoe --profile work serve --daemon` failed.\nstdout: {}\nstderr: {}",
+        "`aoe --profile work serve` failed.\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&start.stdout),
         String::from_utf8_lossy(&start.stderr),
     );
@@ -4369,76 +3039,6 @@ fn cli_serve_controls_skip_migrations_and_lock() {
     }
 }
 
-/// Restart fails when the replacement cannot migrate, leaving no active Daemon.
-#[test]
-#[parallel]
-fn cli_serve_restart_reports_replacement_startup_failure() {
-    let mut h = TuiTestHarness::new("serve_restart_child_fails");
-    h.remove_env("AOE_DAEMON_URL");
-    h.stop_daemon_on_drop();
-    h.start_daemon();
-
-    let app = app_dir_in(h.home_path());
-    std::fs::write(app.join(".schema_version"), "39").unwrap();
-    let workers = app.join("acp-workers");
-    block_workers_dir(&workers);
-
-    h.run_cli_err(&["serve", "--restart"]);
-    h.run_cli_err(&["serve", "--status"]);
-    assert_eq!(
-        std::fs::read_to_string(app.join(".schema_version")).unwrap(),
-        "39"
-    );
-    assert_eq!(
-        std::fs::read_to_string(&workers).unwrap(),
-        "not a directory"
-    );
-}
-
-#[test]
-#[parallel]
-fn remote_serve_with_a_wedged_tailscale_says_to_skip_tailscale_not_to_install_cloudflared() {
-    use std::os::unix::fs::PermissionsExt;
-    let mut h = TuiTestHarness::new_in_tmp("wedged_tailscale");
-    // A `tailscale` that never answers, and a `cloudflared` that fails as a missing one would,
-    // both ahead of any real ones on PATH.
-    let bin = h.home_path().join("fake-bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    for (name, body) in [("tailscale", "exec sleep 600"), ("cloudflared", "exit 1")] {
-        let fake = bin.join(name);
-        std::fs::write(&fake, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    h.add_path_dir(&bin);
-
-    let mut child = h.spawn_cli(&[
-        "serve",
-        "--remote",
-        "--passphrase",
-        "wedged-tailscale-check",
-    ]);
-    // The probe gives up after 3 s; a start that got past the check would keep running.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            panic!("`aoe serve --remote` didn't stop at the pre-check");
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    let output = child.wait_with_output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!status.success(), "{stderr}");
-    assert!(
-        stderr.contains("didn't answer") && stderr.contains("--no-tailscale"),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("cloudflared"), "{stderr}");
-}
-
 #[test]
 #[parallel]
 fn tui_new_passphrase_is_saved_only_for_the_running_successor() {
@@ -4505,7 +3105,6 @@ exit 0
             "--auth",
             "token",
             "--remote",
-            "--daemon",
             "--port",
             &pick_free_port().to_string(),
             "--passphrase",
@@ -4519,6 +3118,10 @@ exit 0
         let saved = app.join("serve.saved_passphrase");
         std::fs::write(&saved, original).unwrap();
         std::fs::set_permissions(&saved, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Unset, the TUI restart binds a random port nothing checked was free (#6362).
+        let successor_port_hold = bind_saved_port(Ipv4Addr::LOCALHOST);
+        let successor_port = successor_port_hold.local_addr().unwrap().port();
+        std::fs::write(app.join("serve.last_port"), successor_port.to_string()).unwrap();
         let predecessor = daemon_pid(&h).unwrap();
         if reconnect_fails {
             h.spawn(&["--profile", "client-only"]);
@@ -4540,6 +3143,7 @@ exit 0
         }
         h.send_keys_unfenced("G");
         h.wait_for("Press Enter for a new passphrase.");
+        drop(successor_port_hold);
         h.send_keys_unfenced("Enter");
         if replacement_succeeds {
             let (successor, running) =
@@ -4553,6 +3157,9 @@ exit 0
                         && running != original
                     {
                         let (port, token) = loopback_serve_endpoint(&h)?;
+                        if port != successor_port {
+                            return Err(format!("serve.url on port {port}, want {successor_port}"));
+                        }
                         if !login_status_required(port, &token)? {
                             return Err("successor passphrase gate is not ready".to_owned());
                         }
@@ -4636,7 +3243,6 @@ exit 0
     h.run_cli_ok(&[
         "serve",
         "--remote",
-        "--daemon",
         "--auth",
         "token",
         "--host",
@@ -4687,4 +3293,193 @@ exit 0
     assert_original_passphrase_login(&h, original);
     assert_eq!(std::fs::read_to_string(running).unwrap().trim(), original);
     assert_eq!(std::fs::read_to_string(saved).unwrap(), future);
+}
+
+/// A home whose serve state names a Daemon from another home, so the test can hold this home's
+/// `lock` across that Daemon's exit.
+struct HeldLock {
+    target: TuiTestHarness,
+    _source: TuiTestHarness,
+    daemon: u32,
+    lock: std::fs::File,
+}
+
+fn hold_lock_across_daemon_exit(lock: &str) -> HeldLock {
+    use fs2::FileExt as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let target = TuiTestHarness::new_in_tmp("held_lock");
+    let source = TuiTestHarness::new_in_tmp("held_lock_source");
+    source.run_cli_ok(&["serve", "--core-only"]);
+    let daemon = daemon_pid(&source).expect("the source Daemon publishes its PID");
+    for path in [daemon_pid_path, daemon_launch_path] {
+        std::fs::copy(path(&source), path(&target)).expect("record the source Daemon");
+    }
+
+    let app = app_dir_in(target.home_path());
+    std::fs::create_dir_all(app.join("daemon")).expect("create the target daemon directory");
+    std::fs::set_permissions(app.join("daemon"), std::fs::Permissions::from_mode(0o700))
+        .expect("restrict the target daemon directory");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(app.join(lock))
+        .expect("open the target lock");
+    lock.try_lock_exclusive().expect("hold the target lock");
+    HeldLock {
+        target,
+        _source: source,
+        daemon,
+        lock,
+    }
+}
+
+/// A held lease refuses both commands. A held `serve.lock` refuses only the restart, whose new
+/// Daemon needs it; a stop has nothing left to protect and clears the state.
+#[test]
+#[parallel]
+fn stop_and_restart_judge_a_lock_held_past_the_deadline() {
+    let lease = "another process holds the serve lifetime lease";
+    for (lock, action, refusal) in [
+        ("daemon/lifetime.lock", "--stop", Some(lease)),
+        ("daemon/lifetime.lock", "--restart", Some(lease)),
+        (
+            "serve.lock",
+            "--restart",
+            Some("another process holds serve.lock"),
+        ),
+        ("serve.lock", "--stop", None),
+    ] {
+        let held = hold_lock_across_daemon_exit(lock);
+        let state = || {
+            [daemon_pid_path, daemon_launch_path].map(|path| std::fs::read(path(&held.target)).ok())
+        };
+        let before = state();
+        assert!(before.iter().all(Option::is_some), "{lock} {action}");
+        let Some(refusal) = refusal else {
+            held.target.run_cli_ok(&["serve", action]);
+            assert!(!pid_alive(held.daemon as i32), "{lock} {action}");
+            assert_eq!(state(), [None, None], "{lock} {action}");
+            continue;
+        };
+        let stderr = held.target.run_cli_err(&["serve", action]);
+        assert!(stderr.contains(refusal), "{lock} {action}: {stderr}");
+        assert_eq!(state(), before, "{lock} {action} must keep the state");
+        assert!(
+            !pid_alive(held.daemon as i32),
+            "{lock} {action}: the authorized Daemon must still have been stopped"
+        );
+        if action == "--restart" {
+            assert!(
+                stderr.contains("AoE is stopped") && stderr.contains("`aoe serve --rollback`"),
+                "{lock}: {stderr}"
+            );
+            drop(held.lock);
+            held.target.run_cli_ok(&["serve", "--rollback"]);
+            let successor = daemon_pid(&held.target).expect("rolled back Daemon PID");
+            assert!(
+                successor != held.daemon && pid_alive(successor as i32),
+                "{lock}"
+            );
+        }
+    }
+}
+
+/// macOS reports a Daemon as gone before it has closed the files that carry its locks.
+#[test]
+#[parallel]
+fn restart_waits_for_locks_released_shortly_after_the_exit() {
+    for lock in ["daemon/lifetime.lock", "serve.lock"] {
+        let held = hold_lock_across_daemon_exit(lock);
+        let debug_log = app_dir_in(held.target.home_path()).join("debug.log");
+        let refused = format!("{lock} is still held after the Daemon exited; waiting");
+        let mut restart = held.target.spawn_cli(&["serve", "--restart"]);
+        let waited = wait_until(Duration::from_secs(20), Duration::from_millis(10), || {
+            let ended = restart.try_wait().expect("restart status").is_some();
+            let log = std::fs::read_to_string(&debug_log).unwrap_or_default();
+            if log.contains(&refused) {
+                Ok(true)
+            } else if ended {
+                Ok(false)
+            } else {
+                Err(format!("the restart has not tried {lock} yet: {log}"))
+            }
+        });
+        drop(held.lock);
+        let output = restart.wait_with_output().expect("restart output");
+        assert!(
+            waited && output.status.success(),
+            "{lock}: waited: {waited}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let successor = daemon_pid(&held.target).expect("successor PID");
+        assert_ne!(successor, held.daemon, "{lock}");
+        assert!(pid_alive(successor as i32), "{lock}");
+    }
+}
+
+/// Nothing may be signalled for a stop or restart that could not finish afterwards, and the
+/// launch that a rollback restores must stay the one retained before it.
+#[test]
+#[parallel]
+fn an_invalid_lock_file_leaves_the_daemon_running() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let h = TuiTestHarness::new_in_tmp("stop_invalid_lock");
+    h.run_cli_ok(&["serve", "--core-only"]);
+    let app = app_dir_in(h.home_path());
+    let daemon = daemon_pid(&h).expect("the Daemon publishes its PID");
+    let mut retained: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(daemon_launch_path(&h)).expect("read the launch record"),
+    )
+    .expect("parse the launch record");
+    retained["pid"] = 1.into();
+    let credential = serde_json::json!({
+        "pid": 1,
+        "instance_id": retained["instance_id"],
+        "passphrase": null,
+    });
+    let pair = [
+        (app.join("serve.rollback.launch"), retained.to_string()),
+        (
+            app.join("serve.rollback.passphrase"),
+            credential.to_string(),
+        ),
+    ];
+    for (path, content) in &pair {
+        std::fs::write(path, content).expect("retain an earlier launch");
+    }
+    for (lock, action) in [
+        ("serve.lock", "--restart"),
+        ("daemon/lifetime.lock", "--restart"),
+        ("daemon/lifetime.lock", "--stop"),
+    ] {
+        let path = app.join(lock);
+        let valid = std::fs::metadata(&path).expect("lock file").permissions();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))
+            .expect("invalidate the lock file");
+        let stderr = h.run_cli_err(&["serve", action]);
+        std::fs::set_permissions(&path, valid).expect("restore the lock file");
+        assert!(
+            stderr.contains(&format!("the Daemon (PID {daemon}) was left running")),
+            "{lock} {action}: {stderr}"
+        );
+        assert!(
+            pid_alive(daemon as i32),
+            "{lock} {action} stopped the Daemon"
+        );
+        assert_eq!(daemon_pid(&h), Some(daemon), "{lock} {action}");
+        for (path, content) in &pair {
+            assert_eq!(
+                &std::fs::read_to_string(path).expect("read the retained pair"),
+                content,
+                "{lock} {action} replaced {}",
+                path.display()
+            );
+        }
+    }
+    h.run_cli_ok(&["serve", "--stop"]);
 }

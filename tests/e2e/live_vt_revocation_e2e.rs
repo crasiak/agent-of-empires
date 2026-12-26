@@ -69,7 +69,8 @@ fn stale_pending_vt_arm_is_fenced_after_disconnect() {
     h.wait_for("VT Fence");
     h.send_keys("M-t");
     h.wait_for("Tool: vtfence");
-    h.send_keys("Tab");
+    // Enter opens live mode; Tab is the tmux-attach alternative.
+    h.send_keys("Enter");
     h.wait_for_timeout("LIVE", Duration::from_secs(10));
     wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
         gate.join("attempt-1-held")

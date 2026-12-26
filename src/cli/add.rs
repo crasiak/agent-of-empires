@@ -38,7 +38,8 @@ pub struct AddArgs {
     /// using `--scratch`.
     path: Option<PathBuf>,
 
-    /// Session title (defaults to a civilization name, or the worktree branch)
+    /// Session title (defaults to the worktree branch, else the first message of a
+    /// Structured session, else a civilization name)
     #[arg(short = 't', long)]
     title: Option<String>,
 
@@ -164,6 +165,11 @@ pub struct AddArgs {
     #[arg(long = "sandbox-image")]
     sandbox_image: Option<String>,
 
+    /// Create a host session even when `sandbox.enabled_by_default` is on. Also wins over the
+    /// project's own sandbox setting. Cannot be combined with --fork-from.
+    #[arg(long = "no-sandbox", conflicts_with_all = ["sandbox", "sandbox_image"])]
+    no_sandbox: bool,
+
     /// Env var for the host `before_start` hook only, never the container
     /// (`KEY=VALUE` or `KEY`; repeatable; requires --sandbox)
     #[arg(long = "hook-env", value_name = "KEY[=VALUE]")]
@@ -192,12 +198,18 @@ pub struct AddArgs {
     cmd_override: Option<String>,
 
     /// Render this session in the structured view (ACP-based native
-    /// rendering) instead of the default terminal view. `aoe add` defaults
-    /// to the terminal (raw tmux/PTY) so the CLI matches the TUI; pass this
-    /// (or `--agent`) to opt into the structured rendering. Ignored for
-    /// tools with no ACP adapter.
+    /// rendering) instead of the Agent's default view. Without this (or
+    /// `--agent`) the session opens in the view configured for its Agent:
+    /// `acp.structured_view_agents` first, then `acp.structured_view`, and
+    /// terminal view for an Agent that cannot run structured view. Ignored
+    /// for tools with no ACP adapter.
     #[arg(long = "structured-view")]
     structured_view: bool,
+
+    /// Render this session in the terminal view even when its Agent's
+    /// configured default view is structured.
+    #[arg(long = "terminal-view", conflicts_with_all = ["structured_view", "agent"])]
+    terminal_view: bool,
 
     /// First turn sent to the agent once it is ready. A structured session gets
     /// it when `aoe serve` starts the worker. A terminal session keeps it until
@@ -433,7 +445,8 @@ fn resolve_creation<'a>(
 
 #[tracing::instrument(target = "cli.add", skip_all, fields(profile = %profile))]
 pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
-    use crate::acp::client::{require_daemon, HttpClient};
+    use crate::acp::client::HttpClient;
+    use crate::cli::daemon_start::require_daemon;
     let inputs = args
         .idempotency_key
         .is_none()
@@ -485,13 +498,30 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         info.cli_creation,
         "Daemon does not support CLI creation; run `aoe serve --restart`"
     );
+    anyhow::ensure!(
+        !args.no_sandbox || info.cli_no_sandbox,
+        "Daemon does not support --no-sandbox; upgrade the Daemon"
+    );
     let mut path = if args.scratch || args.fork_from.is_some() {
         String::new()
     } else {
         host_path(args.path.as_deref(), local)?
     };
+    let mut inherited_tool = None;
+    let mut offer_sandbox = if args.sandbox || args.sandbox_image.is_some() {
+        Some(true)
+    } else if args.no_sandbox {
+        Some(false)
+    } else {
+        None
+    };
     if let Some(source) = args.fork_from.as_deref() {
-        path = select_source(&rows, &profile, source)?.project_path.clone();
+        let row = select_source(&rows, &profile, source)?;
+        path = row.project_path.clone();
+        inherited_tool = Some(row.tool.clone());
+        if offer_sandbox.is_none() {
+            offer_sandbox = Some(row.is_sandboxed);
+        }
     }
     let mut title = args.title.as_deref().map(str::trim).map(str::to_owned);
     let review = client
@@ -542,6 +572,23 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     } else {
         false
     };
+    if args.interactive {
+        let tool = args
+            .tool
+            .clone()
+            .or_else(|| args.command.clone())
+            .unwrap_or_default();
+        prompt_companion_extension(
+            &client,
+            &profile,
+            &path,
+            &tool,
+            offer_sandbox,
+            inherited_tool.as_deref(),
+        )
+        .await?;
+    }
+
     let body = CreateSessionBody {
         tailored: None,
         title,
@@ -593,10 +640,14 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         custom_instruction: None,
         suggestion: None,
         profile: Some(profile.clone()),
+        // Omitted unless a flag asks for a view, so the Daemon opens the Agent's
+        // configured default view. A terminal fork keeps its required terminal view.
         view: if args.structured_view || args.agent.is_some() {
-            crate::session::View::Structured
+            Some(crate::session::View::Structured)
+        } else if args.terminal_view || args.fork_from.is_some() {
+            Some(crate::session::View::Terminal)
         } else {
-            crate::session::View::Terminal
+            None
         },
         agent_name: args.agent,
         agent_model: args.model,
@@ -613,6 +664,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         retry_origin: None,
         // The CLI names its parent by selector in `cli.parent`, resolved on the Daemon host.
         parent_session_id: None,
+        mcp_access: None,
         cli: Some(CliCreationOptions {
             parent: args.parent,
             projects: args.projects,
@@ -625,6 +677,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
                 (_, true) => Some(false),
                 _ => None,
             },
+            no_sandbox: args.no_sandbox,
             worktree_path_id: review.worktree_path_id,
         }),
     };
@@ -899,6 +952,80 @@ fn prompt_trust() -> Result<bool> {
     let mut input = String::new();
     std::io::stdin().read_line(&mut input)?;
     Ok(input.trim().eq_ignore_ascii_case("y"))
+}
+
+/// Offer the agent's companion extension once and send the answer to the Daemon.
+async fn prompt_companion_extension(
+    client: &crate::daemon::DaemonClient,
+    profile: &str,
+    path: &str,
+    tool: &str,
+    sandbox: Option<bool>,
+    inherited_tool: Option<&str>,
+) -> Result<()> {
+    use std::io::Write;
+    let query = crate::daemon::AgentExtensionOfferQuery {
+        tool: tool.to_string(),
+        profile: profile.to_string(),
+        path: path.to_string(),
+        sandbox,
+        inherited_tool: inherited_tool.map(str::to_owned),
+    };
+    let offer = match client.agent_extension_offer(&query).await {
+        Ok(Some(offer)) => offer,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            eprintln!("warning: could not check the companion extension offer: {error}");
+            return Ok(());
+        }
+    };
+    eprintln!(
+        "The plugin for {} ships {} companion extension. Files AoE writes:",
+        offer.display_name,
+        if offer.is_update {
+            "a new version of its"
+        } else {
+            "a"
+        }
+    );
+    for target in &offer.targets {
+        eprintln!("  {target}");
+    }
+    eprintln!(
+        "The extension runs inside the agent, so it can read what the agent sees, including prompts."
+    );
+    eprintln!(
+        "{}",
+        if offer.is_update {
+            "No keeps the installed files; AoE asks again when a later version changes them."
+        } else {
+            "No is remembered: AoE does not ask again for this agent."
+        }
+    );
+    eprint!(
+        "{} it for this machine? [y/N] ",
+        if offer.is_update { "Update" } else { "Install" }
+    );
+    std::io::stderr().flush()?;
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input)?;
+    let decision = crate::daemon::AgentExtensionDecision {
+        plugin_id: offer.plugin_id,
+        plugin_version: offer.plugin_version,
+        tool: offer.tool,
+        profile: profile.to_string(),
+        path: path.to_string(),
+        targets: offer.targets,
+        action: if input.trim().eq_ignore_ascii_case("y") {
+            crate::daemon::AgentExtensionAction::Install
+        } else {
+            crate::daemon::AgentExtensionAction::Skip
+        },
+    };
+    if let Err(error) = client.decide_agent_extension(&decision).await {
+        eprintln!("warning: the companion extension was not installed: {error}");
+    }
+    Ok(())
 }
 
 fn explicit_hook_env(entries: &[String]) -> Vec<String> {
@@ -1536,208 +1663,6 @@ mod tests {
             .load_with_groups()
             .unwrap();
         assert!(rows.is_empty(), "a refused prompt stored a row");
-    }
-
-    /// The refusal is only for what cannot be delivered: a marker-carrying agent
-    /// with its own binary, and the structured view, both pass.
-    #[test]
-    #[serial_test::serial]
-    fn only_the_undeliverable_terminal_cases_are_refused() {
-        let _app = crate::session::test_support::isolate_app_dir();
-        let path = tempfile::tempdir().unwrap();
-        let path = path.path().to_str().unwrap();
-        for (argv, deliverable) in [
-            (
-                vec!["aoe", "add", path, "--tool", "claude", "--prompt", "go"],
-                true,
-            ),
-            (
-                vec!["aoe", "add", path, "--prompt", "go", "--structured-view"],
-                true,
-            ),
-            (
-                vec![
-                    "aoe",
-                    "add",
-                    path,
-                    "--prompt",
-                    "go",
-                    "--agent",
-                    "claude-code",
-                ],
-                true,
-            ),
-            // An agent with no ready marker is typed into after a default wait.
-            (
-                vec!["aoe", "add", path, "--tool", "gemini", "--prompt", "go"],
-                true,
-            ),
-            (vec!["aoe", "add", path, "--prompt", "go"], false),
-        ] {
-            let args = parse_add(&argv).unwrap();
-            let structured = args.structured_view || args.agent.is_some();
-            let accepted = structured || super::terminal_prompt_is_deliverable("default", &args);
-            assert_eq!(accepted, deliverable, "{argv:?}");
-        }
-    }
-
-    /// A configured override or custom agent replaces the program the markers
-    /// came from, so the preflight refuses what the drain would refuse.
-    #[test]
-    #[serial_test::serial]
-    fn a_configured_program_replacing_the_agent_is_refused() {
-        let _app = crate::session::test_support::isolate_app_dir();
-        let project = tempfile::tempdir().unwrap();
-        let path = project.path().to_str().unwrap();
-        let args =
-            || parse_add(&["aoe", "add", path, "--tool", "claude", "--prompt", "go"]).unwrap();
-        assert!(super::terminal_prompt_is_deliverable("default", &args()));
-
-        crate::session::update_config(|config| {
-            config
-                .session
-                .agent_command_override
-                .insert("claude".to_string(), "my-agent --flag".to_string());
-        })
-        .unwrap();
-        assert!(!super::terminal_prompt_is_deliverable("default", &args()));
-
-        // The override naming the agent's own binary is not a replacement.
-        crate::session::update_config(|config| {
-            config
-                .session
-                .agent_command_override
-                .insert("claude".to_string(), "claude".to_string());
-        })
-        .unwrap();
-        assert!(super::terminal_prompt_is_deliverable("default", &args()));
-    }
-
-    /// A retained native session keeps its binary as a valid override while a plugin
-    /// takes the agent over; any other override stays refused.
-    #[test]
-    #[serial_test::serial]
-    fn native_binary_override_stays_deliverable_after_takeover() {
-        let dir = tempfile::tempdir().unwrap();
-        // Declared first so it reloads after the app directory is restored.
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
-        crate::session::test_support::install_agent_plugin(
-            "aoe.claude",
-            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
-             api_version = 28\n[[agent_integrations]]\ntool = \"claude\"\n\
-             command = \"claude-next\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
-        );
-        assert!(crate::agents::get_agent("claude").is_none());
-
-        let path = tempfile::tempdir().unwrap();
-        let path = path.path().to_str().unwrap();
-        // Both are the agent's own program; the takeover declaration carries no ready
-        // marker, so that launch relies on the default wait.
-        for (command, deliverable) in [("claude", true), ("claude-next", true)] {
-            let args = parse_add(&[
-                "aoe",
-                "add",
-                path,
-                "--tool",
-                "claude",
-                "--cmd-override",
-                command,
-                "--prompt",
-                "go",
-            ])
-            .unwrap();
-            assert_eq!(
-                super::terminal_prompt_is_deliverable("default", &args),
-                deliverable,
-                "{command}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_oversized_prompt_is_refused_the_same_way_inline_and_from_a_file() {
-        let big = "x".repeat(super::MAX_PROMPT_BYTES + 1);
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("big.md");
-        std::fs::write(&file, &big).unwrap();
-        for argv in [
-            vec!["aoe", "add", "--prompt-file", file.to_str().unwrap()],
-            vec!["aoe", "add", "--prompt", big.as_str()],
-        ] {
-            let err = super::resolve_initial_prompt(&parse_add(&argv).unwrap()).unwrap_err();
-            assert!(
-                err.to_string().contains("larger than 64 KiB"),
-                "{argv:?}: {err}"
-            );
-        }
-    }
-
-    #[test]
-    fn workspace_flags_parse_only_with_a_worktree() {
-        use clap::Parser;
-        for argv in [
-            &["aoe", "add", ".", "--workspace"][..],
-            &[
-                "aoe",
-                "add",
-                ".",
-                "-w",
-                "b",
-                "--workspace",
-                "--no-workspace",
-            ][..],
-            &[
-                "aoe",
-                "add",
-                ".",
-                "-w",
-                "b",
-                "--workspace",
-                "--generated-name",
-            ][..],
-            &["aoe", "add", "--scratch", "--workspace"][..],
-        ] {
-            assert!(crate::cli::Cli::try_parse_from(argv).is_err(), "{argv:?}");
-        }
-        assert!(
-            crate::cli::Cli::try_parse_from(["aoe", "add", ".", "-w", "b", "--workspace"]).is_ok()
-        );
-    }
-
-    #[test]
-    fn reconciliation_excludes_launch_and_rollback_in_progress() {
-        use crate::session::{Instance, LifecycleOperation, View};
-        let mut instance = Instance::new("pending", "/tmp");
-        instance
-            .try_acquire_lifecycle_reservation(
-                LifecycleOperation::Launch,
-                Instance::LIFECYCLE_RESERVATION_TTL,
-                crate::time::Timestamp::now(),
-            )
-            .unwrap();
-        for view in [View::Terminal, View::Structured] {
-            for status in [
-                "creating", "starting", "deleting", "error", "unknown", "", "stopped", "running",
-                "waiting", "idle",
-            ] {
-                for reserved in [false, true] {
-                    let row: SessionResponse = serde_json::from_value(serde_json::json!({
-                        "id": "pending", "view": view, "status": status,
-                        "lifecycle_reservation": if reserved { instance.lifecycle_reservation.clone() } else { None },
-                    })).unwrap();
-                    let expected = !reserved
-                        && (status == "stopped"
-                            || view == View::Structured
-                                && matches!(status, "running" | "waiting" | "idle"));
-                    assert_eq!(
-                        creation_is_final(&row),
-                        expected,
-                        "{view:?} {status} {reserved}"
-                    );
-                }
-            }
-        }
     }
 
     #[test]

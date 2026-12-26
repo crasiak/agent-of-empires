@@ -1,9 +1,16 @@
 //! Server-side per-agent capability and naming profiles.
 
-use aoe_daemon_client::{AgentProfileWire, SpecialTitlesWire, WIRE_VERSION};
+use aoe_daemon_client::{AgentProfileWire, FreeTextOptionsWire, SpecialTitlesWire, WIRE_VERSION};
 use std::sync::{Arc, LazyLock};
 
 use crate::json_probe::JsonProbe;
+
+/// Option labels that ask for typed text, and the marker of the highlighted option.
+#[derive(Debug, Clone, Default)]
+pub struct FreeTextOptions {
+    pub selected: String,
+    pub labels: Vec<String>,
+}
 
 /// Tool names routed to each tool card when `tool.kind` does not indicate it.
 #[derive(Debug, Clone, Default)]
@@ -61,6 +68,9 @@ pub struct AgentProfile {
     /// plugin credentials as references and keep the values off the command line. Verified
     /// for `claude-agent-acp` only; other agents get no plugin entries.
     pub expands_mcp_env_refs: bool,
+    /// The adapter accepts `mcpServers` but never connects them, so withholding plugin
+    /// entries loses nothing and needs no notice.
+    pub ignores_mcp_servers: bool,
     /// The agent's todo tool is trusted, so title heuristics may render a todo card.
     pub todos: bool,
     /// The agent has a Skill tool, so title heuristics may render a skill card.
@@ -70,6 +80,8 @@ pub struct AgentProfile {
     /// `raw_name`s that launch an off-protocol subagent, matched case-sensitively.
     pub subagent_tool_names: Vec<String>,
     pub mcp_prefixes: Vec<String>,
+    /// Joins the server and the tool in an MCP call's title; `None` leaves titles unparsed.
+    pub mcp_title_separator: Option<String>,
     pub card_aliases: CardAliases,
     pub special_titles: SpecialTitles,
     /// Regex a tool path must match to be a memory file op.
@@ -78,6 +90,8 @@ pub struct AgentProfile {
     pub from_plugin: bool,
     /// The mobile terminal shows only the Monitor view for this agent.
     pub mobile_monitor_only: bool,
+    /// Options that ask for typed text, for Clients to recognise on screen.
+    pub free_text_options: Option<FreeTextOptions>,
     /// Daemon-side probe of the agent's fullscreen renderer setting. Never sent to clients.
     pub fullscreen_probe: Option<JsonProbe>,
     /// Case-insensitive regex the one-shot capture must match before banner lines are stripped.
@@ -105,6 +119,10 @@ impl AgentProfile {
     /// argument cluster.
     pub fn is_clear_command(&self, text: &str) -> bool {
         matches_alias(&self.clear_aliases, text)
+    }
+
+    pub(crate) fn drives_reset(&self, text: &str) -> bool {
+        self.clear_requires_driven_reset && self.is_clear_command(text)
     }
 
     /// Same matching for the compact-conversation aliases.
@@ -174,6 +192,7 @@ pub(crate) fn to_wire(profile: &AgentProfile, fullscreen: bool) -> AgentProfileW
         legacy_mode_fallback: profile.legacy_mode_fallback,
         subagent_tool_names: profile.subagent_tool_names.clone(),
         mcp_prefixes: profile.mcp_prefixes.clone(),
+        mcp_title_separator: profile.mcp_title_separator.clone(),
         card_aliases: [
             ("execute", &cards.execute),
             ("read", &cards.read),
@@ -196,6 +215,13 @@ pub(crate) fn to_wire(profile: &AgentProfile, fullscreen: bool) -> AgentProfileW
         memory_path_regex: profile.memory_path_regex.clone(),
         memory_path_bounded: profile.from_plugin,
         mobile_monitor_only: profile.mobile_monitor_only,
+        free_text_options: profile
+            .free_text_options
+            .as_ref()
+            .map(|options| FreeTextOptionsWire {
+                selected: options.selected.clone(),
+                labels: options.labels.clone(),
+            }),
         fullscreen,
     }
 }
@@ -222,16 +248,19 @@ impl AgentProfile {
             native_config_agent: None,
             supports_subagents: false,
             expands_mcp_env_refs: false,
+            ignores_mcp_servers: false,
             todos: false,
             skills: false,
             legacy_mode_fallback: false,
             subagent_tool_names: Vec::new(),
             mcp_prefixes: strs(&["mcp__"]),
+            mcp_title_separator: None,
             card_aliases: CardAliases::default(),
             special_titles: SpecialTitles::default(),
             memory_path_regex: None,
             from_plugin: false,
             mobile_monitor_only: false,
+            free_text_options: None,
             fullscreen_probe: None,
             oneshot_gate: None,
             oneshot_strip_patterns: &[],
@@ -274,6 +303,7 @@ impl AgentProfile {
             } else {
                 decl.mcp_prefixes.clone()
             },
+            mcp_title_separator: decl.mcp_title_separator.clone(),
             card_aliases: CardAliases {
                 execute: cards.execute.clone(),
                 read: cards.read.clone(),
@@ -292,6 +322,13 @@ impl AgentProfile {
             memory_path_regex: decl.memory_path_regex.clone(),
             from_plugin: true,
             mobile_monitor_only: decl.mobile_monitor_only,
+            free_text_options: decl
+                .free_text_options
+                .as_ref()
+                .map(|options| FreeTextOptions {
+                    selected: options.selected.clone(),
+                    labels: options.labels.clone(),
+                }),
             ..Self::base()
         };
         profile.take_executed(resolve(key));
@@ -328,6 +365,7 @@ pub static CLAUDE: CoreProfile = LazyLock::new(|| {
         p.todos = true;
         p.skills = true;
         p.legacy_mode_fallback = true;
+        p.mcp_title_separator = Some(": ".into());
         p.special_titles = SpecialTitles {
             skill_names: strs(&["skill", "claude-skill"]),
             schedule_names: strs(&["ScheduleWakeup", "CronCreate", "CronList", "CronDelete"]),
@@ -336,6 +374,20 @@ pub static CLAUDE: CoreProfile = LazyLock::new(|| {
         };
         p.memory_path_regex = Some(r"/\.claude/projects/[^/]+/memory/.*\.md$".into());
         p.mobile_monitor_only = true;
+        // Claude Code 2.1.335 to 2.1.337's wording; a release that renames these needs its labels
+        // here. An empty input option draws its placeholder, or its label then the field, so the plan
+        // approval and the send-to-project dialog are listed both ways.
+        p.free_text_options = Some(FreeTextOptions {
+            selected: "❯".into(),
+            labels: strs(&[
+                "Type something",
+                "No, and tell Claude what to do differently",
+                "Deny, and tell Claude what to do differently",
+                "Tell Claude what to change",
+                "No, keep planning",
+                "tell Claude what to change",
+            ]),
+        });
         p.fullscreen_probe = Some(JsonProbe {
             path: ".claude/settings.json",
             pointer: "/tui",
@@ -439,6 +491,7 @@ pub static PI: CoreProfile = LazyLock::new(|| {
     core(|p| {
         p.key = "pi".into();
         p.native_config_agent = Some("pi");
+        p.ignores_mcp_servers = true;
     })
 });
 
@@ -772,16 +825,18 @@ mod tests {
 
     #[test]
     fn agent_profile_wire_shape_is_versioned() {
-        const KEYS: [&str; 22] = [
+        const KEYS: [&str; 24] = [
             "card_aliases",
             "clear_aliases",
             "clear_requires_driven_reset",
             "compact_aliases",
             "emits_heartbeat_keepalives",
+            "free_text_options",
             "fullscreen",
             "key",
             "legacy_mode_fallback",
             "mcp_prefixes",
+            "mcp_title_separator",
             "memory_path_bounded",
             "memory_path_regex",
             "mobile_monitor_only",
@@ -830,6 +885,22 @@ mod tests {
         assert_eq!(claude["fullscreen"], true);
         assert!(claude["memory_path_regex"].is_string());
         assert_eq!(claude["memory_path_bounded"], false);
+        assert_eq!(
+            claude["free_text_options"],
+            serde_json::json!({
+                "selected": "❯",
+                "labels": [
+                    "Type something",
+                    "No, and tell Claude what to do differently",
+                    "Deny, and tell Claude what to do differently",
+                    "Tell Claude what to change",
+                    "No, keep planning",
+                    "tell Claude what to change",
+                ],
+            })
+        );
+        let plain = serde_json::to_value(to_wire(&DEFAULT, false)).unwrap();
+        assert!(plain["free_text_options"].is_null());
         let custom = client_profile(empty_registry(), "my-agent", &session);
         assert_eq!(custom.clear_aliases, ["/new"]);
     }
@@ -851,6 +922,7 @@ mod tests {
             "mobile_monitor_only": true,
             "clear_aliases": ["/clear"], "compact_aliases": ["/compact"],
             "mcp_prefixes": ["mcp__"],
+            "mcp_title_separator": ": ",
         });
         let plain = |clear: &[&str], todos: bool, subagents: &[&str], cards: Value| {
             json!({
@@ -864,6 +936,7 @@ mod tests {
                 "mobile_monitor_only": false,
                 "clear_aliases": clear, "compact_aliases": [],
                 "mcp_prefixes": ["mcp__"],
+                "mcp_title_separator": null,
             })
         };
         let cases = [

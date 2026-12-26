@@ -69,6 +69,23 @@ pub fn build_test_app_state(prior: Vec<Instance>) -> Arc<AppState> {
     build_test_app_state_with_policy(prior, Vec::new(), Vec::new(), None)
 }
 
+/// Sandboxes the session, in memory and on disk, with a runtime that says its container is gone.
+#[cfg(all(test, unix))]
+pub(crate) async fn sandbox_without_its_container(
+    state: &Arc<AppState>,
+    home: &std::path::Path,
+    id: &str,
+) -> crate::session::test_support::EnvGuard {
+    for inst in state.instances.write().await.iter_mut() {
+        if inst.id == id {
+            let shared = crate::session::test_support::sandbox_needing_login(home, inst);
+            crate::session::test_support::write_fake_shared_credential(&shared);
+        }
+    }
+    seed_native_rows_for_test(state).await;
+    crate::session::test_support::missing_container_runtime(home).0
+}
+
 /// Like [`build_test_app_state`] but with CityHall client mode on, so route
 /// tests can assert the mode's 403/400 guards fire (#7).
 pub fn build_test_app_state_cityhall(prior: Vec<Instance>) -> Arc<AppState> {
@@ -245,6 +262,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
             event_store: event_store.clone(),
             control_cache: acp_control_cache.clone(),
         },
+        tokio_util::sync::CancellationToken::new(),
     ));
     let shutdown = session_service.work.shutdown.clone();
     let mut state = AppState {
@@ -274,6 +292,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         token_manager: Arc::new(TokenManager::new(token, Duration::from_secs(3600))),
         login_manager: Arc::new(login::LoginManager::new(None)),
         mcp_session_secret: None,
+        mcp_oauth_proxy_secret: None,
         passkey_manager: Arc::new(super::passkeys::PasskeyManager::in_memory()),
         rate_limiter: Arc::new(RateLimiter::new()),
         behind_tunnel: false,
@@ -286,6 +305,8 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         allowed_origins,
         instance_locks,
         idempotency_locks,
+        access_requests: Default::default(),
+        plugin_prompts: Default::default(),
         create_progress: Default::default(),
         list_sessions_resolver_misses: std::sync::atomic::AtomicUsize::new(0),
         session_cfg_cache: Default::default(),
@@ -296,6 +317,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         ),
         summary_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
         retry_starting: std::sync::Mutex::new(std::collections::HashMap::new()),
+        boot_seeds: std::sync::Mutex::new(std::collections::HashMap::new()),
         summary_semaphore: tokio::sync::Semaphore::new(
             crate::session::conversation_summary::MAX_CONCURRENT,
         ),
@@ -319,6 +341,14 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         acp_control_cache,
         acp_supervisor: supervisor,
         plugin_host: None,
+        mcp_auth: Arc::new(
+            crate::server::mcp_auth::LoginManager::new(
+                &crate::session::get_app_dir().expect("app dir"),
+                None,
+            )
+            .expect("MCP login manager"),
+        ),
+        mcp_callback_base: None,
         plugin_jobs: Arc::new(api::plugins::PluginJobRegistry::new()),
         push: None,
         push_enabled: false,
@@ -367,6 +397,17 @@ pub async fn accept_runtime_read_cache_for_test(state: &Arc<AppState>) {
     .await;
 }
 
+/// Wait for work the daemon deferred, such as a dropped handoff's lifecycle release, so a
+/// following disk read and its epoch describe settled state.
+pub async fn drain_runtime_work_for_test(state: &Arc<AppState>) {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        state.runtime.work.drain(),
+    )
+    .await
+    .expect("deferred runtime work did not settle within 10 seconds");
+}
+
 pub async fn drain_session_id_updates_for_test(state: &Arc<AppState>) {
     super::session_identity::drain_session_id_updates_in_state(state).await;
 }
@@ -387,7 +428,10 @@ pub fn attach_session_id_update_for_test(inst: &mut Instance, sid: &str) {
 /// tool: it rewrites committed transcripts, so it lives in `tests/`.
 pub use super::runtime_ws::{record_exchange, RecordedExchange, RecordedOwner, RecordingPins};
 
+/// Seed a synthetic maintained-fork store, not a released app-directory capture.
 pub fn seed_instances_on_disk_for_test(profile: &str, insts: Vec<Instance>) {
+    crate::migrations::synthetic_fork_fixture(&crate::session::get_app_dir().expect("app dir"))
+        .expect("synthetic fork provenance");
     let storage = Storage::new_unwatched(profile).expect("storage");
     storage
         .update(move |instances, _groups| {
@@ -451,6 +495,23 @@ pub async fn has_disk_watch_handle(state: &Arc<AppState>, profile: &str) -> bool
 
 pub fn build_router_for_test(state: Arc<AppState>) -> axum::Router {
     super::router::build_router(state)
+}
+
+pub async fn token_auth_failures_for_test(state: &Arc<AppState>, ip: std::net::IpAddr) -> u32 {
+    state
+        .rate_limiter
+        .failure_count(ip, super::rate_limit::AuthBudget::Token)
+        .await
+}
+
+#[cfg(target_os = "linux")]
+pub fn serve_sandbox_mcp_socket_for_test(
+    state: Arc<AppState>,
+    dir: &Path,
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    let socket = super::plugin_mcp_socket::bind_in(dir)?
+        .ok_or_else(|| anyhow::anyhow!("another process answers on the socket"))?;
+    Ok(tokio::spawn(super::plugin_mcp_socket::serve(state, socket)))
 }
 
 pub async fn disk_watch_handle_count(state: &Arc<AppState>) -> usize {
@@ -575,24 +636,8 @@ pub(crate) fn install_blocking_before_session_hook(
     (ready, release)
 }
 
-/// A launcher that counts its calls and fails every launch.
 #[cfg(test)]
-pub(crate) fn counting_failing_launcher() -> (
-    crate::acp::supervisor::Launcher,
-    Arc<std::sync::atomic::AtomicUsize>,
-) {
-    let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counted = Arc::clone(&launches);
-    let launcher: crate::acp::supervisor::Launcher = Arc::new(move |_config, _id| {
-        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Box::pin(async {
-            Err::<crate::acp::acp_client::AcpClient, _>(crate::acp::acp_client::AcpError::Spawn(
-                "test launcher".into(),
-            ))
-        })
-    });
-    (launcher, launches)
-}
+pub(crate) use crate::acp::supervisor::test_support::counting_failing_launcher;
 
 /// A launcher that hands back a fake worker that accepts commands, keeping the
 /// event senders alive so the drains never see a close.

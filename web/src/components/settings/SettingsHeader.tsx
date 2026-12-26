@@ -1,10 +1,12 @@
 import { ChevronLeft } from "lucide-react";
 import { createPortal } from "react-dom";
 import { useHeaderPageSlot } from "../../lib/headerSlot";
+import { pageBackRef } from "../../lib/pageBackFocus";
 import { SettingsSearch } from "./SettingsSearch";
 import type { SettingsFieldDescriptor } from "../../lib/types";
 import type { SettingsSearchHit } from "./settingsSearchIndex";
 import type { SidebarItem } from "./settingsSidebar";
+import { SETTINGS_TITLE_ID } from "./settingsSubPage";
 
 interface Props {
   onClose: () => void;
@@ -18,14 +20,19 @@ interface Props {
   onBackToList?: () => void;
   /** The open section's name, which a phone's header titles its page with. */
   sectionLabel: string;
+  /** The back button's name when it returns to a page other than the section list. */
+  backLabel?: string;
 }
 
 function SaveState({ saving, saveError }: Pick<Props, "saving" | "saveError">) {
   return (
     <>
-      {saving && <span className="text-[12px] text-text-dim shrink-0">Saving…</span>}
+      {saving && <span className="text-meta text-text-secondary shrink-0">Saving…</span>}
       {saveError && (
-        <span data-testid="settings-header-save-error" className="text-[12px] text-status-error truncate min-w-0">
+        <span
+          data-testid="settings-header-save-error"
+          className="text-[12px] md:text-meta text-status-error truncate min-w-0"
+        >
           {saveError}
         </span>
       )}
@@ -48,6 +55,7 @@ export function SettingsHeader({
   onSearchJump,
   onBackToList,
   sectionLabel,
+  backLabel,
 }: Props) {
   const slot = useHeaderPageSlot();
   if (slot) {
@@ -67,14 +75,20 @@ export function SettingsHeader({
       className="shrink-0 bg-surface-900 flex flex-wrap items-center gap-x-3 gap-y-3 px-4 pt-3 pb-3"
     >
       <button
+        // Only the Back that closes Settings has a twin in the wide header.
+        ref={onBackToList ? undefined : pageBackRef}
         type="button"
         onClick={onBackToList ?? onClose}
-        aria-label={onBackToList ? "All settings" : "Back"}
+        aria-label={onBackToList ? (backLabel ?? "All settings") : "Back"}
         className="w-10 h-10 shrink-0 flex items-center justify-center rounded-full float-control text-text-secondary cursor-pointer active:scale-95 transition-transform"
       >
         <ChevronLeft className="size-5" strokeWidth={1.75} aria-hidden />
       </button>
-      <h1 className="min-w-0 truncate text-[22px] font-semibold text-text-primary">
+      <h1
+        id={SETTINGS_TITLE_ID}
+        tabIndex={-1}
+        className="min-w-0 truncate text-[22px] font-semibold text-text-primary focus:outline-none"
+      >
         {onBackToList ? sectionLabel : "Settings"}
       </h1>
       <SaveState saving={saving} saveError={saveError} />

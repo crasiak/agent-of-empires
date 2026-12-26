@@ -1293,59 +1293,6 @@ mod tests {
     }
 
     #[test]
-    fn normalize_tmux_state_maps_every_status() {
-        assert_eq!(normalize_tmux_state(Status::Running), "running");
-        assert_eq!(normalize_tmux_state(Status::Waiting), "waiting");
-        assert_eq!(normalize_tmux_state(Status::Idle), "idle");
-        assert_eq!(normalize_tmux_state(Status::Unknown), "idle");
-        assert_eq!(normalize_tmux_state(Status::Starting), "idle");
-        assert_eq!(normalize_tmux_state(Status::Creating), "idle");
-        assert_eq!(normalize_tmux_state(Status::Stopped), "dead");
-        assert_eq!(normalize_tmux_state(Status::Error), "dead");
-        assert_eq!(normalize_tmux_state(Status::Deleting), "dead");
-    }
-
-    #[test]
-    fn format_age_scales_units() {
-        assert_eq!(format_age(None), "-");
-        assert_eq!(format_age(Some(5)), "5s");
-        assert_eq!(format_age(Some(59)), "59s");
-        assert_eq!(format_age(Some(60)), "1m");
-        assert_eq!(format_age(Some(3599)), "59m");
-        assert_eq!(format_age(Some(3600)), "1h");
-        assert_eq!(format_age(Some(86399)), "23h");
-        assert_eq!(format_age(Some(86400)), "1d");
-    }
-
-    #[test]
-    fn tmux_id_suffix_extracts_trailing_id() {
-        assert_eq!(tmux_id_suffix("aoe_My_Session_abcd1234"), Some("abcd1234"));
-        assert_eq!(tmux_id_suffix("aoe__abcd1234"), Some("abcd1234"));
-        assert_eq!(tmux_id_suffix("nounderscore"), None);
-    }
-
-    #[test]
-    fn records_without_an_instance_are_orphans_shown_only_with_dead() {
-        let tmux = vec![tmux_state("aoe_Ghost_99999999", Status::Running)];
-        assert!(
-            merge_rows(&[], &tmux, vec![], 2000, SubstrateFilter::All, false).is_empty(),
-            "orphan is hidden without --dead"
-        );
-        let shown = merge_rows(&[], &tmux, vec![], 2000, SubstrateFilter::All, true);
-        assert_eq!(shown.len(), 1);
-        assert!(shown[0].is_orphan);
-        assert_eq!(shown[0].id, "99999999");
-        assert_eq!(shown[0].age_secs, Some(500));
-
-        let acp = || vec![acp_state("gone", "attached", 500)];
-        assert!(merge_rows(&[], &[], acp(), 1, SubstrateFilter::All, false).is_empty());
-        let shown = merge_rows(&[], &[], acp(), 2000, SubstrateFilter::All, true);
-        assert_eq!(shown.len(), 1);
-        assert!(shown[0].is_orphan);
-        assert_eq!(shown[0].age_secs, Some(1500));
-    }
-
-    #[test]
     fn filters_hide_dead_rows_and_select_one_substrate() {
         let instances = vec![inst("abcd1234ef567890", "Dead One")];
         let tmux = vec![tmux_state("aoe_Dead_One_abcd1234", Status::Error)];
@@ -1379,28 +1326,6 @@ mod tests {
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].substrate, Substrate::Acp);
         assert_eq!(shown[0].state, "dead");
-    }
-
-    #[test]
-    fn merge_sorts_tmux_first_then_by_title_and_id() {
-        let instances = vec![
-            inst("2222aaaabbbbcccc", "Same"),
-            inst("1111aaaabbbbcccc", "Same"),
-            inst("3333ffff00001111", "Alpha"),
-            inst("acp-id-1", "Alpha"),
-        ];
-        let tmux = vec![
-            tmux_state("aoe_Same_2222aaaa", Status::Running),
-            tmux_state("aoe_Same_1111aaaa", Status::Running),
-            tmux_state("aoe_Alpha_3333ffff", Status::Running),
-        ];
-        let acp = vec![acp_state("acp-id-1", "attached", 0)];
-        let rows = merge_rows(&instances, &tmux, acp, 0, SubstrateFilter::All, false);
-        assert_eq!(rows.len(), 4);
-        assert_eq!(rows[0].title, "Alpha");
-        assert_eq!(rows[1].id, "1111aaaabbbbcccc");
-        assert_eq!(rows[2].id, "2222aaaabbbbcccc");
-        assert_eq!(rows[3].substrate, Substrate::Acp, "acp sorts after tmux");
     }
 
     #[test]

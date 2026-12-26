@@ -1,11 +1,11 @@
 // State hooks behind the Composer: the stable composer client, queue recall,
 // draft persistence, touch-input detection, trigger adapters, and attachments.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { useAui, useAuiState } from "@assistant-ui/react";
 import type { Unstable_TriggerAdapter, Unstable_TriggerItem } from "@assistant-ui/core";
 
-import { getDraft, setDraft } from "../../lib/acpDrafts";
+import { loadDraft, saveOwnDraft } from "../../lib/acpDrafts";
 import type { AcpState, PromptAttachmentInput, PromptCapabilities, QueuedPrompt } from "../../lib/acpTypes";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import { fileToBase64, fitTextareaFallback, kindSupported, MAX_ATTACHMENTS, mimeToKind } from "./composerInput";
@@ -45,15 +45,15 @@ export function useComposerClient() {
   return { client, composerText, draftTextRef };
 }
 
-/** Set the text, then focus with the caret at the end and resize (setText fires no input event). */
+/** Set the text, move the caret to the end, and resize (setText fires no input event). */
 export function useLoadText(client: ComposerClient, taRef: TextareaRef) {
   return useCallback(
-    (text: string) => {
+    (text: string, focus = true) => {
       client.setText(text);
       requestAnimationFrame(() => {
         const el = taRef.current;
         if (!el) return;
-        el.focus();
+        if (focus) el.focus();
         const len = el.value.length;
         try {
           el.setSelectionRange(len, len);
@@ -73,18 +73,24 @@ export function useDraftPersistence(
   sessionId: string,
   client: ComposerClient,
   composerText: string,
-  draftTextRef: React.RefObject<string>,
+  readDraftText: () => string,
   taRef: TextareaRef,
+  onLeave: () => void,
 ) {
+  const save = useCallback(() => saveOwnDraft(sessionId, readDraftText()), [sessionId, readDraftText]);
+
   useEffect(() => {
-    const saved = getDraft(sessionId);
+    const saved = loadDraft(sessionId);
     if (saved && client.getState().text === "") {
       client.setText(saved);
       requestAnimationFrame(() => {
         if (taRef.current) fitTextareaFallback(taRef.current);
       });
     }
-    const flush = () => setDraft(sessionId, draftTextRef.current);
+    const flush = () => {
+      save();
+      onLeave();
+    };
     // iOS Safari fires pagehide only on real unload, not on app switch.
     const onHidden = () => {
       if (document.visibilityState === "hidden") flush();
@@ -98,13 +104,13 @@ export function useDraftPersistence(
       document.removeEventListener("visibilitychange", onHidden);
       flush();
     };
-  }, [client, sessionId, draftTextRef, taRef]);
+  }, [client, sessionId, taRef, onLeave, save]);
 
-  // Reads the ref at fire time so a write scheduled before a send persists the cleared text.
+  // Read at fire time so a write scheduled before a send persists the cleared text.
   useEffect(() => {
-    const writeTimer = window.setTimeout(() => setDraft(sessionId, draftTextRef.current), 250);
+    const writeTimer = window.setTimeout(save, 250);
     return () => window.clearTimeout(writeTimer);
-  }, [composerText, sessionId, draftTextRef]);
+  }, [composerText, save]);
 }
 
 /** Touch-primary with no precise pointer. An iPad with a trackpad counts as desktop
@@ -186,14 +192,17 @@ export function useTriggerAdapters(sessionId: string, availableCommands: AcpStat
 export function useQueueRecall(
   queuedPrompts: QueuedPrompt[],
   client: ComposerClient,
-  loadText: (text: string) => void,
+  loadText: ReturnType<typeof useLoadText>,
+  clearing: boolean,
 ) {
   const recallRef = useRef<RecallCursor | null>(null);
   const [recallInfo, setRecallInfo] = useState<{ pos: number; total: number } | null>(null);
+  const [recallId, setRecallId] = useState<string | null>(null);
   const applyRecall = useCallback(
     (next: RecallCursor | null) => {
       recallRef.current = next;
       setRecallInfo(recallBannerInfo(queuedPrompts, next));
+      setRecallId(next?.id ?? null);
     },
     [queuedPrompts],
   );
@@ -223,13 +232,28 @@ export function useQueueRecall(
       ),
     [queuedPrompts, client, applyNav],
   );
-  const cancelToDraft = useCallback(() => {
-    const cur = recallRef.current;
-    if (!cur) return;
-    loadText(cur.stashedDraft);
-    applyRecall(null);
-  }, [loadText, applyRecall]);
-  return { recallRef, recallInfo, applyRecall, recall, cancelToDraft };
+  const cancelToDraft = useCallback(
+    (focus = true) => {
+      const cur = recallRef.current;
+      if (!cur) return;
+      loadText(cur.stashedDraft, focus);
+      applyRecall(null);
+    },
+    [loadText, applyRecall],
+  );
+  const restoreClearedRecall = useEffectEvent(() => {
+    const cursor = recallRef.current;
+    if (cursor && !queuedPrompts.some((row) => row.id === cursor.id)) cancelToDraft(false);
+  });
+  const wasClearing = useRef(false);
+  useEffect(() => {
+    const settled = wasClearing.current && !clearing;
+    wasClearing.current = clearing;
+    // The Clear receipt can settle after the click handler or the original view is gone.
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (settled) restoreClearedRecall();
+  }, [clearing]);
+  return { recallRef, recallInfo, recallId, applyRecall, recall, cancelToDraft };
 }
 
 /** Attachments the agent accepts, capped per prompt; the server re-validates. */

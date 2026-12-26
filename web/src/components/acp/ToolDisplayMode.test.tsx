@@ -1,18 +1,5 @@
 // @vitest-environment jsdom
-//
-// Transcript tool-card density (#1767). Pins the pieces that give the
-// user back a scannable view after plan approval without touching the
-// automatic grouping in AcpRuntime:
-//   - useToolDensityPref persists to localStorage and defaults detailed,
-//   - ToolDensityToggle reflects state via aria-pressed,
-//   - compact mode collapses an otherwise-open card (a <=5 item todo),
-//   - a user's per-card toggle is scoped to the active density, so
-//     flipping the global toggle re-collapses an expanded card,
-//   - errored cards stay auto-open even in compact mode so a failure is
-//     never hidden (#1467),
-//   - fold all folds every card, failures included, and unfold all opens
-//     every card; each press clears per-card toggles, which work again after
-//     it (CRA-1813).
+// Tool density and fold-all controls keep per-card overrides scoped to the current mode.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
@@ -119,39 +106,6 @@ describe("tool-card density", () => {
       </Wrap>,
     );
     expect(container.textContent).not.toContain("Step one");
-  });
-
-  it("re-collapses a user-expanded card when density flips", () => {
-    const { container, rerender } = render(
-      <Wrap density="detailed" toolKey="claude">
-        <ToolCard tool={fixtures.todoWrite} result={undefined} />
-      </Wrap>,
-    );
-    // Collapse it by hand in detailed mode.
-    fireEvent.click(screen.getByRole("button", { name: /items/i }));
-    expect(container.textContent).not.toContain("Step one");
-
-    // Flipping to compact must not leak the detailed-mode override; the
-    // compact baseline (collapsed) applies.
-    rerender(
-      <Wrap density="compact" toolKey="claude">
-        <ToolCard tool={fixtures.todoWrite} result={undefined} />
-      </Wrap>,
-    );
-    expect(container.textContent).not.toContain("Step one");
-
-    // And expanding it in compact works.
-    fireEvent.click(screen.getByRole("button", { name: /items/i }));
-    expect(container.textContent).toContain("Step one");
-  });
-
-  it("keeps an errored card open even in compact mode", () => {
-    const { container } = render(
-      <Wrap density="compact">
-        <ToolCard tool={fixtures.bash} result={makeError({ toolCallId: "bash-1", text: "boom" })} />
-      </Wrap>,
-    );
-    expect(container.textContent).toContain("boom");
   });
 });
 

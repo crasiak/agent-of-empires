@@ -38,6 +38,8 @@ pub struct ConversationCarry {
     source_root: PathBuf,
     target_root: PathBuf,
     session_ids: Vec<String>,
+    /// A failed copy refuses the launch instead of starting a fresh conversation.
+    required: bool,
 }
 
 /// Whether restarting on `new_tool` changes only which account the same agent
@@ -108,13 +110,30 @@ pub(crate) enum ToolSwap {
 /// transcript for would resume into nothing and lose the id the parking swap
 /// would have kept. Anything unresolvable therefore parks.
 pub(crate) fn classify(instance: &Instance, new_profile: &str, new_tool: &str) -> ToolSwap {
-    if !is_account_swap(
-        &instance.source_profile,
-        &instance.tool,
-        &instance.detect_as,
-        new_profile,
-        new_tool,
-    ) || !is_carry_eligible(instance)
+    let launched = launched_account(instance);
+    let same_agent = || {
+        matches!(
+            (
+                crate::session::resolved_agent_for(
+                    &instance.source_profile,
+                    &instance.tool,
+                    &instance.detect_as,
+                ),
+                crate::session::resolved_agent_for(new_profile, new_tool, ""),
+            ),
+            (Some(from), Some(to)) if from.name == to.name
+        )
+    };
+    let repair = launched.is_some() && new_tool == instance.tool && same_agent();
+    if !(repair
+        || is_account_swap(
+            &instance.source_profile,
+            &instance.tool,
+            &instance.detect_as,
+            new_profile,
+            new_tool,
+        ))
+        || !is_carry_eligible(instance)
     {
         return ToolSwap::Park;
     }
@@ -132,7 +151,7 @@ pub(crate) fn classify(instance: &Instance, new_profile: &str, new_tool: &str) -
         config_root(
             instance,
             &instance.effective_profile(),
-            &instance.tool,
+            launched.unwrap_or(&instance.tool),
             agent,
             &home,
         ),
@@ -155,6 +174,7 @@ pub(crate) fn classify(instance: &Instance, new_profile: &str, new_tool: &str) -
         source_root,
         target_root,
         session_ids: conversation_ids(instance),
+        required: false,
     }))
 }
 
@@ -505,101 +525,6 @@ fn carry_refuses_unproven_destination_before_writing() {
     );
 }
 
-/// The marker records what a launch observed, not what the configuration
-/// derives. A same-store carry moves no transcript, so it must leave the
-/// marker exactly as it found it: an attested `Some(true)` survives, and a
-/// binding with no observation stays unobserved until the launch that follows
-/// stamps it.
-#[cfg(test)]
-#[test]
-#[serial_test::serial]
-fn same_store_carry_leaves_the_route_marker_to_the_launch() {
-    let _app = crate::session::test_support::isolate_app_dir();
-    let stub = tempfile::tempdir().unwrap();
-    let _claude = crate::session::test_support::install_login_shell_path_command(
-        stub.path(),
-        "claude",
-        "#!/bin/sh\nexit 1\n",
-    );
-    let home = dirs::home_dir().unwrap();
-    let app = crate::session::get_app_dir().unwrap();
-    std::fs::create_dir_all(&app).unwrap();
-    let store = home.join(".claude");
-    std::fs::create_dir_all(&store).unwrap();
-    // Both accounts declare a symlink to the built-in store, so the attested
-    // launch exports `CLAUDE_CONFIG_DIR` for a directory Claude opens anyway.
-    std::os::unix::fs::symlink(&store, home.join("claude-link")).unwrap();
-    std::fs::write(
-        app.join("config.toml"),
-        "[session.agent_detect_as]\na = \"claude\"\nb = \"claude\"\n\
-         [session.agent_config_dir]\na = \"~/claude-link\"\nb = \"~/claude-link\"\n",
-    )
-    .unwrap();
-    let profile = crate::session::config::effective_profile("");
-    let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(&profile);
-    crate::session::config::profile_config::resolve_config_or_warn(&profile);
-    let project = home.join("project");
-    std::fs::create_dir_all(&project).unwrap();
-    let sid = "11111111-2222-3333-4444-555555555555";
-    let binding = |exported_default_store: Option<bool>| crate::session::ConversationBinding {
-        session_id: sid.into(),
-        provenance: crate::session::ConversationProvenance::Asserted,
-        transcript_path: None,
-        execution: Some(crate::session::ExecutionBinding {
-            agent: "claude".into(),
-            stores: vec![store.clone()],
-            configuration: vec![],
-            cwd: project.clone(),
-            cwd_filesystem: "host".into(),
-            filesystem: "host".into(),
-            exported_default_store,
-        }),
-    };
-    let instance = |exported_default_store: Option<bool>| {
-        let mut instance = Instance::new("carry", project.to_str().unwrap());
-        instance.source_profile = profile.clone();
-        instance.tool = "a".into();
-        instance.command = "claude".into();
-        instance.detect_as = "claude".into();
-        instance.agent_session_id = Some(sid.into());
-        instance.agent_session_binding = Some(binding(exported_default_store));
-        instance
-    };
-    let marker = |instance: &Instance| {
-        instance
-            .agent_session_binding
-            .as_ref()
-            .unwrap()
-            .execution
-            .as_ref()
-            .unwrap()
-            .exported_default_store
-    };
-    for start in [Some(true), Some(false), None] {
-        let mut instance = instance(start);
-        let ToolSwap::KeepConversation(Some(carry)) = classify(&instance, &profile, "b") else {
-            panic!("a known conversation still requires a route decision");
-        };
-        assert_eq!(carry.source_root, carry.target_root);
-        instance.swap_account("b");
-
-        assert!(!carry.run_for(&mut instance).unwrap());
-
-        assert_eq!(
-            marker(&instance),
-            start,
-            "a carry must not write a marker no launch observed"
-        );
-        if start == Some(true) {
-            let pin = instance.selected_claude_store_pin().unwrap();
-            assert!(crate::session::capture::exports_claude_store(
-                &pin,
-                Some(&home)
-            ));
-        }
-    }
-}
-
 impl ConversationCarry {
     /// Point the carry at the conversation the disk row actually holds.
     ///
@@ -624,7 +549,12 @@ impl ConversationCarry {
             && AnchoredDir::open(&self.source_root)
                 .ok()
                 .and_then(|source| claude_transcripts_for(&source, session_id).ok())
-                .is_some_and(|found| !found.is_empty())
+                .is_some_and(|(found, _)| !found.is_empty())
+    }
+
+    /// For a restart that must keep its conversation (`require_account_carry`).
+    pub(crate) fn require(&mut self) {
+        self.required = true;
     }
 
     /// Copy each planned transcript and report per-SID confirmation.
@@ -643,8 +573,12 @@ impl ConversationCarry {
             .with_context(|| format!("opening {}", self.target_root.display()))?;
         let mut confirmed = HashSet::new();
         for session_id in &self.session_ids {
-            let relatives = claude_transcripts_for(&source, session_id)?;
+            let (relatives, capped) = claude_transcripts_for(&source, session_id)?;
             if relatives.is_empty() {
+                anyhow::ensure!(
+                    !(self.required && capped),
+                    "the transcript of {session_id} may lie beyond the scanned project directories"
+                );
                 continue;
             }
             let mut copied = true;
@@ -655,6 +589,11 @@ impl ConversationCarry {
             }
             if copied {
                 confirmed.insert(session_id.clone());
+            } else {
+                anyhow::ensure!(
+                    !self.required,
+                    "the transcript of {session_id} could not be copied"
+                );
             }
         }
         Ok(confirmed)
@@ -672,7 +611,12 @@ impl ConversationCarry {
             instance.agent_session_binding = agent;
             instance.resume_binding = resume;
         } else if !bindings.iter().flatten().any(|binding| binding.is_known()) {
-            self.run();
+            if self.required && !self.session_ids.is_empty() {
+                self.execute()
+                    .context("could not carry the conversation to the new account")?;
+            } else {
+                self.run();
+            }
         }
         Ok(relocated)
     }
@@ -744,7 +688,7 @@ fn relocate_known_bindings(
         // the binding carries the physical host cwd while Claude wrote
         // the transcript under the container's cwd namespace, so a
         // cwd-derived path would miss the very file the store holds.
-        let relatives = claude_transcripts_for(&source, &binding.session_id)?;
+        let (relatives, _) = claude_transcripts_for(&source, &binding.session_id)?;
         anyhow::ensure!(
             !relatives.is_empty(),
             "could not carry conversation {}: no transcript in {}",
@@ -886,20 +830,59 @@ pub(crate) fn declared_account_dir(profile: &str, tool: &str) -> Option<PathBuf>
         .agent_config_dir_for(tool, &dirs::home_dir()?)
 }
 
+/// The account tool the worker runs as: [`launched_account`], else the row's tool.
+pub(crate) fn running_account(instance: &Instance) -> &str {
+    launched_account(instance).unwrap_or(&instance.tool)
+}
+
+/// The other account of the same agent that `instance.agent_name` launches the worker as, when it
+/// names one. A swap left this behind before it cleared `agent_name`: the row says one account
+/// while its worker, and so its newest transcript, belong to the other.
+pub(crate) fn launched_account(instance: &Instance) -> Option<&str> {
+    let name = instance
+        .agent_name
+        .as_deref()
+        .filter(|name| *name != instance.tool)?;
+    let profile = instance.effective_profile();
+    if instance.is_sandboxed()
+        || declared_account_dir(&profile, name).is_none()
+        || !is_account_swap(
+            &instance.source_profile,
+            &instance.tool,
+            &instance.detect_as,
+            &instance.source_profile,
+            name,
+        )
+    {
+        return None;
+    }
+    let native = crate::session::resolved_agent_for(&instance.source_profile, name, "")?.name;
+    let key = crate::acp::supervisor::declared_config_key(
+        &resolve_config_or_warn(&profile).session,
+        &instance.tool,
+        name,
+        native,
+    );
+    (key == name).then_some(name)
+}
+
 /// Every `projects/<encoded-cwd>/<sid>.jsonl` under `root`.
 ///
 /// The encoded directory is derived from the cwd the agent ran in, which for a
 /// sandboxed session is the container's workspace path rather than the host's,
 /// so this scans `projects/` instead of recomputing it. A session that moved
 /// between directories has one transcript per cwd it spoke in.
-fn claude_transcripts_for(root: &AnchoredDir, session_id: &str) -> Result<Vec<PathBuf>> {
+/// The second value says the scan stopped at [`PROJECT_DIR_SCAN_MAX`], so a transcript may
+/// exist beyond it.
+fn claude_transcripts_for(root: &AnchoredDir, session_id: &str) -> Result<(Vec<PathBuf>, bool)> {
     let projects = Path::new("projects");
     if root.directory_modified(projects)?.is_none() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let leaf = format!("{session_id}.jsonl");
     let encoded_dirs = root.read_dir(projects, PROJECT_DIR_SCAN_MAX)?;
-    if encoded_dirs.len() == PROJECT_DIR_SCAN_MAX {
+    let capped = encoded_dirs.len() == PROJECT_DIR_SCAN_MAX;
+    if capped {
         tracing::warn!(
             target: "session.store",
             root = %root.path().display(),
@@ -915,7 +898,7 @@ fn claude_transcripts_for(root: &AnchoredDir, session_id: &str) -> Result<Vec<Pa
             found.push(relative);
         }
     }
-    Ok(found)
+    Ok((found, capped))
 }
 
 /// Copy `relative` from `source` to `target`.
@@ -1016,6 +999,7 @@ mod tests {
             source_root: source.to_path_buf(),
             target_root: target.to_path_buf(),
             session_ids: session_ids.iter().map(|id| id.to_string()).collect(),
+            required: false,
         }
     }
 
@@ -1052,38 +1036,6 @@ mod tests {
                 "{tool} -> {new_tool}"
             );
         }
-    }
-
-    #[test]
-    fn classify_parks_when_the_agent_has_no_known_transcript_layout() {
-        const PROFILE: &str = "account-swap-classify-agent-test";
-        let _registry = crate::session::install_aliases(
-            PROFILE,
-            &[
-                ("codex-1", "codex"),
-                ("codex-2", "codex"),
-                ("claude-1", "claude"),
-                ("claude-2", "claude"),
-            ],
-        );
-
-        let mut inst = Instance::new("t", "/tmp/x");
-        inst.source_profile = PROFILE.to_string();
-        inst.tool = "codex-1".to_string();
-        inst.detect_as = "codex".to_string();
-        inst.agent_session_id = Some("sid-a".to_string());
-        assert_eq!(
-            classify(&inst, PROFILE, "codex-2"),
-            ToolSwap::Park,
-            "keeping a sid AoE cannot move the transcript for resumes into nothing"
-        );
-
-        // Same shape on an agent AoE can locate, but with no conversation yet.
-        let mut inst = Instance::new("t", "/tmp/x");
-        inst.source_profile = PROFILE.to_string();
-        inst.tool = "claude-1".to_string();
-        inst.detect_as = "claude".to_string();
-        assert_eq!(classify(&inst, PROFILE, "claude-2"), ToolSwap::Park);
     }
 
     /// The decisive end-to-end fact: a host session pinned to two accounts

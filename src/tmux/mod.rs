@@ -3,7 +3,7 @@
 mod agent_pane;
 pub(crate) use agent_pane::{
     is_agent_unavailable as is_agent_pane_unavailable, is_not_running as is_agent_pane_not_running,
-    is_refusal as is_agent_pane_refusal, EndedPaneReceipt, PreviewClassification,
+    is_refusal as is_agent_pane_refusal, PreviewClassification,
 };
 pub(crate) mod composite;
 pub(crate) mod detect;
@@ -26,19 +26,37 @@ pub(crate) mod vt;
 pub(crate) mod wraps;
 
 pub use composite::PaneGeom;
-pub use detect::{HookObservation, InputLine, Observation, ObservationKey};
-pub(crate) use session::{exec_shell_argv, submit_text, SubmitText, GUARDED_PREVIEW_INTERVAL_MS};
+pub use detect::{HookObservation, InputLine, InputLineWait, Observation, ObservationKey};
+pub(crate) use session::{
+    exec_shell_argv, submit_text, InputPane, SubmitText, GUARDED_PREVIEW_INTERVAL_MS,
+};
 pub use session::{
-    PaneCursor, PaneEnvMutation, Session, SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL, VT_OWNER_TTL,
+    PaneCursor, PaneEnvMutation, ReadyIn, Session, SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL,
+    VT_OWNER_TTL,
 };
 pub use status_bar::{get_session_info_for_current, get_status_for_current_session};
-pub use status_detection::{detect_status_from_content_in, DetectionPlan};
+pub(crate) use status_detection::has_pane_detector;
+pub use status_detection::{detect_status_from_content_in, detector_applies, DetectionPlan};
 pub use terminal_session::{ContainerTerminalSession, TerminalSession};
 pub use tool_session::ToolSession;
 pub(crate) use tool_session::{LegacyToolScope, LegacyToolUnavailable};
 pub use utils::{attach_return_hint, first_pane_id, tmux_prefix_display};
 
 pub(crate) use session_kind::{append_session_kind_args, SessionKind};
+
+#[doc(hidden)]
+#[cfg(feature = "e2e-tests")]
+pub fn tmux_pipe_version_supported(version: &str) -> bool {
+    #[cfg(unix)]
+    {
+        vt::parse_tmux_pipe_support(version) == Some(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = version;
+        false
+    }
+}
 
 #[doc(hidden)]
 #[cfg(feature = "e2e-tests")]
@@ -64,6 +82,7 @@ pub mod test_support {
 }
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 #[cfg(test)]
@@ -122,45 +141,73 @@ fn tmux_socket() -> Option<TmuxSocket> {
     static SOCKET: OnceLock<Option<TmuxSocket>> = OnceLock::new();
     SOCKET
         .get_or_init(|| {
-            if let Some(explicit) = std::env::var_os(TMUX_SOCKET_ENV) {
-                if !explicit.is_empty() {
-                    return Some(TmuxSocket::Path(PathBuf::from(explicit)));
-                }
-            }
-            if let Some(path) = build_isolation_socket() {
-                return Some(TmuxSocket::Path(path));
-            }
-            socket_from_config_name(configured_socket_name())
+            let env = std::env::var_os(TMUX_SOCKET_ENV);
+            // Per-process so concurrent test binaries never share a server.
+            #[cfg(test)]
+            let env = env.filter(|v| !v.is_empty()).or_else(|| {
+                Some(
+                    std::env::temp_dir()
+                        .join(format!("aoe-unit-test-tmux-{}.sock", std::process::id()))
+                        .into_os_string(),
+                )
+            });
+            resolve_socket(env, BUILD_KIND, debug_app_dir, configured_socket_name)
         })
         .clone()
 }
 
-/// The build-specific isolation socket path, if this build forces one. Test
-/// and debug builds get their own server so they can never poison an installed
-/// release build's shared tmux server (#2608). Release builds return `None` so
-/// the user's `tmux.socket_name` setting (or the default socket) applies.
-fn build_isolation_socket() -> Option<PathBuf> {
-    #[cfg(test)]
-    {
-        // Per-process so concurrent test binaries never share a server.
-        return Some(
-            std::env::temp_dir().join(format!("aoe-unit-test-tmux-{}.sock", std::process::id())),
-        );
+/// Which socket namespace this binary belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildKind {
+    Release,
+    Debug,
+}
+
+const BUILD_KIND: BuildKind = if cfg!(debug_assertions) {
+    BuildKind::Debug
+} else {
+    BuildKind::Release
+};
+
+/// The pure resolution behind [`tmux_socket`]: `env_socket` is the
+/// `AOE_TMUX_SOCKET` value, `app_dir` yields the debug build's app directory
+/// (`None` if unavailable) and `configured_name` yields the `tmux.socket_name`
+/// setting. Each provider is called only when no higher-priority socket wins.
+fn resolve_socket(
+    env_socket: Option<OsString>,
+    kind: BuildKind,
+    app_dir: impl FnOnce() -> Option<PathBuf>,
+    configured_name: impl FnOnce() -> Option<String>,
+) -> Option<TmuxSocket> {
+    if let Some(explicit) = env_socket.filter(|v| !v.is_empty()) {
+        return Some(TmuxSocket::Path(PathBuf::from(explicit)));
     }
-    #[cfg(all(not(test), debug_assertions))]
-    {
-        match crate::session::get_app_dir() {
-            Ok(dir) => return Some(dir.join("tmux.sock")),
-            Err(e) => tracing::warn!(
+    if kind == BuildKind::Debug {
+        if let Some(dir) = app_dir() {
+            return Some(TmuxSocket::Path(dir.join("tmux.sock")));
+        }
+    }
+    socket_from_config_name(configured_name())
+}
+
+/// The app directory a debug build isolates its tmux socket in. `None` for
+/// release and unit-test builds, or when the directory cannot be resolved.
+fn debug_app_dir() -> Option<PathBuf> {
+    if BUILD_KIND == BuildKind::Release || cfg!(test) {
+        return None;
+    }
+    match crate::session::get_app_dir() {
+        Ok(dir) => Some(dir),
+        Err(e) => {
+            tracing::warn!(
                 target: "tmux.socket",
                 error = %e,
                 "get_app_dir() failed; debug build falling back to tmux's default socket, \
                  which a dev build can share with (and poison for) release (#2608)"
-            ),
+            );
+            None
         }
     }
-    #[allow(unreachable_code)]
-    None
 }
 
 /// The user-configured tmux socket name (`tmux.socket_name`), if any.
@@ -272,7 +319,7 @@ pub(crate) fn native_socket_locator() -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-fn tmux_query_command_for_socket(socket: &str) -> Command {
+pub(crate) fn tmux_query_command_for_socket(socket: &str) -> Command {
     let mut cmd = Command::new("tmux");
     cmd.args(["-S", socket, "-u"]);
     cmd.env_remove("TMUX");
@@ -284,27 +331,35 @@ fn tmux_query_command_for_socket(socket: &str) -> Command {
     cmd
 }
 
+struct Prefixes {
+    session: &'static str,
+    terminal: &'static str,
+    container_terminal: &'static str,
+    tool: &'static str,
+}
+
+const fn prefixes(kind: BuildKind) -> Prefixes {
+    match kind {
+        BuildKind::Release => Prefixes {
+            session: "aoe_",
+            terminal: "aoe_term_",
+            container_terminal: "aoe_cterm_",
+            tool: "aoe_tool_",
+        },
+        BuildKind::Debug => Prefixes {
+            session: "aoe_dev_",
+            terminal: "aoe_dev_term_",
+            container_terminal: "aoe_dev_cterm_",
+            tool: "aoe_dev_tool_",
+        },
+    }
+}
+
 // Debug builds use a separate socket and prefix so dev and release sessions never mix.
-pub const SESSION_PREFIX: &str = if cfg!(debug_assertions) {
-    "aoe_dev_"
-} else {
-    "aoe_"
-};
-pub const TERMINAL_PREFIX: &str = if cfg!(debug_assertions) {
-    "aoe_dev_term_"
-} else {
-    "aoe_term_"
-};
-pub const CONTAINER_TERMINAL_PREFIX: &str = if cfg!(debug_assertions) {
-    "aoe_dev_cterm_"
-} else {
-    "aoe_cterm_"
-};
-pub const TOOL_PREFIX: &str = if cfg!(debug_assertions) {
-    "aoe_dev_tool_"
-} else {
-    "aoe_tool_"
-};
+pub const SESSION_PREFIX: &str = prefixes(BUILD_KIND).session;
+pub const TERMINAL_PREFIX: &str = prefixes(BUILD_KIND).terminal;
+pub const CONTAINER_TERMINAL_PREFIX: &str = prefixes(BUILD_KIND).container_terminal;
+pub const TOOL_PREFIX: &str = prefixes(BUILD_KIND).tool;
 
 #[derive(Debug, Clone)]
 pub enum ToolPaneOwner {
@@ -497,7 +552,7 @@ impl TmuxCommandDeadline {
     }
 
     #[cfg(test)]
-    fn expiring_after_commands(commands: i64) -> Self {
+    pub(crate) fn expiring_after_commands(commands: i64) -> Self {
         Self {
             deadline: Instant::now() + TMUX_COMMAND_TIMEOUT,
             budget: Some(CommandBudget(std::sync::atomic::AtomicI64::new(commands))),
@@ -532,13 +587,10 @@ thread_local! {
     static TMUX_COMMAND_EXECUTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Sessions whose exact-target commands time out, one entry per live [`TmuxTimeoutGuard`].
 #[cfg(test)]
 static TIMED_OUT_SESSIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Test-only: every deadline-bounded tmux command aimed at the exact session `=name` (or one of
-/// its windows or panes) times out until the guard drops, as when the server is too slow to
-/// answer. Keyed by name, so a parallel test's commands run normally.
+/// Injects deadline failures only for the guarded session's exact tmux targets.
 #[cfg(test)]
 pub(crate) struct TmuxTimeoutGuard(String);
 
@@ -752,11 +804,15 @@ pub(crate) fn marked_names(
 /// scopes (see [`parse_session_scan`]) followed by one line per live session.
 fn session_scan_command() -> Command {
     let mut command = tmux_query_command();
+    append_session_scan_args(&mut command);
+    command
+}
+
+fn append_session_scan_args(command: &mut Command) {
     for flags in INHERITABLE_KIND_SCOPES {
         command.args(["show-options", flags, session_kind::KIND_OPTION, ";"]);
     }
     command.args(["list-sessions", "-F", SESSION_SCAN_FORMAT]);
-    command
 }
 
 /// The server-wide option scopes a `list-sessions` `#{@aoe_kind}` reads, as
@@ -1004,7 +1060,7 @@ fn is_aoe_session(name: &str) -> bool {
 /// carries. Immutable across renames: only the title portion of the name
 /// moves, so this is the durable handle from a session row to its panes.
 fn id_suffix(session_id: &str) -> String {
-    format!("_{}", crate::cli::truncate_id(session_id, 8))
+    format!("_{}", crate::util::truncate_id(session_id, 8))
 }
 
 /// How one kind of aoe tmux session's name is shaped for one session id, so a
@@ -1363,6 +1419,57 @@ pub(crate) fn agent_pane_metadata_in<'a>(
     pane_metadata_for_shape(&panes.metadata, &derived, &shape)
 }
 
+/// Launch admission never treats multiple marked candidates as an absent
+/// title-derived name. Keep this stricter view separate from display resolution.
+fn with_unique_agent_session_name<T>(
+    id: &str,
+    read: impl FnOnce(Option<&str>) -> T,
+) -> anyhow::Result<T> {
+    use crate::session::LaunchIndeterminateCause;
+    match refresh_session_cache() {
+        SessionCacheRefresh::NoServer => return Ok(read(None)),
+        SessionCacheRefresh::Unknown => {
+            return Err(LaunchIndeterminateCause::ObservationFailed.into());
+        }
+        SessionCacheRefresh::Populated => {}
+    }
+    let cache = SESSION_CACHE
+        .read()
+        .map_err(|_| LaunchIndeterminateCause::ObservationFailed)?;
+    let sessions = cache
+        .data
+        .as_ref()
+        .ok_or(LaunchIndeterminateCause::ObservationFailed)?;
+    let suffix = id_suffix(id);
+    let shape = NameShape::agent(&suffix);
+    let mut candidates = sessions.iter().filter(|(name, session)| {
+        shape.matches_marked(name, session.kind.map(SessionKind::as_marker))
+    });
+    let selected = candidates.next();
+    anyhow::ensure!(
+        candidates.next().is_none(),
+        LaunchIndeterminateCause::OwnershipUnproven
+    );
+    Ok(read(selected.map(|(name, _)| name.as_str())))
+}
+
+/// Select a fresh, unique Agent candidate, including corpses; unknown or
+/// ambiguous inventory is an error, not absence or a readiness observation.
+pub(crate) fn unique_agent_session_name(id: &str) -> anyhow::Result<Option<String>> {
+    with_unique_agent_session_name(id, |name| name.map(str::to_owned))
+}
+
+/// Check the same launch-only uniqueness contract without copying a name.
+pub(crate) fn unique_agent_session_presence(id: &str) -> anyhow::Result<SessionExistence> {
+    with_unique_agent_session_name(id, |name| {
+        if name.is_some() {
+            SessionExistence::Present
+        } else {
+            SessionExistence::Absent
+        }
+    })
+}
+
 /// `resolve_session_name` for the agent pane, against names alone: with no
 /// kind marker every name falls back to its shape, which cannot separate an
 /// agent titled `term Foo` from a paired terminal. Callers reading the shared
@@ -1544,6 +1651,12 @@ fn stop_aoe_sessions<'a>(
 /// Server absence or a successful empty inventory confirms absence; other failures
 /// return `Err`. Neither unavailable presence nor missing metadata authorizes input.
 pub fn batch_pane_inventory() -> anyhow::Result<PaneInventory> {
+    batch_pane_inventory_before(&TmuxCommandDeadline::new())
+}
+
+pub(crate) fn batch_pane_inventory_before(
+    deadline: &TmuxCommandDeadline,
+) -> anyhow::Result<PaneInventory> {
     let start = Instant::now();
     // Fields that may contain `|` ride `TAIL_SEP` after `pane_pid`.
     let format = concat!(
@@ -1554,7 +1667,7 @@ pub fn batch_pane_inventory() -> anyhow::Result<PaneInventory> {
     );
     let mut command = tmux_query_command();
     command.args(["list-panes", "-a", "-F", format]);
-    let output = run_tmux_command_with_timeout(&mut command);
+    let output = deadline.run(&mut command);
 
     let result: anyhow::Result<PaneInventory> = match output {
         Ok(out) if out.status.success() => {
@@ -1599,14 +1712,16 @@ pub fn batch_pane_inventory() -> anyhow::Result<PaneInventory> {
             Ok(inventory)
         }
         Ok(out) => {
-            let confirmed_empty = std::str::from_utf8(&out.stderr)
-                .is_ok_and(|stderr| stderr.trim() == "no current target")
-                && run_tmux_command_with_timeout(tmux_query_command().args([
+            let confirmed_empty = if out.stderr.trim_ascii() == b"no current target" {
+                let inventory = deadline.run(tmux_query_command().args([
                     "list-sessions",
                     "-F",
                     "#{session_name}",
-                ]))
-                .is_ok_and(|inventory| inventory.status.success() && inventory.stdout.is_empty());
+                ]))?;
+                inventory.status.success() && inventory.stdout.is_empty()
+            } else {
+                false
+            };
             if tmux_no_server_running(&out.stderr) || confirmed_empty {
                 tracing::trace!(target: "tmux.pane", "tmux inventory confirms no panes");
                 Ok(PaneInventory::default())
@@ -1625,7 +1740,7 @@ pub fn batch_pane_inventory() -> anyhow::Result<PaneInventory> {
         }
         Err(e) => {
             tracing::warn!(target: "tmux.pane", error = %e, "list-panes spawn failed");
-            Err(anyhow::anyhow!("tmux list-panes spawn failed: {}", e))
+            Err(anyhow::Error::new(e).context("tmux list-panes spawn failed"))
         }
     };
 
@@ -1855,9 +1970,7 @@ fn parse_pane_metadata(output: &str) -> HashMap<String, PaneMetadata> {
         if !session_id
             .strip_prefix('$')
             .is_some_and(|id| !id.is_empty() && id.bytes().all(|ch| ch.is_ascii_digit()))
-            || !pane_id
-                .strip_prefix('%')
-                .is_some_and(|id| !id.is_empty() && id.bytes().all(|ch| ch.is_ascii_digit()))
+            || !utils::is_pane_id(pane_id)
         {
             continue;
         }
@@ -1958,18 +2071,13 @@ pub fn test_inject_session_into_cache(name: &str) {
     }
 }
 
-/// Test-only: publish a pane snapshot carrying a window size for `name`, so
-/// the render-side observed-size invalidation can be exercised without a
-/// real tmux server. Observed "now", the common case.
+/// Publish an observed window size for render tests without a live tmux server.
 #[cfg(test)]
 pub fn test_inject_pane_window_size(name: &str, size: (u16, u16)) {
     test_inject_pane_window_size_at(name, size, Instant::now());
 }
 
-/// Test-only: like [`test_inject_pane_window_size`], but with an explicit
-/// observation time. Routes through [`publish_pane_meta_cache`], the real
-/// publication path, so a regression that re-stamped `cache.time` at publish
-/// instead of observation is caught by the tests using this.
+/// Publish through the real cache path without restamping the observation time.
 #[cfg(test)]
 pub fn test_inject_pane_window_size_at(name: &str, size: (u16, u16), taken_at: Instant) {
     let map = {
@@ -2875,6 +2983,12 @@ pub(crate) struct CurrentTmuxSession {
 
 /// Resolve the caller's pane on its server and retain its kind marker if AoE manages it.
 pub(crate) fn current_session_for_current_pane() -> anyhow::Result<Option<CurrentTmuxSession>> {
+    current_session_for_current_pane_on(None)
+}
+
+pub(crate) fn current_session_for_current_pane_on(
+    required_socket: Option<&str>,
+) -> anyhow::Result<Option<CurrentTmuxSession>> {
     let Some(pane_id) = std::env::var_os("TMUX_PANE") else {
         if std::env::var_os("TMUX").is_some() {
             return Err(anyhow::anyhow!(
@@ -2891,11 +3005,20 @@ pub(crate) fn current_session_for_current_pane() -> anyhow::Result<Option<Curren
         .map_err(|_| anyhow::anyhow!("TMUX is missing from the caller's tmux environment"))?;
     let (expected_socket, expected_pid) = tmux_server_context(&tmux_context)
         .ok_or_else(|| anyhow::anyhow!("TMUX does not contain a valid server context"))?;
+    anyhow::ensure!(
+        required_socket.is_none_or(|socket| socket == expected_socket),
+        "Current tmux server does not match the Daemon. Specify a session ID or title."
+    );
 
     let deadline = TmuxCommandDeadline::new();
     let format = "#{pane_id}|#{session_name}|#{socket_path}|#{pid}";
     let mut command = tmux_query_command_for_socket(expected_socket);
     command.args(["display-message", "-p", "-t", pane_id, "-F", format]);
+    if required_socket.is_some() {
+        // Read the pane and the marker from the same Daemon tmux connection.
+        command.arg(";");
+        append_session_scan_args(&mut command);
+    }
     let output = deadline
         .run(&mut command)
         .map_err(|error| anyhow::anyhow!("failed to inspect caller pane: {error}"))?;
@@ -2907,7 +3030,8 @@ pub(crate) fn current_session_for_current_pane() -> anyhow::Result<Option<Curren
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let line = stdout.trim_end_matches(['\r', '\n']);
+    let (line, scan) = stdout.split_once('\n').unwrap_or((&stdout, ""));
+    let line = line.trim_end_matches('\r');
     let (reported_pane, tail) = line.split_once('|').ok_or_else(|| {
         anyhow::anyhow!("tmux returned an invalid context for caller pane {pane_id:?}")
     })?;
@@ -2926,24 +3050,27 @@ pub(crate) fn current_session_for_current_pane() -> anyhow::Result<Option<Curren
         ));
     }
 
-    let Some((managed_socket, managed_pid)) = configured_tmux_server_identity(&deadline)? else {
-        return Ok(None);
+    let sessions = if required_socket.is_some() {
+        parse_session_scan(scan)
+    } else {
+        let Some((managed_socket, managed_pid)) = configured_tmux_server_identity(&deadline)?
+        else {
+            return Ok(None);
+        };
+        if managed_socket != expected_socket || managed_pid != expected_pid {
+            return Ok(None);
+        }
+        let sessions_output = deadline.run(&mut session_scan_command()).map_err(|error| {
+            anyhow::anyhow!("failed to list the caller's tmux session: {error}")
+        })?;
+        if !sessions_output.status.success() {
+            return Err(anyhow::anyhow!(
+                "tmux could not list the caller's session: {}",
+                String::from_utf8_lossy(&sessions_output.stderr).trim()
+            ));
+        }
+        parse_session_scan(&String::from_utf8_lossy(&sessions_output.stdout))
     };
-    if managed_socket != expected_socket || managed_pid != expected_pid {
-        return Ok(None);
-    }
-
-    let mut scan = session_scan_command();
-    let sessions_output = deadline
-        .run(&mut scan)
-        .map_err(|error| anyhow::anyhow!("failed to list the caller's tmux session: {error}"))?;
-    if !sessions_output.status.success() {
-        return Err(anyhow::anyhow!(
-            "tmux could not list the caller's session: {}",
-            String::from_utf8_lossy(&sessions_output.stderr).trim()
-        ));
-    }
-    let sessions = parse_session_scan(&String::from_utf8_lossy(&sessions_output.stdout));
     let session = sessions
         .get(session_name)
         .ok_or_else(|| anyhow::anyhow!("tmux no longer lists the caller's session"))?;
@@ -3639,6 +3766,7 @@ pub(crate) fn agent_availability_snapshot(
 #[derive(Debug, Clone)]
 pub struct AvailableTools {
     available: Vec<String>,
+    global_custom: Vec<String>,
 }
 
 impl AvailableTools {
@@ -3702,26 +3830,14 @@ impl AvailableTools {
         let custom_agents = session_config
             .map(|config| &config.custom_agents)
             .unwrap_or(&empty_custom_agents);
-        let mut custom: Vec<_> = custom_agents
-            .iter()
-            .filter(|(name, command)| {
-                !name.is_empty()
-                    && !command.trim().is_empty()
-                    && !available.iter().any(|available| available == *name)
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
-        custom.sort();
-        available.extend(custom);
+        let mut global_custom = unlisted_custom_names(custom_agents, &available);
+        available.extend(global_custom.iter().cloned());
 
         let registry = crate::plugin::registry();
         let plugin_agents = crate::plugin::agent_integration::catalog(
             &registry,
             crate::agents::builtin_tool_names(),
-            custom_agents
-                .iter()
-                .filter(|(_, command)| !command.trim().is_empty())
-                .map(|(name, _)| name.as_str()),
+            [],
         );
         let found_plugins = if login_shell {
             plugin_agents_available(&plugin_agents, true, cancel, force)
@@ -3735,36 +3851,102 @@ impl AvailableTools {
         available.extend(
             plugin_agents
                 .iter()
-                .filter(|agent| found_plugins.contains(agent.tool))
+                .filter(|agent| {
+                    found_plugins.contains(agent.tool)
+                        && !global_custom.iter().any(|name| name == agent.tool)
+                })
                 .map(|agent| agent.tool.to_string()),
         );
-        Self { available }
+        global_custom.retain(|name| !found_plugins.contains(name));
+        Self {
+            available,
+            global_custom,
+        }
     }
 
     pub fn any_available(&self) -> bool {
         !self.available.is_empty()
     }
 
-    /// This set plus `tool`, for a surface that has another way to start a
-    /// session besides a terminal command.
-    pub(crate) fn with_tool(&self, tool: &str) -> Self {
-        let mut available = self.available.clone();
-        if !available.iter().any(|name| name == tool) {
-            available.push(tool.to_string());
+    pub(crate) fn for_session(&self, session: &crate::session::config::SessionConfig) -> Self {
+        let has_command = |name: &String| {
+            session
+                .custom_agents
+                .get(name)
+                .is_some_and(|command| !command.trim().is_empty())
+        };
+        let mut available: Vec<String> = self
+            .available
+            .iter()
+            .filter(|name| !self.global_custom.contains(name) || has_command(name))
+            .cloned()
+            .collect();
+        available.extend(unlisted_custom_names(&session.custom_agents, &available));
+        Self {
+            available,
+            global_custom: self.global_custom.clone(),
         }
-        Self { available }
+    }
+
+    pub(crate) fn for_profile(&self, profile: &str) -> Self {
+        self.for_session(
+            &crate::session::config::profile_config::resolve_config_or_warn(profile).session,
+        )
+    }
+
+    pub(crate) fn any_in_profiles(&self) -> bool {
+        self.any_available()
+            || crate::session::list_profiles().is_ok_and(|profiles| {
+                profiles
+                    .iter()
+                    .any(|profile| self.for_profile(profile).any_available())
+            })
+    }
+
+    /// This set plus `tool`, for a surface that has another way to start a
+    /// session besides a terminal command. `tool` stays listed in a profile
+    /// that blanks its custom command.
+    pub(crate) fn with_tool(&self, tool: &str) -> Self {
+        let mut tools = self.clone();
+        if !tools.available.iter().any(|name| name == tool) {
+            tools.available.push(tool.to_string());
+        }
+        tools.global_custom.retain(|name| name != tool);
+        tools
     }
 
     #[cfg(test)]
     pub fn with_tools(tools: &[&str]) -> Self {
         Self {
             available: tools.iter().map(|s| s.to_string()).collect(),
+            global_custom: Vec::new(),
         }
     }
 
     pub fn available_list(&self) -> &[String] {
         &self.available
     }
+
+    pub(crate) fn into_list(self) -> Vec<String> {
+        self.available
+    }
+}
+
+fn unlisted_custom_names(
+    custom_agents: &std::collections::HashMap<String, String>,
+    available: &[String],
+) -> Vec<String> {
+    let mut names: Vec<_> = custom_agents
+        .iter()
+        .filter(|(name, command)| {
+            !name.is_empty()
+                && !command.trim().is_empty()
+                && !available.iter().any(|available| available == *name)
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    names.sort();
+    names
 }
 
 /// Load the effective session config once and surface its misconfiguration
@@ -3775,7 +3957,7 @@ fn load_session(config: crate::session::config::Config) -> crate::session::confi
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// Invalidation must clear after an in-flight probe publishes, not before.
     #[test]
     #[serial_test::serial]
@@ -3815,7 +3997,7 @@ mod tests {
 
     // Isolate process-wide probe and socket state from unrelated tests.
     #[cfg(unix)]
-    pub(super) fn run_probe_test_in_subprocess() -> bool {
+    pub(crate) fn run_probe_test_in_subprocess() -> bool {
         const CHILD_ENV: &str = "AOE_AGENT_PROBE_TEST_CHILD";
         let thread = std::thread::current();
         let test = thread.name().expect("named test thread");
@@ -4582,6 +4764,204 @@ mod tests {
         );
     }
 
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn for_session_merges_profile_custom_agents_onto_the_cached_list() {
+        if run_probe_test_in_subprocess() {
+            return;
+        }
+        let found = HashSet::from(["claude".to_owned(), "codex".to_owned()]);
+        let global = crate::session::config::SessionConfig {
+            custom_agents: [
+                ("alpha-global", "alpha-cmd"),
+                ("zeta-global", "zeta-cmd"),
+                ("claude", "claude-wrapper"),
+            ]
+            .into_iter()
+            .map(|(name, command)| (name.to_owned(), command.to_owned()))
+            .collect(),
+            ..Default::default()
+        };
+        let cached = AvailableTools::from_detected(found, false, None, false, Some(&global))
+            .with_tool("plugin-agent");
+        assert_eq!(
+            cached.available_list(),
+            [
+                "claude",
+                "codex",
+                "alpha-global",
+                "zeta-global",
+                "plugin-agent"
+            ]
+        );
+
+        type Case<'a> = (
+            &'a str,
+            &'a [(&'a str, &'a str)],
+            &'a [&'a str],
+            &'a [&'a str],
+        );
+        let cases: [Case; 7] = [
+            (
+                "profile-only agents go last, sorted",
+                &[("new-b", "b-cmd"), ("aaa-new", "a-cmd")],
+                &[],
+                &["aaa-new", "new-b"],
+            ),
+            (
+                "global agents blanked by the profile are dropped",
+                &[("alpha-global", ""), ("zeta-global", "   ")],
+                &["alpha-global", "zeta-global"],
+                &[],
+            ),
+            (
+                "built-in name is listed once",
+                &[("codex", "my-codex"), ("claude", "my-claude")],
+                &[],
+                &[],
+            ),
+            (
+                "global custom name is listed once",
+                &[("alpha-global", "other-cmd")],
+                &[],
+                &[],
+            ),
+            (
+                "plugin name is listed once",
+                &[("plugin-agent", "plugin-cmd")],
+                &[],
+                &[],
+            ),
+            (
+                "entries with an empty name or a blank command are ignored",
+                &[("", "cmd"), ("blank-cmd", ""), ("spaces-cmd", "  ")],
+                &[],
+                &[],
+            ),
+            (
+                "built-in found on PATH stays listed when the profile blanks its name",
+                &[("claude", ""), ("codex", "  ")],
+                &[],
+                &[],
+            ),
+        ];
+        let mut mismatches = Vec::new();
+        for (case, overrides, dropped, added) in cases {
+            let mut profile = global.clone();
+            profile.custom_agents.extend(
+                overrides
+                    .iter()
+                    .map(|(name, command)| ((*name).to_owned(), (*command).to_owned())),
+            );
+            let expected: Vec<&str> = cached
+                .available_list()
+                .iter()
+                .map(String::as_str)
+                .filter(|name| !dropped.contains(name))
+                .chain(added.iter().copied())
+                .collect();
+            let listed = cached.for_session(&profile);
+            if listed.available_list() != expected {
+                mismatches.push(format!(
+                    "{case}: expected {expected:?}, got {:?}",
+                    listed.available_list()
+                ));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+
+        let removed_since_the_probe = crate::session::config::SessionConfig::default();
+        assert_eq!(
+            cached
+                .for_session(&removed_since_the_probe)
+                .available_list(),
+            ["claude", "codex", "plugin-agent"]
+        );
+
+        let bundle = crate::acp::quickstart::BUNDLED_AGENT;
+        let custom = |command: &str| crate::session::config::SessionConfig {
+            custom_agents: [bundle, "other"]
+                .map(|name| (name.to_owned(), command.to_owned()))
+                .into(),
+            ..Default::default()
+        };
+        let cached =
+            AvailableTools::from_detected(HashSet::new(), false, None, false, Some(&custom("cmd")));
+        let blanked = custom("");
+        assert!(!cached.for_session(&blanked).any_available());
+        assert_eq!(
+            cached
+                .with_tool(bundle)
+                .for_session(&blanked)
+                .available_list(),
+            [bundle]
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn blanking_a_custom_agent_lists_the_plugin_it_shadowed_only_when_it_runs() {
+        if run_probe_test_in_subprocess() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let _env = probe_environment(home.path());
+        let _registry = crate::plugin::ReloadRegistryOnDrop;
+        crate::session::test_support::install_host_only_agent_plugin();
+        let session = |command: &str| crate::session::config::SessionConfig {
+            custom_agents: ["hostplug", "zz-custom-only"]
+                .map(|name| (name.to_owned(), command.to_owned()))
+                .into(),
+            ..Default::default()
+        };
+        let executable = home.path().join("bin/hostplug");
+        for (on_path, blanked) in [(false, &[][..]), (true, &["hostplug"][..])] {
+            if on_path {
+                std::fs::write(&executable, "#!/bin/sh\n").unwrap();
+                std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            let cached = AvailableTools::from_detected(
+                HashSet::new(),
+                false,
+                None,
+                false,
+                Some(&session("wrapper")),
+            );
+            assert_eq!(
+                cached.available_list(),
+                ["hostplug", "zz-custom-only"],
+                "plugin on PATH: {on_path}"
+            );
+            assert_eq!(
+                cached.for_session(&session("")).available_list(),
+                blanked,
+                "plugin on PATH: {on_path}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn any_in_profiles_needs_one_profile_that_declares_an_agent() {
+        use crate::session::test_support::declare_profile_agents;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        declare_profile_agents("alpha", &[], None);
+        declare_profile_agents("beta", &[], None);
+        let cached = AvailableTools::with_tools(&[]);
+        assert!(!cached.any_in_profiles());
+
+        declare_profile_agents("beta", &["beta-agent"], None);
+        assert!(cached.any_in_profiles());
+
+        let _fail = crate::session::FailNextListProfilesGuard::new();
+        assert!(!cached.any_in_profiles());
+    }
+
     // Session names embed `SESSION_PREFIX`, which differs between release
     // (`aoe_`) and debug (`aoe_dev_`) builds. Use the constant so the same
     // test bodies cover both.
@@ -5207,6 +5587,100 @@ mod tests {
         ] {
             let got = socket_from_config_name(configured.map(str::to_string));
             assert_eq!(got, want, "{configured:?}");
+        }
+    }
+
+    #[test]
+    fn resolve_socket_picks_the_namespace_per_build_kind() {
+        use BuildKind::{Debug, Release};
+        let path = |p: &str| Some(TmuxSocket::Path(PathBuf::from(p)));
+        let name = |n: &str| Some(TmuxSocket::Name(n.to_string()));
+        let dir = || Some(PathBuf::from("/app"));
+        let cfg = || Some("work".to_string());
+        let env = |v: &str| Some(OsString::from(v));
+        for (label, env_socket, kind, app_dir, configured, want) in [
+            (
+                "env wins, release",
+                env("/e.sock"),
+                Release,
+                dir(),
+                cfg(),
+                path("/e.sock"),
+            ),
+            (
+                "env wins, debug",
+                env("/e.sock"),
+                Debug,
+                dir(),
+                cfg(),
+                path("/e.sock"),
+            ),
+            (
+                "empty env, debug",
+                env(""),
+                Debug,
+                dir(),
+                cfg(),
+                path("/app/tmux.sock"),
+            ),
+            (
+                "empty env, release",
+                env(""),
+                Release,
+                dir(),
+                cfg(),
+                name("work"),
+            ),
+            (
+                "debug uses app dir",
+                None,
+                Debug,
+                dir(),
+                cfg(),
+                path("/app/tmux.sock"),
+            ),
+            (
+                "debug without app dir",
+                None,
+                Debug,
+                None,
+                cfg(),
+                name("work"),
+            ),
+            (
+                "release ignores app dir",
+                None,
+                Release,
+                dir(),
+                cfg(),
+                name("work"),
+            ),
+            ("release without config", None, Release, dir(), None, None),
+            ("debug without anything", None, Debug, None, None, None),
+        ] {
+            let env_wins = env_socket.as_ref().is_some_and(|v| !v.is_empty());
+            let app_dir_wins = kind == Debug && app_dir.is_some();
+            let app_dir_calls = std::cell::Cell::new(0);
+            let configured_calls = std::cell::Cell::new(0);
+            let got = resolve_socket(
+                env_socket,
+                kind,
+                || {
+                    app_dir_calls.set(app_dir_calls.get() + 1);
+                    app_dir
+                },
+                || {
+                    configured_calls.set(configured_calls.get() + 1);
+                    configured
+                },
+            );
+            assert_eq!(got, want, "{label}");
+            if env_wins || kind == Release {
+                assert_eq!(app_dir_calls.get(), 0, "{label}: app dir not needed");
+            }
+            if env_wins || app_dir_wins {
+                assert_eq!(configured_calls.get(), 0, "{label}: config not needed");
+            }
         }
     }
 

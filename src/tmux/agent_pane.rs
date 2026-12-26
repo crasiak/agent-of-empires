@@ -1300,6 +1300,18 @@ impl Newborn {
         })
     }
 
+    /// The creation receipt as the pane observation launch callers record.
+    pub(super) fn legacy_observation(&self) -> crate::session::LegacyToolObservation {
+        crate::session::LegacyToolObservation {
+            identity: crate::session::LegacyToolIdentity {
+                session_id: self.session_id.clone(),
+                pane_id: self.pane_id.clone(),
+                pane_pid: Some(self.pid),
+            },
+            server: std::sync::Arc::new(self.server.clone()),
+        }
+    }
+
     fn identity(&self) -> Result<Option<Identity>> {
         let Some(birth) = crate::process::process_birth_identity(self.pid)? else {
             return Ok(None);

@@ -18,6 +18,7 @@ import {
 } from "../lib/api";
 import type { GroupMove, GroupOrder } from "../lib/groupOrder";
 import { noteDaemonChanged, setServerDown } from "../lib/connectionState";
+import { hiddenLongEnough, listen } from "./domEvents";
 import {
   applyViewPatch,
   DEFAULT_SIDEBAR_VIEW,
@@ -66,20 +67,34 @@ function mergeSession(session: SessionResponse, previous: SessionResponse): Sess
     structured_view_off: session.structured_view_off ?? previous.structured_view_off,
     // Only the list sets it.
     queue_reason: session.queue_reason ?? previous.queue_reason,
+    // Likewise only the list overlays the subagent rows.
+    subagents: session.subagents ?? previous.subagents,
+    subagents_total: session.subagents_total ?? previous.subagents_total,
   };
 }
 
 interface PushedStatus {
   status: SessionResponse["status"];
   cursor: RuntimeCursor;
+  /** The published row's, so Last activity ranks it by the Daemon's Idle time until a list read covers the push. */
+  lastIdleAt?: string;
 }
 
 /** A pushed status wins over a row observation of the same epoch only while it is newer than that observation. */
 const outranks = (held: PushedStatus, observed: RuntimeCursor) =>
   held.cursor.epoch === observed.epoch && held.cursor.revision > observed.revision;
 
+/** The Daemon's Idle stamp only moves forward, so a delayed frame never replaces a later one a mutation installed. */
+const laterIdle = (row: string | null | undefined, pushed: string) =>
+  row && Date.parse(row) > Date.parse(pushed) ? row : pushed;
+
+const applyHeld = (row: SessionResponse, held: PushedStatus): SessionResponse =>
+  held.lastIdleAt
+    ? { ...row, status: held.status, last_idle_at: laterIdle(row.last_idle_at, held.lastIdleAt) }
+    : { ...row, status: held.status };
+
 function withPushedStatus(row: SessionResponse, observed: RuntimeCursor, held: PushedStatus | undefined) {
-  return held && outranks(held, observed) ? { ...row, status: held.status } : row;
+  return held && outranks(held, observed) ? applyHeld(row, held) : row;
 }
 
 export function useSessions() {
@@ -424,6 +439,7 @@ export function useSessions() {
   }, [syncTrash]);
 
   const refreshList = useRef<(() => void) | null>(null);
+  const retryList = useRef<(() => void) | null>(null);
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
@@ -461,9 +477,44 @@ export function useSessions() {
         void readList(false);
       }
     };
+    // A read still in flight may be the one hanging, so it is dropped rather than waited on.
+    const retry = () => {
+      refreshQueued = false;
+      clearTimeout(timer);
+      clearTimeout(deadline);
+      const active = controller;
+      controller = undefined;
+      active?.abort();
+      void readList(false);
+    };
+    retryList.current = retry;
+    // A read sent before the network dropped may never answer, so its return retries at once, banner shown or not.
+    const stopOnline = listen(retry, [window, "online"]);
+    // A read still in flight through a suspend is the same: drop it on return before its deadline marks offline.
+    // With no read in flight, the status stream's own resume refetches the list.
+    let hiddenAt = 0;
+    const onResume = () => {
+      if (document.visibilityState !== "visible") return;
+      const suspended = hiddenLongEnough(hiddenAt);
+      hiddenAt = 0;
+      if (suspended && controller) retry();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        hiddenAt = Date.now();
+        return;
+      }
+      onResume();
+    };
+    const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
+    const stopPageshow = listen(onResume, [window, "pageshow"]);
     void readList(true);
     return () => {
+      stopOnline();
+      stopVisibility();
+      stopPageshow();
       refreshList.current = null;
+      retryList.current = null;
       clearTimeout(timer);
       clearTimeout(deadline);
       const active = controller;
@@ -478,19 +529,26 @@ export function useSessions() {
     void syncTrash();
   }, [syncTrash]);
 
+  /** Reads the list now, dropping a read still in flight instead of queueing behind it. */
+  const retry = useCallback(() => retryList.current?.(), []);
+
   // The server sends a move only after publishing a snapshot that includes it, and stamps it with that cursor.
-  const applyPushedStatus = useCallback((id: string, status: SessionResponse["status"], cursor: RuntimeCursor) => {
-    if (abandonedEpochs.current.has(cursor.epoch)) return;
-    const held = pushedRef.current.get(id);
-    if (held && held.cursor.epoch === cursor.epoch && held.cursor.revision >= cursor.revision) return;
-    pushedRef.current.set(id, { status, cursor });
-    setState((prev) => {
-      if (prev.epoch !== cursor.epoch) return prev;
-      const observed = prev.observedById[id];
-      if (observed?.epoch === cursor.epoch && observed.revision >= cursor.revision) return prev;
-      return { ...prev, sessions: prev.sessions.map((s) => (s.id === id ? { ...s, status } : s)) };
-    });
-  }, []);
+  const applyPushedStatus = useCallback(
+    (id: string, status: SessionResponse["status"], cursor: RuntimeCursor, lastIdleAt?: string) => {
+      if (abandonedEpochs.current.has(cursor.epoch)) return;
+      const held = pushedRef.current.get(id);
+      if (held && held.cursor.epoch === cursor.epoch && held.cursor.revision >= cursor.revision) return;
+      const pushed: PushedStatus = { status, cursor, lastIdleAt };
+      pushedRef.current.set(id, pushed);
+      setState((prev) => {
+        if (prev.epoch !== cursor.epoch) return prev;
+        const observed = prev.observedById[id];
+        if (observed?.epoch === cursor.epoch && observed.revision >= cursor.revision) return prev;
+        return { ...prev, sessions: prev.sessions.map((s) => (s.id === id ? applyHeld(s, pushed) : s)) };
+      });
+    },
+    [],
+  );
 
   const setSessionStatus = useCallback((id: string, status: SessionResponse["status"]) => {
     setState((prev) => ({ ...prev, sessions: prev.sessions.map((s) => (s.id === id ? { ...s, status } : s)) }));
@@ -585,6 +643,7 @@ export function useSessions() {
     applySession,
     applySessionMutation,
     refresh,
+    retry,
     applyPushedStatus,
   };
 }

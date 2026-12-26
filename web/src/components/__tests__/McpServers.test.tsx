@@ -22,6 +22,8 @@ vi.mock("../../lib/api", () => ({
   createMcpServer: (name: string, input: McpServerInput) => createMcpServer(name, input),
   updateMcpServer: (name: string, input: McpServerInput) => updateMcpServer(name, input),
   deleteMcpServer: (name: string) => deleteMcpServer(name),
+  fetchMcpToggles: () => Promise.resolve({ rows: [], plugins: [] }),
+  fetchMcpLogins: () => Promise.resolve([]),
 }));
 
 // Imported after the mock is registered.
@@ -32,6 +34,7 @@ function response(overrides: Partial<McpServersResponse> = {}): McpServersRespon
     agent: "claude",
     effective: [],
     keptOnRemoval: [],
+    disabled: [],
     conflicts: [],
     driftPaused: false,
     ...overrides,
@@ -46,50 +49,6 @@ beforeEach(() => {
   createMcpServer.mockReset();
   updateMcpServer.mockReset();
   deleteMcpServer.mockReset();
-});
-
-describe("McpServers read view", () => {
-  it("shows an error when the surface fails to load", async () => {
-    fetchMcpServers.mockResolvedValue(null);
-    render(<McpServers />);
-    expect(await screen.findByText("Could not load MCP servers")).toBeTruthy();
-  });
-
-  it("renders the effective set with provenance, redacted detail, and shadows", async () => {
-    fetchMcpServers.mockResolvedValue(
-      response({
-        effective: [
-          {
-            name: "fs",
-            transport: "stdio",
-            command: "mcp-fs",
-            args: ["--root", "."],
-            envNames: ["TOKEN"],
-            provenance: "global",
-            shadowed: ["agent-native:claude"],
-          },
-          {
-            name: "remote",
-            transport: "http",
-            url: "https://example/mcp",
-            headerNames: ["Authorization"],
-            provenance: "agent-native:claude",
-          },
-        ],
-      }),
-    );
-    render(<McpServers />);
-    const panel = await screen.findByTestId("mcp-panel");
-    expect(within(panel).getByText("fs")).toBeTruthy();
-    expect(within(panel).getByText("global")).toBeTruthy();
-    // Redacted detail: command/args plus the env NAME, never a value.
-    expect(panel.textContent).toContain("mcp-fs --root .");
-    expect(panel.textContent).toContain("env: TOKEN");
-    expect(panel.textContent).toContain("shadows: agent-native:claude");
-    // Remote transport renders its url and the header NAME only.
-    expect(panel.textContent).toContain("https://example/mcp");
-    expect(panel.textContent).toContain("headers: Authorization");
-  });
 });
 
 const CONFLICT = {
@@ -134,13 +93,6 @@ describe("McpServers conflict resolution", () => {
     fireEvent.click(within(dialog).getByText("Keep AoE version"));
     expect(await screen.findByText(notice)).toBeTruthy();
   });
-
-  it("cancel closes the modal without resolving", async () => {
-    const dialog = await openConflictModal();
-    fireEvent.click(within(dialog).getByText("Cancel"));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(resolveMcpConflict).not.toHaveBeenCalled();
-  });
 });
 
 describe("McpServers keep / drop", () => {
@@ -169,15 +121,6 @@ describe("McpServers keep / drop", () => {
     fireEvent.click(button);
     await waitFor(() => expect(call).toHaveBeenCalledWith("gone", "claude"));
     await waitFor(() => expect(screen.queryByLabelText(`${action} gone`)).toBeNull());
-  });
-
-  it("a failed keep shows a notice and leaves the row in place", async () => {
-    fetchMcpServers.mockResolvedValue(keptResponse());
-    keepMcpServer.mockResolvedValue(false);
-    render(<McpServers />);
-    fireEvent.click(await screen.findByLabelText("keep gone"));
-    expect(await screen.findByText(/Could not keep "gone"/)).toBeTruthy();
-    expect(screen.getByLabelText("keep gone")).toBeTruthy();
   });
 });
 

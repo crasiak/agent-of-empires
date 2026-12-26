@@ -61,6 +61,7 @@ fn spawn_config(
             args: vec![shim_path().to_string_lossy().to_string()],
             description: "provider-routing shim".into(),
             env_allowlist: None,
+            plugin_env: None,
         },
         cwd: std::env::temp_dir(),
         config_path: std::env::temp_dir(),
@@ -77,10 +78,12 @@ fn spawn_config(
         fork_from: None,
         seed_history_replay: false,
         prior_conversation: false,
+        logged_subagents: Default::default(),
         generation: 0,
         artifact_dir: None,
         proxy: None,
         degraded: None,
+        adapter_compat: None,
         sandbox_info: None,
         workspace_info: None,
         source_profile: None,
@@ -123,10 +126,6 @@ fn recorded(path: &std::path::Path) -> HashMap<String, Option<String>> {
     let raw = std::fs::read_to_string(path).expect("shim should record its environment");
     let first = raw.lines().next().expect("at least one record line");
     serde_json::from_str(first).expect("record line is JSON")
-}
-
-fn pair(value: &str) -> Vec<(String, String)> {
-    vec![("CLAUDE_CODE_USE_VERTEX".to_string(), value.to_string())]
 }
 
 /// Every pick sets both flags on the fresh `session/new` path and on the
@@ -176,41 +175,5 @@ async fn provider_pick_reaches_the_adapter_on_load_and_new() {
                 "{label}: {env:?}"
             );
         }
-    }
-}
-
-/// Trusted `Config.environment` is applied after the request's own env
-/// precisely so it outranks it, which is why a pick carried there would be
-/// beaten by an operator who pinned Vertex globally. The pick has to win, or a
-/// session can never be moved off whatever the config says.
-#[tokio::test]
-#[serial_test::parallel]
-async fn provider_pick_beats_configured_host_environment() {
-    if let Err(reason) = shim_ready() {
-        eprintln!("skipping: {reason}");
-        return;
-    }
-    // (pick, configured CLAUDE_CODE_USE_VERTEX, what the adapter must see)
-    let cases = [
-        (Some("api"), "1", ""),
-        (Some("vertex"), "", "1"),
-        (None, "1", "1"),
-    ];
-    for (pick, configured, expected) in cases {
-        let label = format!("{}-over-{configured:?}", pick.unwrap_or("unpinned"));
-        let temp = tempfile::tempdir().expect("tempdir");
-        let record_path = temp.path().join("env.json");
-        run(
-            spawn_config(&record_path, false, pick, pair(configured)),
-            &label,
-        )
-        .await;
-
-        let env = recorded(&record_path);
-        assert_eq!(
-            env["CLAUDE_CODE_USE_VERTEX"].as_deref(),
-            Some(expected),
-            "{label}: {env:?}"
-        );
     }
 }

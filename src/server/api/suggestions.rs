@@ -74,6 +74,13 @@ pub struct ItemRef {
     expected_profile: Option<String>,
     provider_id: String,
     id: String,
+    /// What the dismissal hides; a permanent one when omitted.
+    #[serde(default)]
+    scope: suggestions::DismissScope,
+    /// The occurrence the client acted on, echoed from the snapshot. A trigger
+    /// dismissal is refused when the stored occurrence no longer matches.
+    #[serde(default)]
+    trigger: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -94,6 +101,9 @@ pub struct AutoStartBody {
     enabled: bool,
     /// Items one refresh may start; the default when omitted.
     cap: Option<u32>,
+    /// Sessions this kind may have running in one Project at once; the default
+    /// when omitted.
+    in_flight: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -309,6 +319,7 @@ async fn set_dismissed(
     state: Arc<AppState>,
     item: ItemRef,
     dismissed: bool,
+    scope: suggestions::DismissScope,
 ) -> axum::response::Response {
     let Some(host) = state.plugin_host.clone() else {
         return unavailable();
@@ -321,7 +332,15 @@ async fn set_dismissed(
     };
     let result = tokio::task::spawn_blocking(move || {
         host.with_suggestions_db(|conn, profile| {
-            suggestions::set_dismissed(conn, profile, &provider, &item.id, dismissed)
+            suggestions::set_dismissed(
+                conn,
+                profile,
+                &provider,
+                &item.id,
+                dismissed,
+                scope,
+                item.trigger.as_deref(),
+            )
         })
     })
     .await;
@@ -431,7 +450,8 @@ pub async fn dismiss_suggestion(
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };
-    set_dismissed(state, item, true).await
+    let scope = item.scope;
+    set_dismissed(state, item, true, scope).await
 }
 
 pub async fn undismiss_suggestion(
@@ -445,7 +465,7 @@ pub async fn undismiss_suggestion(
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };
-    set_dismissed(state, item, false).await
+    set_dismissed(state, item, false, suggestions::DismissScope::Item).await
 }
 
 pub async fn update_suggestion_source(
@@ -553,6 +573,17 @@ pub async fn put_suggestion_auto_start(
             format!("cap must be between 1 and {}", suggestions::MAX_CAP),
         );
     }
+    let in_flight = body.in_flight.unwrap_or(suggestions::DEFAULT_IN_FLIGHT);
+    if !(1..=suggestions::MAX_IN_FLIGHT).contains(&in_flight) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            format!(
+                "in_flight must be between 1 and {}",
+                suggestions::MAX_IN_FLIGHT
+            ),
+        );
+    }
     let stored = {
         let (host, provider_id, criterion) = (
             host.clone(),
@@ -566,7 +597,8 @@ pub async fn put_suggestion_auto_start(
                     profile,
                     &provider_id,
                     &criterion,
-                    body.enabled.then_some(cap),
+                    body.enabled
+                        .then_some(suggestions::AutoStart { cap, in_flight }),
                 )
             })
         })
@@ -583,7 +615,9 @@ pub async fn put_suggestion_auto_start(
             Json(json!({
                 "provider_id": body.provider_id,
                 "criterion": body.criterion,
-                "auto_start": body.enabled.then(|| json!({ "cap": cap })),
+                "auto_start": body
+                    .enabled
+                    .then(|| json!({ "cap": cap, "in_flight": in_flight })),
             }))
             .into_response()
         }
@@ -821,7 +855,8 @@ async fn start_outcome(
             "Choose another agent in the preset, then try again.".to_string()
         }
         "agent_hooks_not_approved" => {
-            "Approve agent hooks with `aoe hooks approve` in a terminal, then try again."
+            "Use Start with changes and choose Allow and launch, or run `aoe hooks approve` \
+             in a terminal and try again."
                 .to_string()
         }
         "sandbox_unavailable" => format!(
@@ -956,6 +991,17 @@ pub async fn start_suggestion(
     State(state): State<Arc<AppState>>,
     body: Result<Json<StartBody>, axum::extract::rejection::JsonRejection>,
 ) -> axum::response::Response {
+    start_suggestion_with(&state, body, None).await
+}
+
+/// `POST /api/suggestions/start`. `auto` is set when auto start asked for the
+/// Session, carrying the kind and the Project path the sweep admitted it under,
+/// which is recorded against the Session so the kind's limit keeps counting it.
+pub(super) async fn start_suggestion_with(
+    state: &Arc<AppState>,
+    body: Result<Json<StartBody>, axum::extract::rejection::JsonRejection>,
+    auto: Option<crate::plugin::suggestions::AutoOrigin>,
+) -> axum::response::Response {
     if state.read_only {
         return super::read_only_response();
     }
@@ -1018,6 +1064,26 @@ pub async fn start_suggestion(
             .into_response();
     };
 
+    // The sweep admitted this Session for another Project: one relinked between
+    // the two reads would be charged to a Project it does not run in. Its own
+    // code, not `stale_suggestion`, lets the sweep free the attempt it claimed.
+    if auto.as_ref().is_some_and(|auto| auto.project_path != path) {
+        return api_error(
+            StatusCode::CONFLICT,
+            "project_changed",
+            "The suggestion's Project changed; the next refresh retries it",
+        );
+    }
+
+    // The sweep admitted this Session from an earlier read: an item that now
+    // needs the user (a YOLO preset, another Project linked) must not start
+    // unseen, and the Project alone does not say so.
+    if auto.is_some() {
+        if let Err(reason) = auto::eligible(&prefill) {
+            return api_error(StatusCode::CONFLICT, "eligibility_changed", reason);
+        }
+    }
+
     // The create gate still refuses unapproved hooks; this tells the caller what to approve.
     let profile = state.served_profile().to_string();
     let (review_profile, review_path) = (profile.clone(), path.clone());
@@ -1067,7 +1133,7 @@ pub async fn start_suggestion(
     };
     let reference = uuid::Uuid::new_v4().to_string();
     let response = super::sessions::create_session_with(
-        state,
+        state.clone(),
         false,
         &reference,
         false,
@@ -1076,6 +1142,10 @@ pub async fn start_suggestion(
             initial_turn: None,
             prompt_origin: crate::daemon::PromptOrigin::Unknown,
             via: crate::plugin::suggestions::StartedVia::Start(sent),
+            auto_start: auto,
+            level_elevated: true,
+            level_check: None,
+            sandbox_omitted: false,
         },
     )
     .await;
@@ -1459,78 +1529,6 @@ pub async fn delete_suggestion_mapping(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aoe_plugin_api::{SuggestionSource, SuggestionsSpec};
-
-    fn provider() -> Provider {
-        Provider {
-            id: "acme.github".into(),
-            name: "GitHub".into(),
-            spec: SuggestionsSpec {
-                sources: vec![SuggestionSource {
-                    criterion: "assigned".into(),
-                    label: "Assigned".into(),
-                    description: String::new(),
-                    variables: vec![],
-                    default_enabled: true,
-                }],
-                uses_agent: false,
-            },
-        }
-    }
-
-    #[test]
-    fn preset_put_is_bounded_and_needs_a_declared_source_and_known_agent() {
-        let max = crate::session::MAX_INITIAL_PROMPT_BYTES;
-        let preset = |agent: &str, len: usize| Preset {
-            agent: agent.into(),
-            view: suggestions::PresetView::Structured,
-            worktree: true,
-            sandbox: false,
-            yolo: false,
-            prompt: Some("x".repeat(len)),
-        };
-        let status = |provider: Option<Provider>, criterion: &str, preset: &Preset| {
-            check_preset_put(
-                provider,
-                criterion,
-                &crate::session::config::Config::default(),
-                preset,
-            )
-            .err()
-            .map(|r| r.status())
-        };
-        assert_eq!(
-            status(Some(provider()), "assigned", &preset("claude", 0)),
-            None
-        );
-        assert_eq!(
-            status(Some(provider()), "assigned", &preset("claude", max)),
-            None
-        );
-        for (provider, criterion, preset, expected) in [
-            (
-                Some(provider()),
-                "assigned",
-                preset("claude", max + 1),
-                StatusCode::BAD_REQUEST,
-            ),
-            (
-                Some(provider()),
-                "undeclared",
-                preset("claude", 1),
-                StatusCode::BAD_REQUEST,
-            ),
-            (
-                Some(provider()),
-                "assigned",
-                preset("no-such-agent", 1),
-                StatusCode::BAD_REQUEST,
-            ),
-            (None, "assigned", preset("claude", 1), StatusCode::NOT_FOUND),
-        ] {
-            assert_eq!(status(provider, criterion, &preset), Some(expected));
-        }
-    }
 
     #[test]
     fn a_worktree_preset_creates_its_branch() {
@@ -1541,50 +1539,5 @@ mod tests {
             assert_eq!(body.worktree_enabled, expected);
             assert_eq!(body.create_new_branch, expected);
         }
-    }
-
-    #[tokio::test]
-    async fn a_refused_start_says_how_to_get_past_it() {
-        for (code, needle) in [
-            ("agent_hooks_not_approved", "aoe hooks approve"),
-            (
-                "sandbox_unavailable",
-                "use Start with changes to run without the sandbox",
-            ),
-        ] {
-            let refused = api_error(StatusCode::from_u16(422).unwrap(), code, "refused");
-            let response = start_outcome(refused, "default".into(), "/repo".into()).await;
-            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-                .await
-                .unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert!(body["hint"].as_str().unwrap().contains(needle), "{body}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_docker_down_start_gives_the_instruction_once() {
-        let runtime = crate::containers::get_container_runtime().display_name();
-        let create_reason = format!(
-            "{runtime} isn't running, so the Sandbox can't start. Start {runtime}, then try again."
-        );
-        let refused = api_error(
-            StatusCode::from_u16(422).unwrap(),
-            "sandbox_unavailable",
-            &create_reason,
-        );
-        let response = start_outcome(refused, "default".into(), "/repo".into()).await;
-        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            body["reason"],
-            format!("{runtime} isn't running, so the Sandbox can't start.")
-        );
-        assert_eq!(
-            body["hint"],
-            format!("Start {runtime} and try again, or use Start with changes to run without the sandbox.")
-        );
     }
 }

@@ -146,6 +146,7 @@ mod tests {
             let original = serde_json::to_vec(&json!([row]))?;
             std::fs::write(healthy.sessions_path(), &original)?;
             std::fs::write(damaged.sessions_path(), invalid)?;
+            crate::migrations::synthetic_fork_fixture(&app)?;
             std::fs::write(app.join(".schema_version"), "62")?;
 
             crate::migrations::run_migrations()?;
@@ -231,6 +232,7 @@ mod tests {
             }
             let bytes = serde_json::to_vec(&json!([earlier, null, invalid]))?;
             std::fs::write(&path, &bytes)?;
+            crate::migrations::synthetic_fork_fixture(&app)?;
             std::fs::write(app.join(".schema_version"), "62")?;
             let backups = crate::session::migration_backups(&path)?.len();
             assert!(crate::migrations::run_migrations().is_err());

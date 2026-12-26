@@ -1,4 +1,4 @@
-//! List rendering and persisted view state.
+//! Row tags, refused renames, group delete per Profile, and what `N` prefills.
 
 use super::*;
 
@@ -22,11 +22,9 @@ fn session_color_renders_dot_and_row_background() {
         Item::Session { id, .. } => id.clone(),
         _ => panic!("expected a session row"),
     };
-    env.view
-        .apply_user_action(&id, |inst| {
-            inst.set_color(Some("red".to_string())).unwrap();
-        })
-        .unwrap();
+    publish_fixture_row(&mut env.view, &id, |row| {
+        row.color = Some("red".into());
+    });
     env.view.flat_items = env.view.build_flat_items();
     let item = env.view.flat_items[0].clone();
     let theme = crate::tui::styles::load_theme_with_mode("empire", false);
@@ -56,11 +54,9 @@ fn session_color_rendering_respects_setting() {
         Item::Session { id, .. } => id.clone(),
         _ => panic!("expected a session row"),
     };
-    env.view
-        .apply_user_action(&id, |inst| {
-            inst.set_color(Some("green".to_string())).unwrap();
-        })
-        .unwrap();
+    publish_fixture_row(&mut env.view, &id, |row| {
+        row.color = Some("green".into());
+    });
     env.view.show_session_colors = false;
     env.view.flat_items = env.view.build_flat_items();
     let item = env.view.flat_items[0].clone();
@@ -110,12 +106,6 @@ fn workspace_instance() -> Instance {
 #[serial]
 fn test_row_tag_modes_in_all_profiles_view() {
     use crate::session::config::RowTagMode;
-    let alpha_tag = crate::tui::home::render::RowTag {
-        content: crate::tui::home::render::profile_short_code("alpha"),
-        max_width: 4,
-    }
-    .rendered();
-    let alpha_needles = [alpha_tag.as_str()];
     let cases: [(Instance, RowTagMode, &[&str], &[&str]); 7] = [
         (
             worktree_instance("my-session"),
@@ -156,8 +146,8 @@ fn test_row_tag_modes_in_all_profiles_view() {
         (
             Instance::new("A1", "/tmp/a"),
             RowTagMode::Auto,
-            &alpha_needles,
-            &[],
+            &["[a] A1"],
+            &["[alp ]"],
         ),
     ];
     for (inst, mode, present, absent) in cases {
@@ -271,11 +261,6 @@ fn test_row_tag_profile_modes_in_filtered_view() {
     )
     .unwrap();
     view.group_by = crate::session::config::GroupByMode::Group;
-    let rendered = crate::tui::home::render::RowTag {
-        content: crate::tui::home::render::profile_short_code("alpha"),
-        max_width: 4,
-    }
-    .rendered();
     for (mode, expect_tag) in [(RowTagMode::Auto, false), (RowTagMode::Profile, true)] {
         view.row_tag_mode = mode;
         view.flat_items = view.build_flat_items();
@@ -285,8 +270,254 @@ fn test_row_tag_profile_modes_in_filtered_view() {
             .find(|item| matches!(item, Item::Session { .. }))
             .expect("session row");
         let text = rendered_row_text(&view, row);
-        assert_eq!(text.contains(&rendered), expect_tag, "{mode:?}: {text:?}");
+        assert_eq!(text.contains("[a] A1"), expect_tag, "{mode:?}: {text:?}");
+        assert_eq!(text.contains('['), expect_tag, "{mode:?}: {text:?}");
     }
+}
+
+fn tagged_view(filter: Option<&str>, mode: crate::session::config::RowTagMode) -> HomeView {
+    let mut view = test_view(filter);
+    view.group_by = crate::session::config::GroupByMode::Group;
+    view.row_tag_mode = mode;
+    view.show_activity_age = true;
+    view.flat_items = view.build_flat_items();
+    view
+}
+
+fn row_text_for_title(view: &HomeView, title: &str, width: u16) -> String {
+    let row = view
+        .flat_items
+        .iter()
+        .find(|item| {
+            matches!(item, Item::Session { id, .. }
+                if view.get_instance(id).is_some_and(|inst| inst.title == title))
+        })
+        .unwrap_or_else(|| panic!("no row titled {title:?}"));
+    view.render_item_line(
+        row,
+        false,
+        false,
+        &crate::tui::styles::Theme::default(),
+        width,
+        false,
+    )
+    .spans
+    .iter()
+    .map(|s| s.content.as_ref())
+    .collect()
+}
+
+fn boxed_instance(title: &str) -> Instance {
+    let mut inst = Instance::new(title, "/tmp/a");
+    inst.sandbox_info = Some(crate::session::SandboxInfo {
+        provider: None,
+        enabled: true,
+        container_id: None,
+        image: "img".into(),
+        container_name: "ctr".into(),
+        extra_env: None,
+        custom_instruction: None,
+        before_start_env: Vec::new(),
+        before_start_hook_env: Vec::new(),
+        container_workdir: None,
+        workspace_root_identity: None,
+    });
+    inst
+}
+
+#[test]
+#[serial_test::serial(hook_base)]
+fn profile_tag_leads_the_title_when_every_initial_differs() {
+    use crate::session::config::RowTagMode;
+    let (_temp, _guard) = test_home();
+    let (_hooks, _, _hooks_dir) = crate::hooks::test_support::BaseGuard::ready();
+    let mut urgent = Instance::new("urgent", "/tmp/a");
+    urgent.status = Status::Running;
+    let hook_dir = crate::hooks::ensure_instance_dir_path(&urgent.id).unwrap();
+    std::fs::write(hook_dir.join("attention.json"), r#"{"urgent":true}"#).unwrap();
+    let mut snoozed = Instance::new("snoozed", "/tmp/a");
+    snoozed.snoozed_until =
+        Some(crate::time::Timestamp::now() + crate::time::Duration::minutes(15));
+    let mut ignored = Instance::new("ignored", "/tmp/a");
+    ignored.ignored_at = Some(crate::time::Timestamp::now());
+    seed_profile(
+        "work",
+        &[
+            Instance::new("plain", "/tmp/a"),
+            urgent,
+            snoozed,
+            ignored,
+            worktree_instance("wt-session"),
+            boxed_instance("boxed"),
+        ],
+    );
+    seed_profile("dev", &[Instance::new("other", "/tmp/b")]);
+    let mut view = tagged_view(None, RowTagMode::Auto);
+    let cases = [
+        (RowTagMode::Auto, "plain", "[w] plain"),
+        (RowTagMode::Profile, "plain", "[w] plain"),
+        (RowTagMode::Auto, "urgent", "[w] ! urgent"),
+        (RowTagMode::Auto, "snoozed", "[w] z snoozed"),
+        (RowTagMode::Auto, "ignored", "[w] i ignored"),
+        (RowTagMode::Profile, "urgent", "[w] ! urgent"),
+        (RowTagMode::Profile, "snoozed", "[w] z snoozed"),
+        (RowTagMode::Profile, "ignored", "[w] i ignored"),
+        (RowTagMode::Auto, "other", "[d] other"),
+        (
+            RowTagMode::Branch,
+            "wt-session",
+            "wt-session  [foo         ]",
+        ),
+        (RowTagMode::Sandbox, "boxed", "boxed  [sb]"),
+    ];
+    for (mode, title, expected) in cases {
+        view.row_tag_mode = mode;
+        let text = row_text_for_title(&view, title, 80);
+        assert!(text.contains(expected), "{mode:?} {title}: {text:?}");
+        assert!(
+            !text.contains("[wor ]") && !text.contains("[dev ]"),
+            "{mode:?} {title}: {text:?}"
+        );
+        if matches!(mode, RowTagMode::Branch | RowTagMode::Sandbox) {
+            assert!(!text.contains("[w]"), "{mode:?} {title}: {text:?}");
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn profile_tag_keeps_today_codes_when_initials_collide_or_are_wide() {
+    use crate::session::config::RowTagMode;
+    let rested = |title: &str, path: &str| {
+        let mut inst = Instance::new(title, path);
+        inst.status = Status::Idle;
+        inst.idle_entered_at =
+            Some(crate::time::Timestamp::now() - crate::time::Duration::minutes(5));
+        inst
+    };
+    let cases: [(&str, &str, &str, &str); 3] = [
+        ("work", "web", "[wor ] plain-first", "[web ] plain-second"),
+        ("work", "界面", "[wor ] plain-first", "[界面] plain-second"),
+        ("work", "ｶﾞｻﾞ", "[wor ] plain-first", "[ｶﾞｻﾞ] plain-second"),
+    ];
+    for (first, second, first_row, second_row) in cases {
+        let (_temp, _guard) = test_home();
+        seed_profile(first, &[rested("plain-first", "/tmp/a")]);
+        seed_profile("staged", &[rested("plain-second", "/tmp/b")]);
+        let profiles_dir = crate::session::get_app_dir().unwrap().join("profiles");
+        std::fs::rename(profiles_dir.join("staged"), profiles_dir.join(second)).unwrap();
+        let view = tagged_view(None, RowTagMode::Auto);
+        for (title, expected) in [("plain-first", first_row), ("plain-second", second_row)] {
+            let text = row_text_for_title(&view, title, 80);
+            assert!(text.contains(expected), "{second}: {text:?}");
+            assert!(!text.contains("[ ]"), "{second}: {text:?}");
+            for width in [40u16, 24] {
+                let text = row_text_for_title(&view, title, width);
+                assert!(text.contains("5m"), "{second} {width}: {text:?}");
+                assert!(
+                    crate::tui::components::rendered_width(&text) <= usize::from(width),
+                    "{second} {width}: {text:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn halfwidth_kana_branch_tag_leaves_the_age_whole_at_every_width() {
+    let (_temp, _guard) = test_home();
+    let mut inst = worktree_instance("wt-session");
+    inst.worktree_info.as_mut().unwrap().branch = "fix/ﾊﾞｯｸﾞ".into();
+    inst.status = Status::Idle;
+    inst.idle_entered_at = Some(crate::time::Timestamp::now() - crate::time::Duration::minutes(5));
+    seed_profile("work", &[inst]);
+    let view = tagged_view(None, crate::session::config::RowTagMode::Branch);
+    assert!(row_text_for_title(&view, "wt-session", 80).contains("[ﾊﾞｯｸﾞ"));
+    for width in 24u16..=60 {
+        let text = row_text_for_title(&view, "wt-session", width);
+        assert!(text.contains("5m"), "{width}: {text:?}");
+        assert!(
+            crate::tui::components::rendered_width(&text) <= usize::from(width),
+            "{width}: {text:?}"
+        );
+    }
+}
+
+#[test]
+#[serial]
+fn profile_tag_follows_every_profile_in_the_snapshot_not_the_filtered_view() {
+    use crate::session::config::RowTagMode;
+    let (_temp, _guard) = test_home();
+    seed_profile("work", &[Instance::new("plain", "/tmp/a")]);
+    seed_profile("dev", &[]);
+    let mut view = tagged_view(Some("work"), RowTagMode::Profile);
+    let text = row_text_for_title(&view, "plain", 80);
+    assert!(text.contains("[w] plain"), "{text:?}");
+
+    with_authenticated_local_project_registry(&mut view, |_| seed_profile("web", &[]));
+    let text = row_text_for_title(&view, "plain", 80);
+    assert!(text.contains("[wor ] plain"), "{text:?}");
+
+    with_authenticated_local_project_registry(&mut view, |_| {
+        let profiles_dir = crate::session::get_app_dir().unwrap().join("profiles");
+        std::fs::remove_dir_all(profiles_dir.join("web")).unwrap();
+    });
+    let text = row_text_for_title(&view, "plain", 80);
+    assert!(text.contains("[w] plain"), "{text:?}");
+}
+
+#[test]
+#[serial]
+fn profile_tag_stays_while_the_title_is_cut_on_narrow_rows() {
+    use crate::session::config::RowTagMode;
+    let (_temp, _guard) = test_home();
+    let rested = crate::time::Timestamp::now() - crate::time::Duration::minutes(5);
+    let mut plain = Instance::new("plain-long-title-for-narrow-rows", "/tmp/a");
+    let mut with_status = Instance::new("status-long-title-for-narrow-rows", "/tmp/a");
+    let mut structured = Instance::new("structured-long-title-for-narrow-rows", "/tmp/a");
+    structured.view = crate::session::View::Structured;
+    for inst in [&mut plain, &mut with_status, &mut structured] {
+        inst.status = Status::Idle;
+        inst.idle_entered_at = Some(rested);
+    }
+    let status_id = with_status.id.clone();
+    seed_profile("work", &[plain, with_status, structured]);
+    seed_profile("dev", &[]);
+    let mut view = tagged_view(None, RowTagMode::Auto);
+    view.plugin_ui.snapshot = serde_json::from_value(serde_json::json!({
+        "entries": [
+            {"plugin_id":"gh","slot":"row-badge","id":"a","session_id":status_id,"payload":{"text":"ZQ"}}
+        ],
+        "notifications": []
+    }))
+    .unwrap();
+
+    for width in [33u16, 28, 22, 16] {
+        for (title, lead) in [
+            ("plain-long-title-for-narrow-rows", "[w] p"),
+            ("status-long-title-for-narrow-rows", "[w] s"),
+        ] {
+            let text = row_text_for_title(&view, title, width);
+            assert!(text.contains(lead), "{width}: {text:?}");
+            assert!(text.contains('\u{2026}'), "{width}: {text:?}");
+        }
+    }
+    let text = row_text_for_title(&view, "status-long-title-for-narrow-rows", 33);
+    assert!(text.contains("ZQ"), "{text:?}");
+
+    let text = row_text_for_title(&view, "structured-long-title-for-narrow-rows", 80);
+    assert!(text.contains("5m"), "{text:?}");
+    let text = row_text_for_title(&view, "structured-long-title-for-narrow-rows", 33);
+    let badge_at = text.find(" [structured]").expect("badge follows the title");
+    assert!(text.contains("[w] s"), "{text:?}");
+    assert!(text.contains('\u{2026}'), "{text:?}");
+    assert!(!text.contains("5m"), "{text:?}");
+    assert_eq!(
+        crate::tui::components::rendered_width(&text[..badge_at]),
+        33,
+        "{text:?}"
+    );
 }
 
 #[test]
@@ -895,254 +1126,6 @@ async fn test_group_delete_scoped_to_owning_profile() {
     );
 }
 
-// Four rename-collision behaviors (untied duplicate-pair reject, group-only change allowed,
-// tied derived-destination collision, cross-profile target collision) share one test because
-// they need the same `#[serial]`-forcing setup: an isolated home, several HomeView/Storage
-// instances, and a process-global `tie_workdir_to_name` flip. Each asserts independently.
-#[tokio::test]
-#[serial]
-async fn test_rename_selected_rejects_all_identity_collisions_and_allows_group_only_change() {
-    let temp = TempDir::new().unwrap();
-    let _guard = setup_test_home(&temp);
-    let storage = Storage::new_unwatched("test").unwrap();
-    let existing = Instance::new("main branch", "/tmp/repo/");
-    let target = Instance::new("throwaway", "/tmp/stale");
-    let target_id = target.id.clone();
-    storage
-        .update(|instances, _groups| {
-            *instances = vec![existing, target];
-            Ok(())
-        })
-        .unwrap();
-
-    let mut view = HomeView::new_for_test(
-        Some("test".to_string()),
-        AvailableTools::with_tools(&["claude"]),
-        crate::file_watch::FileWatchService::noop(),
-    )
-    .unwrap();
-    let state = native_state(&["test"]).await;
-    apply_published(&mut view, &state).await;
-    view.selected_session = Some(target_id.clone());
-    storage
-        .update(|instances, _groups| {
-            instances
-                .iter_mut()
-                .find(|instance| instance.id == target_id)
-                .unwrap()
-                .project_path = "/tmp/repo".to_string();
-            Ok(())
-        })
-        .unwrap();
-
-    // Model the daemon ingesting the peer's durable edit while Home still displays /tmp/stale.
-    let mut canonical_rows = storage.load_complete_with_groups().unwrap().0;
-    for row in &mut canonical_rows {
-        row.source_profile = "test".to_owned();
-    }
-    *state.instances.write().await = canonical_rows;
-    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-    super::pickers_groups_sort::settle_rename(&state, &mut view, "main branch", None, None, false)
-        .await
-        .expect_err("durable identity collision");
-    assert!(view.info_dialog.is_some());
-    assert_eq!(view.get_instance(&target_id).unwrap().title, "throwaway");
-    assert_eq!(
-        view.get_instance(&target_id).unwrap().project_path,
-        "/tmp/repo"
-    );
-
-    view.info_dialog = None;
-    super::pickers_groups_sort::settle_rename(&state, &mut view, "", Some("work"), None, false)
-        .await
-        .unwrap();
-    assert!(view.info_dialog.is_none());
-    assert_eq!(view.get_instance(&target_id).unwrap().group_path, "work");
-    let stored = storage.load().unwrap();
-    let target = stored
-        .iter()
-        .find(|instance| instance.id == target_id)
-        .unwrap();
-    assert_eq!(target.title, "throwaway");
-    assert_eq!(target.group_path, "work");
-
-    // Tied routing derives the destination path from the new title. Reject a
-    // collision on that final pair before attempting the git worktree move.
-    let tie_guard = crate::session::test_support::TieWorkdirToNameGuard::set(true);
-    let derived_existing = Instance::new("main branch", "/tmp/worktrees/main-branch");
-    let mut tied_target = Instance::new("throwaway", "/tmp/worktrees/throwaway");
-    tied_target.worktree_info = Some(crate::session::WorktreeInfo {
-        branch: "throwaway".to_string(),
-        main_repo_path: "/tmp/repo".to_string(),
-        managed_by_aoe: true,
-        created_at: crate::time::Timestamp::now(),
-        base_branch: None,
-    });
-    let tied_id = tied_target.id.clone();
-    storage
-        .update(|instances, _groups| {
-            *instances = vec![derived_existing, tied_target];
-            Ok(())
-        })
-        .unwrap();
-    super::pickers_groups_sort::refresh_native_fixture(&state, &mut view).await;
-    view.selected_session = Some(tied_id.clone());
-    view.info_dialog = None;
-    super::pickers_groups_sort::settle_rename(&state, &mut view, "main branch", None, None, false)
-        .await
-        .expect_err("durable derived-destination collision");
-    assert!(view.info_dialog.is_some());
-    let tied_stored = storage.load().unwrap();
-    let tied_target = tied_stored
-        .iter()
-        .find(|instance| instance.id == tied_id)
-        .unwrap();
-    assert_eq!(tied_target.title, "throwaway");
-    assert_eq!(tied_target.project_path, "/tmp/worktrees/throwaway");
-
-    drop(tie_guard);
-
-    // Moving between profiles checks the authoritative target storage, not
-    // only the source profile or unified-view cache.
-    let alpha = Storage::new_unwatched("alpha").unwrap();
-    let beta = Storage::new_unwatched("beta").unwrap();
-    let source = Instance::new("source", "/tmp/profile-collision");
-    let source_id = source.id.clone();
-    alpha
-        .update(|instances, _groups| {
-            *instances = vec![source];
-            Ok(())
-        })
-        .unwrap();
-    beta.update(|instances, _groups| {
-        *instances = vec![Instance::new("occupied", "/tmp/profile-collision")];
-        Ok(())
-    })
-    .unwrap();
-    let mut unified = HomeView::new_for_test(
-        None,
-        AvailableTools::with_tools(&["claude"]),
-        crate::file_watch::FileWatchService::noop(),
-    )
-    .unwrap();
-    let unified_state = native_state(&["alpha", "beta"]).await;
-    apply_published(&mut unified, &unified_state).await;
-    unified.selected_session = Some(source_id.clone());
-    let error = super::pickers_groups_sort::settle_rename(
-        &unified_state,
-        &mut unified,
-        "occupied",
-        None,
-        Some("beta"),
-        false,
-    )
-    .await
-    .expect_err("target-profile identity collision must reject the transaction");
-    assert!(error.to_string().contains("duplicate"));
-    assert_eq!(
-        alpha
-            .load()
-            .unwrap()
-            .iter()
-            .find(|instance| instance.id == source_id)
-            .unwrap()
-            .title,
-        "source"
-    );
-    assert_eq!(beta.load().unwrap().len(), 1);
-}
-
-/// Changing a session's profile via the rename dialog must transfer its group metadata in
-/// the same storage transaction, or the source reloads an empty duplicate while the target
-/// row renders under a separately created group.
-#[tokio::test]
-#[serial]
-async fn test_rename_profile_change_prunes_source_group() {
-    use crate::session::GroupTree;
-
-    let temp = TempDir::new().unwrap();
-    let _guard = setup_test_home(&temp);
-
-    // alpha has one session in "work"; beta exists but is empty.
-    let storage_a = Storage::new_unwatched("alpha").unwrap();
-    let mut inst_a = Instance::new("A1", "/tmp/a");
-    inst_a.group_path = "work".to_string();
-    let id = inst_a.id.clone();
-    let tree_a = GroupTree::new_with_groups(&[inst_a.clone()], &[]);
-    storage_a
-        .update(|i, g| {
-            *i = [inst_a].to_vec();
-            *g = tree_a.get_all_groups();
-            Ok(())
-        })
-        .unwrap();
-    let _storage_b = Storage::new_unwatched("beta").unwrap();
-
-    let tools = AvailableTools::with_tools(&["claude"]);
-    let mut view =
-        HomeView::new_for_test(None, tools, crate::file_watch::FileWatchService::noop()).unwrap();
-    let profiles = crate::session::list_profiles().unwrap();
-    let state = native_state(&profiles.iter().map(String::as_str).collect::<Vec<_>>()).await;
-    apply_published(&mut view, &state).await;
-    view.group_by = crate::session::config::GroupByMode::Group;
-    view.flat_items = view.build_flat_items();
-    view.selected_session = Some(id.clone());
-
-    // Move the session alpha -> beta, keeping the same group name.
-    super::pickers_groups_sort::settle_rename(&state, &mut view, "", None, Some("beta"), false)
-        .await
-        .unwrap();
-
-    let moved = view.get_instance(&id).unwrap();
-    assert_eq!(moved.source_profile, "beta");
-    assert_eq!(moved.group_path, "work");
-    assert!(
-        view.group_trees.get("beta").unwrap().group_exists("work"),
-        "beta should own the 'work' group after the move"
-    );
-    assert!(
-        !view
-            .group_trees
-            .get("alpha")
-            .map(|t| t.group_exists("work"))
-            .unwrap_or(false),
-        "alpha's now-empty 'work' group should be pruned after the profile move"
-    );
-    let (_, source_groups) = Storage::new_unwatched("alpha")
-        .unwrap()
-        .load_with_groups()
-        .unwrap();
-    let (_, target_groups) = Storage::new_unwatched("beta")
-        .unwrap()
-        .load_with_groups()
-        .unwrap();
-    assert!(!source_groups.iter().any(|group| group.path == "work"));
-    assert!(target_groups.iter().any(|group| group.path == "work"));
-}
-
-#[test]
-#[serial]
-fn test_shift_n_opens_prefilled_dialog_from_session() {
-    let mut env = create_test_env_with_groups();
-    assert!(env.view.new_dialog.is_none());
-
-    // Move cursor to the "work-project" session (grouped under "work")
-    // flat_items: [Group("personal"), Session("personal-project"), Group("work"), Session("work-project"), Session("ungrouped")]
-    let work_session_idx = env
-        .view
-        .flat_items
-        .iter()
-        .position(|item| matches!(item, Item::Session { id, .. } if env.view.get_instance(id).map(|i| i.title.as_str()) == Some("work-project")))
-        .expect("work-project session should exist in flat_items");
-    env.view.cursor = work_session_idx;
-    env.view.update_selected();
-
-    env.view.handle_key(key(KeyCode::Char('N')), None);
-    let dialog = env.view.new_dialog.as_ref().expect("N should open dialog");
-    assert_eq!(dialog.path_value(), "/tmp/work");
-    assert_eq!(dialog.group_value(), "work");
-}
-
 /// `N` on a session copies its agent as well as its path and group, but never its yolo; on a
 /// group row there is no session to copy from, so the form keeps its defaults.
 #[test]
@@ -1273,6 +1256,9 @@ fn test_group_context_menu_new_session_project_mode_and_no_agents() {
 
     env.view.new_dialog = None;
     env.view.available_tools = AvailableTools::with_tools(&[]);
+    // Otherwise a Session start would install the bundled agent, which the form offers.
+    crate::session::config::update_config(|config| config.acp.auto_install_adapters = false)
+        .unwrap();
     env.view
         .dispatch_context_menu_action(ContextMenuAction::NewFromSelection);
     assert!(

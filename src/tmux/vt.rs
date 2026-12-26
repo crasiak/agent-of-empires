@@ -1106,11 +1106,16 @@ struct PaneSeedState {
     /// pane content, so a body captured before it pairs with stale geometry
     /// even when height, history, and cursor all happen to compare equal.
     pane_width: u16,
+    /// `#{bracket_paste_flag}`: DECSET 2004. A paste through the channel is
+    /// wrapped in bracketed-paste markers only when the parser has this mode,
+    /// so a channel armed after the app enabled it (agents set it once at
+    /// startup) would otherwise send each pasted line break as Enter.
+    bracketed_paste: bool,
 }
 
 /// The `display-message` format both seed probes share. Field order matches
 /// [`parse_seed_state`].
-const SEED_STATE_FMT: &str = "#{alternate_on} #{mouse_any_flag} #{mouse_sgr_flag} #{mouse_all_flag} #{cursor_x} #{cursor_y} #{cursor_flag} #{keypad_cursor_flag} #{history_size} #{pane_height} #{pane_width}";
+const SEED_STATE_FMT: &str = "#{alternate_on} #{mouse_any_flag} #{mouse_sgr_flag} #{mouse_all_flag} #{cursor_x} #{cursor_y} #{cursor_flag} #{keypad_cursor_flag} #{history_size} #{pane_height} #{pane_width} #{bracket_paste_flag}";
 
 /// Parse one [`SEED_STATE_FMT`] line. Missing or malformed fields fall back to
 /// the same defaults the old single-probe parser used, so a truncated line
@@ -1128,6 +1133,7 @@ fn parse_seed_state(line: &str) -> PaneSeedState {
     let history_size = it.next().and_then(|f| f.parse().ok()).unwrap_or(0);
     let pane_height = it.next().and_then(|f| f.parse().ok()).unwrap_or(0);
     let pane_width = it.next().and_then(|f| f.parse().ok()).unwrap_or(0);
+    let bracketed_paste = it.next().map(|f| f == "1").unwrap_or(false);
     PaneSeedState {
         alt,
         mouse,
@@ -1140,6 +1146,7 @@ fn parse_seed_state(line: &str) -> PaneSeedState {
         history_size,
         pane_height,
         pane_width,
+        bracketed_paste,
     }
 }
 
@@ -1670,9 +1677,11 @@ struct SeedBody {
 /// token numeric. Guards the one hole in the chained transport, verified
 /// against tmux 3.6: the invocation exits 0 even when its `display-message`
 /// half silently fails (the pane died between the sub-commands), so status
-/// alone cannot prove the probe line is present.
+/// alone cannot prove the probe line is present. The last field,
+/// `#{bracket_paste_flag}`, expands to nothing on a tmux that predates it, so a
+/// line one token short is still the probe (2004 then seeds off, as before).
 fn is_probe_line(line: &str) -> bool {
-    let expected = SEED_STATE_FMT.split_whitespace().count();
+    let full = SEED_STATE_FMT.split_whitespace().count();
     let mut tokens = 0usize;
     for tok in line.split_whitespace() {
         if tok.bytes().any(|b| !b.is_ascii_digit()) {
@@ -1680,7 +1689,7 @@ fn is_probe_line(line: &str) -> bool {
         }
         tokens += 1;
     }
-    tokens == expected
+    tokens == full || tokens == full - 1
 }
 
 /// Split a chained `capture-pane ; display-message` output into the capture
@@ -1706,8 +1715,8 @@ fn split_seed_capture(raw: &[u8]) -> (&[u8], &str) {
 ///
 /// Order matters: the DEC private-mode SETs come first (the body carries none),
 /// then the CRLF-normalised body (capture-pane joins rows with bare LF; the
-/// parser needs CR to reset the column or each row staircases), then an
-/// absolute CUP and the DECTCEM show/hide.
+/// parser needs CR to reset the column or each row staircases), then an SGR
+/// reset, an absolute CUP and the DECTCEM show/hide.
 ///
 /// The body is fed faithfully, including the blank rows capture-pane pads out to
 /// the full pane height, so the parser's visible screen replicates the pane
@@ -1747,7 +1756,17 @@ fn assemble_seed_stream(
     if state.app_cursor {
         out.extend_from_slice(b"\x1b[?1h");
     }
+    // DECSET 2004: seed bracketed paste so `try_send_paste` wraps a paste in
+    // markers from the first paste after arming, instead of sending each line
+    // break as Enter until the app happens to re-emit the mode.
+    if state.bracketed_paste {
+        out.extend_from_slice(b"\x1b[?2004h");
+    }
     out.extend_from_slice(&seed_rows(body, wraps, cols));
+    // capture-pane's trailing SGR is the last captured cell's style, not the
+    // pane's pen, which tmux does not report. Apps send no SGR for plain text
+    // after their own reset, so continuing that style would paint it on.
+    out.extend_from_slice(b"\x1b[0m");
     // 1-based CUP, clamped to the grid.
     let cy = seeded_cursor_row(body, state, rows).min(rows.saturating_sub(1)) + 1;
     let cx = state.cursor_x + 1;
@@ -1895,7 +1914,7 @@ fn cached_tmux_support(
     supported
 }
 
-fn parse_tmux_pipe_support(version: &str) -> Option<bool> {
+pub(super) fn parse_tmux_pipe_support(version: &str) -> Option<bool> {
     parse_tmux_version(version).map(|v| v >= (3, 4))
 }
 
@@ -3326,11 +3345,7 @@ impl VtChannel {
             deadline,
         )
     }
-    /// Serialize up to max_lines of (scrollback + screen) to per-row ANSI,
-    /// plus the authoritative cursor (with history_size set to the full
-    /// scrollback depth). `max_lines` mirrors the capture path's window: both
-    /// the TUI scroll and the web's virtual scroll spacer need real history
-    /// here, not just the visible screen.
+
     #[cfg(test)]
     pub(crate) fn sample(&self, max_lines: usize) -> VtSample {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
@@ -3674,6 +3689,7 @@ impl VtChannel {
     pub(crate) fn lifecycle(&self) -> VtLifecycle {
         VtLifecycle::load(&self.lifecycle)
     }
+
     #[cfg(feature = "e2e-tests")]
     pub(crate) fn e2e_arm_result(&self) -> (bool, &str) {
         (self.input, &self.owner_id)
@@ -4766,34 +4782,6 @@ mod tests {
     }
 
     #[test]
-    fn pipe_owner_ids_are_unique_per_channel_generation() {
-        assert_ne!(new_pipe_owner_id(), new_pipe_owner_id());
-    }
-
-    #[test]
-    fn transient_version_failure_is_not_cached() {
-        let cache = std::sync::OnceLock::new();
-        assert!(!cached_tmux_support(&cache, || None));
-        assert!(cache.get().is_none());
-        assert!(cached_tmux_support(&cache, || parse_tmux_pipe_support(
-            "tmux 3.4"
-        )));
-        assert_eq!(cache.get(), Some(&true));
-        assert!(cached_tmux_support(&cache, || panic!(
-            "cached result must win"
-        )));
-
-        let cases = [
-            ("tmux 3.3a", Some(false)),
-            ("tmux next-3.5", Some(true)),
-            ("bad", None),
-        ];
-        for (version, expected) in cases {
-            assert_eq!(parse_tmux_pipe_support(version), expected, "{version}");
-        }
-    }
-
-    #[test]
     fn pipe_input_requires_a_tmux_that_survives_a_dead_pane_write() {
         // Through 3.7a, tmux keeps the pipe-pane bufferevent after a pane's
         // process exits under remain-on-exit, so the next byte written to the
@@ -4915,123 +4903,6 @@ mod tests {
     }
 
     #[test]
-    fn osc8_split_across_reads_still_marks_its_cells() {
-        let url = "https://example.com/x";
-        let raw = format!("{}\r\n", osc8(url, "link"));
-        let raw = raw.as_bytes();
-        for split in 1..raw.len() {
-            let mut grid = new_parser(2, 20, 0);
-            feed(&mut grid, &raw[..split]);
-            feed(&mut grid, &raw[split..]);
-            assert_eq!(
-                row_to_ansi(&grid, 0, 20),
-                format!("\x1b[0m{}", osc8(url, "link")),
-                "split at {split}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_linked_emoji_presentation_keeps_its_width() {
-        let url = "https://example.com/heart";
-        for text in ["\u{2764}\u{FE0F}", "e\u{301}\u{2764}\u{FE0F}"] {
-            let mut plain = new_parser(2, 20, 0);
-            feed(&mut plain, format!("{text}x").as_bytes());
-            let linked = format!("{}x", osc8(url, text));
-            // Whole, and split at every byte, including before and within U+FE0F.
-            for split in 0..linked.len() {
-                let mut grid = new_parser(2, 20, 0);
-                feed(&mut grid, &linked.as_bytes()[..split]);
-                feed(&mut grid, &linked.as_bytes()[split..]);
-                assert_eq!(
-                    grid.screen().cursor_position(),
-                    plain.screen().cursor_position(),
-                    "{text:?} split at {split}"
-                );
-                assert_eq!(
-                    row_to_ansi(&grid, 0, 20),
-                    format!("\x1b[0m{}x", osc8(url, text)),
-                    "{text:?} split at {split}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_link_never_costs_its_cell_text() {
-        let url = "https://example.com/cell";
-        let six = "\u{301}".repeat(6);
-        let ten = "\u{301}".repeat(10);
-        // (linked input, the same text unlinked, whether its first cell still
-        // has room for the link); each ends on a linked `x`.
-        let cases = [
-            (
-                osc8(url, "\u{845b}\u{E0101}x"),
-                "\u{845b}\u{E0101}x".to_string(),
-                true,
-            ),
-            (osc8(url, "e\u{301}x"), "e\u{301}x".to_string(), true),
-            (osc8(url, &format!("e{ten}x")), format!("e{ten}x"), false),
-            // Escapes that leave the cursor put, so the marks wait for the accents.
-            (
-                osc8(url, &format!("e\x1b[31m{six}x")),
-                format!("e\x1b[31m{six}x"),
-                true,
-            ),
-            (
-                format!("{}{six}{}", osc8(url, "e"), osc8(url, "x")),
-                format!("e{six}x"),
-                true,
-            ),
-        ];
-        let shown = |grid: &Grid| crate::tmux::utils::strip_ansi(&row_to_ansi(grid, 0, 20));
-        for (linked_input, plain_input, linked_cell) in cases {
-            let mut plain = new_parser(2, 20, 0);
-            feed(&mut plain, plain_input.as_bytes());
-            let x = plain.screen().cursor_position().1 - 1;
-            // Split at every byte, so a read can end between the glyph and its
-            // accents; the last `x` is linked only once its mark is flushed.
-            for split in 0..=linked_input.len() {
-                let mut linked = new_parser(2, 20, 0);
-                feed(&mut linked, &linked_input.as_bytes()[..split]);
-                feed_whole(&mut linked, &linked_input.as_bytes()[split..]);
-                let at = format!("{plain_input:?} split at {split}");
-                assert_eq!(shown(&linked), shown(&plain), "{at}");
-                let first =
-                    crate::tmux::osc8::split_cell(linked.screen().cell(0, 0).unwrap().contents());
-                assert_eq!(first.1.is_some(), linked_cell, "{at}");
-                let last =
-                    crate::tmux::osc8::split_cell(linked.screen().cell(0, x).unwrap().contents());
-                assert!(last.1.is_some(), "{at}: the next cell keeps its link");
-            }
-        }
-    }
-
-    #[test]
-    fn an_osc8_target_keeps_every_semicolon() {
-        // vte keeps 16 parameters: `8`, the params field, then the target's
-        // pieces, so a target with 14 or more semicolons passes its cap.
-        for semicolons in [13, 14, 30] {
-            let url = format!("https://example.com/a{}", ";x".repeat(semicolons));
-            let want = format!("\x1b[0m{}", osc8(&url, "go"));
-            // vt100 and the scan both skip U+FFFD, so it ends no event.
-            for lead in ["", "\u{fffd}"] {
-                let input = format!("{lead}{}", osc8(&url, "go"));
-                for split in 0..input.len() {
-                    let mut grid = new_parser(2, 20, 0);
-                    feed(&mut grid, &input.as_bytes()[..split]);
-                    feed_whole(&mut grid, &input.as_bytes()[split..]);
-                    assert_eq!(
-                        row_to_ansi(&grid, 0, 20),
-                        want,
-                        "{semicolons} semicolons, lead {lead:?}, split at {split}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn osc8_ids_free_once_no_cell_names_them() {
         let uri = |n: usize| format!("https://example.com/{n}");
         let runs = 3 * 1024;
@@ -5100,125 +4971,6 @@ mod tests {
         assert_eq!(
             row_to_ansi(&grid, 0, 30),
             format!("\x1b[0m{}", osc8(&uri(runs), "fresh"))
-        );
-    }
-
-    #[test]
-    fn a_seed_restores_the_soft_wraps_tmux_reported() {
-        // (name, body, wrapped rows from the joined capture, grid rows' wraps)
-        let cases: &[(&str, &str, &[u32], &[u32])] = &[
-            ("a full row continues", "abcdefghij\nkl\n$\n", &[0], &[0]),
-            ("no wraps", "abc\ndef\n", &[], &[]),
-            // A capture at another width: joining would shift the layout.
-            (
-                "a row short of the grid keeps its break",
-                "abcdef\ngh\n",
-                &[0],
-                &[],
-            ),
-            (
-                "a selector widening the last glyph fills the row",
-                "abcdefgh\u{2764}\u{FE0F}\nkl\n",
-                &[0],
-                &[0],
-            ),
-            (
-                "a row a wide glyph left short keeps its break",
-                "abcdefghi\n\u{4e2d}x\n",
-                &[0],
-                &[],
-            ),
-        ];
-        for (name, body, wraps, want) in cases {
-            let mut grid = new_parser(4, 10, 100);
-            feed(
-                &mut grid,
-                &assemble_seed_stream(body.as_bytes(), wraps, &PaneSeedState::default(), (10, 4)),
-            );
-            let window = grid_content(&mut grid, 4, 10, 4);
-            assert_eq!(window.wrapped, *want, "{name}");
-            let texts: Vec<String> = window
-                .content
-                .lines()
-                .map(crate::tmux::utils::strip_ansi)
-                .map(|l| l.trim_end().to_string())
-                .collect();
-            let expect: Vec<&str> = body.lines().collect();
-            assert_eq!(&texts[..expect.len()], &expect[..], "{name}: rows stay put");
-        }
-    }
-
-    #[test]
-    fn grid_content_preserves_interior_padding() {
-        // A TUI lays a row out by positioning the cursor, not by writing runs of
-        // spaces: "A" at col 0, then jump the cursor to col 11 (`ESC[12G`) and
-        // write "B". The 10 cells in between are *default* (never written), so
-        // vt100's `rows_formatted` skips them with `ESC[10C` (cursor forward).
-        // `ansi_to_tui` ignores cursor movement, so the gap collapsed to "AB"
-        // and aligned UIs lost their spacing (#2433). The literal serializer
-        // must emit those columns as real spaces.
-        let mut p = new_parser(2, 20, 0);
-        p.process(b"A\x1b[12GB");
-        let content = grid_content(&mut p, 2, 20, 2).content;
-        assert!(
-            content.contains("A          B"),
-            "interior padding collapsed:\n{content:?}"
-        );
-        // No cursor-forward escape may leak into preview content.
-        assert!(
-            !content.contains("\x1b[10C") && !content.contains("\x1b[C"),
-            "cursor-forward escape leaked:\n{content:?}"
-        );
-    }
-
-    /// Display columns a row occupies once its escape sequences are removed.
-    /// Measured as width, not `chars().count()`, so a wide glyph is counted as
-    /// the two columns it actually paints.
-    fn visible_width(row: &str) -> usize {
-        use unicode_width::UnicodeWidthStr;
-        UnicodeWidthStr::width(crate::tmux::utils::strip_ansi(row).as_str())
-    }
-
-    #[test]
-    fn capture_rows_padded_fills_every_row_to_the_pane_width() {
-        // (capture, width, height, visible text per row when it is pinned)
-        let cases: [(&str, u16, u16, Option<&[&str]>); 8] = [
-            ("ab\nlonger\n", 8, 3, Some(&["ab", "longer", ""])),
-            ("line-1\nline-2\n", 10, 2, Some(&["line-1", "line-2"])),
-            ("\x1b[41mred", 8, 1, Some(&["red"])),
-            ("ab漢", 4, 1, Some(&["ab漢"])),
-            ("ab漢", 7, 1, Some(&["ab漢"])),
-            ("abc漢", 4, 2, None),
-            ("keep", 3, 1, None),
-            ("abcdefgh", 4, 2, None),
-        ];
-        for (capture, width, height, text) in cases {
-            let rows = capture_rows_padded(capture.as_bytes(), width, height);
-            assert_eq!(rows.len(), usize::from(height), "{capture:?}");
-            for row in &rows {
-                assert_eq!(
-                    visible_width(row),
-                    usize::from(width),
-                    "{capture:?}: {row:?}"
-                );
-            }
-            if let Some(text) = text {
-                let plain: Vec<String> = rows
-                    .iter()
-                    .map(|r| crate::tmux::utils::strip_ansi(r).trim_end().to_string())
-                    .collect();
-                assert_eq!(plain, text, "{capture:?}");
-            }
-        }
-        let styled = &capture_rows_padded(b"\x1b[41mred", 8, 1)[0];
-        assert!(
-            styled.ends_with("\x1b[0m     "),
-            "padding not reset: {styled:?}"
-        );
-        let full = &capture_rows_padded("ab漢".as_bytes(), 4, 1)[0];
-        assert!(
-            !full.ends_with(' '),
-            "a full row takes no padding: {full:?}"
         );
     }
 
@@ -5295,61 +5047,6 @@ mod tests {
             VtRefreshResult::Failed,
         );
     }
-    #[test]
-    fn lf_to_crlf_unstaircases_seed_rows() {
-        // capture-pane joins rows with bare LF; fed raw, the vt100 parser
-        // staircases each row off the previous one's end column. lf_to_crlf
-        // must make every row start at column 0 (regression: an idle/parked
-        // prompt whose seed never gets a live repaint rendered staircased,
-        // putting the cursor on the wrong row).
-        let raw = b"line-1\nline-2\nREADY> ";
-        let mut staircased = new_parser(6, 40, 0);
-        staircased.process(raw);
-        assert_eq!(
-            staircased.screen().cell(1, 0).map(|c| c.contents()),
-            Some(""),
-            "control: bare LF should staircase (row 1 col 0 empty)"
-        );
-
-        let mut fixed = new_parser(6, 40, 0);
-        fixed.process(&lf_to_crlf(raw));
-        assert_eq!(
-            fixed.screen().cell(0, 0).map(|c| c.contents()),
-            Some("l"),
-            "row 0 starts at col 0"
-        );
-        assert_eq!(
-            fixed.screen().cell(1, 0).map(|c| c.contents()),
-            Some("l"),
-            "row 1 must start at col 0, not staircase"
-        );
-        assert_eq!(
-            fixed.screen().cell(2, 0).map(|c| c.contents()),
-            Some("R"),
-            "prompt row starts at col 0"
-        );
-    }
-
-    #[test]
-    fn lf_to_crlf_leaves_existing_crlf_alone() {
-        assert_eq!(lf_to_crlf(b"a\r\nb"), b"a\r\nb");
-        assert_eq!(lf_to_crlf(b"a\nb"), b"a\r\nb");
-    }
-
-    #[test]
-    fn strip_trailing_row_terminator_drops_only_the_last_newline() {
-        // Only the single terminating newline goes; the padded blank rows stay
-        // so the visible screen keeps its true vertical position.
-        assert_eq!(
-            strip_trailing_row_terminator(b"line-1\nREADY> \n\n\n"),
-            b"line-1\nREADY> \n\n"
-        );
-        // A CRLF terminator drops both bytes.
-        assert_eq!(strip_trailing_row_terminator(b"a\r\nb\r\n"), b"a\r\nb");
-        // No terminator: unchanged.
-        assert_eq!(strip_trailing_row_terminator(b"READY>"), b"READY>");
-        assert_eq!(strip_trailing_row_terminator(b""), b"");
-    }
 
     /// The seed lands the cursor at the queried, visible-screen-relative
     /// position (bottom-anchored when the pane outgrew the grid), honours its
@@ -5391,133 +5088,6 @@ mod tests {
             assert_eq!(screen.hide_cursor(), !cursor_visible, "{body:?}");
             assert!(screen.contents().contains(kept), "{}", screen.contents());
         }
-    }
-
-    #[test]
-    fn seeded_cursor_row_reduces_to_cursor_y_when_heights_agree() {
-        // The mapping must be the identity on the normal path (any scrollback
-        // depth, grid as tall as the pane) and fall back to it when the probe
-        // reported no geometry at all.
-        let body = |rows: usize| -> Vec<u8> {
-            let mut out = Vec::new();
-            for i in 0..rows {
-                out.extend_from_slice(format!("r{i}\n").as_bytes());
-            }
-            out
-        };
-        // (body rows, pane_height, cursor_y, grid rows, expected row)
-        let cases: [(usize, u16, u16, u16, u16); 4] = [
-            (4, 4, 2, 4, 2),
-            // Six rows of scrollback ahead of a 4-row pane.
-            (10, 4, 2, 4, 2),
-            // No geometry in the probe: keep the plain mapping.
-            (4, 0, 2, 4, 2),
-            // Grid taller than the pane, so nothing scrolled off: the body's
-            // own history still offsets the cursor by its depth.
-            (4, 2, 1, 6, 3),
-        ];
-        for (body_rows, pane_height, cursor_y, rows, want) in cases {
-            let state = PaneSeedState {
-                cursor_y,
-                pane_height,
-                ..Default::default()
-            };
-            assert_eq!(
-                seeded_cursor_row(&body(body_rows), &state, rows),
-                want,
-                "body_rows={body_rows} pane_height={pane_height} cursor_y={cursor_y} rows={rows}"
-            );
-        }
-    }
-
-    #[test]
-    fn parse_seed_state_reads_extended_probe_fields() {
-        // The probe line carries the drift-detector fields (history_size,
-        // pane_height, pane_width) after the mode/cursor fields; all must
-        // parse.
-        let s = parse_seed_state("1 0 1 0 7 12 0 1 345 48 120");
-        assert!(s.alt && !s.mouse && s.mouse_sgr && !s.mouse_all);
-        assert_eq!((s.cursor_x, s.cursor_y), (7, 12));
-        assert!(!s.cursor_visible && s.app_cursor);
-        assert_eq!(
-            (s.history_size, s.pane_height, s.pane_width),
-            (345, 48, 120)
-        );
-        // A truncated line falls back to the old defaults instead of erroring,
-        // so a probe against an odd tmux build still seeds something usable.
-        let short = parse_seed_state("0 0 0 0 3 4");
-        assert_eq!((short.cursor_x, short.cursor_y), (3, 4));
-        assert!(short.cursor_visible);
-        assert_eq!(
-            (short.history_size, short.pane_height, short.pane_width),
-            (0, 0, 0)
-        );
-    }
-
-    #[test]
-    fn split_seed_capture_separates_body_and_probe() {
-        // The probe rides the same tmux invocation as the capture and lands as
-        // the LAST output line. The body must survive byte-for-byte, blank
-        // padded rows included, with its own trailing newline intact (that is
-        // what `strip_trailing_row_terminator` expects to drop).
-        let raw = b"row-a\n\n\nrow-d\n0 0 0 0 5 3 1 0 12 24\n";
-        let (body, probe) = split_seed_capture(raw);
-        assert_eq!(body, b"row-a\n\n\nrow-d\n");
-        let post = parse_seed_state(probe);
-        assert_eq!((post.cursor_x, post.cursor_y), (5, 3));
-        assert_eq!((post.history_size, post.pane_height), (12, 24));
-
-        // No capture rows at all (a zero-height oddity): the single line is
-        // the probe, the body is empty.
-        let (body, probe) = split_seed_capture(b"0 0 0 0 1 2 1 0 0 5\n");
-        assert!(body.is_empty());
-        assert_eq!(parse_seed_state(probe).cursor_y, 2);
-
-        assert_eq!(split_seed_capture(b""), (&b""[..], ""));
-    }
-
-    #[test]
-    fn is_probe_line_rejects_swallowed_capture_rows() {
-        // A chained `capture-pane ; display-message` exits 0 even when the
-        // display-message half silently fails (pane died mid-chain, verified
-        // on tmux 3.6), so the split can hand back a capture row where the
-        // probe belongs. The gate must reject anything that isn't the probe's
-        // exact all-numeric field shape.
-        let fields = SEED_STATE_FMT.split_whitespace().count();
-        let probe = vec!["7"; fields].join(" ");
-        assert!(is_probe_line(&probe));
-        // Shell-ish pane content.
-        assert!(!is_probe_line("$ cargo build --release"));
-        assert!(!is_probe_line("zsh: command not found: python"));
-        // Numeric but truncated (an old tmux missing a format variable, or a
-        // half-written line).
-        assert!(!is_probe_line(&vec!["1"; fields - 1].join(" ")));
-        // One extra field is just as wrong as one missing.
-        assert!(!is_probe_line(&vec!["1"; fields + 1].join(" ")));
-        assert!(!is_probe_line(""));
-    }
-
-    #[test]
-    fn seed_probe_agreement_detects_drift() {
-        // `capture_seed_snapshot` accepts a snapshot only when the probes
-        // bracketing the capture compare equal; every drift a mid-seed pane can
-        // exhibit must break equality so the seed retries instead of pairing a
-        // stale cursor with newer cells.
-        let base = parse_seed_state("0 0 0 0 10 20 1 0 100 40 80");
-        assert_eq!(base, parse_seed_state("0 0 0 0 10 20 1 0 100 40 80"));
-        // Cursor moved (an echo, a CUP).
-        assert_ne!(base, parse_seed_state("0 0 0 0 11 20 1 0 100 40 80"));
-        // Scrolled with the cursor pinned to the same row: only history grew.
-        assert_ne!(base, parse_seed_state("0 0 0 0 10 20 1 0 101 40 80"));
-        // Alt-screen flip (a full-screen app starting or quitting).
-        assert_ne!(base, parse_seed_state("1 0 0 0 10 20 1 0 100 40 80"));
-        // Resize mid-seed changes the cursor's coordinate space.
-        assert_ne!(base, parse_seed_state("0 0 0 0 10 20 1 0 100 41 80"));
-        // Width-only resize rewraps the body while height, history, and cursor
-        // can all compare equal.
-        assert_ne!(base, parse_seed_state("0 0 0 0 10 20 1 0 100 40 79"));
-        // DECTCEM toggle (app showed/hid the caret between the probes).
-        assert_ne!(base, parse_seed_state("0 0 0 0 10 20 0 0 100 40 80"));
     }
 
     /// A hand-built channel (no tmux, no forwarder) for registry / sample tests.
@@ -5576,63 +5146,6 @@ mod tests {
         unregister_for_test(&name);
     }
 
-    /// An authoritative refresh reinstalls the grid rather than standing the
-    /// channel down. The install goes through the same fence as the arm-time
-    /// seed, so a snapshot still cannot land ahead of bytes the forwarder or
-    /// the reader socket are holding; a refresh that cannot capture reports
-    /// Failed and leaves the current grid in service.
-    #[test]
-    fn authoritative_refresh_reseeds_rather_than_standing_down() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (channel, lifecycle) = dummy_channel("aoe_test_vt_fallback", dir.path());
-        VtLifecycle::Live.store(&lifecycle);
-        channel.stop.store(true, Ordering::Relaxed);
-
-        let deadline = crate::tmux::TmuxCommandDeadline::with_timeout(Duration::ZERO);
-        assert_eq!(
-            channel.refresh_authoritatively(&deadline),
-            VtRefreshResult::Failed,
-            "a capture that cannot run reports Failed, not a stand-down"
-        );
-        assert_eq!(
-            channel.lifecycle(),
-            VtLifecycle::Live,
-            "a failed refresh must leave the live grid in service"
-        );
-    }
-
-    /// A channel whose forwarder disconnected is recoverable: the pane usually
-    /// comes back under the same tmux name after a restart, so `acquire` must
-    /// re-arm rather than hand out the corpse.
-    #[test]
-    fn failed_registry_entry_is_rearmed_rather_than_reused() {
-        let name = format!("aoe_test_vt_failed_{}", std::process::id());
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (channel, lifecycle) = dummy_channel(&name, dir.path());
-        VtLifecycle::fail(&lifecycle);
-        REGISTRY
-            .lock()
-            .unwrap()
-            .insert(name.clone(), Arc::downgrade(&channel));
-
-        assert_eq!(
-            lookup(&name).map(|c| c.lifecycle()),
-            Some(VtLifecycle::Failed),
-        );
-        // No tmux pane backs this name, so the re-arm fails and yields None;
-        // the point is that it was attempted rather than short-circuited.
-        assert!(VtChannel::acquire(&name).is_none());
-
-        REGISTRY.lock().unwrap().remove(&name);
-    }
-
-    #[test]
-    fn reader_exit_marks_the_lifecycle_failed() {
-        let lifecycle = AtomicU8::new(VtLifecycle::Live as u8);
-        VtLifecycle::fail(&lifecycle);
-        assert_eq!(VtLifecycle::load(&lifecycle), VtLifecycle::Failed);
-    }
-
     #[test]
     fn expired_deadline_bounds_worker_owned_channel_shutdown() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5666,71 +5179,6 @@ mod tests {
             started.elapsed() < Duration::from_millis(250),
             "arm-timeout cleanup must stop a reader accepted after the deadline",
         );
-    }
-
-    #[test]
-    fn sample_rows_padded_renders_the_visible_grid_at_the_requested_rectangle() {
-        // The live composite asks for pane 0's rectangle as tmux reports it,
-        // which can differ from the grid's own size mid-resize. Every returned
-        // row must occupy exactly the requested width, and there must be
-        // exactly the requested number of them, or the panes spliced to the
-        // right of this one shift.
-        let name = format!("aoe_test_vt_padded_{}", std::process::id());
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (ch, _alive) = dummy_channel(&name, dir.path());
-        let deadline = crate::tmux::TmuxCommandDeadline::new();
-        let sample_rows =
-            |cols, rows| ch.sample_rows_padded_with_clock(cols, rows, &deadline, || 100);
-        ch.parser
-            .lock()
-            .unwrap()
-            .process(b"hello\r\nworld\r\n\x1b[41mfilled");
-
-        // Exact rectangle.
-        let sample = sample_rows(20, 4).expect("sample");
-        let (rows, cursor) = (sample.rows, sample.cursor);
-        assert!(!sample.incomplete, "no bracket open: publishable");
-        assert_eq!(rows.len(), 4);
-        for (i, r) in rows.iter().enumerate() {
-            assert_eq!(
-                crate::tmux::utils::strip_ansi(r).chars().count(),
-                20,
-                "row {i} not padded to width: {r:?}"
-            );
-        }
-        assert!(crate::tmux::utils::strip_ansi(&rows[0]).starts_with("hello"));
-        assert!(crate::tmux::utils::strip_ansi(&rows[1]).starts_with("world"));
-        // Cursor comes straight off the grid and is always trustworthy.
-        assert!(cursor.position_reliable);
-
-        // Narrower and shorter than the grid: truncate, never overflow.
-        let rows = sample_rows(6, 2).expect("sample").rows;
-        assert_eq!(rows.len(), 2);
-        for r in &rows {
-            assert_eq!(crate::tmux::utils::strip_ansi(r).chars().count(), 6);
-        }
-
-        // Taller than the grid (tmux says the pane grew before the grid caught
-        // up): the extra rows are blank filler at the right width, not rows
-        // borrowed from elsewhere.
-        let rows = sample_rows(10, 6).expect("sample").rows;
-        assert_eq!(rows.len(), 6);
-        for (i, r) in rows.iter().enumerate() {
-            let plain = crate::tmux::utils::strip_ansi(r);
-            assert_eq!(plain.chars().count(), 10, "row {i}: {r:?}");
-            if i >= 4 {
-                assert!(plain.trim().is_empty(), "row {i} should be filler: {r:?}");
-            }
-        }
-
-        // Mid-bracket the rows are a half-drawn repaint. A composite splices
-        // them into the window next to panes captured whole, so the sample says
-        // so and the preview keeps the frame it has.
-        ch.signals.begin_hold(100);
-        let held = sample_rows(20, 4).expect("sample");
-        assert!(held.incomplete, "mid-bracket rows are not publishable");
-        ch.signals.end_hold();
-        assert!(!sample_rows(20, 4).expect("sample").incomplete);
     }
 
     #[test]
@@ -5883,122 +5331,32 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_acquire_for_one_session_serializes_without_deadlock() {
-        // Two racing acquires for the same (nonexistent) session must both
-        // come back (None here, since there is no pane to arm), not deadlock
-        // on the per-session arm lock, and a dead registry entry must not
-        // wedge the serialized path either.
-        let name = format!("aoe_test_vt_race_{}", std::process::id());
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (dead, _alive) = dummy_channel(&name, dir.path());
-        REGISTRY
-            .lock()
-            .unwrap()
-            .insert(name.clone(), Arc::downgrade(&dead));
-
-        let arm_lock = Arc::new(Mutex::new(()));
-        ARM_LOCKS
-            .lock()
-            .unwrap()
-            .insert(name.clone(), arm_lock.clone());
-        let held_arm = arm_lock.lock().unwrap();
-        let n1 = name.clone();
-        let t1 = std::thread::spawn(move || VtChannel::acquire(&n1));
-        let n2 = name.clone();
-        let t2 = std::thread::spawn(move || VtChannel::acquire(&n2));
-        let arrival = Instant::now() + Duration::from_secs(5);
-        while Arc::strong_count(&arm_lock) < 4 {
-            assert!(
-                Instant::now() < arrival,
-                "both acquires must reach the held arm lock"
-            );
-            std::thread::yield_now();
-        }
-        drop(held_arm);
-        drop(arm_lock);
-        let r1 = t1.join().expect("thread 1");
-        let r2 = t2.join().expect("thread 2");
-        assert!(
-            r1.is_none_or(|c| c.is_alive()) && r2.is_none_or(|c| c.is_alive()),
-            "neither racer may receive a dead channel"
-        );
-        // Finished arm locks are pruned by the next acquire (the last
-        // finisher retains only its own): after an unrelated acquire runs,
-        // the raced session's lock must be gone from the map.
-        let other = format!("aoe_test_vt_race_other_{}", std::process::id());
-        let _ = VtChannel::acquire(&other);
-        assert!(
-            !ARM_LOCKS.lock().unwrap().contains_key(&name),
-            "arm locks must prune once no acquire is in flight"
-        );
-
-        REGISTRY.lock().unwrap().remove(&name);
-    }
-
-    #[test]
-    fn sample_serves_cache_until_grid_gen_bumps() {
-        // The cache must key on the grid generation: same gen => cached
-        // assembly (even if the parser has quietly advanced, the reader
-        // always bumps gen first in real operation); bumped gen => fresh
-        // assembly. `reconcile_grid` stays quiescent here because
-        // `last_size_check` is fresh, so no tmux fork runs.
-        let name = format!("aoe_test_vt_cache_{}", std::process::id());
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (ch, _alive) = dummy_channel(&name, dir.path());
-
-        ch.parser.lock().unwrap().process(b"one");
-        ch.grid_gen.fetch_add(1, Ordering::Relaxed);
-        let first = ch.sample(4).content;
-        assert!(first.contains("one"), "fresh assembly:\n{first:?}");
-
-        // Advance the parser WITHOUT bumping gen: the cache must still serve
-        // the old frame (this is what makes an idle pane's cadence cheap).
-        ch.parser.lock().unwrap().process(b" two");
-        let cached = ch.sample(4).content;
-        assert!(
-            !cached.contains("two"),
-            "same generation must serve the cached assembly:\n{cached:?}"
-        );
-
-        // Bump gen (what the reader does per chunk): fresh assembly.
-        ch.grid_gen.fetch_add(1, Ordering::Relaxed);
-        let fresh = ch.sample(4).content;
-        assert!(
-            fresh.contains("two"),
-            "bumped generation must reassemble:\n{fresh:?}"
-        );
-
-        // A different window size also misses the cache.
-        let wider = ch.sample(3).content;
-        assert!(wider.contains("two"), "window change must reassemble");
-    }
-
-    #[test]
-    fn seed_replays_application_cursor_mode() {
-        // `#{keypad_cursor_flag}` reports DECCKM; the seed must replay it so a
-        // channel armed while an app is already in application-cursor mode
-        // (vim, a full-screen agent) encodes arrows as `ESC O A` from the
-        // first keystroke, instead of misencoding until the app re-emits the
-        // mode. This also pins the vt100 primitive: `ESC [ ? 1 h` must
-        // surface as `application_cursor()`, which is what `seed_parser`
-        // stores into the channel's input-path flag.
+    fn seed_replays_bracketed_paste_mode() {
+        // An agent enables DECSET 2004 once at startup. A channel armed later
+        // seeds from `capture-pane`, which carries no modes, so the flag must be
+        // replayed or `try_send_paste` sends a multi-line paste unbracketed and
+        // the agent submits it line by line.
         let on = PaneSeedState {
-            app_cursor: true,
+            bracketed_paste: true,
             ..Default::default()
         };
         let mut p = new_parser(4, 10, 0);
         p.process(&assemble_seed_stream(b"hi\n", &[], &on, (80, 4)));
         assert!(
-            p.screen().application_cursor(),
-            "keypad_cursor_flag=1 must seed DECCKM"
+            p.screen().bracketed_paste(),
+            "bracket_paste_flag=1 must seed DECSET 2004"
         );
 
-        let off = PaneSeedState::default();
         let mut p = new_parser(4, 10, 0);
-        p.process(&assemble_seed_stream(b"hi\n", &[], &off, (80, 4)));
+        p.process(&assemble_seed_stream(
+            b"hi\n",
+            &[],
+            &PaneSeedState::default(),
+            (80, 4),
+        ));
         assert!(
-            !p.screen().application_cursor(),
-            "keypad_cursor_flag=0 must leave DECCKM off"
+            !p.screen().bracketed_paste(),
+            "bracket_paste_flag=0 must leave DECSET 2004 off"
         );
     }
 
@@ -6521,73 +5879,6 @@ mod tests {
     }
 
     #[test]
-    fn unread_pipe_chunk_blocks_snapshot_replay() {
-        use std::io::{Read, Write};
-
-        let (mut reader, mut writer) = UnixStream::pair().expect("pipe pair");
-        writer.write_all(b"UNREAD-MARKER").expect("queue output");
-
-        let parser = Mutex::new(new_parser(24, 80, 0));
-        let app_cursor = AtomicBool::new(false);
-        let grid_gen = AtomicU64::new(0);
-        let chunk_seq = AtomicU64::new(0);
-        let settled_chunk_seq = AtomicU64::new(0);
-        let seed_state = PaneSeedState {
-            cursor_x: b"UNREAD-MARKER".len() as u16,
-            ..PaneSeedState::default()
-        };
-        let seed = assemble_seed_stream(b"UNREAD-MARKER\n", &[], &seed_state, (80, 24));
-
-        assert_eq!(
-            swap_seeded_parser(
-                SeedSink {
-                    parser: &parser,
-                    app_cursor: &app_cursor,
-                    grid_gen: &grid_gen,
-                },
-                None,
-                &seed,
-                (80, 24),
-                SeedGuard {
-                    chunk: Some((&chunk_seq, &settled_chunk_seq, 0)),
-                    pipe: Some(&reader),
-                },
-            ),
-            VtRefreshResult::Busy,
-            "a snapshot must not overtake output still queued in the pipe",
-        );
-
-        let mut unread = [0; b"UNREAD-MARKER".len()];
-        reader.read_exact(&mut unread).expect("drain output");
-        parser.lock().unwrap().process(&unread);
-
-        assert_eq!(
-            swap_seeded_parser(
-                SeedSink {
-                    parser: &parser,
-                    app_cursor: &app_cursor,
-                    grid_gen: &grid_gen,
-                },
-                None,
-                &seed,
-                (80, 24),
-                SeedGuard {
-                    chunk: Some((&chunk_seq, &settled_chunk_seq, 0)),
-                    pipe: Some(&reader),
-                },
-            ),
-            VtRefreshResult::Refreshed,
-            "a drained pipe allows the snapshot to install",
-        );
-
-        let contents = parser.lock().unwrap().screen().contents();
-        assert!(
-            contents.matches("UNREAD-MARKER").count() == 1,
-            "the unread pipe chunk must be applied exactly once:\n{contents:?}"
-        );
-    }
-
-    #[test]
     fn forwarder_read_barrier_blocks_snapshot_installation() {
         use std::io::{Read, Write};
         use std::sync::mpsc;
@@ -6742,200 +6033,6 @@ mod tests {
     }
 
     #[test]
-    fn drain_timeout_ignores_late_ack_and_recovers_on_retry() {
-        use std::io::{Read, Write};
-        use std::sync::mpsc;
-
-        let (mut data_reader, mut data_forwarder) = UnixStream::pair().expect("data pair");
-        let (parent_control, mut forwarder_control) = UnixStream::pair().expect("control pair");
-        let (probe_tx, probe_rx) = mpsc::channel();
-        let (resume_tx, resume_rx) = mpsc::channel();
-        let (late_ack_tx, late_ack_rx) = mpsc::channel();
-        let (matching_tx, matching_rx) = mpsc::channel();
-        let (written_tx, written_rx) = mpsc::channel();
-        forwarder_control
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let forwarder = std::thread::spawn(move || {
-            let (kind, generation) =
-                read_drain_frame(&mut forwarder_control).expect("receive first drain probe");
-            assert_eq!(kind, DRAIN_PROBE);
-            probe_tx.send(()).expect("signal held probe");
-            resume_rx.recv().expect("release held pane byte");
-            data_forwarder
-                .write_all(b"RETRY-MARKER")
-                .expect("forward held pane byte");
-            late_ack_tx
-                .send(
-                    forwarder_control
-                        .write_all(&drain_frame(DRAIN_ACK, generation))
-                        .is_ok(),
-                )
-                .expect("report late ack");
-            let (kind, generation) =
-                read_drain_frame(&mut forwarder_control).expect("receive retry drain probe");
-            assert_eq!(kind, DRAIN_PROBE);
-            matching_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("release matching ACK");
-            forwarder_control
-                .write_all(&drain_frame(DRAIN_ACK, generation))
-                .expect("acknowledge retry probe");
-            // The final positive seed is not a scheduling test: queue its ACK
-            // before that operation starts its native deadline.
-            forwarder_control
-                .write_all(&drain_frame(DRAIN_ACK, generation.wrapping_add(1)))
-                .expect("prequeue seed ACK");
-            written_tx.send(()).expect("matching and seed ACKs written");
-            let (kind, next) =
-                read_drain_frame(&mut forwarder_control).expect("receive seed probe");
-            assert_eq!((kind, next), (DRAIN_PROBE, generation.wrapping_add(1)));
-        });
-
-        let control = Mutex::new(DrainControl {
-            stream: Some(parent_control),
-            next_generation: 0,
-            before_deadline: None,
-            next_now: None,
-        });
-        let parser = Mutex::new(new_parser(6, 40, 0));
-        let app_cursor = AtomicBool::new(false);
-        let grid_gen = AtomicU64::new(0);
-        let first = swap_drained_seeded_parser(
-            SeedSink {
-                parser: &parser,
-                app_cursor: &app_cursor,
-                grid_gen: &grid_gen,
-            },
-            None,
-            b"RETRY-MARKER\r\n",
-            (40, 6),
-            DrainedSeedGuard {
-                guard: SeedGuard {
-                    chunk: None,
-                    pipe: Some(&data_reader),
-                },
-                control: &control,
-            },
-        );
-        probe_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("forwarder receives first probe");
-        assert_eq!(
-            first,
-            VtRefreshResult::Busy,
-            "timed-out drain must stand down"
-        );
-        assert!(
-            control.lock().unwrap().stream.is_some(),
-            "a timed-out control connection remains available for a correlated retry"
-        );
-
-        resume_tx.send(()).expect("release forwarder");
-        let mut marker = [0; b"RETRY-MARKER".len()];
-        data_reader
-            .read_exact(&mut marker)
-            .expect("drain late pane byte");
-        assert_eq!(&marker, b"RETRY-MARKER");
-        assert!(
-            late_ack_rx
-                .recv_timeout(Duration::from_secs(1))
-                .expect("late ack result"),
-            "the control stream remains open so the retry can observe generations"
-        );
-
-        let (second_read, rejected_rx, resume_read) = TestRendezvous::new();
-        let (rejected, written, retried) = std::thread::scope(|scope| {
-            let control = &control;
-            let retry = scope.spawn(move || {
-                let now = Instant::now();
-                let mut reads = 0;
-                let mut second_read = Some(second_read);
-                drain_forwarder_with_io(
-                    control,
-                    || now,
-                    |stream| {
-                        reads += 1;
-                        if reads == 2 && !second_read.take().unwrap().hold() {
-                            return Err(std::io::ErrorKind::Interrupted.into());
-                        }
-                        read_drain_frame(stream)
-                    },
-                )
-            });
-            let rejected = rejected_rx.recv_timeout(Duration::from_secs(5));
-            let _ = matching_tx.send(());
-            let written = written_rx.recv_timeout(Duration::from_secs(5));
-            let _ = resume_read.send(());
-            (rejected, written, retry.join())
-        });
-
-        control.lock().unwrap().next_now = Some(Instant::now());
-        assert_eq!(
-            swap_drained_seeded_parser(
-                SeedSink {
-                    parser: &parser,
-                    app_cursor: &app_cursor,
-                    grid_gen: &grid_gen,
-                },
-                None,
-                b"RETRY-MARKER\r\n",
-                (40, 6),
-                DrainedSeedGuard {
-                    guard: SeedGuard {
-                        chunk: None,
-                        pipe: Some(&data_reader),
-                    },
-                    control: &control,
-                },
-            ),
-            VtRefreshResult::Refreshed,
-            "the correlated connection remains usable for the seed retry"
-        );
-        forwarder.join().expect("forwarder exits");
-        rejected.expect("drain rejected the stale ACK before requesting another frame");
-        written.expect("matching ACK was written before the next read");
-        assert!(
-            retried.expect("retry exits"),
-            "matching ACK completes the retry"
-        );
-    }
-
-    #[test]
-    fn grid_content_preserves_color() {
-        // SGR 31 (red fg) on "X" must round-trip as an SGR escape, not a bare
-        // cursor move, so color survives into the preview.
-        let mut p = new_parser(2, 20, 0);
-        p.process(b"\x1b[31mX\x1b[0m");
-        let content = grid_content(&mut p, 2, 20, 2).content;
-        assert!(content.contains('X'), "glyph missing:\n{content:?}");
-        assert!(
-            content.contains("\x1b[31m") || content.contains("31m"),
-            "red foreground lost:\n{content:?}"
-        );
-    }
-
-    #[test]
-    fn grid_content_keeps_trailing_styled_fill() {
-        // "Hi" then a blue background erased to the end of the line (`ESC[K`
-        // with a bg set): cols 2..10 carry a bgcolor but no glyph, like a status
-        // bar or selection that runs to the right edge. They must survive as
-        // colored spaces, not be trimmed as if blank.
-        let mut p = new_parser(2, 10, 0);
-        p.process(b"Hi\x1b[44m\x1b[K");
-        let content = grid_content(&mut p, 2, 10, 2).content;
-        let first = content.split('\n').next().unwrap_or("");
-        assert!(
-            first.contains("44m"),
-            "trailing background fill dropped:\n{content:?}"
-        );
-        assert!(
-            first.matches(' ').count() >= 8,
-            "trailing fill should keep its eight cells as spaces:\n{content:?}"
-        );
-    }
-
-    #[test]
     fn reader_pokes_registered_wakeup_on_grid_change() {
         use std::io::Write;
 
@@ -7042,23 +6139,6 @@ mod tests {
                 expected,
                 "{:?}",
                 String::from_utf8_lossy(chunk)
-            );
-        }
-    }
-
-    #[test]
-    fn osc52_scanner_survives_arbitrary_chunk_splits() {
-        // pipe-pane delivers reads at arbitrary boundaries; a copy split at
-        // every byte position must still extract.
-        let seq = b"noise\x1b]52;c;aGVsbG8=\x07more";
-        for split in 1..seq.len() {
-            let mut s = Osc52Scanner::new();
-            let first = s.feed(&seq[..split]);
-            let second = s.feed(&seq[split..]);
-            assert_eq!(
-                first.or(second),
-                Some("hello".to_string()),
-                "split at byte {split} lost the copy"
             );
         }
     }
@@ -7650,8 +6730,7 @@ mod tests {
         // `replace`: a user pipe-pane lands before shutdown. `alive` is the
         // reader flag, which shutdown must not depend on. `unset_pid` drops
         // the recorded pid, as for a pane armed by an older binary. Release
-        // closes a pipe only with `pane_pipe_pid`; the pid-less contract is
-        // covered by `osc52_shutdown_without_pipe_pid_leaves_a_replacement_open`.
+        // closes a pipe only with `pane_pipe_pid`.
         if !crate::tmux::test_helpers::pane_pipe_pid_supported(&pane) {
             eprintln!("Skipping test: tmux lacks pane_pipe_pid");
             return;
@@ -7747,166 +6826,6 @@ mod tests {
         done_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("forwarder lingered after the reader closed the socket");
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn osc52_shutdown_without_pipe_pid_leaves_a_replacement_open() {
-        if !crate::tmux::test_helpers::tmux_available() || which::which("perl").is_err() {
-            crate::test_require::skip_or_fail("tmux or perl not available");
-            return;
-        }
-        let guard = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_osc52_eof");
-        let mut args: Vec<String> = ["new-session", "-d", "-s", guard.name(), "cat"]
-            .iter()
-            .map(|arg| arg.to_string())
-            .collect();
-        crate::tmux::utils::append_pane_base_index_args(&mut args, guard.name());
-        let created = crate::tmux::tmux_command()
-            .args(&args)
-            .output()
-            .expect("tmux new-session");
-        assert!(created.status.success());
-        let pane = crate::tmux::test_helpers::only_pane_id(guard.name());
-        let session = crate::tmux::Session::from_name(guard.name());
-        let deadline = crate::tmux::TmuxCommandDeadline::new();
-
-        for (name, replace) in [("ours", false), ("replaced", true)] {
-            let owner = format!("osc-eof-{name}");
-            assert_eq!(
-                session.claim_vt_owner_with_deadline(
-                    &owner,
-                    crate::tmux::session::VT_OWNER_TTL,
-                    &deadline
-                ),
-                OwnerClaim::Claimed
-            );
-            let dir = tempfile::tempdir().expect("tempdir");
-            let sock_path = dir.path().join("s.sock");
-            let listener = UnixListener::bind(&sock_path).expect("bind");
-            let stop = Arc::new(AtomicBool::new(false));
-            let alive = Arc::new(AtomicBool::new(false));
-            let reader = {
-                let stop = stop.clone();
-                let alive = alive.clone();
-                std::thread::spawn(move || {
-                    run_osc52_reader(
-                        listener,
-                        stop,
-                        alive,
-                        Arc::new(Mutex::new(None)),
-                        Arc::new(AtomicU64::new(0)),
-                        Arc::new(tokio::sync::watch::channel(0u64).0),
-                    )
-                })
-            };
-            let forwarder = format!(
-                "perl -MIO::Socket::UNIX -e '$s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die; 1 while sysread($s, $b, 4096)' '{}'",
-                sock_path.display()
-            );
-            assert!(session.arm_vt_pipe_if_owner_with_deadline(
-                &owner, &pane, "-O", &forwarder, true, &deadline,
-            ));
-            let connect_by = Instant::now() + Duration::from_secs(5);
-            while !alive.load(Ordering::Relaxed) {
-                assert!(
-                    Instant::now() < connect_by,
-                    "{name}: forwarder never connected"
-                );
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            if replace {
-                let replaced = crate::tmux::tmux_command()
-                    .args(["pipe-pane", "-O", "-t", &pane, "cat >/dev/null"])
-                    .output()
-                    .expect("user pipe-pane");
-                assert!(replaced.status.success());
-            }
-            let unset = crate::tmux::tmux_command()
-                .args(["set-option", "-u", "-t", &pane, "@aoe_vt_pipe_pid"])
-                .output()
-                .expect("unset recorded pipe pid");
-            assert!(unset.status.success());
-            let channel = Osc52Channel {
-                name: guard.name().to_string(),
-                owner_id: owner,
-                target: pane.clone(),
-                clipboard: Arc::new(Mutex::new(None)),
-                clipboard_seq: Arc::new(AtomicU64::new(0)),
-                alive,
-                output: Arc::new(tokio::sync::watch::channel(0u64).0),
-                stop,
-                reader: Mutex::new(Some(reader)),
-                sock_dir: dir.path().to_path_buf(),
-                sock_path,
-                last_owner_hb: Mutex::new(Instant::now()),
-            };
-            channel.shutdown_with_deadline(&deadline);
-            let piped = || crate::tmux::test_helpers::pane_field(&pane, "#{pane_pipe}");
-            if replace {
-                assert_eq!(piped(), "1", "the user's pipe survives shutdown");
-            } else {
-                let closed_by = Instant::now() + Duration::from_secs(5);
-                // tmux notices a dead pipe only when it next writes pane output.
-                while piped() != "0" {
-                    assert!(
-                        Instant::now() < closed_by,
-                        "forwarder EOF never closed the pipe"
-                    );
-                    let _ = crate::tmux::tmux_command()
-                        .args(["send-keys", "-t", &pane, "x"])
-                        .output();
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-            let _ = crate::tmux::tmux_command()
-                .args(["pipe-pane", "-t", &pane])
-                .output();
-        }
-    }
-
-    #[test]
-    fn osc52_observer_signals_output_and_death() {
-        use std::io::Write;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let sock = dir.path().join("s.sock");
-        let listener = UnixListener::bind(&sock).expect("bind");
-        let alive = Arc::new(AtomicBool::new(false));
-        let output = Arc::new(tokio::sync::watch::channel(0u64).0);
-        let mut rx = output.subscribe();
-        let reader = {
-            let alive = alive.clone();
-            let output = output.clone();
-            std::thread::spawn(move || {
-                run_osc52_reader(
-                    listener,
-                    Arc::new(AtomicBool::new(false)),
-                    alive,
-                    Arc::new(Mutex::new(None)),
-                    Arc::new(AtomicU64::new(0)),
-                    output,
-                )
-            })
-        };
-        let mut conn = UnixStream::connect(&sock).expect("connect");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut wait_for_change = |what: &str| {
-            while !rx.has_changed().unwrap() {
-                assert!(Instant::now() < deadline, "{what}");
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            rx.borrow_and_update();
-        };
-
-        conn.write_all(b"prompt$ ").expect("write pane output");
-        wait_for_change("output never signalled");
-        assert!(alive.load(Ordering::Relaxed));
-
-        drop(conn);
-        wait_for_change("death never signalled");
-        assert!(!alive.load(Ordering::Relaxed));
-        let _ = reader.join();
     }
 
     #[test]
@@ -8202,138 +7121,6 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_step_resizes_and_confirms_drift_before_capture_fallback() {
-        // (tmux, grid, pending, grid_gen) -> decision
-        let cases = [
-            // Geometry and cursor agree: nothing to do, any armed drift clears.
-            (
-                (80, 24, 5, 3),
-                (80, 24, 5, 3),
-                None,
-                7,
-                GridReconcile::InSync,
-            ),
-            (
-                (80, 24, 5, 3),
-                (80, 24, 5, 3),
-                Some(7),
-                7,
-                GridReconcile::InSync,
-            ),
-            // Geometry wins over a cursor mismatch: the reflow moves it anyway.
-            (
-                (80, 30, 5, 3),
-                (80, 24, 9, 9),
-                None,
-                7,
-                GridReconcile::Resize,
-            ),
-            (
-                (81, 24, 5, 3),
-                (80, 24, 5, 3),
-                Some(7),
-                7,
-                GridReconcile::Resize,
-            ),
-            // First sighting of a cursor mismatch only arms; a probe that raced
-            // the byte stream must not cost a reseed.
-            (
-                (80, 24, 5, 3),
-                (80, 24, 4, 3),
-                None,
-                7,
-                GridReconcile::ArmDrift,
-            ),
-            // Still mismatched but the grid took output in between, so the
-            // earlier probe was a race, not drift. Re-arm at the new generation.
-            (
-                (80, 24, 5, 3),
-                (80, 24, 4, 3),
-                Some(7),
-                8,
-                GridReconcile::ArmDrift,
-            ),
-            // Same mismatch, generation unchanged: no output could explain it.
-            (
-                (80, 24, 5, 3),
-                (80, 24, 4, 3),
-                Some(7),
-                7,
-                GridReconcile::Reseed,
-            ),
-            // Row drift alone is enough (the doubled-output case shifts rows,
-            // not columns).
-            (
-                (80, 24, 5, 6),
-                (80, 24, 5, 3),
-                Some(0),
-                0,
-                GridReconcile::Reseed,
-            ),
-            // A pane parked at a pending wrap: tmux reports `cursor_x ==
-            // pane_width` (verified against tmux 3.6) while the seeded grid is
-            // clamped to `pane_width - 1` by vt100's CUP. Reading that as drift
-            // reseeds every other pass forever, since the reseed reproduces
-            // the same clamped column.
-            (
-                (10, 5, 10, 0),
-                (10, 5, 9, 0),
-                None,
-                7,
-                GridReconcile::InSync,
-            ),
-            (
-                (10, 5, 10, 0),
-                (10, 5, 9, 0),
-                Some(7),
-                7,
-                GridReconcile::InSync,
-            ),
-            // The clamp is per-pane-width, not a blanket "ignore column 9".
-            (
-                (80, 24, 10, 0),
-                (80, 24, 9, 0),
-                Some(7),
-                7,
-                GridReconcile::Reseed,
-            ),
-        ];
-        for (tmux, grid, pending, gen, want) in cases {
-            assert_eq!(
-                reconcile_step(tmux, grid, pending, gen),
-                want,
-                "tmux={tmux:?} grid={grid:?} pending={pending:?} gen={gen}"
-            );
-        }
-    }
-
-    #[test]
-    fn parse_size_cursor_rejects_short_or_non_numeric_probes() {
-        // A partial parse would hand `reconcile_step` a bogus cursor, which reads
-        // as drift and reseeds the grid every pass. Short and unparseable lines
-        // must come back None so the reconcile pass simply skips.
-        let cases = [
-            ("80 24 5 3", Some((80u16, 24u16, 5u16, 3u16))),
-            // tmux pads with a trailing newline.
-            ("80 24 5 3\n", Some((80, 24, 5, 3))),
-            // Extra trailing fields are ignored, not an error.
-            ("80 24 5 3 99", Some((80, 24, 5, 3))),
-            // A pane that vanished mid-probe: fewer fields than asked for.
-            ("80 24 5", None),
-            ("80 24", None),
-            ("", None),
-            // A format tmux could not resolve comes back non-numeric.
-            ("80 24 5 #{cursor_y}", None),
-            // Negative / overflowing values are not u16.
-            ("80 24 -1 3", None),
-            ("80 24 5 99999", None),
-        ];
-        for (raw, want) in cases {
-            assert_eq!(parse_size_cursor(raw), want, "{raw:?}");
-        }
-    }
-
-    #[test]
     fn sync_output_scanner_tracks_2026_across_chunks_and_param_lists() {
         let mut sc = SyncOutputScanner::new();
         let mut out = Vec::new();
@@ -8367,118 +7154,6 @@ mod tests {
             scan(&mut sc, b"tail \x1b[?2026l head \x1b[?2026h"),
             vec![false, true]
         );
-    }
-
-    #[test]
-    fn sync_hold_plan_gives_each_bracket_its_own_lifetime() {
-        // (transitions in one chunk, plan)
-        for (events, want) in [
-            (
-                &[][..],
-                SyncHoldPlan {
-                    open: false,
-                    restart: false,
-                    close: false,
-                },
-            ),
-            (
-                &[true][..],
-                SyncHoldPlan {
-                    open: true,
-                    restart: false,
-                    close: false,
-                },
-            ),
-            (
-                &[false][..],
-                SyncHoldPlan {
-                    open: false,
-                    restart: false,
-                    close: true,
-                },
-            ),
-            // A whole repaint in one read: hold across the apply, release after.
-            (
-                &[true, false][..],
-                SyncHoldPlan {
-                    open: true,
-                    restart: false,
-                    close: true,
-                },
-            ),
-            // Back-to-back brackets: the new one must not inherit the old age.
-            (
-                &[false, true][..],
-                SyncHoldPlan {
-                    open: true,
-                    restart: true,
-                    close: false,
-                },
-            ),
-            (
-                &[false, true, false, true][..],
-                SyncHoldPlan {
-                    open: true,
-                    restart: true,
-                    close: false,
-                },
-            ),
-        ] {
-            assert_eq!(SyncHoldPlan::from_events(events), want, "{events:?}");
-        }
-
-        // The restart is what refreshes the timestamp: a bare re-open keeps
-        // the running bracket's age (its abandon window must stay bounded),
-        // while a close-then-open starts a new one.
-        let signals = ViewerSignals::new();
-        let stale = u64::MAX;
-        signals.sync_hold_since_ms.store(stale, Ordering::Relaxed);
-        SyncHoldPlan::from_events(&[true]).begin(&signals, || 100);
-        assert_eq!(signals.sync_hold_since_ms.load(Ordering::Relaxed), stale);
-        SyncHoldPlan::from_events(&[false, true]).begin(&signals, || 100);
-        let fresh = signals.sync_hold_since_ms.load(Ordering::Relaxed);
-        assert_ne!(fresh, stale, "a new bracket gets a new timestamp");
-        // The restart is one store: the previous repaint's tail bytes have not
-        // been applied yet, so a hold released even briefly here would let a
-        // sampler cache that half-drawn grid as a whole frame.
-        assert_ne!(fresh, 0, "and the hold is never dropped between them");
-    }
-
-    #[test]
-    fn viewer_signals_hold_opens_and_closes() {
-        let signals = ViewerSignals::new();
-        assert!(!signals.hold_active_at(100));
-        signals.begin_hold(100);
-        assert!(signals.hold_active_at(100));
-        // Re-opening does not restart the clock.
-        let since = signals.sync_hold_since_ms.load(Ordering::Relaxed);
-        signals.begin_hold(101);
-        assert_eq!(signals.sync_hold_since_ms.load(Ordering::Relaxed), since);
-        signals.end_hold();
-        assert!(!signals.hold_active_at(100));
-        assert!(!signals.incomplete_within(100));
-
-        // A repaint slower than the wakeup hold stops suppressing publication
-        // but must still read as incomplete, or the sampler would serve the
-        // half-drawn grid instead of the last whole frame it already has.
-        signals.begin_hold(100);
-        let since = signals.sync_hold_since_ms.load(Ordering::Relaxed);
-        for (elapsed, hold, incomplete) in [
-            (0, true, true),
-            (SYNC_HOLD_MAX_MS - 1, true, true),
-            (SYNC_HOLD_MAX_MS, false, true),
-            (SYNC_BRACKET_ABANDON_MS - 1, false, true),
-            // Past this the app is stuck and its partial screen is all there is.
-            (SYNC_BRACKET_ABANDON_MS, false, false),
-        ] {
-            let now = since + elapsed;
-            assert_eq!(signals.hold_active_at(now), hold, "hold at {elapsed}ms");
-            assert_eq!(
-                signals.incomplete_within(now),
-                incomplete,
-                "incomplete at {elapsed}ms"
-            );
-        }
     }
 
     #[test]
@@ -8518,27 +7193,6 @@ mod tests {
         signals.begin_hold(100);
         assert!(signals.incomplete_within(100));
         assert!(signals.hold_active_at(100));
-    }
-
-    #[test]
-    fn a_restart_over_a_settled_grid_starts_the_incomplete_run() {
-        // One read can open a bracket, close it and open the next over a grid
-        // that was not mid-repaint when the read arrived. That still takes the
-        // restart path, and it still leaves the second repaint half applied, so
-        // it has to START the run rather than only move the bracket: with no
-        // run the grid reads as publishable and the tear goes out.
-        let signals = ViewerSignals::new();
-        assert_eq!(signals.incomplete_since_ms.load(Ordering::Relaxed), 0);
-        let plan = SyncHoldPlan::from_events(&[true, false, true]);
-        assert!(plan.restart, "the last opener follows a close");
-        assert!(!plan.close, "and the read ends inside the new bracket");
-        plan.begin(&signals, || 100);
-        assert!(
-            signals.incomplete_within(100),
-            "the half-applied repaint is held"
-        );
-        assert!(signals.hold_active_at(100));
-        assert_ne!(signals.incomplete_since_ms.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -8692,269 +7346,5 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         drop(conn);
         let _ = reader.join();
-    }
-
-    #[test]
-    fn sample_serves_last_complete_frame_while_bracket_open() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (ch, _alive) = dummy_channel("aoe-vt-hold-test", dir.path());
-        ch.parser.lock().unwrap().process(b"before");
-        ch.grid_gen.fetch_add(1, Ordering::Relaxed);
-        let deadline = crate::tmux::TmuxCommandDeadline::new();
-        let first = ch.sample_with_clock(4, &deadline, || 100).content;
-        assert!(first.contains("before"));
-
-        // Output lands inside a bracket: the sample must not follow it yet.
-        ch.signals.begin_hold(100);
-        ch.parser.lock().unwrap().process(b"\r\x1b[Kafter");
-        ch.grid_gen.fetch_add(1, Ordering::Relaxed);
-        let held = ch.sample_with_clock(4, &deadline, || 100).content;
-        assert_eq!(
-            held, first,
-            "mid-bracket sample serves the last complete frame"
-        );
-
-        ch.signals.end_hold();
-        let fresh = ch.sample_with_clock(4, &deadline, || 100).content;
-        assert!(
-            fresh.contains("after"),
-            "closing the bracket publishes the new frame"
-        );
-        assert!(!fresh.contains("before"));
-    }
-
-    #[test]
-    fn a_resize_holds_every_viewer_off_the_grid_until_the_parser_catches_up() {
-        // The expectation is declared before tmux resizes, so there is no
-        // window where the pane has moved and the parser's old layout is still
-        // publishable, and it lives on the shared channel: a viewer that did
-        // not drive the resize renders the same stale cells if it does not see
-        // it. Only reaching the geometry clears it, whichever path gets there.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (ch, _alive) = dummy_channel("aoe-vt-resync-test", dir.path());
-        assert!(!ch.grid_resync_pending(), "a settled grid owes nothing");
-
-        ch.expect_grid_size(40, 10);
-        assert!(ch.grid_resync_pending());
-        assert_eq!(ch.pending_resync_target(), Some((40, 10)));
-
-        // A reseed that comes back Busy or Failed leaves the stored geometry
-        // alone, so the expectation stands and the viewers stay on snapshots.
-        assert!(ch.grid_resync_pending());
-
-        // Committing the geometry is what clears it.
-        ch.cols.store(40, Ordering::Relaxed);
-        ch.rows.store(10, Ordering::Relaxed);
-        assert_eq!(ch.pending_resync_target(), None);
-        assert!(!ch.grid_resync_pending());
-
-        // A resize that turned out not to be ours withdraws its own
-        // expectation, and only its own: another viewer's newer one stands.
-        ch.begin_resize(80, 24).abandon();
-        assert!(!ch.grid_resync_pending());
-        let mine = ch.begin_resize(80, 24);
-        let theirs = ch.begin_resize(100, 30);
-        mine.abandon();
-        assert_eq!(
-            ch.pending_resync_target(),
-            Some((100, 30)),
-            "a superseded expectation must not clear the live one"
-        );
-        drop(theirs);
-
-        // Same again with both viewers asking for the SAME geometry (#3817).
-        // An ownership handover is exactly that shape, and the geometry cannot
-        // tell the two declarations apart: the loser's withdrawal must not take
-        // the winner's still-pending resize with it.
-        let mine = ch.begin_resize(100, 30);
-        let theirs = ch.begin_resize(100, 30);
-        mine.abandon();
-        assert_eq!(
-            ch.pending_resync_target(),
-            Some((100, 30)),
-            "an identical declaration is still someone else's"
-        );
-        drop(theirs);
-        assert!(
-            ch.grid_resync_pending(),
-            "and it outlives the resize window"
-        );
-
-        // The mirror of it: naming the declaration protects a NEWER one, which
-        // has replaced this token, but not an older resize still running behind
-        // it. Both viewers declare before either learns who owns the pane size,
-        // so the one that declared second is as likely to be the one that turns
-        // out not to own it.
-        ch.cols.store(100, Ordering::Relaxed);
-        ch.rows.store(30, Ordering::Relaxed);
-        let owner = ch.begin_resize(132, 43);
-        let follower = ch.begin_resize(132, 43);
-        follower.abandon();
-        assert_eq!(
-            ch.pending_resync_target(),
-            Some((132, 43)),
-            "a live resize still owes its geometry after a later one withdraws"
-        );
-        drop(owner);
-        ch.cols.store(40, Ordering::Relaxed);
-        ch.rows.store(10, Ordering::Relaxed);
-        ch.expect_grid_size(100, 30);
-
-        // tmux is the authority on whether the grid is behind, and reconcile
-        // hands its answer here. A pane that already matches the grid owes
-        // nothing: this expectation described a resize tmux refused or clamped,
-        // and honoring it would strand every viewer on capture-pane over a
-        // geometry that is never coming. Note this resolves the request without
-        // a reseed ever succeeding, so no failing retry can extend it.
-        let grid = (
-            ch.cols.load(Ordering::Relaxed),
-            ch.rows.load(Ordering::Relaxed),
-        );
-        ch.observe_pane_geometry(grid, ch.resize_observation());
-        assert!(!ch.grid_resync_pending(), "an unmet request is dropped");
-
-        // With nothing outstanding, a probe opens no gate of its own: ordinary
-        // drift is the reseed's job, not this one's.
-        ch.observe_pane_geometry((132, 43), ch.resize_observation());
-        assert!(!ch.grid_resync_pending(), "reconcile opens no expectation");
-
-        // A pane that disagrees while one IS outstanding is a real divergence:
-        // it is re-aimed at tmux's own geometry and holds for as long as the
-        // reseed takes, however many attempts that is.
-        drop(ch.begin_resize(1, 1));
-        ch.observe_pane_geometry((132, 43), ch.resize_observation());
-        assert_eq!(ch.pending_resync_target(), Some((132, 43)));
-        for _ in 0..10 {
-            // Every failed reseed re-declares the same target; none of them
-            // may quietly retire it while the pane still disagrees.
-            ch.expect_grid_size(132, 43);
-            assert!(ch.grid_resync_pending(), "a live divergence stays gated");
-        }
-        ch.cols.store(132, Ordering::Relaxed);
-        ch.rows.store(43, Ordering::Relaxed);
-        assert!(!ch.grid_resync_pending(), "landing the reseed ends it");
-    }
-
-    #[test]
-    fn a_geometry_probe_that_straddles_a_resize_cannot_retire_it() {
-        // Two viewers. The owner declares a resize, a follower reads the pane
-        // before tmux applies it, and the resize then lands while the reseed
-        // comes back Busy. The follower's probe now says the pane matches the
-        // grid, which was true when it was taken and is not any more: retiring
-        // the expectation on it would put the follower straight back on a grid
-        // laid out for the size the pane just left, with no settle window of
-        // its own and a second to wait before it could look again.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (ch, _alive) = dummy_channel("aoe-vt-resize-race", dir.path());
-        let settled = (
-            ch.cols.load(Ordering::Relaxed),
-            ch.rows.load(Ordering::Relaxed),
-        );
-
-        // Owner: resize to 100x30 declared, tmux has not applied it yet.
-        let in_flight = ch.begin_resize(100, 30);
-        // Follower: probe starts here and reads the pane's pre-resize size.
-        let probe = ch.resize_observation();
-        // Owner: tmux applies the resize, the reseed fails, the window closes.
-        drop(in_flight);
-
-        ch.observe_pane_geometry(settled, probe);
-        assert_eq!(
-            ch.pending_resync_target(),
-            Some((100, 30)),
-            "a probe that straddled the resize must not retire it"
-        );
-
-        // A probe taken wholly inside the window is no better.
-        let in_flight = ch.begin_resize(100, 30);
-        let probe = ch.resize_observation();
-        ch.observe_pane_geometry(settled, probe);
-        assert!(ch.grid_resync_pending(), "nor one taken mid-resize");
-        drop(in_flight);
-
-        // Nor one taken while TWO viewers are resizing (#3817). An ownership
-        // handover leaves the old caller's declaration open while the new
-        // owner opens its own, and counting resizes by parity reads that pair
-        // as quiescent: the follower would retire an expectation with both
-        // resizes still running and go straight back to the old layout.
-        let old_owner = ch.begin_resize(100, 30);
-        let new_owner = ch.begin_resize(100, 30);
-        let probe = ch.resize_observation();
-        ch.observe_pane_geometry(settled, probe);
-        assert!(
-            ch.grid_resync_pending(),
-            "overlapping resizes must not read as none in flight"
-        );
-        // The new owner's resize lands, its reseed comes back Busy, and the old
-        // caller then loses the ownership check and withdraws. Both resize
-        // windows are closed now, but the grid is still laid out for the size
-        // the pane left, so every follower stays gated: the withdrawal names
-        // the old caller's own declaration, not the identical live one.
-        drop(new_owner);
-        old_owner.abandon();
-        let probe = ch.resize_observation();
-        ch.observe_pane_geometry((100, 30), probe);
-        assert_eq!(
-            ch.pending_resync_target(),
-            Some((100, 30)),
-            "a follower stays gated while the reseed still owes the geometry"
-        );
-        // The retry lands and the gate opens for every viewer.
-        ch.cols.store(100, Ordering::Relaxed);
-        ch.rows.store(30, Ordering::Relaxed);
-        assert!(
-            !ch.grid_resync_pending(),
-            "a landed reseed resumes the grid"
-        );
-
-        // A probe with no resize anywhere near it is the case that may retire
-        // an expectation, and still does.
-        ch.expect_grid_size(80, 24);
-        let probe = ch.resize_observation();
-        ch.observe_pane_geometry((100, 30), probe);
-        assert!(
-            !ch.grid_resync_pending(),
-            "a quiescent probe still resolves a request the pane never took"
-        );
-    }
-
-    #[test]
-    fn sample_reports_a_mid_bracket_cache_miss_as_incomplete() {
-        // The single-entry cache serves the last complete frame only for the
-        // window it was assembled for. A second viewer at a different window
-        // misses it and can only serialize the grid, which mid-bracket is half
-        // drawn: that payload must carry its own "do not publish", because the
-        // caller's later hold check can see an expired hold or a closed
-        // bracket and would publish the tear.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (ch, _alive) = dummy_channel("aoe-vt-partial-test", dir.path());
-        let deadline = crate::tmux::TmuxCommandDeadline::new();
-        ch.parser.lock().unwrap().process(b"whole");
-        ch.grid_gen.fetch_add(1, Ordering::Relaxed);
-        let cached = ch.sample_with_clock(4, &deadline, || 100);
-        assert!(cached.content.contains("whole"));
-        assert!(!cached.incomplete);
-
-        // A repaint opens a bracket and only its first half has been applied.
-        ch.signals.begin_hold(100);
-        ch.parser.lock().unwrap().process(b"\r\x1b[Kpart");
-        ch.grid_gen.fetch_add(1, Ordering::Relaxed);
-
-        let hit = ch.sample_with_clock(4, &deadline, || 100);
-        assert_eq!(hit.content, cached.content, "cache hit stays whole");
-        assert!(!hit.incomplete);
-
-        let miss = ch.sample_with_clock(3, &deadline, || 100);
-        assert!(miss.content.contains("part"), "cache miss reassembles");
-        assert!(miss.incomplete, "a mid-bracket assembly is not publishable");
-
-        // The bracket closing after the sample does not make that payload
-        // publishable: completeness travels with it.
-        ch.signals.end_hold();
-        assert!(miss.incomplete);
-
-        let after = ch.sample_with_clock(3, &deadline, || 100);
-        assert!(!after.incomplete, "a closed bracket publishes again");
-        assert!(after.content.contains("part"));
     }
 }

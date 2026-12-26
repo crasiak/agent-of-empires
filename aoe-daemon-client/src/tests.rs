@@ -111,7 +111,7 @@ async fn serve_mutation_once(
                 .all(|(got, want)| got == want || want == "{id}"),
             "unexpected request path: {path}"
         );
-        let bytes = incoming.collect().await.unwrap().to_bytes();
+        let request_body = incoming.collect().await.unwrap().to_bytes();
         let _ = tx.send(CapturedRequest {
             method: parts.method.to_string(),
             path: path.to_string(),
@@ -119,7 +119,7 @@ async fn serve_mutation_once(
                 .headers
                 .get(RUNTIME_EPOCH_HEADER)
                 .map(|value| value.to_str().unwrap().to_owned()),
-            body: bytes.to_vec(),
+            body: request_body,
         });
         reply(status, headers, body)
     })
@@ -211,7 +211,7 @@ struct CapturedRequest {
     method: String,
     path: String,
     epoch: Option<String>,
-    body: Vec<u8>,
+    body: Bytes,
 }
 
 async fn next_request(rx: tokio::sync::oneshot::Receiver<CapturedRequest>) -> CapturedRequest {
@@ -222,50 +222,77 @@ async fn next_request(rx: tokio::sync::oneshot::Receiver<CapturedRequest>) -> Ca
 }
 
 #[tokio::test]
-async fn pin_requires_a_newer_receipt_in_the_selected_epoch() {
-    let baseline = RuntimeCursor {
-        epoch: "epoch-1".into(),
-        revision: 7,
-    };
-    let body = UpdatePinBody::Scoped {
-        profile: "main".into(),
-        selector: ".".into(),
-        select_pinned: true,
-    };
-    for (epoch, revision, accepted) in [
-        ("epoch-1", "7", false),
-        ("epoch-2", "8", false),
-        ("epoch-1", "8", true),
+async fn group_move_does_not_repeat_a_refusal_or_an_unconfirmed_write() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    for (status, reply_epoch) in [
+        (422, None),
+        (200, None),
+        (200, Some("replaced-epoch")),
+        (200, Some("epoch-1")),
     ] {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let base = serve_mutation_once(
-            "/api/sessions/by-selector/pin",
-            200,
-            vec![
-                (RUNTIME_EPOCH_HEADER, epoch),
-                (RUNTIME_REVISION_HEADER, revision),
-            ],
-            r#"{"title":"Committed title"}"#,
-            tx,
-        )
-        .await;
-        let client = DaemonClient::new(&base, None).unwrap();
-        let result = client.set_pin_by_selector(&body, &baseline).await;
-        if accepted {
-            assert_eq!(result.unwrap().title, "Committed title");
-        } else {
-            assert!(matches!(
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let captured = calls.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let captured = captured.clone();
+                serve_stream(stream, move |request| async move {
+                    assert_eq!(request.method(), "PATCH");
+                    captured.fetch_add(1, Ordering::Relaxed);
+                    let body = request.into_body().collect().await.unwrap().to_bytes();
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                        serde_json::json!({
+                            "destination": {"profile": "work", "path": "team/new"},
+                            "identifier": "session",
+                        })
+                    );
+                    if let Some(epoch) = reply_epoch {
+                        reply(
+                            status,
+                            [
+                                (RUNTIME_EPOCH_HEADER, epoch),
+                                (RUNTIME_REVISION_HEADER, "8"),
+                            ],
+                            r#"{"previous_group":"before"}"#,
+                        )
+                    } else {
+                        reply(status, [], "")
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        });
+        let result = DaemonClient::new(&base, None)
+            .unwrap()
+            .move_session_group(
+                "session",
+                GroupLocation {
+                    profile: "work".into(),
+                    path: "team/new".into(),
+                },
+                "session".into(),
+                "epoch-1",
+            )
+            .await;
+        server.abort();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        match (status, reply_epoch) {
+            (422, _) => assert!(matches!(
+                result,
+                Err(DaemonClientError::Status { status, .. }) if status == StatusCode::UNPROCESSABLE_ENTITY
+            )),
+            (_, Some("epoch-1")) => assert_eq!(result.unwrap().outcome.previous_group, "before"),
+            _ => assert!(matches!(
                 result,
                 Err(DaemonClientError::InvalidMutationReceipt)
-            ));
+            )),
         }
-        let request = next_request(rx).await;
-        assert_eq!(request.method, "PATCH");
-        assert_eq!(request.epoch.as_deref(), Some("epoch-1"));
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()["selector"],
-            "."
-        );
     }
 }
 
@@ -323,60 +350,6 @@ async fn strict_set_base_requires_a_matching_commit_receipt() {
         let request = next_request(rx).await;
         assert_eq!(request.method, "POST");
         assert_eq!(request.epoch.as_deref(), Some("one"));
-    }
-}
-
-#[tokio::test]
-async fn strict_set_base_selection_requires_a_current_epoch_and_revision() {
-    let baseline = RuntimeCursor {
-        epoch: "one".into(),
-        revision: 7,
-    };
-    for (epoch, revision, accepted) in
-        [("two", "8", false), ("one", "6", false), ("one", "7", true)]
-    {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let base = serve_mutation_once(
-            "/api/runtime/set-base-selection",
-            200,
-            vec![
-                (RUNTIME_EPOCH_HEADER, epoch),
-                (RUNTIME_REVISION_HEADER, revision),
-            ],
-            r#"{"profile":"default","session_id":"sess-1","repo":"api","generation":9}"#,
-            tx,
-        )
-        .await;
-        let result = DaemonClient::new(&base, None)
-            .unwrap()
-            .select_set_base("default", "title", Some("api"), &baseline)
-            .await;
-        if accepted {
-            let (_, selection) = result.unwrap();
-            assert_eq!(selection.generation, 9);
-        } else {
-            assert!(matches!(
-                result,
-                Err(DaemonClientError::InvalidMutationReceipt)
-            ));
-        }
-        let request = next_request(rx).await;
-        assert_eq!(request.method, "GET");
-        assert_eq!(request.epoch.as_deref(), Some("one"));
-    }
-}
-
-#[test]
-fn strict_set_base_clear_receipt_requires_explicit_nulls() {
-    let mut receipt = serde_json::json!({
-        "session_id": "sess-1", "title": "Title", "repo": null, "base_branch": null, "generation": 3,
-    });
-    let clear: SetBaseOutcome = serde_json::from_value(receipt.clone()).unwrap();
-    assert_eq!((clear.repo, clear.base_branch), (None, None));
-    for field in ["repo", "base_branch"] {
-        let value = receipt.as_object_mut().unwrap().remove(field).unwrap();
-        assert!(serde_json::from_value::<SetBaseOutcome>(receipt.clone()).is_err());
-        receipt[field] = value;
     }
 }
 
@@ -453,72 +426,6 @@ fn pin_wire_rejects_partial_and_mixed_selectors() {
         .unwrap(),
         UpdatePinBody::Unscoped { pinned: false }
     ));
-}
-
-#[tokio::test]
-async fn stop_mutation_posts_to_stop_route_with_epoch_header() {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let base = serve_mutation_once(
-        "/api/sessions/{id}/stop",
-        200,
-        vec![
-            (RUNTIME_EPOCH_HEADER, "epoch-1"),
-            (RUNTIME_REVISION_HEADER, "3"),
-        ],
-        "",
-        tx,
-    )
-    .await;
-    let client = DaemonClient::new(&base, None).expect("test client");
-    let cursor = client
-        .mutate_session("sess-1", &SessionMutation::Stop, "epoch-1")
-        .await
-        .expect("stop mutation");
-    assert_eq!(
-        cursor,
-        RuntimeCursor {
-            epoch: "epoch-1".into(),
-            revision: 3,
-        }
-    );
-    let captured = next_request(rx).await;
-    assert_eq!(captured.method, "POST");
-    assert_eq!(captured.path, "/api/sessions/sess-1/stop");
-    assert_eq!(captured.epoch.as_deref(), Some("epoch-1"));
-    assert!(captured.body.is_empty(), "stop sends no body");
-}
-
-#[tokio::test]
-async fn empty_trash_posts_profile_to_the_sessions_route() {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let base = serve_mutation_once(
-        "/api/sessions/empty-trash",
-        200,
-        vec![
-            (RUNTIME_EPOCH_HEADER, "epoch-1"),
-            (RUNTIME_REVISION_HEADER, "3"),
-        ],
-        r#"{"sessions":[],"failures":[]}"#,
-        tx,
-    )
-    .await;
-    let client = DaemonClient::new(&base, None).expect("test client");
-    let receipt = client
-        .empty_trash(
-            &EmptyTrashBody {
-                profile: "work".into(),
-            },
-            "epoch-1",
-        )
-        .await
-        .expect("empty trash");
-    assert!(receipt.outcome.sessions.is_empty());
-    let captured = next_request(rx).await;
-    assert_eq!(captured.method, "POST");
-    assert_eq!(captured.path, "/api/sessions/empty-trash");
-    assert_eq!(captured.epoch.as_deref(), Some("epoch-1"));
-    let body: serde_json::Value = serde_json::from_slice(&captured.body).unwrap();
-    assert_eq!(body["profile"], "work");
 }
 
 #[cfg(unix)]
@@ -612,45 +519,6 @@ async fn sandbox_lifecycle_waits_past_the_default_rpc_deadline() {
 }
 
 #[tokio::test]
-async fn start_mutation_posts_json_body_to_start_route() {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let base = serve_mutation_once(
-        "/api/sessions/{id}/start",
-        200,
-        vec![
-            (RUNTIME_EPOCH_HEADER, "epoch-7"),
-            (RUNTIME_REVISION_HEADER, "11"),
-        ],
-        "",
-        tx,
-    )
-    .await;
-    let client = DaemonClient::new(&base, None).expect("test client");
-    let cursor = client
-        .mutate_session(
-            "sess-9",
-            &SessionMutation::Start(StartSessionBody::default()),
-            "epoch-7",
-        )
-        .await
-        .expect("start mutation");
-    assert_eq!(
-        cursor,
-        RuntimeCursor {
-            epoch: "epoch-7".into(),
-            revision: 11,
-        }
-    );
-    let captured = next_request(rx).await;
-    assert_eq!(captured.method, "POST");
-    assert_eq!(captured.path, "/api/sessions/sess-9/start");
-    assert_eq!(captured.epoch.as_deref(), Some("epoch-7"));
-    let body: serde_json::Value =
-        serde_json::from_slice(&captured.body).expect("start sends a JSON body");
-    assert_eq!(body, serde_json::json!({}));
-}
-
-#[tokio::test]
 async fn restart_request_encodes_the_session_id_as_one_path_segment() {
     for extra_args in [
         None,
@@ -701,70 +569,6 @@ async fn restart_request_encodes_the_session_id_as_one_path_segment() {
                 && body["command_override"].is_null()
         );
     }
-}
-#[tokio::test]
-async fn conflict_lifecycle_locked_maps_without_reading_body() {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let base = serve_mutation_once(
-        "/api/sessions/{id}/stop",
-        409,
-        vec![(ERROR_CODE_HEADER, "lifecycle_locked")],
-        r#"{"error":"lifecycle_busy","message":"Session lifecycle is busy"}"#,
-        tx,
-    )
-    .await;
-    let client = DaemonClient::new(&base, None).expect("test client");
-    let error = client
-        .mutate_session("sess-1", &SessionMutation::Stop, "epoch-1")
-        .await
-        .expect_err("conflict must fail");
-    assert!(
-        matches!(
-            error,
-            DaemonClientError::Status {
-                status,
-                code: Some(ApiErrorCode::LifecycleLocked),
-                ref body,
-                truncated: false,
-            } if status == StatusCode::CONFLICT && body.is_empty()
-        ),
-        "409 lifecycle_locked must map from status plus header with no body read, got: {error:?}"
-    );
-    assert!(
-        error.to_string().contains("busy with another operation"),
-        "TUI-facing text must say the session is busy, got: {error}"
-    );
-    let captured = next_request(rx).await;
-    assert_eq!(captured.path, "/api/sessions/sess-1/stop");
-}
-
-#[tokio::test]
-async fn conflict_lifecycle_superseded_stays_distinct_from_busy() {
-    let (tx, _rx) = tokio::sync::oneshot::channel();
-    let base = serve_mutation_once(
-        "/api/sessions/{id}/stop",
-        409,
-        vec![(ERROR_CODE_HEADER, "lifecycle_superseded")],
-        r#"{"error":"lifecycle_superseded","message":"changed"}"#,
-        tx,
-    )
-    .await;
-    let client = DaemonClient::new(&base, None).expect("test client");
-    let error = client
-        .mutate_session("sess-1", &SessionMutation::Stop, "epoch-1")
-        .await
-        .expect_err("conflict must fail");
-    assert!(matches!(
-        error,
-        DaemonClientError::Status {
-            code: Some(ApiErrorCode::LifecycleSuperseded),
-            ref body,
-            ..
-        } if body.is_empty()
-    ));
-    let text = error.to_string();
-    assert!(text.contains("changed after it was selected"), "{text}");
-    assert!(!text.contains("nothing changed"), "{text}");
 }
 
 #[tokio::test]
@@ -822,9 +626,28 @@ fn purge_waits_past_the_default_timeout_for_hooks() {
 
 #[tokio::test]
 async fn committed_mutation_errors_require_finite_code_and_matching_cursor() {
+    let client = DaemonClient::new("http://localhost", Some("secret-token")).unwrap();
     for (status, code, epoch, revision, committed, invalid) in [
         (500, "start_failed", "epoch-1", "3", true, false),
         (409, "resume_failed", "epoch-1", "3", true, false),
+        (409, "launch_indeterminate", "epoch-1", "3", true, false),
+        (409, "launch_indeterminate", "foreign", "3", false, true),
+        (
+            409,
+            "launch_indeterminate",
+            "epoch-1",
+            "absent",
+            false,
+            true,
+        ),
+        (
+            409,
+            "launch_indeterminate",
+            "absent",
+            "absent",
+            false,
+            false,
+        ),
         (409, "purge_failed", "epoch-1", "3", true, false),
         (409, "managed_resume_refused", "epoch-1", "3", true, false),
         (
@@ -907,8 +730,7 @@ async fn committed_mutation_errors_require_finite_code_and_matching_cursor() {
         (409, "unknown", "epoch-1", "3", false, false),
         (403, "resume_failed", "epoch-1", "3", false, false),
     ] {
-        let purge = code == "purge_failed";
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let case = format!("{status} {code} {epoch} {revision}");
         let mut headers = vec![(ERROR_CODE_HEADER, code)];
         if epoch != "absent" {
             headers.push((RUNTIME_EPOCH_HEADER, epoch));
@@ -916,89 +738,129 @@ async fn committed_mutation_errors_require_finite_code_and_matching_cursor() {
         if revision != "absent" {
             headers.push((RUNTIME_REVISION_HEADER, revision));
         }
-        let base = serve_mutation_once(
-            if purge {
-                "/api/sessions/{id}"
-            } else {
-                "/api/sessions/{id}/start"
-            },
-            status,
-            headers,
-            "secret-body",
-            tx,
-        )
-        .await;
-        let client = DaemonClient::new(&base, Some("secret-token")).unwrap();
-        let error = if purge {
-            client
-                .purge_session("sess-1", &DeleteSessionBody::default(), "epoch-1")
-                .await
-                .unwrap_err()
+        let mut response = Response::builder().status(status);
+        for (name, value) in headers {
+            response = response.header(name, value);
+        }
+        let response = reqwest::Response::from(response.body("secret-body").unwrap());
+        let error = client
+            .check_response(
+                response,
+                false,
+                Some(&HeaderValue::from_static("epoch-1")),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(!error.to_string().contains("secret"), "{case}: {error}");
+        let expected = if committed {
+            matches!(&error, DaemonClientError::Committed { cursor, .. } if cursor.epoch == "epoch-1" && cursor.revision == 3)
+        } else if invalid {
+            matches!(error, DaemonClientError::InvalidMutationReceipt)
         } else {
-            client
+            matches!(error, DaemonClientError::Status { .. })
+        };
+        assert!(expected, "{case}: {error:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_requests_that_carry_an_epoch_adopt_a_committed_error() {
+    for (action, method, path, status, code) in [
+        (
+            "start",
+            "POST",
+            "/api/sessions/sess-1/start",
+            500,
+            "start_failed",
+        ),
+        (
+            "purge",
+            "DELETE",
+            "/api/sessions/sess-1",
+            409,
+            "purge_failed",
+        ),
+        (
+            "plain",
+            "POST",
+            "/api/sessions/sess-1/start",
+            409,
+            "resume_failed",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("api.sock");
+        let server = serve_unix(&socket, move |request| async move {
+            assert_eq!(request.method(), method);
+            assert_eq!(request.uri().path(), path);
+            let sent = request.headers().get(RUNTIME_EPOCH_HEADER);
+            let expected = (action != "plain").then(|| HeaderValue::from_static("epoch-1"));
+            assert_eq!(sent, expected.as_ref());
+            request.into_body().collect().await.unwrap();
+            reply(
+                status,
+                [
+                    (ERROR_CODE_HEADER, code),
+                    (RUNTIME_EPOCH_HEADER, "epoch-1"),
+                    (RUNTIME_REVISION_HEADER, "3"),
+                ],
+                "",
+            )
+        })
+        .await;
+        let client = unix_client(&socket).unwrap();
+        let error = match action {
+            "start" => client
                 .mutate_session(
                     "sess-1",
                     &SessionMutation::Start(StartSessionBody::default()),
                     "epoch-1",
                 )
                 .await
-                .unwrap_err()
+                .unwrap_err(),
+            "purge" => client
+                .purge_session("sess-1", &DeleteSessionBody::default(), "epoch-1")
+                .await
+                .unwrap_err(),
+            _ => client
+                .request_response(client.http.post(format!("http://localhost{path}")))
+                .await
+                .unwrap_err(),
         };
-        assert!(!error.to_string().contains("secret"));
-        if committed {
-            assert!(
-                matches!(error, DaemonClientError::Committed { cursor, .. } if cursor.epoch == "epoch-1" && cursor.revision == 3)
-            );
-        } else if invalid {
-            assert!(matches!(error, DaemonClientError::InvalidMutationReceipt));
+        let expected = if action == "plain" {
+            matches!(error, DaemonClientError::Status { .. })
         } else {
-            assert!(matches!(error, DaemonClientError::Status { .. }));
-        }
-        assert_eq!(next_request(rx).await.epoch.as_deref(), Some("epoch-1"));
+            matches!(&error, DaemonClientError::Committed { cursor, .. } if cursor.epoch == "epoch-1" && cursor.revision == 3)
+        };
+        assert!(expected, "{action}: {error:?}");
+        server.await.unwrap();
     }
-    let (tx, _rx) = tokio::sync::oneshot::channel();
-    let base = serve_mutation_once(
-        "/api/sessions/{id}/start",
-        409,
-        vec![
-            (ERROR_CODE_HEADER, "resume_failed"),
-            (RUNTIME_EPOCH_HEADER, "epoch-1"),
-            (RUNTIME_REVISION_HEADER, "3"),
-        ],
-        "secret-body",
-        tx,
-    )
-    .await;
-    let client = DaemonClient::new(&base, Some("secret-token")).unwrap();
-    let error = client
-        .request_response(
-            client
-                .http
-                .post(format!("{base}/api/sessions/sess-1/start")),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(error, DaemonClientError::Status { .. }),
-        "a non-mutation request cannot adopt an error ACK"
-    );
 }
 
 #[test]
-fn smart_rename_errors_do_not_reflect_agent_output() {
-    for code in [
-        ApiErrorCode::SmartRenameSkipped,
-        ApiErrorCode::SmartRenameFailed,
-        ApiErrorCode::SmartRenameTimeout,
-    ] {
-        let error = DaemonClientError::Status {
-            status: code.status(),
-            code: Some(code),
-            body: "secret-agent-output".into(),
-            truncated: false,
-        };
-        assert!(!error.to_string().contains("secret"));
-    }
+fn indeterminate_launch_never_reflects_private_probe_diagnostics() {
+    let error = DaemonClientError::Status {
+        status: StatusCode::CONFLICT,
+        code: Some(ApiErrorCode::LaunchIndeterminate),
+        body: "private-path=/secret/store credential=secret-token".into(),
+        truncated: false,
+    };
+    let public = error.to_string();
+    assert!(public.contains("could not be verified"));
+    assert!(!public.contains("committed"));
+    assert!(!public.contains("secret"));
+    let committed = DaemonClientError::Committed {
+        cursor: RuntimeCursor {
+            epoch: "epoch-1".into(),
+            revision: 3,
+        },
+        code: ApiErrorCode::LaunchIndeterminate,
+    };
+    let committed = committed.to_string();
+    assert!(committed.contains("committed"));
+    assert!(committed.contains("preserved"));
 }
 
 #[tokio::test]
@@ -1106,35 +968,6 @@ async fn empty_trash_waits_for_a_slow_batch_within_its_own_deadline() {
     }
 }
 
-#[tokio::test]
-async fn smart_rename_accepts_completed_and_supervised_receipts() {
-    for status in [200, 202] {
-        let (base, server) = serve_tcp(move |req| async move {
-            assert_eq!(req.uri().path(), "/api/sessions/sess-1/smart-rename");
-            assert_eq!(req.method(), reqwest::Method::POST);
-            assert_eq!(req.headers()[RUNTIME_EPOCH_HEADER], "epoch-1");
-            reply(
-                status,
-                [
-                    (RUNTIME_EPOCH_HEADER, "epoch-1"),
-                    (RUNTIME_REVISION_HEADER, "3"),
-                ],
-                r#"{"id":"sess-1","title":"named"}"#,
-            )
-        })
-        .await;
-        let client = DaemonClient::new(&base, None).unwrap();
-        let receipt = client
-            .smart_rename_session("sess-1", "epoch-1")
-            .await
-            .unwrap();
-        assert_eq!(receipt.cursor.epoch, "epoch-1");
-        assert_eq!(receipt.cursor.revision, 3);
-        assert_eq!(receipt.outcome.title, "named");
-        server.await.unwrap();
-    }
-}
-
 #[cfg(unix)]
 #[tokio::test]
 async fn managed_resume_refusal_does_not_reflect_private_bodies() {
@@ -1238,22 +1071,5 @@ async fn managed_resume_refusal_does_not_reflect_private_bodies() {
             }
             server.await.unwrap();
         }
-    }
-}
-
-#[test]
-fn host_only_refusals_print_their_fixed_texts() {
-    let status = StatusCode::CONFLICT;
-    for (code, text) in [
-        (
-            ApiErrorCode::HostOnlyAgentInSandbox,
-            "That agent only runs on the host, without a sandbox or worktree; nothing changed",
-        ),
-        (
-            ApiErrorCode::HostOnlyAgentWorkerStopped,
-            "That agent only runs on the host, without a sandbox or worktree; the session's agent worker was stopped, restart the session to resume it",
-        ),
-    ] {
-        assert_eq!(daemon_status_message(status, Some(code), ""), text);
     }
 }

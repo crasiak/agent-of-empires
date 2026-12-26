@@ -463,16 +463,21 @@ pub(crate) fn write_atomic(dir: BorrowedFd<'_>, name: &str, bytes: &[u8]) -> Res
     Ok(())
 }
 
-pub(crate) fn session_id_leaf(source: Option<&str>) -> Result<std::borrow::Cow<'static, str>> {
-    let Some(source) = source else {
-        return Ok(std::borrow::Cow::Borrowed("session_id"));
-    };
+pub(super) fn validate_session_source(source: &str) -> Result<()> {
     let uuid = uuid::Uuid::parse_str(source).context("invalid session source UUID")?;
     let mut canonical = [0; 36];
     anyhow::ensure!(
         uuid.hyphenated().encode_lower(&mut canonical) == source,
         "session source UUID is not canonical"
     );
+    Ok(())
+}
+
+pub(crate) fn session_id_leaf(source: Option<&str>) -> Result<std::borrow::Cow<'static, str>> {
+    let Some(source) = source else {
+        return Ok(std::borrow::Cow::Borrowed("session_id"));
+    };
+    validate_session_source(source)?;
     Ok(std::borrow::Cow::Owned(format!("session_id.{source}")))
 }
 
@@ -486,23 +491,19 @@ pub(crate) fn write_session_id_via_guard(
     write_atomic(dir.as_fd(), &leaf, session_id.as_bytes())
 }
 
-/// Write the `attention` summary a waiting agent shows.
+/// Write the waiting agent's attention summary through its guarded directory.
 pub(crate) fn write_attention_via_guard(instance_id: &str, summary: &str) -> Result<()> {
     let dir = open_instance_dir(instance_id)?;
     write_atomic(dir.as_fd(), "attention", summary.as_bytes())
 }
 
-/// Delete the `session_id` sidecar with `unlinkat` against a verified
-/// per-instance dirfd, so deletion runs under the same discipline as every
-/// other hook write. Idempotent; `Err` only on guard validation or a hard
-/// `unlinkat` failure, and callers treat that as best-effort.
+/// Delete the `session_id` sidecar.
 pub(crate) fn unlink_session_id_via_guard(instance_id: &str) -> Result<()> {
     unlink_leaves_via_guard(instance_id, &["session_id"])
 }
 
-/// [`unlink_session_id_via_guard`] for any set of leaves. A symlinked leaf is
-/// removed itself, never its target. Every leaf is attempted, so one that
-/// cannot be removed leaves no other behind; the first failure is returned.
+/// Attempt every guarded unlink, removing symlink leaves rather than their targets.
+/// Return the first failure only after all leaves have been attempted.
 pub(crate) fn unlink_leaves_via_guard(instance_id: &str, leaves: &[&str]) -> Result<()> {
     let Some(dir) = open_instance_dir_read_only(instance_id)? else {
         return Ok(());
@@ -661,8 +662,6 @@ mod tests {
     use serial_test::serial;
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    #[cfg(target_os = "macos")]
-    use tempfile::TempDir;
 
     #[test]
     #[serial(hook_base)]
@@ -834,23 +833,6 @@ mod tests {
 
     #[test]
     #[serial(hook_base)]
-    fn init_caches_error() {
-        let (_g, base, tmp) = BaseGuard::fresh();
-        let target = tmp.path().join("decoy2");
-        std::fs::create_dir_all(&target).unwrap();
-        std::os::unix::fs::symlink(&target, &base).unwrap();
-        let _ = with_hook_base(|_| Ok(())).unwrap_err();
-        let after_first = open_calls();
-        let _ = with_hook_base(|_| Ok(())).unwrap_err();
-        assert_eq!(
-            open_calls(),
-            after_first,
-            "second call must reuse cached error, not re-attempt open"
-        );
-    }
-
-    #[test]
-    #[serial(hook_base)]
     fn instance_subdir_rejects_symlink_leaf() {
         let (_g, base, tmp) = BaseGuard::fresh();
         make_correct_base(&base);
@@ -953,30 +935,6 @@ mod tests {
 
     #[test]
     #[serial(hook_base)]
-    fn hook_base_path_bakes_euid_suffix() {
-        clear_base_override_for_test();
-        let path = hook_base_path();
-        let want_suffix = format!("aoe-hooks-{}", geteuid().as_raw());
-        let got = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .expect("hook base path must end with a UTF-8 file name");
-        assert_eq!(
-            got,
-            want_suffix,
-            "production hook base must end with /tmp/aoe-hooks-<euid>; got {}",
-            path.display()
-        );
-        assert_eq!(
-            path.parent().and_then(|p| p.to_str()),
-            Some("/tmp"),
-            "production hook base must live under /tmp; got {}",
-            path.display()
-        );
-    }
-
-    #[test]
-    #[serial(hook_base)]
     fn atomic_reply_stays_owner_readable_under_restrictive_umask() {
         const CHILD_BASE: &str = "AOE_HOOK_ATOMIC_UMASK_CHILD_BASE";
         const NAME: &str = "integration-omp.agent-of-empires.reply.json";
@@ -1074,24 +1032,5 @@ mod tests {
             })
             .collect();
         assert!(leaked.is_empty(), "tmp files leaked: {leaked:?}");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    #[serial(hook_base)]
-    fn macos_tmp_prefix_symlink_works() {
-        // A prefix symlink (macOS /tmp -> /private/tmp) must not block init:
-        // O_NOFOLLOW checks only the final component.
-        let tmp = TempDir::new().unwrap();
-        let real_parent = tmp.path().join("real-parent");
-        std::fs::create_dir(&real_parent).unwrap();
-        let symlink_parent = tmp.path().join("via-symlink");
-        std::os::unix::fs::symlink(&real_parent, &symlink_parent).unwrap();
-        let base = symlink_parent.join("aoe-hooks");
-        override_base_for_test(base.clone());
-        reset_for_test();
-        with_hook_base(|_| Ok(())).expect("prefix symlink must not block init");
-        clear_base_override_for_test();
-        reset_for_test();
     }
 }

@@ -143,6 +143,9 @@ fn committed_failure_message(code: ApiErrorCode) -> &'static str {
     }
     match code {
         ApiErrorCode::ManagedResumeRefused(cause) => cause.message(),
+        ApiErrorCode::LaunchIndeterminate => {
+            "Launch committed but readiness is unconfirmed; runtime preserved"
+        }
         ApiErrorCode::PurgeFailed => "Purge failed; apply its committed state before retrying",
         ApiErrorCode::ResumeFailed => {
             "Resume failed after start committed; the conversation is preserved for explicit retry"
@@ -157,12 +160,25 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
     }
     match code {
         Some(ApiErrorCode::ReadOnly) => "Daemon is read-only; request refused".into(),
+        Some(ApiErrorCode::SessionRunning) =>
+            "Stop the session before renaming its worktree directory or branch".into(),
+        Some(ApiErrorCode::DuplicateSession) =>
+            "A session already exists with the same title and path".into(),
+        Some(ApiErrorCode::WorktreeTied) =>
+            "Renaming is unified while Tie Worktree Directory to Session Name is on; rename the session instead".into(),
+        Some(ApiErrorCode::WorktreeNotManaged) =>
+            "This worktree is not managed by aoe; its workdir name cannot be edited".into(),
+        Some(ApiErrorCode::WorktreeNameUnchanged) => "The workdir name is unchanged".into(),
+        Some(ApiErrorCode::WorktreeEditConflict) if body.is_empty() =>
+            "The worktree directory or branch conflicts with the requested edit".into(),
         Some(ApiErrorCode::PinNamespaceBusy) => "Profile namespace is busy; no pin change was made.".into(),
         Some(ApiErrorCode::OutcomeUnconfirmed) =>
             "The change committed, but runtime publication is unconfirmed. Check canonical state before retrying.".into(),
         Some(ApiErrorCode::ManagedResumeRefused(cause)) => cause.message().into(),
         Some(ApiErrorCode::AgentHooksNotApproved) =>
             "Agent hook paths have not been approved; run `aoe hooks approve` on the Daemon host before launching".into(),
+        Some(ApiErrorCode::LaunchIndeterminate) =>
+            "Launch or readiness could not be verified. Check canonical state before retrying.".into(),
         Some(ApiErrorCode::SmartRenameSkipped) => {
             "Auto-name is unavailable for this session; check its repository and tool configuration"
                 .into()
@@ -191,6 +207,20 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::HostOnlyAgentWorkerStopped) => "That agent only runs on the host, without a sandbox or worktree; the session's agent worker was stopped, restart the session to resume it".into(),
         Some(ApiErrorCode::LifecycleLocked) => {
             "Session is busy with another operation; nothing changed, retry when it finishes".into()
+        }
+        // The body is the refusal's own explanation, written for the person reading it.
+        Some(ApiErrorCode::AgentExtensionRefused) if !body.is_empty() => {
+            serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .and_then(|value| value.get("message")?.as_str().map(str::to_owned))
+                .unwrap_or_else(|| body.into())
+        }
+        Some(ApiErrorCode::AgentExtensionRefused) => {
+            "The companion extension was refused; nothing changed".into()
+        }
+        Some(ApiErrorCode::AgentExtensionBusy) if !body.is_empty() => body.into(),
+        Some(ApiErrorCode::AgentExtensionBusy) => {
+            "Another plugin operation is running; inspect its outcome before retrying".into()
         }
         Some(ApiErrorCode::TrashIncomplete) => {
             "Trash is in progress or unfinished; if interrupted, retry `aoe rm <id>` before another lifecycle action".into()
@@ -395,6 +425,37 @@ impl DaemonClient {
             .map_err(|_| DaemonClientError::Transport)?;
         let rows: Vec<ProfileRow> = self.request_json(self.http.get(url)).await?;
         default_of(rows).ok_or(DaemonClientError::Transport)
+    }
+
+    /// `GET /api/plugins/agent-extensions/offer`: the companion extension to offer a
+    /// tool, or `None` when there is nothing to ask.
+    pub async fn agent_extension_offer(
+        &self,
+        query: &AgentExtensionOfferQuery,
+    ) -> Result<Option<AgentExtensionOffer>, DaemonClientError> {
+        let url = self
+            .sessions_url
+            .join("plugins/agent-extensions/offer")
+            .map_err(|_| DaemonClientError::Transport)?;
+        let response: AgentExtensionOfferResponse =
+            self.request_json(self.http.get(url).query(query)).await?;
+        Ok(response.offer)
+    }
+
+    /// `POST /api/plugins/agent-extensions/decision`: record the answer and, for an
+    /// install, write the files AoE owns.
+    pub async fn decide_agent_extension(
+        &self,
+        body: &AgentExtensionDecision,
+    ) -> Result<(), DaemonClientError> {
+        let url = self
+            .sessions_url
+            .join("plugins/agent-extensions/decision")
+            .map_err(|_| DaemonClientError::Transport)?;
+        let mut response = self
+            .request_response(self.http.post(url).json(body))
+            .await?;
+        discard_bounded_body(&mut response).await
     }
 
     #[cfg(unix)]
@@ -717,13 +778,40 @@ impl DaemonClient {
         mutation: &SessionMutation,
         epoch: &str,
     ) -> Result<RuntimeCursor, DaemonClientError> {
+        self.request_mutation(self.session_mutation_request(session_id, mutation)?, epoch)
+            .await
+    }
+
+    pub async fn move_session_group(
+        &self,
+        session_id: &str,
+        destination: GroupLocation,
+        identifier: String,
+        epoch: &str,
+    ) -> Result<MutationReceipt<MoveSessionGroupOutcome>, DaemonClientError> {
+        let mutation = SessionMutation::Group(UpdateGroupBody::Move {
+            destination,
+            identifier,
+        });
+        self.request_mutation_with_outcome(
+            self.session_mutation_request(session_id, &mutation)?,
+            epoch,
+        )
+        .await
+    }
+
+    fn session_mutation_request(
+        &self,
+        session_id: &str,
+        mutation: &SessionMutation,
+    ) -> Result<reqwest::RequestBuilder, DaemonClientError> {
         let url = format!(
             "{}/{}/{}",
             self.sessions_url,
             transport::path_segment(session_id)?,
             mutation.route(),
         );
-        let request = match mutation {
+        Ok(match mutation {
             SessionMutation::Start(body) => self
                 .http
                 .post(url)
@@ -739,8 +827,31 @@ impl DaemonClient {
             SessionMutation::Stop => self.http.post(url),
             SessionMutation::Access => self.http.patch(url),
             _ => self.http.patch(url).json(mutation),
-        };
-        self.request_mutation(request, epoch).await
+        })
+    }
+
+    pub async fn stop_terminal_session(
+        &self,
+        session_id: &str,
+        body: &StopTerminalBody,
+        epoch: &str,
+    ) -> Result<MutationReceipt<StopTerminalOutcome>, DaemonClientError> {
+        let url = format!(
+            "{}/{}/stop-terminal",
+            self.sessions_url,
+            transport::path_segment(session_id)?
+        );
+        #[derive(serde::Deserialize)]
+        struct Body {
+            outcome: StopTerminalOutcome,
+        }
+        let receipt: MutationReceipt<Body> = self
+            .request_mutation_with_outcome(self.http.post(url).json(body), epoch)
+            .await?;
+        Ok(MutationReceipt {
+            cursor: receipt.cursor,
+            outcome: receipt.outcome.outcome,
+        })
     }
 
     pub async fn restore_session(
@@ -1152,7 +1263,11 @@ impl DaemonClient {
             && (!self.is_unix()
                 || matches!(
                     code,
-                    Some(ApiErrorCode::CreateHookFailed | ApiErrorCode::WorktreeRestoreFailed)
+                    Some(
+                        ApiErrorCode::CreateHookFailed
+                            | ApiErrorCode::WorktreeRestoreFailed
+                            | ApiErrorCode::AgentExtensionRefused
+                    )
                 ))
     }
 
@@ -1209,6 +1324,7 @@ impl DaemonClient {
                         | ApiErrorCode::SandboxMigrationDeferred
                         | ApiErrorCode::SandboxMigrationFailed
                         | ApiErrorCode::ResumeFailed
+                        | ApiErrorCode::LaunchIndeterminate
                         | ApiErrorCode::ManagedResumeRefused(_)
                         | ApiErrorCode::PurgeFailed
                 )
@@ -1239,6 +1355,7 @@ impl DaemonClient {
                         | ApiErrorCode::TrashIncomplete
                         | ApiErrorCode::LifecycleSuperseded
                         | ApiErrorCode::ManagedResumeRefused(_)
+                        | ApiErrorCode::LaunchIndeterminate
                         | ApiErrorCode::SandboxMigrationDeferred
                         | ApiErrorCode::SandboxMigrationFailed
                 )

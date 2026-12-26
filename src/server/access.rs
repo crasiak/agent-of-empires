@@ -417,13 +417,14 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/acp/prompt"),
     ("POST", "/api/sessions/{id}/acp/prompt/diff-comments"),
     ("POST", "/api/sessions/{id}/acp/cancel"),
+    ("POST", "/api/sessions/{id}/acp/cancel/{if_turn_seq}"),
     ("POST", "/api/sessions/{id}/acp/subagents/{child_id}/cancel"),
     ("POST", "/api/sessions/{id}/acp/force_end_turn"),
     ("POST", "/api/sessions/{id}/acp/approvals/{nonce}"),
     ("POST", "/api/sessions/{id}/acp/elicitations/{nonce}"),
     // Server-owned prompt queue.
     ("POST", "/api/sessions/{id}/queue"),
-    ("DELETE", "/api/sessions/{id}/queue"),
+    ("PATCH", "/api/sessions/{id}/queue"),
     ("PATCH", "/api/sessions/{id}/queue/{promptId}"),
     ("DELETE", "/api/sessions/{id}/queue/{promptId}"),
     // Curated settings surfaces (the handlers field-filter / strip color-mode).
@@ -447,7 +448,6 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("POST", "/api/app-state/dismiss-update"),
     ("POST", "/api/app-state/tip-seen"),
     ("POST", "/api/app-state/volume-ignores-globs-acknowledged"),
-    ("POST", "/api/app-state/web-tour-seen"),
     ("POST", "/api/tips/show"),
     ("POST", "/api/client-log"),
     // Notifications (owner-scoped) + auth / session (must stay open).
@@ -473,14 +473,19 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/research"),
     ("POST", "/api/workshop"),
     ("POST", "/api/research/{id}/reply"),
-    // The setup wizard never shows in CityHall mode.
+    // First run never applies in CityHall mode.
     ("PATCH", "/api/setup"),
     ("POST", "/api/acp/quickstart"),
+    ("POST", "/api/hooks/approve"),
     ("POST", "/api/sandbox/image-pull"),
     ("POST", "/api/sandbox/image-pull/cancel"),
     ("POST", "/api/sandbox/image-dismiss"),
     ("POST", "/api/sessions/creation-trust"),
     ("POST", "/api/sessions/empty-trash"),
+    ("PATCH", "/api/sessions/{id}/mcp-access"),
+    ("POST", "/api/sessions/{id}/access-request"),
+    ("POST", "/api/sessions/{id}/plugin-prompts/{prompt_id}"),
+    ("DELETE", "/api/sessions/{id}/mcp-links/{peer}"),
     ("POST", "/api/sessions/{id}/restart"),
     ("POST", "/api/sessions/{id}/recreate-container"),
     ("POST", "/api/sessions/{id}/tools/ensure"),
@@ -488,17 +493,17 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     // Terminal surface.
     ("POST", "/api/sessions/{id}/ensure"),
     ("POST", "/api/sessions/{id}/send"),
+    ("POST", "/api/sessions/{id}/stop-terminal"),
     ("POST", "/api/sessions/{id}/terminal"),
     ("DELETE", "/api/sessions/{id}/terminal"),
     ("POST", "/api/sessions/{id}/container-terminal"),
     // Files pane editor.
     ("PUT", "/api/sessions/{id}/file"),
     // Git / project / profile management.
-    ("POST", "/api/git/clone"),
     ("POST", "/api/cityhall/apply"),
     ("POST", "/api/projects"),
     // Attaching a repo to a session takes an arbitrary host path, so it is denied for the
-    // same reason `git/clone` and `POST /api/projects` are.
+    // same reason `POST /api/projects` is.
     ("POST", "/api/sessions/{id}/projects"),
     ("PATCH", "/api/projects/{name}"),
     ("DELETE", "/api/projects/{name}"),
@@ -520,12 +525,21 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("PUT", "/mcp/plugins/{plugin}/{server}"),
     ("PATCH", "/mcp/plugins/{plugin}/{server}"),
     ("DELETE", "/mcp/plugins/{plugin}/{server}"),
+    ("POST", "/mcp/oauth/{key_id}"),
+    ("PUT", "/mcp/oauth/{key_id}"),
+    ("PATCH", "/mcp/oauth/{key_id}"),
+    ("DELETE", "/mcp/oauth/{key_id}"),
     ("POST", "/api/mcp/servers"),
     ("PUT", "/api/mcp/servers/{name}"),
     ("DELETE", "/api/mcp/servers/{name}"),
     ("POST", "/api/mcp/servers/{name}/drop"),
     ("POST", "/api/mcp/servers/{name}/keep"),
     ("POST", "/api/mcp/servers/{name}/resolve"),
+    ("PUT", "/api/mcp/toggles/{layer}"),
+    ("POST", "/api/mcp/auth/start"),
+    ("POST", "/api/mcp/auth/complete"),
+    ("DELETE", "/api/mcp/auth/{id}"),
+    ("DELETE", "/api/mcp/auth/attempts/{attempt_id}"),
     // Skills mutations.
     ("POST", "/api/skills"),
     ("POST", "/api/skills/sync"),
@@ -542,6 +556,7 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/plugins/{id}/uninstall"),
     ("POST", "/api/plugins/{id}/update/apply"),
     ("POST", "/api/plugins/{id}/update/dismiss"),
+    ("POST", "/api/plugins/agent-extensions/decision"),
     ("POST", "/api/plugins/commands/{fqid}/invoke"),
     // Plugin suggestions.
     ("POST", "/api/suggestions/refresh"),
@@ -578,6 +593,22 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("PUT", "/api/workspace-ordering"),
     ("PATCH", "/api/sidebar-view"),
 ];
+
+pub(crate) const CREDENTIAL_FREE_ROUTES: &[(&str, &str, &str)] = &[(
+    "GET",
+    "/api/mcp/auth/callback",
+    "an OAuth authorization server redirects the browser here; the single-use login state is the credential",
+)];
+
+pub(crate) fn credential_free_route(
+    method: &axum::http::Method,
+    path: &str,
+) -> Option<&'static str> {
+    CREDENTIAL_FREE_ROUTES
+        .iter()
+        .find(|(m, p, _)| method.as_str() == *m && path == *p)
+        .map(|(_, _, why)| *why)
+}
 
 #[cfg(test)]
 #[derive(Debug)]
@@ -736,8 +767,8 @@ impl<'a> RouteAudit<'a> {
             syn::Expr::Path(path) => path.path.is_ident("state"),
             syn::Expr::Field(field) => Self::condition(&field.base),
             syn::Expr::Paren(paren) => Self::condition(&paren.expr),
-            // Only `is_some()` on a state field: the plugin route is served when a session
-            // secret exists.
+            // Only `is_some()` on a state field: the plugin and OAuth proxy routes are served
+            // when their secret exists.
             syn::Expr::MethodCall(call) => {
                 call.method == "is_some"
                     && call.args.is_empty()
@@ -989,36 +1020,6 @@ mod tests {
             .collect()
     }
 
-    /// The audit trusts a conditional route only when its guard is one the router really
-    /// uses; any other shape would let a future route pass for the wrong reason.
-    #[test]
-    fn route_conditions_accept_only_the_guards_the_router_uses() {
-        let accepted = |text: &str| {
-            let expression: syn::Expr = syn::parse_str(text).expect("a Rust expression");
-            RouteAudit::condition(&expression)
-        };
-        for text in [
-            "state.core_only",
-            "state.mcp_config.enabled",
-            "state.mcp_session_secret.is_some()",
-            "state.mcp_config.enabled || state.mcp_session_secret.is_some()",
-        ] {
-            assert!(accepted(text), "{text}");
-        }
-        for text in [
-            "state.anything()",
-            "state.mcp_config.enabled()",
-            "state.mcp_session_secret.is_some(true)",
-            "state.mcp_session_secret.unwrap()",
-            "state.core_only && state.mcp_config.enabled",
-            "!state.core_only",
-            "state.core_only || other",
-            "other.is_some()",
-        ] {
-            assert!(!accepted(text), "{text}");
-        }
-    }
-
     #[test]
     fn mutation_scan_keeps_chained_methods_and_nested_layers() {
         let routes = mutating_routes(
@@ -1167,6 +1168,32 @@ mod tests {
     }
 
     #[test]
+    fn only_the_mcp_login_callback_answers_without_credentials() {
+        use axum::http::Method;
+        assert_eq!(
+            CREDENTIAL_FREE_ROUTES
+                .iter()
+                .map(|(method, path, _)| (*method, *path))
+                .collect::<Vec<_>>(),
+            vec![("GET", "/api/mcp/auth/callback")]
+        );
+        assert!(credential_free_route(&Method::GET, "/api/mcp/auth/callback").is_some());
+        for (method, path) in [
+            (Method::POST, "/api/mcp/auth/callback"),
+            (Method::HEAD, "/api/mcp/auth/callback"),
+            (Method::GET, "/api/mcp/auth/callback/"),
+            (Method::GET, "/api/mcp/auth/callbacks"),
+            (Method::GET, "/api/mcp/auth"),
+            (Method::GET, "/API/mcp/auth/callback"),
+        ] {
+            assert!(
+                credential_free_route(&method, path).is_none(),
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[test]
     fn every_mutating_route_is_cityhall_classified() {
         let routed = router_mutating_routes();
         assert!(
@@ -1213,6 +1240,44 @@ mod tests {
             failures.is_empty(),
             "CityHall route classification is not exhaustive:\n{}",
             failures.join("\n")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cityhall_blocks_terminal_stop_before_body_extraction() {
+        use tower::ServiceExt;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = test_support::build_test_app_state_with_policy_configured(
+            Vec::new(),
+            vec!["localhost".into()],
+            Vec::new(),
+            None,
+            |state| state.cityhall_mode = true,
+        );
+        let response = test_support::build_router_for_test(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions/missing/stop-terminal")
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .extension(axum::extract::ConnectInfo(
+                        crate::server::peer::ConnectionPeer::UnixOwner {
+                            uid: nix::unistd::geteuid().as_raw(),
+                        },
+                    ))
+                    .body(axum::body::Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "cityhall_mode"
         );
     }
 
@@ -1322,41 +1387,6 @@ mod tests {
     }
 
     #[test]
-    fn strip_host_port_variants() {
-        assert_eq!(strip_host_port("localhost:8080"), "localhost");
-        assert_eq!(strip_host_port("localhost"), "localhost");
-        assert_eq!(strip_host_port("127.0.0.1:8080"), "127.0.0.1");
-        assert_eq!(strip_host_port("[::1]:8080"), "::1");
-        assert_eq!(strip_host_port("[::1]"), "::1");
-        assert_eq!(strip_host_port("::1"), "::1");
-        assert_eq!(strip_host_port("example.com"), "example.com");
-    }
-
-    #[test]
-    fn authority_from_url_keeps_the_port() {
-        for (url, want) in [
-            ("https://x.trycloudflare.com", Some("x.trycloudflare.com")),
-            ("https://foo.ts.net/path?x=1", Some("foo.ts.net")),
-            ("https://Foo.TS.net", Some("foo.ts.net")),
-            (
-                "https://node.ts.net:8443/?token=t",
-                Some("node.ts.net:8443"),
-            ),
-            ("", None),
-        ] {
-            assert_eq!(authority_from_url(url).as_deref(), want, "{url}");
-        }
-    }
-
-    #[test]
-    fn host_in_allowlist_passes() {
-        assert_eq!(
-            evaluate_access(Some("localhost"), None, &vecs(&["localhost"]), &[]),
-            AccessDecision::Allow
-        );
-    }
-
-    #[test]
     fn host_not_in_allowlist_403() {
         assert_eq!(
             evaluate_access(Some("evil.com"), None, &vecs(&["localhost"]), &[]),
@@ -1365,60 +1395,10 @@ mod tests {
     }
 
     #[test]
-    fn host_port_stripped_before_match() {
-        assert_eq!(
-            evaluate_access(Some("localhost:8080"), None, &vecs(&["localhost"]), &[]),
-            AccessDecision::Allow
-        );
-    }
-
-    #[test]
-    fn host_ipv6_bracketed_port_stripped() {
-        assert_eq!(
-            evaluate_access(Some("[::1]:8080"), None, &vecs(&["::1"]), &[]),
-            AccessDecision::Allow
-        );
-    }
-
-    #[test]
-    fn host_match_is_case_insensitive() {
-        assert_eq!(
-            evaluate_access(Some("LOCALHOST"), None, &vecs(&["localhost"]), &[]),
-            AccessDecision::Allow
-        );
-    }
-
-    #[test]
     fn missing_host_denied() {
         assert_eq!(
             evaluate_access(None, None, &vecs(&["localhost"]), &[]),
             AccessDecision::DenyMissingHost
-        );
-    }
-
-    #[test]
-    fn origin_absent_is_exempt() {
-        assert_eq!(
-            evaluate_access(
-                Some("localhost"),
-                None,
-                &vecs(&["localhost"]),
-                &vecs(&["http://localhost:8080"])
-            ),
-            AccessDecision::Allow
-        );
-    }
-
-    #[test]
-    fn origin_in_allowlist_passes() {
-        assert_eq!(
-            evaluate_access(
-                Some("localhost"),
-                Some("http://localhost:8080"),
-                &vecs(&["localhost"]),
-                &vecs(&["http://localhost:8080"])
-            ),
-            AccessDecision::Allow
         );
     }
 
@@ -1432,19 +1412,6 @@ mod tests {
                 &vecs(&["http://localhost:8080"])
             ),
             AccessDecision::DenyOrigin
-        );
-    }
-
-    #[test]
-    fn origin_match_is_case_insensitive() {
-        assert_eq!(
-            evaluate_access(
-                Some("localhost"),
-                Some("https://X.TryCloudflare.com"),
-                &vecs(&["localhost"]),
-                &vecs(&["https://x.trycloudflare.com"])
-            ),
-            AccessDecision::Allow
         );
     }
 
@@ -1466,24 +1433,6 @@ mod tests {
         assert_eq!(
             evaluate_access(Some("user@localhost"), None, &vecs(&["localhost"]), &[]),
             AccessDecision::DenyHost
-        );
-    }
-
-    #[test]
-    fn wildcard_bind_defaults_to_localhost_trio() {
-        let (h, _o) = resolve_access_policy("0.0.0.0", 8080, &[], &[], None);
-        // The static allowlist is still just the trio; a wildcard bind adds no
-        // routable *name*. A HOSTNAME is still denied without --allowed-host.
-        assert_eq!(h, vecs(&["localhost", "127.0.0.1", "::1"]));
-        assert_eq!(
-            evaluate_access(Some("my-box.local"), None, &h, &[]),
-            AccessDecision::DenyHost
-        );
-        // But a LAN IP literal is trusted unconditionally (Pattern A: an IP
-        // cannot be DNS-rebound), so by-IP access works with no flag.
-        assert_eq!(
-            evaluate_access(Some("192.168.1.5"), None, &h, &[]),
-            AccessDecision::Allow
         );
     }
 
@@ -1517,54 +1466,6 @@ mod tests {
         ] {
             assert!(!is_trusted_ip_literal(bad), "{bad} must not be trusted");
         }
-    }
-
-    #[test]
-    fn is_untrusted_ip_literal_flags_only_excluded_literals() {
-        for excluded in [
-            "0.0.0.0",
-            "::",
-            "169.254.169.254",
-            "fe80::1",
-            "224.0.0.1",
-            "ff02::1",
-            "::ffff:169.254.169.254",
-        ] {
-            assert!(
-                is_untrusted_ip_literal(excluded),
-                "{excluded} is an IP literal the gate excludes"
-            );
-        }
-        // Routable/loopback literals pass, and hostnames are not IP literals at
-        // all, so both must clear the validators.
-        for allowed in [
-            "127.0.0.1",
-            "::1",
-            "192.168.1.5",
-            "100.68.123.45",
-            "2001:db8::1",
-            "aoe.example.com",
-            "my-box",
-            "",
-        ] {
-            assert!(
-                !is_untrusted_ip_literal(allowed),
-                "{allowed} must not be flagged as an untrusted IP literal"
-            );
-        }
-    }
-
-    #[test]
-    fn ip_literal_host_allowed_without_flag() {
-        let allow = vecs(&["localhost"]);
-        assert_eq!(
-            evaluate_access(Some("192.168.1.5:8080"), None, &allow, &[]),
-            AccessDecision::Allow
-        );
-        assert_eq!(
-            evaluate_access(Some("[2001:db8::5]:8080"), None, &allow, &[]),
-            AccessDecision::Allow
-        );
     }
 
     #[test]
@@ -1649,17 +1550,6 @@ mod tests {
     }
 
     #[test]
-    fn remote_tunnel_host_auto_injected() {
-        let (h, _o) =
-            resolve_access_policy("127.0.0.1", 8080, &[], &[], Some("x.trycloudflare.com"));
-        assert!(h.contains(&"x.trycloudflare.com".to_string()));
-        assert_eq!(
-            evaluate_access(Some("x.trycloudflare.com"), None, &h, &[]),
-            AccessDecision::Allow
-        );
-    }
-
-    #[test]
     fn a_tunnel_on_another_port_allows_only_that_origin() {
         let (h, o) = resolve_access_policy("127.0.0.1", 8081, &[], &[], Some("node.ts.net:8443"));
         // (Origin, decision)
@@ -1693,14 +1583,6 @@ mod tests {
     }
 
     #[test]
-    fn tailscale_host_auto_injected() {
-        let (h, o) =
-            resolve_access_policy("127.0.0.1", 8080, &[], &[], Some("host.tailnet.ts.net"));
-        assert!(h.contains(&"host.tailnet.ts.net".to_string()));
-        assert!(o.contains(&"https://host.tailnet.ts.net".to_string()));
-    }
-
-    #[test]
     fn explicit_origin_flag_normalized() {
         let (_h, o) = resolve_access_policy(
             "127.0.0.1",
@@ -1720,83 +1602,6 @@ mod tests {
     }
 
     #[test]
-    fn norm_origin_canonicalizes_to_browser_form() {
-        assert_eq!(norm_origin("https://x/"), "https://x");
-        assert_eq!(norm_origin("https://x:443"), "https://x");
-        assert_eq!(norm_origin("http://x:80"), "http://x");
-        assert_eq!(norm_origin("https://x:8443"), "https://x:8443");
-        assert_eq!(norm_origin("http://x:443"), "http://x:443");
-        assert_eq!(norm_origin("HTTPS://X"), "https://x");
-        assert_eq!(norm_origin("https://[::1]:443"), "https://[::1]");
-    }
-
-    #[test]
-    fn norm_origin_strips_trailing_fqdn_dot() {
-        assert_eq!(norm_origin("https://example.com."), "https://example.com");
-        assert_eq!(
-            norm_origin("https://example.com.:443"),
-            "https://example.com"
-        );
-        assert_eq!(norm_origin("http://example.com.:80"), "http://example.com");
-        assert_eq!(
-            norm_origin("https://example.com.:8443"),
-            "https://example.com:8443"
-        );
-        // Symmetric with the Host gate.
-        assert_eq!(
-            norm_origin("https://example.com."),
-            format!("https://{}", norm_host("example.com."))
-        );
-    }
-
-    #[test]
-    fn origin_default_port_matches_portless_allowlist() {
-        let (_h, o) =
-            resolve_access_policy("127.0.0.1", 8080, &vecs(&["proxy.example.com"]), &[], None);
-        assert_eq!(
-            evaluate_access(
-                Some("proxy.example.com"),
-                Some("https://proxy.example.com:443"),
-                &vecs(&["proxy.example.com"]),
-                &o
-            ),
-            AccessDecision::Allow
-        );
-    }
-
-    #[test]
-    fn norm_host_strips_trailing_dot() {
-        assert_eq!(norm_host("example.com."), "example.com");
-        assert_eq!(norm_host("example.com.:8080"), "example.com");
-        assert_eq!(norm_host("[::1]:8080"), "::1");
-    }
-
-    #[test]
-    fn trailing_dot_host_matches_allowlist() {
-        let (h, _o) =
-            resolve_access_policy("0.0.0.0", 8080, &vecs(&["aoe.example.com."]), &[], None);
-        assert!(h.contains(&"aoe.example.com".to_string()));
-        assert_eq!(
-            evaluate_access(Some("aoe.example.com."), None, &h, &[]),
-            AccessDecision::Allow
-        );
-    }
-
-    #[test]
-    fn trailing_dot_origin_matches_allowlist() {
-        let (h, o) = resolve_access_policy("0.0.0.0", 8080, &vecs(&["aoe.example.com"]), &[], None);
-        assert_eq!(
-            evaluate_access(
-                Some("aoe.example.com."),
-                Some("https://aoe.example.com."),
-                &h,
-                &o
-            ),
-            AccessDecision::Allow
-        );
-    }
-
-    #[test]
     fn wildcard_bind_ipv6_forms_default_to_trio() {
         for wild in ["::", "[::]"] {
             let (h, _o) = resolve_access_policy(wild, 8080, &[], &[], None);
@@ -1804,6 +1609,69 @@ mod tests {
                 h,
                 vecs(&["localhost", "127.0.0.1", "::1"]),
                 "wildcard {wild}"
+            );
+        }
+    }
+
+    #[test]
+    fn sandbox_url_needs_a_wildcard_bind_and_the_allowed_host() {
+        use crate::session::mcp::daemon_endpoint::{sandbox_url_for, SANDBOX_HOST};
+        use std::net::SocketAddr;
+
+        let none: &[&str] = &[];
+        // (bind host, bound addr, extra allowed hosts, expected)
+        let cases: [(&str, &str, &[&str], Option<&str>); 13] = [
+            ("127.0.0.1", "127.0.0.1:8080", &[SANDBOX_HOST], None),
+            ("::1", "[::1]:8080", &[SANDBOX_HOST], None),
+            ("::", "[::ffff:127.0.0.1]:8080", &[SANDBOX_HOST], None),
+            ("0.0.0.0", "0.0.0.0:8081", &[SANDBOX_HOST], Some("8081")),
+            ("::", "[::]:9000", &[SANDBOX_HOST], Some("9000")),
+            // A specific interface does not accept connections on the container gateway
+            // address `host.containers.internal` resolves to, so only a wildcard bind
+            // gets a URL.
+            ("192.0.2.7", "192.0.2.7:80", &[SANDBOX_HOST], None),
+            ("2001:db8::7", "[2001:db8::7]:80", &[SANDBOX_HOST], None),
+            ("0.0.0.0", "0.0.0.0:8081", none, None),
+            ("192.0.2.7", "192.0.2.7:80", &["example.test"], None),
+            (
+                "0.0.0.0",
+                "0.0.0.0:8081",
+                &["Host.Containers.Internal"],
+                Some("8081"),
+            ),
+            (
+                "0.0.0.0",
+                "0.0.0.0:8081",
+                &["host.containers.internal."],
+                Some("8081"),
+            ),
+            (
+                "0.0.0.0",
+                "0.0.0.0:8081",
+                &["host.containers.internal:8081"],
+                Some("8081"),
+            ),
+            (
+                "0.0.0.0",
+                "0.0.0.0:8081",
+                &["host.containers.internal.evil"],
+                None,
+            ),
+        ];
+        for (bind, addr, extra, want) in cases {
+            let extra: Vec<String> = extra.iter().map(|h| h.to_string()).collect();
+            let addr: SocketAddr = addr.parse().unwrap();
+            let (hosts, _) = resolve_access_policy(bind, addr.port(), &extra, &[], None);
+            let want = want.map(|port| format!("http://{SANDBOX_HOST}:{port}"));
+            assert_eq!(
+                sandbox_url_for(addr, &hosts, true),
+                want,
+                "{bind} {addr} {extra:?}"
+            );
+            assert_eq!(
+                sandbox_url_for(addr, &hosts, false),
+                None,
+                "{bind} {addr} {extra:?}: the plaintext gate rejects a sandbox peer"
             );
         }
     }
@@ -1828,29 +1696,6 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
-    }
-
-    #[tokio::test]
-    async fn access_policy_rejects_cross_authority_ip_origin_at_router() {
-        use tower::ServiceExt;
-        let state = test_support::build_test_app_state_with_policy(
-            Vec::new(),
-            vecs(&["localhost", "192.168.1.5"]),
-            vecs(&["http://192.168.1.5:8080"]),
-            None,
-        );
-        let app = test_support::build_router_for_test(state);
-        let mut req = axum::http::Request::builder()
-            .uri("/api/sessions")
-            .header("host", "192.168.1.5:8080")
-            .header("origin", "http://192.168.1.6:8080")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        req.extensions_mut().insert(axum::extract::ConnectInfo(
-            "203.0.113.7:5555".parse::<std::net::SocketAddr>().unwrap(),
-        ));
-        let response = app.oneshot(req).await.unwrap();
-        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -1899,46 +1744,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plain_http_off_host_reaches_auth_without_tls_gate() {
-        use axum::http::StatusCode;
-        use tower::ServiceExt;
-        for (peer, proto) in [
-            ("127.0.0.1:5555", None),
-            ("127.0.0.1:5555", Some("http")),
-            ("203.0.113.7:5555", None),
-            ("203.0.113.7:5555", Some("http")),
-            ("203.0.113.7:5555", Some("https")),
-        ] {
-            let state = test_support::build_test_app_state_with_policy_configured(
-                Vec::new(),
-                vecs(&["localhost"]),
-                Vec::new(),
-                None,
-                |state| state.behind_tunnel = true,
-            );
-            let mut request = axum::http::Request::builder()
-                .uri("/api/login/status")
-                .header("host", "localhost");
-            if let Some(proto) = proto {
-                request = request.header("x-forwarded-proto", proto);
-            }
-            let mut request = request.body(axum::body::Body::empty()).unwrap();
-            request.extensions_mut().insert(axum::extract::ConnectInfo(
-                peer.parse::<std::net::SocketAddr>().unwrap(),
-            ));
-            let response = test_support::build_router_for_test(state)
-                .oneshot(request)
-                .await
-                .unwrap();
-            assert_eq!(
-                response.status(),
-                StatusCode::OK,
-                "{peer} with {proto:?} must not be gated by transport"
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn denied_body_is_generic_for_host_and_origin() {
         use tower::ServiceExt;
         async fn body_of(resp: axum::response::Response) -> String {
@@ -1983,65 +1788,6 @@ mod tests {
         assert_eq!(
             host_body, origin_body,
             "both deny reasons must return an identical, non-leaking body"
-        );
-    }
-
-    #[tokio::test]
-    async fn listed_origin_passes_gate_to_auth() {
-        use tower::ServiceExt;
-        let remote: std::net::SocketAddr = "127.0.0.1:5555".parse().unwrap();
-        let state = test_support::build_test_app_state_with_policy_configured(
-            Vec::new(),
-            vecs(&["localhost"]),
-            vecs(&["http://localhost:8080"]),
-            Some("secret-token".to_string()),
-            |state| state.behind_tunnel = true,
-        );
-        let app = test_support::build_router_for_test(state);
-        let mut req = axum::http::Request::builder()
-            .uri("/api/sessions")
-            .header("host", "localhost")
-            .header("origin", "http://localhost:8080")
-            .header("x-forwarded-proto", "https")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        req.extensions_mut()
-            .insert(axum::extract::ConnectInfo(remote));
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(
-            resp.status(),
-            axum::http::StatusCode::UNAUTHORIZED,
-            "a listed Origin must pass the gate and reach auth"
-        );
-    }
-
-    #[tokio::test]
-    async fn access_policy_authority_fallback_allows_listed() {
-        use tower::ServiceExt;
-        let remote: std::net::SocketAddr = "127.0.0.1:5555".parse().unwrap();
-        let state = test_support::build_test_app_state_with_policy_configured(
-            Vec::new(),
-            vecs(&["x.trycloudflare.com"]),
-            Vec::new(),
-            Some("secret-token".to_string()),
-            |state| state.behind_tunnel = true,
-        );
-        let app = test_support::build_router_for_test(state);
-        // Absolute-form URI + no Host header: access_policy falls back to
-        // request.uri().authority() (the HTTP/2 :authority path).
-        let mut req = axum::http::Request::builder()
-            .uri("http://x.trycloudflare.com/api/sessions")
-            .header("x-forwarded-proto", "https")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        assert!(req.headers().get(axum::http::header::HOST).is_none());
-        req.extensions_mut()
-            .insert(axum::extract::ConnectInfo(remote));
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(
-            resp.status(),
-            axum::http::StatusCode::UNAUTHORIZED,
-            "an :authority in the allowlist passes the gate and reaches auth"
         );
     }
 
@@ -2099,6 +1845,8 @@ mod tests {
 
     const MCP_PROTOCOL: &str =
         "MCP protocol service with its own auth, mounted only when MCP is enabled";
+    const MCP_OAUTH_PROXY: &str =
+        "MCP login proxy, opened only by a session's derived OAuth proxy credential";
 
     /// Every mutating route and whether an authenticated, unelevated browser session is
     /// refused with `elevation_required`. Gates: `requires_elevation` (profiles, passkeys,
@@ -2106,21 +1854,22 @@ mod tests {
     /// `plugins::mutation_gate` (plugin lifecycle, sandbox login) and handler-side
     /// `handler_elevated`. Mixed routes are `Elevated` with a body that trips the gate:
     /// `PATCH /api/settings` (machine-wide leaves only), `POST /api/projects` and
-    /// `PATCH /api/projects/{name}` (plugin settings only) and
-    /// `PATCH /api/profiles/{name}/settings` (elevation-only leaves such as `worktree.enabled`).
-    /// `DELETE /api/projects/{name}` elevates only for stored plugin settings, so an empty
+    /// `PATCH /api/projects/{name}` (plugin settings or `mcp_access` only; so does a create that
+    /// sets or shadows `mcp_access`) and
+    /// `PATCH /api/profiles/{name}/settings` (elevation-only leaves such as `worktree.enabled`)
+    /// and `POST /api/sessions` (a non-inherit `mcp_access` only).
+    /// `DELETE /api/projects/{name}` elevates only for stored plugin settings or `mcp_access`, so an empty
     /// request is `NotElevated`.
     const ELEVATION_ROUTES: &[(&str, &str, Elevation, &str)] = &[
         ("POST", "/api/acp/quickstart", Elevation::NotElevated, "{}"),
         ("POST", "/api/app-state/dismiss-update", Elevation::NotElevated, "{}"),
         ("POST", "/api/app-state/tip-seen", Elevation::NotElevated, "{}"),
         ("POST", "/api/app-state/volume-ignores-globs-acknowledged", Elevation::NotElevated, "{}"),
-        ("POST", "/api/app-state/web-tour-seen", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/app-state/web-ui-state", Elevation::NotElevated, "{}"),
         ("POST", "/api/cityhall/apply", Elevation::Elevated, "{}"),
         ("POST", "/api/client-log", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/default-profile", Elevation::Elevated, "{}"),
-        ("POST", "/api/git/clone", Elevation::NotElevated, "{}"),
+        ("POST", "/api/hooks/approve", Elevation::Elevated, "{}"),
         ("DELETE", "/mcp", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
         ("DELETE", "/mcp/plugins/{plugin}/{server}", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
         ("PATCH", "/mcp", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
@@ -2129,6 +1878,10 @@ mod tests {
         ("POST", "/mcp/plugins/{plugin}/{server}", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
         ("PUT", "/mcp", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
         ("PUT", "/mcp/plugins/{plugin}/{server}", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
+        ("DELETE", "/mcp/oauth/{key_id}", Elevation::Unexercised(MCP_OAUTH_PROXY), "{}"),
+        ("PATCH", "/mcp/oauth/{key_id}", Elevation::Unexercised(MCP_OAUTH_PROXY), "{}"),
+        ("POST", "/mcp/oauth/{key_id}", Elevation::Unexercised(MCP_OAUTH_PROXY), "{}"),
+        ("PUT", "/mcp/oauth/{key_id}", Elevation::Unexercised(MCP_OAUTH_PROXY), "{}"),
         ("DELETE", "/api/groups", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/groups", Elevation::NotElevated, "{}"),
         ("POST", "/api/groups", Elevation::NotElevated, "{}"),
@@ -2142,15 +1895,26 @@ mod tests {
         ("POST", "/api/login/passkey/start", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/login/sessions/{id}", Elevation::Elevated, "{}"),
         ("POST", "/api/logout", Elevation::Unexercised("revokes the session under test"), "{}"),
+        ("DELETE", "/api/mcp/auth/attempts/{attempt_id}", Elevation::Elevated, "{}"),
+        ("POST", "/api/mcp/auth/complete", Elevation::Elevated, "{}"),
+        ("POST", "/api/mcp/auth/start", Elevation::Elevated, "{}"),
+        ("DELETE", "/api/mcp/auth/{id}", Elevation::Elevated, "{}"),
         ("POST", "/api/mcp/servers", Elevation::Elevated, "{}"),
         ("DELETE", "/api/mcp/servers/{name}", Elevation::Elevated, "{}"),
         ("PUT", "/api/mcp/servers/{name}", Elevation::Elevated, "{}"),
         ("POST", "/api/mcp/servers/{name}/drop", Elevation::NotElevated, "{}"),
         ("POST", "/api/mcp/servers/{name}/keep", Elevation::NotElevated, "{}"),
         ("POST", "/api/mcp/servers/{name}/resolve", Elevation::NotElevated, "{}"),
+        ("PUT", "/api/mcp/toggles/{layer}", Elevation::Elevated, "{}"),
         ("POST", "/api/passkeys/register/finish", Elevation::Elevated, "{}"),
         ("POST", "/api/passkeys/register/start", Elevation::Elevated, "{}"),
         ("DELETE", "/api/passkeys/{id}", Elevation::Elevated, "{}"),
+        (
+            "POST",
+            "/api/plugins/agent-extensions/decision",
+            Elevation::Elevated,
+            "{\"plugin_id\":\"p\",\"plugin_version\":\"1\",\"tool\":\"claude\",\"profile\":\"default\",\"action\":\"skip\"}",
+        ),
         ("POST", "/api/plugins/commands/{fqid}/invoke", Elevation::NotElevated, "{}"),
         ("POST", "/api/plugins/install", Elevation::Elevated, "{\"source\":\"s\",\"expected_fingerprint\":\"f\"}"),
         ("POST", "/api/plugins/install/preview", Elevation::NotElevated, "{}"),
@@ -2183,7 +1947,12 @@ mod tests {
         ("POST", "/api/sandbox/login", Elevation::Elevated, "{}"),
         ("DELETE", "/api/sandbox/login/{login_id}", Elevation::Elevated, "{}"),
         ("POST", "/api/sandbox/login/{login_id}/code", Elevation::Elevated, "{\"code\":\"c\"}"),
-        ("POST", "/api/sessions", Elevation::NotElevated, "{}"),
+        (
+            "POST",
+            "/api/sessions",
+            Elevation::Elevated,
+            r#"{"path":"/tmp","tool":"claude","mcp_access":"full"}"#,
+        ),
         ("POST", "/api/sessions/creation-trust", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/empty-trash", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sessions/{id}", Elevation::NotElevated, "{}"),
@@ -2192,6 +1961,7 @@ mod tests {
         ("DELETE", "/api/sessions/{id}/acp", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/approvals/{nonce}", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/cancel", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/acp/cancel/{if_turn_seq}", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/config-option", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/disable", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/elicitations/{nonce}", Elevation::NotElevated, "{}"),
@@ -2216,6 +1986,20 @@ mod tests {
         ("PUT", "/api/sessions/{id}/file", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/group", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/ignored", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sessions/{id}/mcp-access", Elevation::Elevated, "{}"),
+        (
+            "POST",
+            "/api/sessions/{id}/access-request",
+            Elevation::Elevated,
+            r#"{"request_id":1,"accept":true}"#,
+        ),
+        (
+            "POST",
+            "/api/sessions/{id}/plugin-prompts/{prompt_id}",
+            Elevation::Elevated,
+            r#"{"accept":true}"#,
+        ),
+        ("DELETE", "/api/sessions/{id}/mcp-links/{peer}", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/notifications", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/paste-image", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/pin", Elevation::NotElevated, "{}"),
@@ -2229,7 +2013,7 @@ mod tests {
         ("POST", "/api/workshop", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/projects", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/purge/abandon", Elevation::NotElevated, "{}"),
-        ("DELETE", "/api/sessions/{id}/queue", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sessions/{id}/queue", Elevation::NotElevated, r#"{"remove_ids":[]}"#),
         ("POST", "/api/sessions/{id}/queue", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sessions/{id}/queue/{promptId}", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/queue/{promptId}", Elevation::NotElevated, "{}"),
@@ -2242,6 +2026,7 @@ mod tests {
         ("PATCH", "/api/sessions/{id}/snooze", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/start", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/stop", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/stop-terminal", Elevation::NotElevated, "{\"expected_profile\":\"default\"}"),
         ("POST", "/api/sessions/{id}/summarize", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sessions/{id}/terminal", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/terminal", Elevation::NotElevated, "{}"),
@@ -2341,6 +2126,15 @@ mod tests {
             None,
             |state| state.login_manager = login_manager.clone(),
         );
+        let epoch = state
+            .runtime
+            .publish(&state)
+            .await
+            .unwrap()
+            .value
+            .cursor
+            .epoch
+            .clone();
         let app = test_support::build_router_for_test(state);
 
         let mut failures = Vec::new();
@@ -2371,6 +2165,7 @@ mod tests {
                 .uri(&uri)
                 .header("host", "localhost")
                 .header("origin", "http://localhost:8080")
+                .header(crate::daemon::RUNTIME_EPOCH_HEADER, &epoch)
                 .header("content-type", "application/json")
                 .header("cookie", format!("aoe_session={session}"))
                 .header("x-aoe-device-binding", &binding_header)

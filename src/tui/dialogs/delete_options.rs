@@ -219,6 +219,11 @@ impl UnifiedDeleteDialog {
         self.focus = self.focusable_elements[prev];
     }
 
+    fn step_focus(&mut self, forward: bool) {
+        let i = super::step_focus(self.focus_index(), self.focusable_elements.len(), forward);
+        self.focus = self.focusable_elements[i];
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<DeleteOptions> {
         match key.code {
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => DialogResult::Cancel,
@@ -263,12 +268,12 @@ impl UnifiedDeleteDialog {
             }
 
             KeyCode::Left | KeyCode::Char('h') => {
-                self.focus = FocusElement::YesButton;
+                self.step_focus(false);
                 DialogResult::Continue
             }
 
             KeyCode::Right | KeyCode::Char('l') => {
-                self.focus = FocusElement::NoButton;
+                self.step_focus(true);
                 DialogResult::Continue
             }
 
@@ -296,7 +301,7 @@ impl UnifiedDeleteDialog {
         let dialog_height = if checkbox_count > 0 {
             8 + checkbox_count
         } else {
-            7
+            5
         };
 
         let block = super::toned_dialog_block(" Delete Session ", theme.error, theme.error);
@@ -316,8 +321,10 @@ impl UnifiedDeleteDialog {
         }
 
         constraints.push(Constraint::Length(1)); // buttons
-        constraints.push(Constraint::Length(1)); // spacer before hints
-        constraints.push(Constraint::Length(1)); // hints
+        if checkbox_count > 0 {
+            constraints.push(Constraint::Length(1)); // spacer before hint
+            constraints.push(Constraint::Length(1)); // hint
+        }
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -423,10 +430,10 @@ impl UnifiedDeleteDialog {
         }
 
         self.render_buttons(frame, chunks[chunk_idx], theme);
-        chunk_idx += 1;
-        chunk_idx += 1; // skip spacer
-
-        self.render_hints(frame, chunks[chunk_idx], theme, checkbox_count > 0);
+        if checkbox_count > 0 {
+            let hint = chunks[chunk_idx + 2];
+            frame.render_widget(super::checkbox_hint(theme, hint.width), hint);
+        }
 
         // Yes/No are highlighted by `render_yes_no`; a hovered checkbox
         // row is painted here, guarded to this frame's rows so a stale
@@ -490,29 +497,6 @@ impl UnifiedDeleteDialog {
         );
         self.yes_button_area = yes;
         self.no_button_area = no;
-    }
-
-    fn render_hints(&self, frame: &mut Frame, area: Rect, theme: &Theme, has_checkboxes: bool) {
-        let mut hints = vec![
-            Span::styled("Tab", Style::default().fg(theme.hint)),
-            Span::raw(" navigate  "),
-        ];
-
-        if has_checkboxes {
-            hints.extend([
-                Span::styled("Space", Style::default().fg(theme.hint)),
-                Span::raw(" toggle  "),
-            ]);
-        }
-
-        hints.extend([
-            Span::styled("Enter", Style::default().fg(theme.hint)),
-            Span::raw(" confirm  "),
-            Span::styled("Esc", Style::default().fg(theme.hint)),
-            Span::raw(" cancel"),
-        ]);
-
-        frame.render_widget(Paragraph::new(Line::from(hints)), area);
     }
 }
 
@@ -611,29 +595,6 @@ mod tests {
         let dialog = scratch_dialog();
         assert_eq!(dialog.focus, FocusElement::KeepScratchCheckbox);
         assert!(!dialog.options.keep_scratch, "keeping is opt-in");
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn tab_cycles_every_focusable_and_arrows_pick_a_button() {
-        let mut dialog = full_dialog();
-        for expected in [
-            FocusElement::ForceCheckbox,
-            FocusElement::BranchCheckbox,
-            FocusElement::SandboxCheckbox,
-            FocusElement::YesButton,
-            FocusElement::NoButton,
-            FocusElement::WorktreeCheckbox,
-        ] {
-            dialog.handle_key(key(KeyCode::Tab));
-            assert_eq!(dialog.focus, expected);
-        }
-
-        let mut dialog = simple_dialog();
-        dialog.handle_key(key(KeyCode::Left));
-        assert_eq!(dialog.focus, FocusElement::YesButton);
-        dialog.handle_key(key(KeyCode::Right));
-        assert_eq!(dialog.focus, FocusElement::NoButton);
     }
 
     #[test]

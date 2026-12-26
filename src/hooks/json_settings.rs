@@ -18,16 +18,24 @@ use super::config_io::{
 use super::HookInstallTarget;
 
 /// Commands for one event: the identity extractor first (it must see stdin
-/// first), then the usage recorder, the status writer and the attention writer.
-fn event_commands(event: &ResolvedHookEvent, target: HookInstallTarget) -> Vec<String> {
+/// first), then host usage, owner-checked status and host attention.
+fn event_commands(
+    event: &ResolvedHookEvent,
+    target: HookInstallTarget,
+    owner_checked: bool,
+) -> Vec<String> {
     let host = target == HookInstallTarget::Host;
     let identity = event
         .identity_field
         .map(|field| hook_command_session_id(target, field, event.publisher.as_deref()));
     let usage = (event.usage && host).then(super::command::hook_command_usage_event);
     let status = event.status.map(|status| {
-        let bound = event.publisher.as_deref() == Some("claude");
-        status_command_for_event(status, &event.waiting_tools, target, bound)
+        status_command_for_event(
+            status,
+            &event.waiting_tools,
+            target,
+            event.publisher.as_deref().filter(|_| owner_checked),
+        )
     });
     // The sandbox image has no `aoe` to parse the payload.
     let attention =
@@ -42,10 +50,14 @@ fn event_commands(event: &ResolvedHookEvent, target: HookInstallTarget) -> Vec<S
 
 /// One matcher group per event, appended under the event name so events that
 /// share a name with different matchers coexist.
-fn build_aoe_hooks(events: &[ResolvedHookEvent], target: HookInstallTarget) -> Map<String, Value> {
+fn build_aoe_hooks(
+    events: &[ResolvedHookEvent],
+    target: HookInstallTarget,
+    owner_checked: bool,
+) -> Map<String, Value> {
     let mut hooks = Map::new();
     for event in events {
-        let commands = event_commands(event, target);
+        let commands = event_commands(event, target, owner_checked);
         if commands.is_empty() {
             continue;
         }
@@ -99,7 +111,16 @@ pub fn install_hooks(
     events: impl AsRef<[ResolvedHookEvent]>,
     target: HookInstallTarget,
 ) -> Result<()> {
-    install_hooks_with(settings_path, events, target, false)
+    install_hooks_with(settings_path, events, target, false, true)
+}
+
+/// As [`install_hooks`], with status writers that do not check which agent the pane runs.
+pub(super) fn install_hooks_without_owner_check(
+    settings_path: &Path,
+    events: &[ResolvedHookEvent],
+    target: HookInstallTarget,
+) -> Result<()> {
+    install_hooks_with(settings_path, events, target, false, false)
 }
 
 /// As [`install_hooks`], for a plugin-declared file: content that is not a JSON
@@ -110,7 +131,7 @@ pub fn install_declared_hooks(
     events: impl AsRef<[ResolvedHookEvent]>,
     target: HookInstallTarget,
 ) -> Result<()> {
-    install_hooks_with(settings_path, events, target, true)
+    install_hooks_with(settings_path, events, target, true, true)
 }
 
 fn install_hooks_with(
@@ -118,6 +139,7 @@ fn install_hooks_with(
     events: impl AsRef<[ResolvedHookEvent]>,
     target: HookInstallTarget,
     strict: bool,
+    owner_checked: bool,
 ) -> Result<()> {
     if events.as_ref().is_empty() && !settings_path.exists() {
         return Ok(());
@@ -164,14 +186,16 @@ fn install_hooks_with(
                 remove_aoe_entries(groups);
             }
             remove_empty_events(settings_hooks);
-            for (event_name, aoe_groups) in build_aoe_hooks(events.as_ref(), target) {
-                match settings_hooks
-                    .get_mut(&event_name)
-                    .and_then(Value::as_array_mut)
-                {
-                    Some(existing) => {
+            for (event_name, aoe_groups) in build_aoe_hooks(events.as_ref(), target, owner_checked)
+            {
+                match settings_hooks.get_mut(&event_name) {
+                    Some(Value::Array(existing)) => {
                         existing.extend(aoe_groups.as_array().into_iter().flatten().cloned())
                     }
+                    Some(_) => anyhow::bail!(
+                        "hooks.{event_name} in {} is not a JSON array",
+                        settings_path.display()
+                    ),
                     None => {
                         settings_hooks.insert(event_name, aoe_groups);
                     }
@@ -293,7 +317,7 @@ pub fn install_cursor_hooks_with_events(
                 .as_array_mut()
                 .ok_or_else(|| anyhow::anyhow!("Cursor hook event is not an array"))?;
             entries.extend(
-                event_commands(event, target)
+                event_commands(event, target, true)
                     .into_iter()
                     .map(|command| serde_json::json!({ "command": command })),
             );
@@ -334,7 +358,7 @@ mod tests {
     use super::*;
     use crate::agents::{HookIdentityField, HookStatus};
     use crate::hooks::command::is_aoe_hook_command;
-    use crate::hooks::test_support::{agent_events, read_json};
+    use crate::hooks::test_support::{agent_events, assert_not_rewritten, read_json};
     use tempfile::TempDir;
 
     fn commands(group: &Value) -> Vec<&str> {
@@ -351,6 +375,7 @@ mod tests {
         let hooks = Value::Object(build_aoe_hooks(
             &agent_events("claude", &[]),
             HookInstallTarget::Sandbox,
+            true,
         ));
         for (event, fragments) in [
             ("SessionStart", &["session_id"][..]),
@@ -421,6 +446,7 @@ mod tests {
         let hooks = Value::Object(build_aoe_hooks(
             &agent_events("claude", &[]),
             HookInstallTarget::Host,
+            true,
         ));
         let mut with_attention = Vec::new();
         for (event, groups) in hooks.as_object().unwrap() {
@@ -506,7 +532,7 @@ mod tests {
                 ..event
             })
             .collect();
-        let mut old = Value::Object(build_aoe_hooks(&previous, HookInstallTarget::Host));
+        let mut old = Value::Object(build_aoe_hooks(&previous, HookInstallTarget::Host, true));
         for groups in old.as_object_mut().unwrap().values_mut() {
             for group in groups.as_array_mut().unwrap() {
                 for hook in group["hooks"].as_array_mut().unwrap() {
@@ -774,6 +800,44 @@ mod tests {
         std::fs::write(&torn, "{not json").unwrap();
         install_hooks(&torn, &events, HookInstallTarget::Host).unwrap();
         assert!(read_json(&torn)["hooks"].is_object());
+    }
+
+    #[test]
+    fn install_refuses_a_non_array_event_it_would_write() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("settings.json");
+        let events = agent_events("claude", &[]);
+
+        for (mode, strict) in [("built-in", false), ("declared", true)] {
+            let install =
+                || install_hooks_with(&path, &events, HookInstallTarget::Host, strict, true);
+            for value in [r#""text""#, r#"{"matcher":"Bash"}"#, "7", "true", "null"] {
+                std::fs::write(&path, format!(r#"{{"hooks":{{"PreToolUse":{value}}}}}"#)).unwrap();
+                assert_not_rewritten(&path, || {
+                    let Err(error) = install() else {
+                        panic!("{mode} install accepted PreToolUse = {value}");
+                    };
+                    let error = error.to_string();
+                    assert!(error.contains(path.to_str().unwrap()), "{error}");
+                    assert!(error.contains("PreToolUse"), "{error}");
+                });
+            }
+
+            std::fs::write(&path, r#"{"hooks":{"enabled":true}}"#).unwrap();
+            install().unwrap();
+            let hooks = &read_json(&path)["hooks"];
+            assert_eq!(hooks["enabled"], true, "{mode}");
+            assert!(hooks["PreToolUse"].is_array(), "{mode}");
+        }
+
+        let mut settings = read_json(&path);
+        settings["hooks"]["PreToolUse"] = Value::from("text");
+        std::fs::write(&path, settings.to_string()).unwrap();
+        install_hooks(&path, [], HookInstallTarget::Host).unwrap();
+        assert_eq!(
+            read_json(&path)["hooks"],
+            serde_json::json!({"enabled": true, "PreToolUse": "text"})
+        );
     }
 
     #[cfg(unix)]

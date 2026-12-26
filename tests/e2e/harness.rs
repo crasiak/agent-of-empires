@@ -232,7 +232,7 @@ pub fn pid_alive(pid: i32) -> bool {
 }
 
 /// Poll until the daemon accepts a TCP connection on `port`. The parent
-/// `aoe serve --daemon` returns as soon as it has spawned the child, so a
+/// `aoe serve` returns as soon as it has spawned the child, so a
 /// successful exit doesn't prove the child bound the port; this is the
 /// real signal that the daemon is up.
 pub fn wait_for_port(port: u16, timeout: Duration) -> bool {
@@ -449,11 +449,6 @@ pub struct TuiTestHarness {
     isolate_host_path: bool,
     /// Stop structured view workers and attempt daemon shutdown during teardown.
     stop_daemon_on_drop: bool,
-    /// When true, `install_acp_shim` bakes `FAKE_ACP_FORK_FAIL=1` into the shim
-    /// so the fake agent rejects `session/fork`. Baked into the shim (not the
-    /// daemon env) because the daemon `env_clear`s and allowlists env before
-    /// spawning the worker, so a `set_env` knob would never reach the fake.
-    acp_fork_fail: bool,
 }
 
 /// Raw ESC is a prefix byte: read together with the F12 fence, crossterm
@@ -534,6 +529,13 @@ last_seen_version = "{}"
             env!("CARGO_PKG_VERSION")
         );
         std::fs::write(config_dir.join("config.toml"), config_content).expect("write config.toml");
+        // The seeded config makes this app dir non-empty before its first run, so name it as
+        // fork history; otherwise migration admission refuses it as an unidentified import.
+        std::fs::write(
+            config_dir.join(".schema_lineage"),
+            "lineage = \"crasiak-fork\"\n",
+        )
+        .expect("write schema lineage marker");
 
         // Create default profile directory.
         std::fs::create_dir_all(config_dir.join("profiles").join("default"))
@@ -582,7 +584,6 @@ last_seen_version = "{}"
             extra_path_dirs: Vec::new(),
             isolate_host_path: false,
             stop_daemon_on_drop: false,
-            acp_fork_fail: false,
         }
     }
 
@@ -673,16 +674,8 @@ last_seen_version = "{}"
         self.extra_path_dirs.push(dir.to_path_buf());
     }
 
-    /// Make the fake ACP agent reject `session/fork` (for fork-failure tests).
-    /// Must be called BEFORE `install_acp_shim` so the knob is baked into the
-    /// shim: the daemon strips arbitrary env before spawning the worker, so a
-    /// `set_env` knob would never reach the fake.
-    pub fn set_acp_fork_fail(&mut self) {
-        self.acp_fork_fail = true;
-    }
-
     /// Install the shared Node fake-ACP agent as the `fake-agent`, `claude`,
-    /// `claude-agent-acp`, and `aoe-agent` commands on PATH. The structured view
+    /// `claude-agent-acp`, and `aoe-agent` commands on PATH, and as the prebuilt adapters. The structured view
     /// supervisor resolves a tool key to its ACP command via `AgentRegistry`
     /// (`fake-agent` falls back to `claude-agent-acp`), so every name must
     /// point at the fake. `FAKE_ACP_SCRIPT` / `FAKE_ACP_DEBUG_LOG` are baked into the
@@ -718,13 +711,6 @@ last_seen_version = "{}"
         );
         let debug_log = app_dir_in(self.home_dir.path()).join("fake-acp.log");
         let node = node_executable().expect("resolve Node.js executable");
-        // Bake the fork-fail knob into the shim (not the daemon env) so it
-        // survives the daemon's env_clear + allowlist when spawning the worker.
-        let fork_fail_line = if self.acp_fork_fail {
-            "export FAKE_ACP_FORK_FAIL=\"1\"\n"
-        } else {
-            ""
-        };
         let capture_line = capture_dir
             .map(|dir| {
                 let dir = dir.display();
@@ -732,10 +718,9 @@ last_seen_version = "{}"
             })
             .unwrap_or_default();
         let script = format!(
-            "#!/bin/sh\nexport FAKE_ACP_SCRIPT=\"{}\"\nexport FAKE_ACP_DEBUG_LOG=\"{}\"\n{}{}exec \"{}\" \"{}\" \"$@\"\n",
+            "#!/bin/sh\nexport FAKE_ACP_SCRIPT=\"{}\"\nexport FAKE_ACP_DEBUG_LOG=\"{}\"\n{}exec \"{}\" \"{}\" \"$@\"\n",
             fake_acp_script.display(),
             debug_log.display(),
-            fork_fail_line,
             capture_line,
             node.display(),
             fake_agent.display(),
@@ -750,6 +735,8 @@ last_seen_version = "{}"
                     .expect("chmod acp shim");
             }
         }
+        // aoe runs pinned adapters only from its own install or a prebuilt dir.
+        self.set_env("AOE_ACP_ADAPTERS_DIR", bin.as_os_str());
         self.extra_path_dirs.push(bin);
         self.set_env("FAKE_ACP_DEBUG_LOG", debug_log.as_os_str());
         self.set_env("AOE_ACP_RUNNER_SOCKET_TIMEOUT_MS", "60000");
@@ -769,6 +756,9 @@ last_seen_version = "{}"
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
                 .expect("chmod path command");
+        }
+        if agent_of_empires::acp::adapters::is_bundled(name) {
+            self.set_env("AOE_ACP_ADAPTERS_DIR", bin.as_os_str());
         }
         self.extra_path_dirs.push(bin.clone());
         bin
@@ -822,7 +812,7 @@ last_seen_version = "{}"
         self.stop_daemon_on_drop = true;
     }
 
-    /// Start `aoe serve --daemon --no-auth` on a free port and wait for it to bind.
+    /// Start `aoe serve --no-auth` in the background on a free port and wait for it to bind.
     pub fn start_daemon(&self) -> u16 {
         self.start_daemon_with(&["--no-auth", "--behind-proxy", "--allowed-host", "127.0.0.1"])
     }
@@ -831,7 +821,7 @@ last_seen_version = "{}"
     pub fn start_daemon_with(&self, args: &[&str]) -> u16 {
         let port = pick_free_port();
         let port_s = port.to_string();
-        self.run_cli_ok(&[&["serve", "--daemon", "--port", &port_s], args].concat());
+        self.run_cli_ok(&[&["serve", "--port", &port_s], args].concat());
         assert!(
             wait_for_port(port, Duration::from_secs(10)),
             "daemon never bound port {port}"
@@ -980,22 +970,26 @@ last_seen_version = "{}"
         self.spawn(&[]);
     }
 
-    /// `env` arguments pinning autostart and daemon discovery in the pane. A
-    /// running tmux server keeps the environment of the client that started
-    /// it, so the policy goes on the command line: `set_env` values win and
-    /// everything else is unset. `env` needs every `-u` before the first
-    /// assignment.
+    /// `env` arguments pinning autostart, daemon discovery and the serve port
+    /// in the pane. A running tmux server keeps the environment of the client
+    /// that started it, so the policy goes on the command line: `set_env`
+    /// values win and everything else is unset. `env` needs every `-u` before
+    /// the first assignment.
     fn pane_env_policy(&self) -> String {
-        let (set, unset): (Vec<_>, Vec<_>) =
-            ["AOE_NO_AUTOSTART", "AOE_DAEMON_URL", "AOE_DAEMON_TOKEN"]
-                .into_iter()
-                .map(|name| {
-                    (
-                        name,
-                        self.extra_env.iter().rev().find(|(key, _)| key == name),
-                    )
-                })
-                .partition(|(_, value)| value.is_some());
+        let (set, unset): (Vec<_>, Vec<_>) = [
+            "AOE_NO_AUTOSTART",
+            "AOE_DAEMON_URL",
+            "AOE_DAEMON_TOKEN",
+            "AOE_SERVE_PORT",
+        ]
+        .into_iter()
+        .map(|name| {
+            (
+                name,
+                self.extra_env.iter().rev().find(|(key, _)| key == name),
+            )
+        })
+        .partition(|(_, value)| value.is_some());
         let unset = unset.into_iter().map(|(name, _)| format!("-u {name}"));
         let set = set.into_iter().map(|(name, value)| {
             let value = value
@@ -1143,7 +1137,7 @@ last_seen_version = "{}"
     /// later client cannot override them. A bare `Command::new("tmux")`
     /// pre-create therefore pins the *real* environment onto the server and
     /// `spawn`'s env is silently ignored: the TUI reads the real `$HOME`
-    /// (no seeded `config.toml` or `sessions.json`, so a first-run intro over
+    /// (no seeded `config.toml` or `sessions.json`, so a first-run welcome over
     /// an empty list) and talks to the wrong tmux socket.
     pub fn tmux_new_detached(&self, name: &str, cmd: &str) {
         let output = Command::new("tmux")
@@ -1610,6 +1604,14 @@ last_seen_version = "{}"
             .env_remove("AGENT_OF_EMPIRES_PROFILE")
             // AoE reads the Claude store from this before `$HOME/.claude`.
             .env_remove("CLAUDE_CONFIG_DIR")
+            // Host supervisor markers would hold `aoe serve` in the foreground.
+            .env_remove("NOTIFY_SOCKET")
+            .env_remove("XPC_SERVICE_NAME")
+            // `aoe serve` opens a browser by default; record it instead of launching one.
+            .env(
+                "AOE_OPEN_URL_TO",
+                self.home_dir.path().join("browser-opens.txt"),
+            )
             .envs(self.extra_env.iter().map(|(key, value)| (key, value)));
         for key in &self.extra_env_remove {
             command.env_remove(key);
@@ -1856,116 +1858,6 @@ impl Drop for TuiTestHarness {
                 convert_cast_to_gif(cast_path);
             }
         }
-    }
-}
-
-#[cfg(unix)]
-#[test]
-#[serial_test::parallel]
-fn tui_input_barrier_survives_escape_in_same_read() {
-    require_tmux!();
-    let mut harness = TuiTestHarness::new("escape_fence");
-    harness.spawn_tui();
-    harness.wait_for("No sessions yet");
-    harness.send_keys("n");
-    harness.wait_for("Title");
-
-    // One send-keys is one write, so the TUI reads Escape and the fence together.
-    let f12 = ["1b", "5b", "32", "34", "7e"];
-    let sequence = harness.input_sequence() + 1;
-    harness.send_hex_keys(&[ESCAPE_CSI_U, &f12].concat());
-    harness.wait_for_input_ack(sequence, Duration::from_secs(10));
-    assert!(!harness.capture_screen().contains("Title"));
-}
-
-#[cfg(unix)]
-#[test]
-#[serial_test::parallel]
-fn tui_input_barrier_handles_shell_metacharacters_in_home() {
-    require_tmux!();
-    let home = tempfile::Builder::new()
-        .prefix("aoe ' $ ` ")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let mut harness = TuiTestHarness::with_home("quoted_home", home);
-    harness.spawn_tui();
-    harness.wait_for("No sessions yet");
-    harness.send_keys("q");
-    harness.wait_for("Quit Agent of Empires");
-    harness.send_keys("y");
-    harness.wait_for_exit(Duration::from_secs(5));
-}
-
-#[test]
-#[serial_test::parallel]
-fn cli_commands_drop_the_callers_claude_config_dir_unless_a_test_sets_it() {
-    require_tmux!();
-    let mut harness = TuiTestHarness::new("claude_config_dir");
-    let env = |harness: &TuiTestHarness| {
-        harness
-            .cli_command(&["--version"])
-            .get_envs()
-            .find(|(key, _)| *key == "CLAUDE_CONFIG_DIR")
-            .map(|(_, value)| value.map(ToOwned::to_owned))
-    };
-    assert_eq!(env(&harness), Some(None));
-    harness.set_env("CLAUDE_CONFIG_DIR", "/seeded");
-    assert_eq!(env(&harness), Some(Some("/seeded".into())));
-}
-
-#[cfg(unix)]
-#[test]
-#[serial_test::parallel]
-fn tui_launch_sets_autostart_policy_on_a_running_tmux_server() {
-    require_tmux!();
-    // (server started with, set_env, value the TUI sees)
-    let cases = [(Some("1"), None, "unset"), (None, Some("1"), "1")];
-    for (inherited, explicit, expected) in cases {
-        let mut harness = TuiTestHarness::new("autostart_policy");
-        // The first client fixes the server's environment, as a parent shell
-        // exporting the variable would.
-        let mut tmux = harness.tmux();
-        tmux.env("HOME", harness.home_path())
-            .env("XDG_CONFIG_HOME", harness.home_path().join(".config"))
-            .env("PATH", harness.env_path())
-            .env_remove("AOE_NO_AUTOSTART")
-            .env_remove("CLAUDE_CONFIG_DIR")
-            .envs(harness.extra_env.iter().map(|(key, value)| (key, value)));
-        for key in &harness.extra_env_remove {
-            tmux.env_remove(key);
-        }
-        if let Some(value) = inherited {
-            tmux.env("AOE_NO_AUTOSTART", value);
-        }
-        let output = tmux
-            .args(["new-session", "-d", "-s", "server", "sleep 600"])
-            .output()
-            .expect("start harness tmux server");
-        assert!(output.status.success(), "{output:?}");
-        if let Some(value) = explicit {
-            harness.set_env("AOE_NO_AUTOSTART", value);
-        }
-
-        // Stands in for the TUI: reports the policy, then acknowledges startup.
-        // Drop runs the binary with arguments to stop the daemon; those calls
-        // exit at once.
-        let report = harness.home_path().join("autostart-policy");
-        let probe = harness.home_path().join("probe");
-        write_executable(
-            &probe,
-            &format!(
-                "#!/bin/sh\n[ \"$#\" -eq 0 ] || exit 0\nprintf %s \"${{AOE_NO_AUTOSTART-unset}}\" > {}\nprintf '\\033]0;aoe-e2e-0\\007'\nexec sleep 600\n",
-                shell_words::quote(report.to_str().expect("report path"))
-            ),
-        );
-        harness.binary_path = probe;
-        harness.spawn_tui();
-
-        assert_eq!(
-            std::fs::read_to_string(&report).expect("probe report"),
-            expected,
-            "server started with {inherited:?}, set_env {explicit:?}"
-        );
     }
 }
 

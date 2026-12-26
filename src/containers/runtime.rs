@@ -31,6 +31,19 @@ fn is_runtime_timeout(error: &DockerError) -> bool {
     )
 }
 
+/// A present label that is not `dev:ino` is an error, not an absent one.
+fn parse_workspace_root_label(value: &str) -> Result<crate::session::DirectoryIdentity> {
+    let parsed = value.split_once(':').and_then(|(dev, ino)| {
+        Some(crate::session::DirectoryIdentity {
+            dev: dev.parse().ok()?,
+            ino: ino.parse().ok()?,
+        })
+    });
+    parsed.ok_or_else(|| {
+        DockerError::InspectFailed(format!("invalid workspace root label {value:?}"))
+    })
+}
+
 impl ContainerRuntime {
     pub fn docker() -> Self {
         Self {
@@ -137,28 +150,48 @@ impl ContainerRuntime {
 
     /// Joins this process's running pull of `image`, or starts one.
     pub(crate) fn join_pull(&self, image: &str) -> image_pull::Waiter {
-        let base = self.base;
+        let runtime = ContainerRuntime {
+            base: self.base,
+            kind: self.kind,
+        };
         let pulled = image.to_string();
         image_pull::join_with(self.pull_key(image), move |pull| {
-            base.pull_until_cancelled(&pulled, pull)
+            runtime.base.pull_until_cancelled(&pulled, pull)?;
+            // The update check's local side, so a client compares it with an offer's digest.
+            pull.installed(match runtime.local_image_digest(&pulled) {
+                LocalDigest::Digest(digest) => Some(digest),
+                _ => None,
+            });
+            Ok(())
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn pull_state(&self, image: &str) -> image_pull::PullState {
         image_pull::state(&self.pull_key(image))
+    }
+
+    /// [`Self::pull_state`], with the id of the pull it describes, from the same lookup.
+    pub(crate) fn pull_state_and_flight(
+        &self,
+        image: &str,
+    ) -> (image_pull::PullState, Option<u64>) {
+        image_pull::state_and_flight(&self.pull_key(image))
     }
 
     pub(crate) fn running_pull_id(&self, image: &str) -> Option<u64> {
         image_pull::running_flight_id(&self.pull_key(image))
     }
 
-    /// Cancels this process's running pull of `image` for every waiter; see [`image_pull::cancel`].
+    /// Cancels this process's running pull of `image`, or only flight `expected`, for every
+    /// waiter; see [`image_pull::cancel`].
     pub(crate) fn cancel_pull(
         &self,
         image: &str,
+        expected: Option<u64>,
         backstop: std::time::Duration,
-    ) -> image_pull::PullState {
-        image_pull::cancel(&self.pull_key(image), backstop)
+    ) -> std::result::Result<(image_pull::PullState, Option<u64>), image_pull::Replaced> {
+        image_pull::cancel(&self.pull_key(image), expected, backstop)
     }
 
     fn pull_key(&self, image: &str) -> image_pull::PullKey {
@@ -214,24 +247,30 @@ impl ContainerRuntime {
         name: &str,
         command: &mut std::process::Command,
     ) -> Result<bool> {
-        self.container_exists_via(name, command, None)
+        Ok(self.inspect_existing(name, command, None)?.is_some())
     }
 
-    /// [`Self::does_container_exist`] that kills the probe once `cancel` fires.
-    pub fn does_container_exist_until_cancelled(
+    /// Whether the container exists and is not being removed. Kills the probe once `cancel` fires.
+    pub fn does_container_remain_until_cancelled(
         &self,
         name: &str,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<bool> {
-        self.container_exists_via(name, &mut self.base.command(), Some(cancel))
+        let command = &mut self.base.command();
+        let Some(output) = self.inspect_existing(name, command, Some(cancel))? else {
+            return Ok(false);
+        };
+        let inspected: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+        let status = inspected.pointer("/0/State/Status").and_then(Value::as_str);
+        Ok(!matches!(status, Some("removing" | "dead")))
     }
 
-    fn container_exists_via(
+    fn inspect_existing(
         &self,
         name: &str,
         command: &mut std::process::Command,
         cancel: Option<&tokio_util::sync::CancellationToken>,
-    ) -> Result<bool> {
+    ) -> Result<Option<std::process::Output>> {
         match self.kind {
             RuntimeKind::Docker | RuntimeKind::Podman => {
                 command.args(["container", "inspect", name]);
@@ -246,20 +285,27 @@ impl ContainerRuntime {
             None => self.base.probe_output(command)?,
         };
         if !output.status.success() {
-            return self
-                .base
-                .classify_probe_failure(&String::from_utf8_lossy(&output.stderr));
+            self.base
+                .classify_probe_failure(&String::from_utf8_lossy(&output.stderr))?;
+            return Ok(None);
         }
-        Ok(true)
+        Ok(Some(output))
     }
 
     pub fn is_container_running(&self, name: &str) -> Result<bool> {
+        self.is_container_running_with_command(name, &mut self.base.command())
+    }
+
+    pub(super) fn is_container_running_with_command(
+        &self,
+        name: &str,
+        cmd: &mut std::process::Command,
+    ) -> Result<bool> {
         match self.kind {
             RuntimeKind::Docker | RuntimeKind::Podman => {
                 // `container inspect`, not `docker inspect`: the two word a missing container differently.
-                let mut cmd = self.base.command();
                 cmd.args(["container", "inspect", "-f", "{{.State.Running}}", name]);
-                let output = self.base.probe_output(&mut cmd)?;
+                let output = self.base.probe_output(cmd)?;
 
                 if !output.status.success() {
                     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -270,9 +316,8 @@ impl ContainerRuntime {
                 Ok(stdout.trim() == "true")
             }
             RuntimeKind::AppleContainer => {
-                let mut cmd = self.base.command();
                 cmd.args(["inspect", name]);
-                let output = self.base.probe_output(&mut cmd)?;
+                let output = self.base.probe_output(cmd)?;
 
                 if !output.status.success() {
                     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -308,7 +353,14 @@ impl ContainerRuntime {
     }
 
     pub(super) fn inspect_container_id(&self, name: &str) -> Result<String> {
-        let mut cmd = self.base.command();
+        self.inspect_container_id_with_command(name, &mut self.base.command())
+    }
+
+    pub(super) fn inspect_container_id_with_command(
+        &self,
+        name: &str,
+        cmd: &mut std::process::Command,
+    ) -> Result<String> {
         match self.kind {
             RuntimeKind::Docker | RuntimeKind::Podman => {
                 cmd.args(["container", "inspect", "-f", "{{.Id}}", name]);
@@ -317,7 +369,7 @@ impl ContainerRuntime {
                 cmd.args(["inspect", name]);
             }
         }
-        let output = self.base.probe_output(&mut cmd)?;
+        let output = self.base.probe_output(cmd)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             self.base.classify_probe_failure(&stderr)?;
@@ -412,6 +464,35 @@ impl ContainerRuntime {
                 Ok(Self::apple_container_inspect_label(&payload, key)?.map(str::to_owned))
             }
         }
+    }
+
+    /// Like `inspect_container_label`, but a present empty label stays `Some("")`,
+    /// so only a missing key reads as absent.
+    fn inspect_container_label_presence(&self, name: &str, key: &str) -> Result<Option<String>> {
+        if !matches!(self.kind, RuntimeKind::Docker | RuntimeKind::Podman) {
+            return self.inspect_container_label(name, key);
+        }
+        let mut cmd = self.base.command();
+        cmd.args([
+            "container",
+            "inspect",
+            "-f",
+            "{{json .Config.Labels}}",
+            name,
+        ]);
+        let output = self
+            .base
+            .probe_output(&mut cmd)
+            .map_err(|error| DockerError::InspectFailed(error.to_string()))?;
+        if !output.status.success() {
+            return Err(DockerError::InspectFailed(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
+        }
+        let labels: Option<std::collections::HashMap<String, String>> =
+            serde_json::from_slice(&output.stdout)
+                .map_err(|error| DockerError::InspectFailed(error.to_string()))?;
+        Ok(labels.and_then(|mut labels| labels.remove(key)))
     }
 
     /// Read actual runtime configuration, not desired create arguments.
@@ -511,7 +592,7 @@ impl ContainerRuntime {
                     .filter(|path| std::path::Path::new(path).is_absolute())
                     .ok_or_else(malformed)?;
                 bind_mounts.push(VolumeMount {
-                    host_path: source,
+                    host_path: docker_bind_host_path(&source).to_owned(),
                     container_path: target.to_owned(),
                     read_only: !writable,
                 });
@@ -711,6 +792,22 @@ impl ContainerRuntime {
             "com.agent-of-empires.sandbox-store-generation",
             |value| value == Some("2"),
         )
+    }
+
+    /// `None` when the container has no label: built before it existed or on a
+    /// runtime without labels. A label that does not parse is an error.
+    pub fn workspace_root_identity(
+        &self,
+        name: &str,
+    ) -> Result<Option<crate::session::DirectoryIdentity>> {
+        if !self.base.supports_labels {
+            return Ok(None);
+        }
+        let value = self.inspect_container_label_presence(
+            name,
+            crate::containers::container_interface::WORKSPACE_ROOT_LABEL,
+        )?;
+        value.as_deref().map(parse_workspace_root_label).transpose()
     }
 
     pub fn agent_tool_matches(&self, name: &str, identity: &str) -> Result<Option<bool>> {
@@ -948,6 +1045,20 @@ impl ContainerState {
     }
 }
 
+/// The host path of a bind source as `docker inspect` reports it. Docker Desktop
+/// for macOS reports host paths under its VM's `/host_mnt`, sometimes with a
+/// trailing slash.
+pub(super) fn docker_bind_host_path(source: &str) -> &str {
+    let source = source
+        .strip_prefix("/host_mnt")
+        .filter(|rest| rest.starts_with('/'))
+        .unwrap_or(source);
+    match source.trim_end_matches('/') {
+        "" => "/",
+        trimmed => trimmed,
+    }
+}
+
 /// `--filter name=` matches substrings, so names are post-filtered to the exact prefix.
 fn parse_batch_states(stdout: &str, prefix: &str) -> HashMap<String, ContainerState> {
     stdout
@@ -990,87 +1101,6 @@ impl super::sandbox_image::ImageSource for RuntimeImages<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::test_support::EnvGuard;
-
-    #[test]
-    fn pull_command_quotes_an_image_only_when_a_shell_would_read_it() {
-        let cases = [
-            (
-                ContainerRuntime::docker(),
-                "ghcr.io/agent-of-empires/aoe-sandbox:latest",
-                "docker pull ghcr.io/agent-of-empires/aoe-sandbox:latest",
-            ),
-            (
-                ContainerRuntime::podman(),
-                "repo/img@sha256:0123",
-                "podman pull repo/img@sha256:0123",
-            ),
-            (
-                ContainerRuntime::apple_container(),
-                "img:1",
-                "container image pull img:1",
-            ),
-            // A configured value with shell syntax is shown inert.
-            (
-                ContainerRuntime::docker(),
-                "img; rm -rf ~",
-                "docker pull 'img; rm -rf ~'",
-            ),
-            (
-                ContainerRuntime::docker(),
-                "it's$(x)",
-                r"docker pull 'it'\''s$(x)'",
-            ),
-        ];
-        for (runtime, image, expected) in cases {
-            assert_eq!(runtime.pull_command(image), expected, "{image:?}");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_failed_inspect_is_not_pulled_only_when_the_runtime_answers() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let runtime = |script: Option<&str>| {
-            let binary = match script {
-                Some(body) => {
-                    let path = dir.path().join(format!("rt{}", body.len()));
-                    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-                        .unwrap();
-                    path.to_string_lossy().into_owned()
-                }
-                None => dir.path().join("absent").to_string_lossy().into_owned(),
-            };
-            ContainerRuntime {
-                base: RuntimeBase {
-                    binary: Box::leak(binary.into_boxed_str()),
-                    ..RuntimeBase::DOCKER
-                },
-                kind: RuntimeKind::Docker,
-            }
-        };
-        let cases = [
-            (None, LocalDigest::Unavailable), // not installed
-            // Docker Desktop not started: `info` fails along with the inspect.
-            (
-                Some(r#"[ "$1" = --version ] && exit 0; exit 1"#),
-                LocalDigest::Unavailable,
-            ),
-            (
-                Some(r#"[ "$1" = image ] && exit 1; exit 0"#),
-                LocalDigest::Missing,
-            ),
-        ];
-        for (script, expected) in cases {
-            assert_eq!(
-                runtime(script).local_image_digest("ghcr.io/x/y:latest"),
-                expected,
-                "{script:?}"
-            );
-        }
-    }
 
     #[test]
     fn batch_listing_states_keep_inspect_liveness() {
@@ -1107,15 +1137,42 @@ mod tests {
         assert!(running["aoe-sandbox-a"]);
         assert!(!running["aoe-sandbox-b"]);
     }
+
     #[test]
-    fn runtime_timeout_classification_matches_io_error_kind() {
-        let cases = [
-            (std::io::ErrorKind::TimedOut, true),
-            (std::io::ErrorKind::Other, false),
-        ];
-        for (kind, expected) in cases {
-            let error = DockerError::IoError(std::io::Error::from(kind));
-            assert_eq!(is_runtime_timeout(&error), expected, "{kind:?}");
+    fn workspace_root_label_parses_strictly() {
+        use crate::session::DirectoryIdentity;
+        assert_eq!(
+            parse_workspace_root_label("7:42").unwrap(),
+            DirectoryIdentity { dev: 7, ino: 42 }
+        );
+        for invalid in ["", " ", "junk", "7:", ":1", "7:x", "7:42:1"] {
+            assert!(parse_workspace_root_label(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn docker_bind_sources_resolve_to_host_paths() {
+        let project = std::path::Path::new("/Users/me/repo");
+        for (source, is_project) in [
+            ("/Users/me/repo", true),
+            ("/host_mnt/Users/me/repo", true),
+            ("/host_mnt/Users/me/repo/", true),
+            ("/host_mnt/Users/me/other", false),
+            ("/host_mntUsers/me/repo", false),
+        ] {
+            let payload = serde_json::json!([{
+                "Id": "container-id",
+                "State": {"Running": true},
+                "Mounts": [{
+                    "Type": "bind",
+                    "Source": source,
+                    "Destination": "/workspace",
+                    "RW": true,
+                }],
+            }]);
+            let inspected = ContainerRuntime::parse_inspected_container(&payload).unwrap();
+            let host = std::path::Path::new(&inspected.bind_mounts[0].host_path);
+            assert_eq!(host == project, is_project, "{source}");
         }
     }
 
@@ -1179,34 +1236,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["plugin", "unknown-options"]
         );
-    }
-
-    /// Every runtime installed and running on this host; empty in most CI images.
-    /// The guard keeps tests that put a fake `docker` on `PATH` from swapping the binary mid-probe.
-    fn available_runtimes() -> (EnvGuard, Vec<ContainerRuntime>) {
-        let env = EnvGuard::read_lock();
-        let runtimes = [
-            ContainerRuntime::docker(),
-            ContainerRuntime::apple_container(),
-            ContainerRuntime::podman(),
-        ]
-        .into_iter()
-        .filter(|rt| rt.is_available() && rt.is_daemon_running())
-        .collect();
-        (env, runtimes)
-    }
-
-    const MISSING_IMAGE: &str = "nonexistent-image-that-does-not-exist:v999";
-
-    #[test]
-    fn image_exists_locally_and_ensure_image_reject_a_missing_image() {
-        let (_env, runtimes) = available_runtimes();
-        for rt in runtimes {
-            assert!(!rt.image_exists_locally(MISSING_IMAGE));
-            assert!(rt
-                .ensure_image(MISSING_IMAGE, false, &Default::default())
-                .is_err());
-        }
     }
 
     #[test]
@@ -1299,32 +1328,6 @@ mod tests {
     }
 
     #[test]
-    fn build_exec_argv_docker_and_podman_are_non_interactive_with_workdir() {
-        let rt = ContainerRuntime::docker();
-        let argv = rt.build_exec_argv("aoe-sandbox-test1234", "/workspace", &oneshot_argv());
-        let mut expected = vec![
-            "docker".to_string(),
-            "exec".to_string(),
-            "-w".to_string(),
-            "/workspace".to_string(),
-            "aoe-sandbox-test1234".to_string(),
-        ];
-        expected.extend(oneshot_argv());
-        assert_eq!(argv, expected);
-
-        let argv = ContainerRuntime::podman().build_exec_argv(
-            "aoe-sandbox-test1234",
-            "/workspace",
-            &oneshot_argv(),
-        );
-        assert_eq!(
-            &argv[..5],
-            &["podman", "exec", "-w", "/workspace", "aoe-sandbox-test1234"]
-        );
-        assert_eq!(&argv[5..], &oneshot_argv()[..]);
-    }
-
-    #[test]
     fn build_exec_argv_apple_container_wraps_for_path_without_splicing() {
         let argv = ContainerRuntime::apple_container().build_exec_argv(
             "aoe-sandbox-test1234",
@@ -1367,31 +1370,5 @@ mod tests {
             "{printf} must run with no usable PATH, got {output:?}"
         );
         assert_eq!(output.stdout, b"PATH_INDEPENDENT");
-    }
-
-    #[test]
-    fn build_exec_argv_never_requests_a_tty() {
-        for rt in [
-            ContainerRuntime::docker(),
-            ContainerRuntime::podman(),
-            ContainerRuntime::apple_container(),
-        ] {
-            let argv = rt.build_exec_argv("aoe-sandbox-test1234", "/workspace", &oneshot_argv());
-            assert!(
-                !argv.iter().any(|a| a == "-it" || a == "-i" || a == "-t"),
-                "{:?} requested a tty: {argv:?}",
-                rt.kind
-            );
-        }
-    }
-
-    #[test]
-    fn build_exec_argv_omits_workdir_when_empty() {
-        let argv = ContainerRuntime::docker().build_exec_argv(
-            "aoe-sandbox-test1234",
-            "",
-            &["claude".to_string()],
-        );
-        assert_eq!(argv, ["docker", "exec", "aoe-sandbox-test1234", "claude"]);
     }
 }

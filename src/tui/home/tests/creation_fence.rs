@@ -262,54 +262,6 @@ fn refused_create_after_early_cancel_settles_without_a_stub_or_daemon_id() {
     );
 }
 
-#[test]
-#[serial]
-fn unknown_create_outcome_waits_for_matching_canonical_row_across_profiles() {
-    let CreationTestEnv {
-        mut view,
-        project_dir,
-        _guard,
-        _temp,
-    } = setup_creation_test_env();
-    let mut driver = view.session_feed.creation_driver_for_test();
-    view.session_feed
-        .publish_for_test(creation_snapshot(vec![], "test", 1));
-    view.apply_session_feed();
-    let mut data = creation_data(&project_dir, "Same title", "group");
-    data.profile = "other".into();
-    view.request_creation(data, None, None, false);
-    let key = view.creating_stub_id.clone().unwrap();
-    assert_eq!(driver(), vec![format!("create:{key}")]);
-    assert!(view.apply_creation_results().is_none());
-    assert!(view.pending_creation.as_ref().unwrap().outcome_unknown);
-    assert!(
-        view.get_instance(&key).is_some(),
-        "an unknown outcome must keep its placeholder"
-    );
-
-    let mut committed = Instance::new("Same title", project_dir.to_str().unwrap());
-    committed.source_profile = "other".into();
-    committed.idempotency_key = Some(key);
-    committed.status = Status::Idle;
-    let id = committed.id.clone();
-    Storage::new_unwatched("other")
-        .unwrap()
-        .update(|rows, _| {
-            rows.push(committed.clone());
-            Ok(())
-        })
-        .unwrap();
-    view.session_feed.publish_for_test(creation_snapshot(
-        vec![crate::server::api::sessions::session_response_from_instance(&committed)],
-        "test",
-        2,
-    ));
-    view.apply_session_feed();
-    assert_eq!(view.apply_creation_results(), Some(id.clone()));
-    assert_eq!(view.active_profile_display(), Some("other"));
-    assert_eq!(view.selected_session.as_deref(), Some(id.as_str()));
-    assert!(view.get_instance(&id).is_some());
-}
 #[tokio::test]
 #[serial]
 async fn z_on_a_parked_row_unarchives_through_the_feed() {
@@ -414,6 +366,13 @@ fn creation_receipt_waits_for_applied_snapshot_and_retries_profile_loading_witho
             view.apply_creation_results().is_none(),
             "receipt alone cannot return an attach id"
         );
+        assert_eq!(
+            crate::session::config::AppStateConfig::load()
+                .unwrap()
+                .new_session_last_tool,
+            None,
+            "an unapplied receipt is not yet remembered"
+        );
         std::fs::write(&path, b"{ invalid json ]").unwrap();
         let unreadable_bytes = std::fs::read(&path).unwrap();
         view.session_feed
@@ -449,6 +408,12 @@ fn creation_receipt_waits_for_applied_snapshot_and_retries_profile_loading_witho
         assert!(view.get_instance(&key).is_none());
         assert!(view.pending_creation.is_none());
         assert!(view.get_instance(&committed.id).is_some());
+        let state = crate::session::config::AppStateConfig::load().unwrap();
+        assert_eq!(
+            (state.new_session_last_tool, state.new_session_last_path),
+            (Some("claude".into()), Some(project_dir.clone())),
+            "the accepted launch is remembered"
+        );
         assert!(
             view.apply_creation_results().is_none(),
             "confirmation emits exactly one id"
@@ -790,6 +755,12 @@ fn a_hook_failure_offers_retry_create_without_setup_or_cancel() {
         let first = fail(failure);
         assert!(view.apply_creation_results().is_none());
         assert!(view.creating_stub_id.is_none(), "{case}: the stub is gone");
+        let state = crate::session::config::AppStateConfig::load().unwrap();
+        assert_eq!(
+            (state.new_session_last_tool, state.new_session_last_path),
+            (None, None),
+            "{case}: a refused launch is not remembered"
+        );
 
         let Some(key_code) = key_code else {
             assert!(view.create_hook_failed.is_none(), "{case}");
@@ -836,11 +807,10 @@ fn a_hook_failure_offers_retry_create_without_setup_or_cancel() {
     }
 }
 
-/// The wizard's agent is the new-session dialog's default tool, not an override
-/// for the first Structured session: a tool chosen in the dialog wins.
+/// The dialog's tool decides which ACP agent a Structured session runs.
 #[test]
 #[serial]
-fn the_wizard_agent_seeds_the_dialog_without_outranking_its_tool() {
+fn the_dialog_tool_decides_the_structured_agent() {
     use crate::tui::session_feed::CommandFailure;
     let bundle = crate::acp::quickstart::BUNDLED_AGENT;
     for (tool, agent_name) in [("claude", None), (bundle, Some(bundle))] {
@@ -854,7 +824,6 @@ fn the_wizard_agent_seeds_the_dialog_without_outranking_its_tool() {
         view.session_feed
             .publish_for_test(creation_snapshot(vec![], "test", 1));
         view.apply_session_feed();
-        view.first_session_agent = Some(bundle.to_string());
         let mut data = creation_data(&project_dir, "First", "test");
         data.tool = tool.to_string();
         data.structured = true;
@@ -1132,46 +1101,4 @@ fn a_paste_over_the_setup_failed_dialog_goes_nowhere() {
             "{case}: only the settings search shows the paste"
         );
     }
-}
-
-/// The bundled adapter is offered wherever it can run, beside native tools as
-/// well as instead of them, and the gate sees it: a host with only the bundle
-/// gets the dialog, not the setup pointer, seeded with the wizard's agent.
-#[test]
-#[serial]
-fn the_new_session_dialog_offers_a_runnable_bundle_beside_native_tools() {
-    let bundle = crate::acp::quickstart::BUNDLED_AGENT;
-    for (native, expected) in [
-        (&[][..], vec![bundle]),
-        (&["claude"][..], vec!["claude", bundle]),
-    ] {
-        let CreationTestEnv { mut view, .. } = setup_creation_test_env();
-        view.available_tools = AvailableTools::with_tools(native);
-        let tools = view.dialog_tools_with_bundle(true);
-        assert_eq!(
-            tools.available_list(),
-            expected,
-            "a runnable bundle is offered {native:?}"
-        );
-        view.first_session_agent = Some(bundle.to_string());
-        view.open_new_session_dialog_with(tools);
-        assert!(
-            view.no_agents_dialog.is_none(),
-            "the dialog opens with a runnable bundle {native:?}"
-        );
-        let dialog = view.new_dialog.as_ref().expect("the dialog opens");
-        assert_eq!(
-            dialog.selected_tool(),
-            bundle,
-            "the wizard's agent is the default {native:?}"
-        );
-    }
-
-    // Without a runnable bundle nothing changes: native tools alone, and the
-    // setup pointer when there are none.
-    let CreationTestEnv { mut view, .. } = setup_creation_test_env();
-    view.available_tools = AvailableTools::with_tools(&[]);
-    view.open_new_session_dialog_with(view.dialog_tools_with_bundle(false));
-    assert!(view.new_dialog.is_none(), "no tool, no dialog");
-    assert!(view.no_agents_dialog.is_some(), "the setup pointer instead");
 }

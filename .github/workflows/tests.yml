@@ -6,6 +6,8 @@ on:
   # No branch filter: stacked PRs also need checks.
   pull_request:
   merge_group:
+  # Lets the release gate re-run this workflow on a tagged commit.
+  workflow_dispatch:
 
 # The event keeps a queue run and the push of its fast-forwarded commit apart.
 # Queue generations have distinct refs; cancel-obsolete-queue-runs handles them.
@@ -75,10 +77,10 @@ jobs:
       # Hosted 16 GiB runners cannot fit concurrent root lib/test compilers.
       # Keep larger RunsOn runners and the smaller bare-core leg unchanged.
       CARGO_BUILD_JOBS: ${{ (matrix.leg == 'core-rest' || matrix.leg == 'web-e2e') && (github.event.pull_request.head.repo.fork || github.repository != 'agent-of-empires/agent-of-empires' || vars.RUNS_ON_DISABLED == 'true') && '1' || 'default' }}
-      # A missing required tool (tmux, node, jq, python3, curl, perl, ACP shim)
-      # fails its test instead of skipping it. Every leg installs or provides
-      # the first four below; the ACP shim deps are only probed by the
-      # integration tests that core-rest runs.
+      # A missing required tool (tmux, node, jq, python3, curl, perl, ACP shim,
+      # aoe-agent adapter) fails its test instead of skipping it. Every leg
+      # installs or provides the first four below; the ACP shim and adapter deps
+      # are only probed by the integration tests that core-rest runs.
       AOE_REQUIRE_TOOLS: '1'
     strategy:
       fail-fast: false
@@ -101,6 +103,7 @@ jobs:
           cache-dependency-path: |
             web/package-lock.json
             acp-worker/test-shim/package-lock.json
+            acp-worker/aoe-agent/package-lock.json
       - name: Validate web lockfile
         if: matrix.leg == 'web-e2e'
         working-directory: web
@@ -110,16 +113,22 @@ jobs:
       - uses: $/.github/actions/kache
         with:
           manifest-key: test-${{ matrix.leg }}
-      - uses: taiki-e/install-action@v2.90.8
+      - uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest
+      # Both runner images ship these. Installing only what is missing keeps the
+      # job independent of the package servers.
       - name: Install runtime test prerequisites
-        run: sudo apt-get update && sudo apt-get install -y tmux jq python3
+        run: |
+          dpkg -s tmux jq python3 >/dev/null 2>&1 ||
+            { sudo apt-get update && sudo apt-get install -y tmux jq python3; }
       - name: Check tmux
         run: tmux -V
       - name: Install isolated namespace test prerequisites
         if: matrix.leg == 'core-rest' || matrix.leg == 'web-e2e'
-        run: sudo apt-get install -y bubblewrap iproute2 apparmor
+        run: |
+          dpkg -s bubblewrap iproute2 apparmor >/dev/null 2>&1 ||
+            { sudo apt-get update && sudo apt-get install -y bubblewrap iproute2 apparmor; }
       # RunsOn appends `. /etc/environment` to /etc/profile, so every login shell
       # resets PATH and aoe's login-shell launches lose the e2e stub dirs.
       - name: Keep inherited PATH in login shells
@@ -147,6 +156,27 @@ jobs:
         if: matrix.leg == 'core-rest'
         working-directory: acp-worker/test-shim
         run: npm ci
+      # tests/integration/acp_aoe_agent.rs spawns the in-tree aoe-agent adapter,
+      # which needs the same deps installed; AOE_REQUIRE_TOOLS=1 above turns a
+      # missing-dep skip into a failure, so core-rest proves the adapter tests
+      # ran rather than skip silently.
+      - name: Install aoe-agent adapter deps
+        if: matrix.leg == 'core-rest'
+        working-directory: acp-worker/aoe-agent
+        run: npm ci
+      # GitHub-hosted runners have 16 GB of memory and 3 GB of swap. rustc takes
+      # about 15 GB for the lib tests alone, and a runner that runs out of memory
+      # hangs until the job times out. /mnt is a separate disk on some runners and
+      # on the root disk on the rest; both have room.
+      - name: Add swap (GitHub-hosted)
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo fallocate -l 8G /mnt/aoe-swapfile
+          sudo chmod 600 /mnt/aoe-swapfile
+          sudo mkswap /mnt/aoe-swapfile
+          sudo swapon /mnt/aoe-swapfile
+          free -m
+          df -h / /mnt
       # Built before the 10 minute suite so a bad download fails fast.
       - name: Cache tmux 3.8
         id: tmux-vt-cache
@@ -158,6 +188,7 @@ jobs:
       - name: Install tmux 3.8 for VT revocation
         if: matrix.leg == 'web-e2e' && steps.tmux-vt-cache.outputs.cache-hit != 'true'
         run: |
+          sudo apt-get update
           sudo apt-get install -y build-essential bison libevent-dev libncurses-dev pkg-config
           cd "$RUNNER_TEMP"
           curl -fsSLO --retry 5 --retry-all-errors --retry-delay 3 https://github.com/tmux/tmux/releases/download/3.8/tmux-3.8.tar.gz
@@ -178,7 +209,12 @@ jobs:
       # trade wall time for flake risk on tests that wait on an ACP handshake.
       - name: Build tests (web, e2e)
         if: matrix.leg == 'web-e2e'
-        run: python3 .github/scripts/nix-build-diagnostics.py cargo test --features web,e2e-tests --test e2e --test integration --lib --no-run
+        run: |
+          # Compile lib tests first on memory-limited hosted runners.
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            python3 .github/scripts/nix-build-diagnostics.py cargo test --features web,e2e-tests --lib --no-run
+          fi
+          python3 .github/scripts/nix-build-diagnostics.py cargo test --features web,e2e-tests --test e2e --test integration --lib --no-run
       - name: Cargo test (web, e2e only)
         if: matrix.leg == 'web-e2e' && github.event_name != 'push'
         env:
@@ -260,13 +296,23 @@ jobs:
               > "$RUNNER_TEMP/no-node/$stub"
             chmod +x "$RUNNER_TEMP/no-node/$stub"
           done
-          PATH="$RUNNER_TEMP/no-node:$PATH" python3 .github/scripts/nix-build-diagnostics.py cargo nextest run --no-run
+          export PATH="$RUNNER_TEMP/no-node:$PATH"
+          # Lib tests first, as in the web-e2e build. It stays in this step so
+          # build.rs never runs without the stubs.
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            python3 .github/scripts/nix-build-diagnostics.py cargo nextest run --lib --no-run
+          fi
+          python3 .github/scripts/nix-build-diagnostics.py cargo nextest run --no-run
       - name: Cargo test (default features, everything except e2e)
         if: matrix.leg == 'core-rest' && github.event_name != 'push'
         # Echo the temp root so a silently-dropped TMPDIR is visible in the log
         # rather than passing as a green run with the guard gone.
         run: |
           echo "TMPDIR=${TMPDIR:-unset}"
+          for term in keeps_command_words_separate exec_shell_argv; do
+            listed="$(cargo nextest list --lib -E "test($term)" --message-format oneline)"
+            grep -q "$term" <<<"$listed" || { echo "missing shell-argv test: $term"; exit 1; }
+          done
           cargo nextest run --no-fail-fast
       - name: Exercise bounded plugin staging
         if: matrix.leg == 'core-rest' && github.event_name != 'push'
@@ -471,7 +517,7 @@ jobs:
     permissions:
       contents: read
     # Allow cold compilation and both test stages within a bounded job.
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       # A missing required tool (tmux, node, jq, python3, curl, perl) fails its
       # test instead of skipping it.
@@ -506,16 +552,24 @@ jobs:
           python3 --version
       - name: Check tmux
         run: tmux -V
-      - uses: taiki-e/install-action@v2.90.8
+      - uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: '22'
-      # Two steps so the two crate compiles (lib, then lib tests) never run at
-      # once: together they overflow the hosted runner's 7 GB and swap.
+      - name: Machine (GitHub-hosted)
+        if: runner.environment == 'github-hosted'
+        run: sysctl machdep.cpu.brand_string hw.ncpu hw.memsize
       - name: Build lib and bins (macOS)
         run: cargo nextest run --features e2e-tests --bins --no-run
+      # On the hosted 3-core, 7 GB Mac the one rustc building the lib tests
+      # swaps with parallel codegen; alone with one job it takes half as long.
+      - name: Build lib tests alone (GitHub-hosted)
+        if: runner.environment == 'github-hosted'
+        env:
+          CARGO_BUILD_JOBS: '1'
+        run: cargo nextest run --features e2e-tests --lib --no-run
       - name: Build tests (macOS)
         run: |
           cargo nextest run --features e2e-tests --lib --bins --test integration --no-run
@@ -785,7 +839,7 @@ jobs:
         with:
           manifest-key: playwright-live
       - name: Install tmux
-        run: sudo apt-get update && sudo apt-get install -y tmux
+        run: dpkg -s tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
       # Debug build instead of --release: --release with LTO and
       # codegen-units=1 cost ~6 min on the GitHub runner; debug builds
       # the same binary in ~2 min with no relevant runtime difference

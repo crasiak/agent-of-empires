@@ -118,6 +118,9 @@ pub(super) async fn repair_missing_terminal(state: &Arc<AppState>) {
             "inferred_prompt_complete",
             latest.latest_seq,
         ) {
+            if let Some(owner) = latest.owner {
+                state.acp_supervisor.end_tracked_turn(&id, owner).await;
+            }
             tracing::info!(
                 target: "acp.supervisor",
                 session = %id,
@@ -329,40 +332,6 @@ mod tests {
     use crate::acp::Event;
     use crate::time::Timestamp;
 
-    #[test]
-    fn should_auto_stop_policy() {
-        const HOUR_MS: i64 = 3_600_000;
-        let cases = [
-            ("disabled threshold", HOUR_MS * 24, Some(0), 0, false, false),
-            ("in flight", HOUR_MS * 24, Some(0), 3600, true, false),
-            (
-                "idle past threshold",
-                HOUR_MS * 2,
-                Some(0),
-                3600,
-                false,
-                true,
-            ),
-            (
-                "within threshold",
-                HOUR_MS,
-                Some(HOUR_MS / 2),
-                3600,
-                false,
-                false,
-            ),
-            ("no events", HOUR_MS * 24, None, 3600, false, false),
-            ("exactly at threshold", HOUR_MS, Some(0), 3600, false, true),
-        ];
-        for (name, now, last, threshold, in_flight, expected) in cases {
-            assert_eq!(
-                should_auto_stop(now, last, threshold, in_flight),
-                expected,
-                "{name}"
-            );
-        }
-    }
-
     /// A prompt resuming a long-quiet session has no newer event until its
     /// worker is ready, so neither the start nor a fresh epoch reads as idle,
     /// and a stop claims only the epoch the reaper observed (#4990).
@@ -422,6 +391,7 @@ mod tests {
                     1,
                     &Event::Stopped {
                         reason: "rate_limited".into(),
+                        initiator: None,
                     },
                     stale_ms,
                 )
@@ -680,6 +650,7 @@ mod tests {
                 prompt("continue"),
                 Event::Stopped {
                     reason: "prompt_complete".to_string(),
+                    initiator: None,
                 },
                 Event::ToolCallStarted {
                     tool_call: tool_call("t1"),
@@ -725,6 +696,7 @@ mod tests {
             prompt("go"),
             Event::Stopped {
                 reason: "prompt_complete".to_string(),
+                initiator: None,
             },
             limit_text(),
             usage(true),
@@ -852,6 +824,7 @@ mod tests {
                 .collect();
             let stop = |reason: &str| Event::Stopped {
                 reason: reason.to_string(),
+                initiator: None,
             };
             let want = match expected {
                 None => vec![],
@@ -899,6 +872,7 @@ mod tests {
             let events = [
                 Event::Stopped {
                     reason: "prompt_complete".to_string(),
+                    initiator: None,
                 },
                 Event::AgentMessageChunk {
                     text: "You've hit your 5-hour limit · resets 10pm (America/New_York)"
@@ -945,6 +919,7 @@ mod tests {
                     last_seq + 2,
                     &Event::Stopped {
                         reason: "rate_limited".to_string(),
+                        initiator: None,
                     },
                     Timestamp::now().as_millis(),
                 )

@@ -81,6 +81,7 @@ async fn deliver(request: BulkSendRequest) -> BulkSendResult {
                 .prompt(
                     &target.id,
                     &request.message,
+                    None,
                     true,
                     crate::daemon::PromptOrigin::Tui,
                 )

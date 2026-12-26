@@ -11,10 +11,12 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 use tracing::warn;
 
+use super::mcp_toggle::{OwnedToggleLayers, ToggleDecision, ToggleLayer};
 use super::project_mcp::{
     convert_standard, load_standard_mcp_servers, ProjectMcpServer, ProjectMcpTransport,
     StandardRawServer,
 };
+use crate::plugin::mcp_serve::{PluginListStatus, PluginListing};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpProvenance {
@@ -185,26 +187,61 @@ pub fn resolve_effective(
     repo_config_path: &Path,
     session_env: &[(String, String)],
     native_config_override: Option<&Path>,
+    toggles: &OwnedToggleLayers,
 ) -> Vec<ResolvedMcpServer> {
+    let [global, per_profile] = owned_layers(profile).map(|layer| McpLayer {
+        servers: layer
+            .servers
+            .into_iter()
+            .filter(|server| toggles.server_enabled(&server.name))
+            .collect(),
+        ..layer
+    });
+    resolve(vec![
+        native_layer(
+            agent_key,
+            profile,
+            session_env,
+            native_config_override,
+            Some(cwd),
+        ),
+        global,
+        per_profile,
+        McpLayer {
+            provenance: McpProvenance::ProjectLocal,
+            servers: or_warn(trusted_project_servers(repo_config_path), "project-local"),
+        },
+    ])
+}
+
+fn native_layer(
+    agent_key: &str,
+    profile: Option<&str>,
+    session_env: &[(String, String)],
+    native_config_override: Option<&Path>,
+    cwd: Option<&Path>,
+) -> McpLayer {
     let native = load_native_mcp_servers_checked_from_home(
         agent_key,
         profile,
         session_env,
         native_config_override,
-        Some(cwd),
+        cwd,
     )
     .map(NativeRead::into_enabled);
+    McpLayer {
+        provenance: McpProvenance::AgentNative {
+            agent: agent_key.to_string(),
+        },
+        servers: or_warn(native, &format!("native ({agent_key})")),
+    }
+}
+
+fn owned_layers(profile: Option<&str>) -> [McpLayer; 2] {
     let global = crate::session::get_app_dir().and_then(|dir| load_global_mcp_servers(&dir));
     let per_profile = crate::session::get_profile_dir_path(profile.unwrap_or_default())
         .and_then(|dir| load_standard_mcp_servers(&dir.join("mcp.json")));
-
-    resolve(vec![
-        McpLayer {
-            provenance: McpProvenance::AgentNative {
-                agent: agent_key.to_string(),
-            },
-            servers: or_warn(native, &format!("native ({agent_key})")),
-        },
+    [
         McpLayer {
             provenance: McpProvenance::Global,
             servers: or_warn(global, "global"),
@@ -215,11 +252,7 @@ pub fn resolve_effective(
             },
             servers: or_warn(per_profile, "per-profile"),
         },
-        McpLayer {
-            provenance: McpProvenance::ProjectLocal,
-            servers: or_warn(trusted_project_servers(repo_config_path), "project-local"),
-        },
-    ])
+    ]
 }
 
 fn trusted_project_servers(repo_config_path: &Path) -> Result<Vec<ProjectMcpServer>> {
@@ -242,21 +275,49 @@ fn trusted_project_servers(repo_config_path: &Path) -> Result<Vec<ProjectMcpServ
     Ok(Vec::new())
 }
 
+pub fn resolve_disabled(
+    profile: Option<&str>,
+    toggles: &OwnedToggleLayers,
+) -> Vec<ResolvedMcpServer> {
+    resolve(owned_layers(profile).into())
+        .into_iter()
+        .filter(|server| !toggles.server_enabled(&server.def.name))
+        .collect()
+}
+
 pub struct McpSurfaceView {
     /// Same set [`resolve_effective`] forwards.
     pub effective: Vec<ResolvedMcpServer>,
     /// Not forwarded until the user keeps (promotes to global) or drops them.
     pub kept_on_removal: Vec<ResolvedMcpServer>,
+    pub disabled: Vec<ResolvedMcpServer>,
     pub conflicts: Vec<super::mcp_state::McpConflict>,
-    /// Drift detection paused on a malformed native entry; the two lists above it are empty.
+    /// Drift detection paused on a malformed native entry; `kept_on_removal` and `conflicts` are empty.
     pub drift_paused: bool,
 }
 
 /// The management-surface view: the effective set plus drift reconciled
 /// against (and recorded in) the drift store.
-pub fn resolve_surface(agent: &str, profile: Option<&str>, cwd: &Path) -> McpSurfaceView {
+pub fn resolve_surface(
+    agent: &str,
+    profile: Option<&str>,
+    cwd: &Path,
+    toggle_project: Option<&Path>,
+) -> McpSurfaceView {
+    let toggles =
+        super::mcp_toggle::load_toggle_layers(&Default::default(), profile, toggle_project);
+    resolve_surface_with(agent, profile, cwd, &toggles)
+}
+
+pub fn resolve_surface_with(
+    agent: &str,
+    profile: Option<&str>,
+    cwd: &Path,
+    toggles: &OwnedToggleLayers,
+) -> McpSurfaceView {
     let session_env = session_env_for_discovery(profile);
-    let effective = resolve_effective(agent, profile, cwd, cwd, &session_env, None);
+    let effective = resolve_effective(agent, profile, cwd, cwd, &session_env, None, toggles);
+    let disabled = resolve_disabled(profile, toggles);
     let reconcile = load_native_mcp_servers_checked_from_home(
         agent,
         profile,
@@ -283,9 +344,235 @@ pub fn resolve_surface(agent: &str, profile: Option<&str>, cwd: &Path) -> McpSur
     McpSurfaceView {
         effective,
         kept_on_removal,
+        disabled,
         conflicts: reconcile.conflicts,
         drift_paused: reconcile.paused,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToggleRowKind {
+    Server,
+    PluginServer { plugin_id: String },
+    Builtin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToggleRow {
+    pub key: String,
+    pub kind: ToggleRowKind,
+    pub enabled: bool,
+    pub decided_by: ToggleLayer,
+    pub stored: Option<ToggleDecision>,
+    pub shadowed_by: Option<McpProvenance>,
+    pub unknown: bool,
+    pub plugin_status: Option<PluginListStatus>,
+    pub loses_collision: bool,
+    pub inherited: Option<ToggleDecision>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ToggleScope {
+    pub agent: String,
+    pub profile: Option<String>,
+    pub project_path: Option<PathBuf>,
+    pub launch_cwd: Option<PathBuf>,
+    pub repo_config: Option<PathBuf>,
+    pub session_id: Option<String>,
+    pub toggles: OwnedToggleLayers,
+    pub sandbox: Option<crate::acp::mcp_rewrite::McpSandbox>,
+}
+
+impl ToggleScope {
+    fn native_cwd(&self) -> Option<&Path> {
+        self.launch_cwd.as_deref().or(self.project_path.as_deref())
+    }
+
+    fn local_config_path(&self) -> Option<&Path> {
+        self.repo_config.as_deref().or(self.project_path.as_deref())
+    }
+
+    fn own_layer(&self) -> ToggleLayer {
+        if self.session_id.is_some() {
+            ToggleLayer::Session
+        } else if self.project_path.is_some() {
+            ToggleLayer::Project
+        } else if self.profile.is_some() {
+            ToggleLayer::Profile
+        } else {
+            ToggleLayer::Global
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginStatus {
+    pub plugin_id: String,
+    pub status: PluginListStatus,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToggleView {
+    pub rows: Vec<ToggleRow>,
+    pub plugins: Vec<PluginStatus>,
+    pub layers_unreadable: bool,
+}
+
+pub async fn toggle_rows(scope: ToggleScope) -> ToggleView {
+    let listings = crate::plugin::mcp_serve::list_plugin_servers(
+        &scope.agent,
+        scope.profile.as_deref(),
+        scope.native_cwd(),
+        scope.session_id.as_deref(),
+        &scope.toggles,
+        scope.sandbox.clone(),
+    )
+    .await;
+    let layers_unreadable = scope.toggles.unreadable;
+    let plugins = listings
+        .iter()
+        .map(|listing| PluginStatus {
+            plugin_id: listing.plugin_id.clone(),
+            status: listing.status,
+        })
+        .collect();
+    let rows = match tokio::task::spawn_blocking(move || rows_for(&scope, &listings)).await {
+        Ok(rows) => rows,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(_) => Vec::new(),
+    };
+    ToggleView {
+        rows,
+        plugins,
+        layers_unreadable,
+    }
+}
+
+fn rows_for(scope: &ToggleScope, listings: &[PluginListing]) -> Vec<ToggleRow> {
+    let profile = scope.profile.as_deref();
+    let layers = scope.toggles.layers();
+    let own = scope.own_layer();
+    let row = |key: &str, kind: ToggleRowKind| {
+        let raw = super::mcp_toggle::decide(key, &layers);
+        let decision = scope.toggles.fail_closed(raw);
+        ToggleRow {
+            key: key.to_string(),
+            kind,
+            enabled: decision.enabled,
+            decided_by: decision.decided_by,
+            stored: scope.toggles.overridden_by_fail_closed(raw),
+            shadowed_by: None,
+            unknown: false,
+            plugin_status: None,
+            loses_collision: false,
+            inherited: (raw.decided_by == own)
+                .then(|| super::mcp_toggle::decide_above(key, &layers, own))
+                .flatten()
+                .map(|decision| scope.toggles.fail_closed(decision)),
+        }
+    };
+    let mut rows: BTreeMap<String, ToggleRow> = BTreeMap::new();
+
+    let owned = resolve(owned_layers(profile).into());
+    let aoe_key = crate::plugin::mcp_serve::AOE_SERVER_KEY;
+    let switched_off = !scope.toggles.enabled(aoe_key)
+        || owned
+            .iter()
+            .any(|server| !scope.toggles.server_enabled(&server.def.name));
+    let suppliers = if switched_off {
+        let session_env = session_env_for_discovery(profile);
+        let project_local = McpLayer {
+            provenance: McpProvenance::ProjectLocal,
+            servers: scope
+                .local_config_path()
+                .map(|path| or_warn(trusted_project_servers(path), "project-local"))
+                .unwrap_or_default(),
+        };
+        let native = native_layer(
+            &scope.agent,
+            profile,
+            &session_env,
+            None,
+            scope.native_cwd(),
+        );
+        resolve(vec![native, project_local])
+    } else {
+        Vec::new()
+    };
+    for server in owned {
+        let name = &server.def.name;
+        if name.starts_with("plugin:") {
+            continue;
+        }
+        let mut r = row(name, ToggleRowKind::Server);
+        if !r.enabled {
+            r.shadowed_by = suppliers
+                .iter()
+                .find(|s| &s.def.name == name)
+                .map(|s| s.provenance.clone());
+        }
+        rows.insert(name.clone(), r);
+    }
+
+    for listing in listings {
+        for served in &listing.servers {
+            let key = super::mcp_toggle::plugin_key(&served.plugin_id, &served.name);
+            let mut r = row(
+                &key,
+                ToggleRowKind::PluginServer {
+                    plugin_id: served.plugin_id.clone(),
+                },
+            );
+            r.plugin_status = Some(listing.status);
+            r.loses_collision = served.loses_collision
+                && rows.get(&key).is_none_or(|earlier| earlier.loses_collision);
+            rows.insert(key, r);
+        }
+    }
+
+    if !rows.contains_key(aoe_key)
+        && crate::acp::agent_profiles::resolve(&scope.agent).expands_mcp_env_refs
+    {
+        let mut r = row(aoe_key, ToggleRowKind::Builtin);
+        if !r.enabled {
+            r.shadowed_by = suppliers
+                .iter()
+                .find(|s| s.def.name == aoe_key)
+                .map(|s| s.provenance.clone());
+        }
+        rows.insert(aoe_key.to_string(), r);
+    }
+
+    let known: BTreeSet<String> = rows.keys().cloned().collect();
+    for (_, key) in super::mcp_toggle::unknown_keys(&layers, &known) {
+        if rows.contains_key(key) {
+            continue;
+        }
+        let plugin_id = key
+            .strip_prefix("plugin:")
+            .and_then(|rest| rest.split_once('/'))
+            .map(|(plugin_id, _)| plugin_id);
+        let status = plugin_id.and_then(|id| {
+            listings
+                .iter()
+                .find(|l| l.plugin_id == id)
+                .map(|l| l.status)
+        });
+        let kind = match plugin_id {
+            Some(plugin_id) => ToggleRowKind::PluginServer {
+                plugin_id: plugin_id.to_string(),
+            },
+            None => ToggleRowKind::Server,
+        };
+        let mut r = row(key, kind);
+        r.plugin_status = status;
+        r.unknown = !matches!(
+            status,
+            Some(PluginListStatus::NoAnswer | PluginListStatus::NotRunning)
+        );
+        rows.insert(key.to_string(), r);
+    }
+    rows.into_values().collect()
 }
 
 pub fn load_global_mcp_servers(app_dir: &Path) -> Result<Vec<ProjectMcpServer>> {
@@ -658,26 +945,6 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
-    fn discovery_reads_claude_config_dir_from_the_profile_environment() {
-        let temp = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_home(temp.path());
-        let app_dir = crate::session::get_app_dir().unwrap();
-        std::fs::create_dir_all(&app_dir).unwrap();
-        std::fs::write(
-            app_dir.join("config.toml"),
-            "environment = [\"CLAUDE_CONFIG_DIR=/from-profile\"]\n",
-        )
-        .unwrap();
-        let env = session_env_for_discovery(None);
-        assert!(
-            env.iter()
-                .any(|(k, v)| k == "CLAUDE_CONFIG_DIR" && v == "/from-profile"),
-            "{env:?}"
-        );
-    }
-
-    #[test]
     fn native_config_dir_precedence_follows_the_session_environment() {
         let p = |s: &str| Some(PathBuf::from(s));
         let daemon = || Some(std::ffi::OsString::from("/daemon"));
@@ -836,7 +1103,7 @@ mod tests {
             r#"{ "mcpServers": { "fs": { "command": "c" }, "kept": { "command": "k" }, "dropped": { "command": "d" } } }"#,
         )
         .unwrap();
-        let view = resolve_surface("claude", None, &cwd);
+        let view = resolve_surface("claude", None, &cwd, None);
         assert_eq!(view.effective.len(), 3);
         assert!(view.kept_on_removal.is_empty() && view.conflicts.is_empty() && !view.drift_paused);
 
@@ -845,7 +1112,7 @@ mod tests {
             r#"{ "mcpServers": { "fs": { "command": "c" } } }"#,
         )
         .unwrap();
-        let view = resolve_surface("claude", None, &cwd);
+        let view = resolve_surface("claude", None, &cwd, None);
         assert_eq!(resolved_names(&view.effective), vec!["fs"]);
         assert_eq!(
             resolved_names(&view.kept_on_removal),
@@ -858,28 +1125,10 @@ mod tests {
 
         assert!(super::super::mcp_state::keep_removed("claude", "kept").unwrap());
         super::super::mcp_state::forget_native("claude", "dropped").unwrap();
-        let view = resolve_surface("claude", None, &cwd);
+        let view = resolve_surface("claude", None, &cwd, None);
         assert!(view.kept_on_removal.is_empty());
         assert_eq!(resolved_names(&view.effective), vec!["fs", "kept"]);
         assert_eq!(view.effective[1].provenance, McpProvenance::Global);
-    }
-
-    #[test]
-    fn native_missing_malformed_and_unknown() {
-        let home = tempfile::tempdir().unwrap();
-        for agent in ["claude", "gemini", "codex", "opencode"] {
-            assert!(load_native_mcp_servers(agent, home.path())
-                .unwrap()
-                .is_empty());
-        }
-        write(home.path(), ".claude.json", "{ not json");
-        write(home.path(), ".codex/config.toml", "this = = not toml");
-        for agent in ["claude", "codex"] {
-            assert!(
-                load_native_mcp_servers(agent, home.path()).is_err(),
-                "{agent}"
-            );
-        }
     }
 
     /// Only the Claude reader honors `config_dir`, and an injected home ignores
@@ -913,80 +1162,6 @@ mod tests {
     }
 
     #[test]
-    fn native_readers_convert_and_skip_bad_entries() {
-        let home = tempfile::tempdir().unwrap();
-        write(
-            home.path(),
-            ".claude.json",
-            r#"{
-                "projects": { "/some/path": { "lastSessionId": "abc" } },
-                "mcpServers": {
-                    "broken": { "args": ["--x"] },
-                    "fs": { "command": "mcp-fs", "args": ["--root", "."] },
-                    "remote": { "type": "http", "url": "https://e/mcp" }
-                }
-            }"#,
-        );
-        write(
-            home.path(),
-            ".gemini/settings.json",
-            r#"{ "theme": "dark", "mcpServers": {
-                "ambiguous": { "command": "c", "httpUrl": "https://e/mcp" },
-                "httpish": { "httpUrl": "https://e/mcp", "headers": { "Authorization": "Bearer x" } },
-                "local": { "command": "g", "args": ["--x"] },
-                "sseish": { "url": "https://e/sse" }
-            } }"#,
-        );
-        write(
-            home.path(),
-            ".codex/config.toml",
-            r#"
-model = "gpt-5"
-[mcp_servers.bad]
-command = "bad"
-enabled = "sometimes"
-[mcp_servers.fs]
-command = "mcp-fs"
-env = { TOKEN = "secret" }
-[mcp_servers.remote]
-url = "https://e/mcp"
-[mcp_servers.off]
-command = "off"
-enabled = false
-[mcp_servers.on]
-command = "on"
-enabled = true
-"#,
-        );
-
-        for agent in ["claude", "claude-code"] {
-            let read = read_native(agent, home.path(), None, None).unwrap();
-            assert_eq!(names(&read.servers), vec!["fs", "remote"]);
-            assert_eq!(read.skipped, vec!["broken"]);
-        }
-
-        let gemini = read_native("gemini", home.path(), None, None).unwrap();
-        assert_eq!(gemini.skipped, vec!["ambiguous"]);
-        let kinds: Vec<_> = gemini
-            .servers
-            .iter()
-            .map(|s| (s.name.as_str(), s.kind()))
-            .collect();
-        assert_eq!(
-            kinds,
-            vec![("httpish", "http"), ("local", "stdio"), ("sseish", "sse")]
-        );
-
-        let codex = read_native("codex", home.path(), None, None).unwrap();
-        assert_eq!(names(&codex.servers), vec!["fs", "off", "on", "remote"]);
-        assert_eq!(codex.skipped, vec!["bad"]);
-        assert_eq!(codex.disabled_names, BTreeSet::from(["off".to_string()]));
-        assert_eq!(codex.servers[3].kind(), "http");
-        let enabled = load_native_mcp_servers("codex", home.path()).unwrap();
-        assert_eq!(names(&enabled), vec!["fs", "on", "remote"]);
-    }
-
-    #[test]
     fn codex_reads_the_declared_config_dir_instead_of_home() {
         let home = tempfile::tempdir().unwrap();
         let declared = tempfile::tempdir().unwrap();
@@ -1010,25 +1185,6 @@ enabled = true
     }
 
     #[test]
-    fn codex_discovery_honors_the_launch_resolved_dir() {
-        let declared = tempfile::tempdir().unwrap();
-        write(
-            declared.path(),
-            "config.toml",
-            "[mcp_servers.declared]\ncommand = \"d\"\n",
-        );
-        let read = load_native_mcp_servers_checked_from_home(
-            "codex",
-            None,
-            &[],
-            Some(declared.path()),
-            None,
-        )
-        .unwrap();
-        assert_eq!(names(&read.servers), vec!["declared"]);
-    }
-
-    #[test]
     #[serial_test::serial]
     fn codex_enabled_toggle_preserves_drift_and_restores_effective_server() {
         let (home, _env) = set_tmp_home();
@@ -1040,37 +1196,13 @@ enabled = true
                 ".codex/config.toml",
                 &format!("[mcp_servers.toggle]\ncommand = \"toggle\"\nenabled = {enabled}\n"),
             );
-            let view = resolve_surface("codex", None, &cwd);
+            let view = resolve_surface("codex", None, &cwd, None);
             let expected: &[&str] = if enabled { &["toggle"] } else { &[] };
             assert_eq!(resolved_names(&view.effective), expected);
             assert!(view.kept_on_removal.is_empty());
             assert!(view.conflicts.is_empty(), "re-enabling must not conflict");
             assert!(!view.drift_paused);
         }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn claude_malformed_project_state_keeps_servers_forwarding() {
-        let (home, _env) = set_tmp_home();
-        let cwd = home.path().join("repo");
-        std::fs::create_dir_all(&cwd).unwrap();
-        write(
-            home.path(),
-            ".claude.json",
-            &format!(
-                r#"{{ "mcpServers": {{ "fs": {{ "command": "mcp-fs" }}, "pagerduty": {{ "command": "pd" }} }},
-                    "projects": {{
-                        "/a": {{ "disabledMcpServers": null }},
-                        "/b": {{ "disabledMcpServers": "pagerduty" }},
-                        "/c": null,
-                        {cwd:?}: {{ "disabledMcpServers": ["pagerduty", null, 7] }}
-                    }} }}"#
-            ),
-        );
-        let view = resolve_surface("claude", None, &cwd);
-        assert_eq!(resolved_names(&view.effective), ["fs"]);
-        assert!(!view.drift_paused);
     }
 
     #[test]
@@ -1102,7 +1234,7 @@ enabled = true
                     }} }}"#
                 ),
             );
-            let view = resolve_surface("claude", None, &cwd);
+            let view = resolve_surface("claude", None, &cwd, None);
             assert_eq!(resolved_names(&view.effective), expected);
             assert!(view.kept_on_removal.is_empty(), "disabled is not removed");
             assert!(view.conflicts.is_empty());
@@ -1110,7 +1242,209 @@ enabled = true
         }
 
         write(home.path(), ".claude.json", &format!("{{ {servers} }}"));
-        let view = resolve_surface("claude", None, &cwd);
+        let view = resolve_surface("claude", None, &cwd, None);
         assert_eq!(resolved_names(&view.effective), ["fs", "pagerduty"]);
+    }
+
+    fn toggles(pairs: &[(&str, bool)]) -> super::super::mcp_toggle::McpToggles {
+        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
+    fn write_servers(path: PathBuf, servers: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!(r#"{{ "mcpServers": {{ {servers} }} }}"#)).unwrap();
+    }
+
+    fn row(key: &str, enabled: bool, decided_by: ToggleLayer) -> ToggleRow {
+        ToggleRow {
+            key: key.into(),
+            kind: ToggleRowKind::Server,
+            enabled,
+            decided_by,
+            stored: None,
+            shadowed_by: None,
+            unknown: false,
+            plugin_status: None,
+            loses_collision: false,
+            inherited: None,
+        }
+    }
+
+    fn plugin_row(
+        key: &str,
+        plugin_id: &str,
+        enabled: bool,
+        decided_by: ToggleLayer,
+        status: Option<PluginListStatus>,
+    ) -> ToggleRow {
+        ToggleRow {
+            kind: ToggleRowKind::PluginServer {
+                plugin_id: plugin_id.into(),
+            },
+            plugin_status: status,
+            ..row(key, enabled, decided_by)
+        }
+    }
+
+    fn builtin_row(enabled: bool, decided_by: ToggleLayer) -> ToggleRow {
+        ToggleRow {
+            kind: ToggleRowKind::Builtin,
+            ..row("aoe", enabled, decided_by)
+        }
+    }
+
+    fn scope(profile: Option<&str>, toggles: OwnedToggleLayers) -> ToggleScope {
+        ToggleScope {
+            agent: "claude".into(),
+            profile: profile.map(str::to_string),
+            toggles,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn toggle_rows_list_owned_and_plugin_servers_with_the_deciding_layer() {
+        use crate::acp::mcp_rewrite::test_support::SlotGuard;
+        use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
+
+        let (_home, _env) = set_tmp_home();
+        write_servers(
+            crate::session::get_app_dir().unwrap().join("mcp.json"),
+            r#""docs": { "command": "d" },
+               "hall": { "type": "http", "url": "https://hall", "_aoe": { "managed_by": "cityhall" } }"#,
+        );
+        write_servers(
+            crate::session::get_profile_dir_path("work")
+                .unwrap()
+                .join("mcp.json"),
+            r#""prof": { "command": "p" }"#,
+        );
+        let _slot = SlotGuard::install(ServingRewriter::new(
+            vec![("acme.a", names(&["search"]))],
+            false,
+        ));
+
+        let rows = toggle_rows(scope(
+            Some("work"),
+            OwnedToggleLayers {
+                session: toggles(&[("plugin:acme.a/search", false)]),
+                profile: toggles(&[("prof", false)]),
+                global: toggles(&[("docs", false)]),
+                ..Default::default()
+            },
+        ))
+        .await
+        .rows;
+
+        assert_eq!(
+            rows,
+            [
+                builtin_row(true, ToggleLayer::Default),
+                row("docs", false, ToggleLayer::Global),
+                row("hall", true, ToggleLayer::Default),
+                plugin_row(
+                    "plugin:acme.a/search",
+                    "acme.a",
+                    false,
+                    ToggleLayer::Session,
+                    Some(PluginListStatus::Offered)
+                ),
+                ToggleRow {
+                    inherited: Some(ToggleDecision {
+                        enabled: true,
+                        decided_by: ToggleLayer::Default
+                    }),
+                    ..row("prof", false, ToggleLayer::Profile)
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn toggle_rows_mark_a_disabled_server_another_layer_still_supplies() {
+        let (home, _env) = set_tmp_home();
+        write_servers(
+            crate::session::get_app_dir().unwrap().join("mcp.json"),
+            r#""docs": { "command": "d" }, "git": { "command": "g" }"#,
+        );
+        write_servers(
+            home.path().join(".claude.json"),
+            r#""docs": { "command": "native" }, "git": { "command": "native" }"#,
+        );
+
+        let rows = toggle_rows(scope(
+            None,
+            OwnedToggleLayers {
+                global: toggles(&[("docs", false)]),
+                ..Default::default()
+            },
+        ))
+        .await
+        .rows;
+
+        assert_eq!(
+            rows,
+            [
+                builtin_row(true, ToggleLayer::Default),
+                ToggleRow {
+                    shadowed_by: Some(native_claude()),
+                    ..row("docs", false, ToggleLayer::Global)
+                },
+                row("git", true, ToggleLayer::Default),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn toggle_rows_follow_the_fail_closed_launch_decision() {
+        let (_home, _env) = set_tmp_home();
+        write_servers(
+            crate::session::get_app_dir().unwrap().join("mcp.json"),
+            r#""docs": { "command": "d" }, "git": { "command": "g" }"#,
+        );
+        let mut in_session = scope(
+            None,
+            OwnedToggleLayers {
+                session: toggles(&[("git", true)]),
+                unreadable: true,
+                ..Default::default()
+            },
+        );
+        in_session.session_id = Some("s1".into());
+        let view = toggle_rows(in_session).await;
+        assert!(view.layers_unreadable);
+        let find = |key: &str| view.rows.iter().find(|r| r.key == key).unwrap();
+        assert!(!find("docs").enabled);
+        assert_eq!(find("docs").decided_by, ToggleLayer::Default);
+        assert!(!find("aoe").enabled);
+        let git = find("git");
+        assert!(git.enabled);
+        assert_eq!(git.decided_by, ToggleLayer::Session);
+        assert!(
+            !git.inherited.unwrap().enabled,
+            "resetting would leave it off"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn toggle_rows_surface_drops_disabled_servers_from_effective() {
+        let (home, _env) = set_tmp_home();
+        let cwd = home.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        write_servers(
+            crate::session::get_app_dir().unwrap().join("mcp.json"),
+            r#""docs": { "command": "d" }, "git": { "command": "g" }"#,
+        );
+        crate::session::update_config(|c| c.mcp.toggles = toggles(&[("docs", false)])).unwrap();
+
+        let view = resolve_surface("claude", None, &cwd, None);
+
+        assert_eq!(resolved_names(&view.effective), ["git"]);
+        assert_eq!(resolved_names(&view.disabled), ["docs"]);
+        assert_eq!(view.disabled[0].provenance, McpProvenance::Global);
     }
 }

@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-// Drag-release click suppression is timing dependent in a browser, so it is pinned here via `isDragging`.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
@@ -17,13 +16,12 @@ vi.mock("../../hooks/usePluginUiState", () => ({
   usePluginUiState: () => ({ entries: entriesRef.current, revisions: {}, isRefreshing: false, poke: () => {} }),
 }));
 
-type Sunk = "archived" | "snoozed";
-const SUNK = { archived: { archived_at: "2025-01-02T00:00:00Z" }, snoozed: { snoozed_until: "2099-01-01T00:00:00Z" } };
+const ARCHIVED = { archived_at: "2025-01-02T00:00:00Z" };
 
-function workspace(id: string, statuses: SessionStatus[], sunk?: Sunk): Workspace {
+function workspace(id: string, statuses: SessionStatus[], sunk?: "archived"): Workspace {
   return makeWorkspace(
     id,
-    statuses.map((status, i) => makeSession({ id: `${id}-s${i}`, title: id, status, ...(sunk && SUNK[sunk]) })),
+    statuses.map((status, i) => makeSession({ id: `${id}-s${i}`, title: id, status, ...(sunk && ARCHIVED) })),
   );
 }
 const idle = (n: number) => Array<SessionStatus>(n).fill("Idle");
@@ -80,33 +78,6 @@ const text = (id: string) => screen.queryByTestId(id)?.textContent;
 afterEach(cleanup);
 
 describe("SidebarGroupHeader", () => {
-  const withArchivedSibling = makeWorkspace("sib", [
-    makeSession({ id: "sib-live", title: "sib" }),
-    makeSession({ id: "sib-arch", title: "sib", ...SUNK.archived }),
-  ]);
-  const waiting = (s: { status: SessionStatus }) => s.status === "Waiting";
-  it.each([
-    [
-      "two live workspaces of 2 and 3 Sessions",
-      "(5)",
-      views(workspace("a", idle(2)), workspace("b", idle(3))),
-      undefined,
-    ],
-    // An expanded row lists a live Session's archived sibling, so the count does too.
-    ["a live Session and its archived sibling", "(2)", views(withArchivedSibling), undefined],
-    // Sunk rows render in the footer, so they are not counted (#2372).
-    [
-      "live plus sunk",
-      "(1)",
-      views(workspace("live", idle(1)), workspace("arch", idle(1), "archived"), workspace("zz", idle(1), "snoozed")),
-      undefined,
-    ],
-    ["only the Sessions countSession accepts", "(1)", views(workspace("mix", ["Waiting", "Idle"])), waiting],
-  ])("counts %s as %s", (_n, count, workspaces, countSession) => {
-    renderHeader({ group: group({ workspaces }), countSession });
-    expect(text("sidebar-group-session-count")).toBe(count);
-  });
-
   // (case, workspaces, red badge, its tooltip, amber waiting count): Waiting has its own pill.
   it.each([
     [

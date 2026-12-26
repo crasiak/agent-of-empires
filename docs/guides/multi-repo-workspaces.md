@@ -17,7 +17,7 @@ aoe add /path/to/backend --project frontend --project shared-lib \
   -w feat/auth-rewrite -b
 ```
 
-TUI: in the new-session dialog (`n`), focus **Extra Repos**, press `Ctrl+R`, and select registered projects. Web: select a primary repo and use **Extra repos**, or enter a path.
+TUI: in the new-session dialog (`n`), press `Ctrl+P` on **Worktree** under **More options**, focus **Extra Repos**, press `Ctrl+R`, and select registered projects. Web: select a primary repo and use **Extra repos**, or enter a path.
 
 ### Per-repo base branches
 
@@ -53,7 +53,7 @@ A workspace can hold just one repo. Starting that way puts the session in the wo
 aoe add /path/to/backend -w feat/auth-rewrite -b --workspace
 ```
 
-TUI: in the worktree configuration (`Ctrl+P` on **Worktree**), tick **Workspace**. Web: turn on **Workspace directory** in the wizard's Worktree panel. Either way it is on and locked whenever extra repos are listed. To make this the default for new worktree sessions, set `workspace_by_default = true` under `[worktree]` (Settings, Worktree tab); `aoe add --no-workspace` opts one session out. The default only applies when the session creates its branch: attaching to an existing branch stays a plain worktree.
+TUI: in the worktree configuration (`Ctrl+P` on **Worktree**), tick **Workspace**. Web: turn on **Workspace directory** in the wizard's Worktree panel. Either way it is on and locked whenever extra repos are listed. To make this the default for new worktree sessions, set `workspace_by_default = true` under `[worktree]` (Settings, Worktrees); `aoe add --no-workspace` opts one session out. The default only applies when the session creates its branch: attaching to an existing branch stays a plain worktree.
 
 ### Adding a repo to an existing session
 
@@ -100,7 +100,7 @@ Pin from the TUI project view (`g`, Repository grouping, then `p` on a header or
 
 ## CLI
 
-Use `aoe project list`, `aoe project add <path>` and `aoe project remove <name-or-path>` to manage registrations. See the [CLI Reference](../cli/reference.md) for scope, naming, override and JSON flags.
+Use `aoe project list`, `aoe project add <path>`, `aoe project edit <name-or-path> --default-tool <tool>` and `aoe project remove <name-or-path>` to manage registrations. See the [CLI Reference](../cli/reference.md) for scope, naming, override and JSON flags.
 
 `--repo` accepts literal paths and can be mixed with registered `--project` names. Duplicate repo names, including the same repo reached through two paths, are refused. `aoe list --json` reports `workspace_repos`, empty for single-repo sessions.
 
@@ -110,7 +110,7 @@ From the home view, press `b` (or `B` with strict hotkeys) to open a filterable 
 
 ## Web Dashboard
 
-Use the sidebar's **Projects, no sessions** section to add a Project, edit its default base branch, or remove its registration. Unpin a project first if it is displayed as a persistent repository header. Changing a registration's name, path, or scope requires removing and adding it again. Read-only servers hide mutation controls.
+While a registered Project has no session, the sidebar's **Projects, no sessions** section lists it; use the section to add another Project, edit its default base branch, or remove its registration. Unpin a project first if it is displayed as a persistent repository header. Changing a registration's name, path, or scope requires removing and adding it again. Read-only servers hide mutation controls.
 
 Remove targets the registrations represented by that project row, using the profile captured when the action starts. It does not request deletion from unrelated profiles. Global registrations are shared, so removing one changes every profile's merged view.
 

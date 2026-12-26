@@ -133,6 +133,7 @@ impl TailoredStart {
             fork_seed: None,
             structured: false,
             intake: false,
+            mcp_access: aoe_daemon_client::McpAccess::Inherit,
         })
     }
 }
@@ -564,6 +565,22 @@ impl TailoredWindow {
         ));
         self.account = other_account(self.account);
         self.error = None;
+    }
+
+    fn poll_terminal_exit(&mut self) -> bool {
+        if !self
+            .terminal
+            .as_ref()
+            .is_some_and(|terminal| terminal.send.shell_took_over())
+        {
+            return false;
+        }
+        self.show_picker();
+        self.error = Some(
+            "The agent is gone and its pane now runs a shell. Select the Session in history to re-enter."
+                .into(),
+        );
+        true
     }
 
     fn show_picker(&mut self) {
@@ -1166,7 +1183,10 @@ impl HomeView {
     }
 
     fn tick_tailored_operations(&mut self) -> bool {
-        let mut workshop_changed = false;
+        let mut workshop_changed = self
+            .tailored_window
+            .as_mut()
+            .is_some_and(TailoredWindow::poll_terminal_exit);
         if let Some(window) = &mut self.tailored_window {
             for form in &mut window.workshop_drafts {
                 workshop_changed |= form.tick();
@@ -1630,16 +1650,16 @@ impl HomeView {
         instance.ensure_startable()?;
         let name = instance.tmux_session()?.name().to_string();
         let title = instance.title.clone();
-        let capture = live_send::LiveCaptureWorker::spawn(self.preview_wake.clone());
+        let mut capture = live_send::LiveCaptureWorker::spawn(self.preview_wake.clone());
         capture.set_vt_enabled(self.vt_live_enabled);
-        capture.set_target(name.clone());
+        capture.set_target(&name, None);
         capture.set_live(true);
         capture.set_capture_lines(40);
         let lease = self
             .session_feed
             .native_live_lease()
             .ok_or_else(|| anyhow::anyhow!("Native terminal input is unavailable"))?;
-        let send = live_send::LiveSendWorker::spawn(name, Some(capture.waker()), lease);
+        let send = live_send::LiveSendWorker::spawn(name, Some(capture.waker()), lease, None, true);
         Ok(CaptureTerminal {
             session_id: id.to_owned(),
             title,
@@ -1658,6 +1678,27 @@ mod tests {
     use super::*;
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn a_replacement_shell_ends_the_tailored_terminal_without_automatic_reentry() {
+        let mut window = TailoredWindow::new(CaptureAccount::Personal);
+        window.terminal = Some(CaptureTerminal {
+            session_id: "existing-session".into(),
+            title: "Capture".into(),
+            resize_retry_at: None,
+            send: live_send::LiveSendWorker::stopped_for_shell_for_test(),
+            capture: live_send::LiveCaptureWorker::spawn(Default::default()),
+            text: Text::default(),
+            cursor: None,
+            size: (0, 0),
+        });
+        assert!(window.poll_terminal_exit());
+        assert!(window.terminal.is_none());
+        assert!(window.suspended_terminal.is_none());
+        let message = window.error.as_deref().unwrap();
+        assert!(message.contains("shell") && message.contains("history"));
+        assert!(!window.poll_terminal_exit());
     }
 
     #[test]
@@ -2933,7 +2974,9 @@ esac
         let _tmux = crate::session::test_support::install_login_shell_path_command(
             root.path(),
             "tmux",
-            "#!/bin/sh\nexit 1\n",
+            // Upstream reads a bare tmux failure as unknown, not absent; report no server so
+            // the start path, and its qualification, runs as it does with tmux stopped.
+            "#!/bin/sh\necho 'no server running on /tmp/aoe-test-tmux' >&2\nexit 1\n",
         );
         let _ledger = crate::session::test_support::install_login_shell_path_command(
             root.path(),

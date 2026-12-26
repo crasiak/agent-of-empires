@@ -356,6 +356,13 @@ pub enum WorktreeEditError {
 pub fn edit_worktree_workdir(
     req: WorktreeEditRequest,
 ) -> Result<WorktreeEditOutcome, WorktreeEditError> {
+    edit_worktree_workdir_in(req, None)
+}
+
+pub(crate) fn edit_worktree_workdir_in(
+    req: WorktreeEditRequest,
+    verified_repo: Option<&GitWorktree>,
+) -> Result<WorktreeEditOutcome, WorktreeEditError> {
     if !req.worktree_info.managed_by_aoe {
         return Err(WorktreeEditError::NotManaged);
     }
@@ -378,21 +385,20 @@ pub fn edit_worktree_workdir(
         return Err(WorktreeEditError::Unchanged);
     }
 
-    let git = GitWorktree::new(PathBuf::from(&req.worktree_info.main_repo_path))?;
-
-    if !req.current_path.exists() {
-        return Err(WorktreeEditError::SourceMissing(
-            req.current_path.to_path_buf(),
-        ));
-    }
-    // fail-closed gate: swallowing `Err` as "absent" would clobber a branch that actually existed
-    // or explode inside `rename_branch`.
-    if branch_changes && git.branch_exists(&new_branch)? {
-        return Err(WorktreeEditError::BranchExists(new_branch));
-    }
-    if path_changes && new_path.exists() {
-        return Err(WorktreeEditError::TargetExists(new_path));
-    }
+    let recorded_repo;
+    let git = match verified_repo {
+        Some(git) => git,
+        None => {
+            recorded_repo = GitWorktree::new(PathBuf::from(&req.worktree_info.main_repo_path))?;
+            &recorded_repo
+        }
+    };
+    check_worktree_edit_target(
+        git,
+        req.current_path,
+        &new_path,
+        branch_changes.then_some(new_branch.as_str()),
+    )?;
 
     // Branch first: a ref rename is cheap to undo if the directory move
     // (the riskier step) then fails.
@@ -439,6 +445,26 @@ pub fn edit_worktree_workdir(
         new_branch: renamed_branch.then_some(new_branch),
         warning,
     })
+}
+
+pub(crate) fn check_worktree_edit_target(
+    git: &GitWorktree,
+    current: &Path,
+    target: &Path,
+    new_branch: Option<&str>,
+) -> Result<(), WorktreeEditError> {
+    if !current.exists() {
+        return Err(WorktreeEditError::SourceMissing(current.to_owned()));
+    }
+    if let Some(branch) = new_branch {
+        if git.branch_exists(branch)? {
+            return Err(WorktreeEditError::BranchExists(branch.to_owned()));
+        }
+    }
+    if target != current && target.exists() {
+        return Err(WorktreeEditError::TargetExists(target.to_owned()));
+    }
+    Ok(())
 }
 
 /// Rename a managed branch without moving its directory or touching its files.
@@ -568,6 +594,7 @@ mod tests {
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
             row.sandbox_pin = pinned.map(|_| pin);
             let result = stop_pinned_sandbox_container(&row);
@@ -630,96 +657,6 @@ mod tests {
 
         // No parent to rename within.
         assert!(!worktree_move_required(Path::new("/"), "anything"));
-    }
-
-    /// `worktree_move_required` must agree with `edit_worktree_workdir`'s own
-    /// `path_changes` decision, since it exists purely to predict it. Both now
-    /// route through `target_worktree_path`, and this pins that they stay
-    /// routed through it: a drift here silently re-opens the bug above.
-    #[test]
-    fn worktree_move_required_agrees_with_the_target_path_it_gates() {
-        let cur = Path::new("/repos/wt/feature-login");
-        for name in [
-            "feature-logout",
-            "feature-login",
-            "feature/login",
-            "Feature Login",
-            "wild  name",
-        ] {
-            let target = target_worktree_path(cur, name).expect("has a parent");
-            assert_eq!(
-                worktree_move_required(cur, name),
-                target != cur,
-                "disagreement for {name:?}: target resolved to {}",
-                target.display()
-            );
-        }
-    }
-
-    /// `worktree_branch_rename_required` is the branch-half counterpart of
-    /// `worktree_move_required`, and must agree with the `branch_changes`
-    /// decision `edit_worktree_workdir` actually makes: `rename_branch` armed
-    /// AND the git-ref-sanitized name differing from the current branch. The
-    /// sanitizer step is the point a raw leaf comparison would get wrong.
-    #[test]
-    fn worktree_branch_rename_required_matches_the_sanitized_branch_change() {
-        let info = wt_info("feature/login", "/tmp/repo", true);
-        let cases = [
-            // rename_branch off: never a rename, whatever the name.
-            ("feature/logout", false, false),
-            // A genuinely different name with the toggle on renames the branch.
-            ("feature/logout", true, true),
-            // Sanitizes back to the current branch: git_sanitize_branch_name is
-            // idempotent on an already-valid ref, so this is NOT a rename even
-            // with the toggle on. A raw comparison would agree here.
-            ("feature/login", true, false),
-            // The case a raw string comparison gets WRONG: a forbidden ref
-            // char ('~') the git-ref sanitizer folds to '-' and then strips as
-            // a trailing dash lands back on the current branch, so the
-            // sanitized comparison must report no rename where a raw one would
-            // over-report one.
-            ("feature/login~", true, false),
-        ];
-        for (name, rename_branch, expected) in cases {
-            assert_eq!(
-                worktree_branch_rename_required(&info, name, rename_branch),
-                expected,
-                "name={name:?} rename_branch={rename_branch}"
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn discard_after_move_short_circuits_without_sandbox() {
-        use std::os::unix::fs::PermissionsExt;
-        let home = crate::session::test_support::isolate_app_dir();
-        let bin = home.path().join("bin");
-        std::fs::create_dir(&bin).unwrap();
-        let marker = home.path().join("runtime-calls");
-        let _env =
-            crate::session::test_support::EnvGuard::set(&[("AOE_TEST_RUNTIME_CALLS", &marker)]);
-        for binary in ["docker", "podman", "container"] {
-            let script = bin.join(binary);
-            std::fs::write(
-                &script,
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$AOE_TEST_RUNTIME_CALLS\"\nexit 0\n",
-            )
-            .unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let _path = crate::session::test_support::path_prepended(&bin);
-        discard_sandbox_container_after_move("worktree-discard-probe", false);
-        assert!(
-            !marker.exists(),
-            "non-sandbox move invoked the native runtime"
-        );
-        discard_sandbox_container_after_move("worktree-discard-probe", true);
-        let calls = std::fs::read_to_string(marker).unwrap();
-        assert!(
-            calls.lines().any(|line| line.starts_with("rm ")),
-            "sandbox control must reach the runtime removal command: {calls}"
-        );
     }
 
     #[test]

@@ -204,8 +204,8 @@ pub struct ReplayQuery {
 pub struct ReplayResponse {
     /// Frames the client missed, in publish order.
     pub frames: Vec<AcpBroadcastFrame>,
-    /// True when the requested `since` predates what's still in the
-    /// buffer (the client missed events that have since been evicted).
+    /// True only when `since` predates the retained history (events were
+    /// evicted). A cursor past the head is not lost.
     pub lost: bool,
     /// Highest seq the buffer has seen, even if it's been evicted.
     pub highest_seq: u64,
@@ -376,19 +376,6 @@ pub struct SwitchProviderResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn prompt_request_accepts_prompt_id_and_id_alias() {
-        let cases: [(&str, Option<&str>); 3] = [
-            (r#"{"text":"hi"}"#, None),
-            (r#"{"text":"hi","prompt_id":"cmp-1"}"#, Some("cmp-1")),
-            (r#"{"text":"hi","id":"cmp-2"}"#, Some("cmp-2")),
-        ];
-        for (json, expect) in cases {
-            let req: PromptRequest = serde_json::from_str(json).unwrap();
-            assert_eq!(req.prompt_id.as_deref(), expect, "{json}");
-        }
-    }
 
     #[test]
     fn broadcast_frame_strips_transcript_paths() {

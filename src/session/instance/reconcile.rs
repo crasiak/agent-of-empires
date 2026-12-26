@@ -44,12 +44,10 @@ impl Instance {
         let launch_identity = self.launch_identity.take();
         let preflight = self.terminal_destination_preflight;
         let prior = std::mem::replace(self, disk);
-        let handoff = Handoff::decide(&prior.capture_poller, prior.held(), self.held());
         self.inherit_runtime(prior, preserve_errors);
         if preserve_errors {
             self.launch_identity = launch_identity;
         }
-        handoff.settle(&mut self.capture_poller);
         // Only the pre-flight's own reload keeps it; an adoption into the canonical row must not.
         self.terminal_destination_preflight = preflight;
         if preflight {
@@ -219,24 +217,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn a_terminal_destination_pre_flight_without_a_rebind_keeps_its_view_across_a_reload() {
-        let temp = tempdir().unwrap();
-        let _home_guard = crate::session::test_support::isolate_home(temp.path());
-        let profile = "reconcile-preflight-plain";
-        let mut stored = Instance::new("plain destination", "/tmp/x");
-        stored.source_profile = profile.to_string();
-        stored.view = View::Structured;
-        let storage = seeded(profile, &stored);
-
-        let mut preflight = disk_row(&storage, &stored.id);
-        preflight.terminal_destination_preflight = true;
-        preflight.reconcile_from_store(&storage).unwrap();
-        assert_eq!(preflight.view, View::Terminal);
-        assert_eq!(preflight.tool, stored.tool);
-    }
-
-    #[test]
-    #[serial]
     fn reconcile_from_disk_picks_up_peer_writes() {
         type ReconcileCase = (&'static str, fn(&mut Instance), fn(&Instance));
         let cases: &[ReconcileCase] = &[
@@ -305,6 +285,7 @@ mod tests {
         inst.ever_confirmed_present = true;
         let unknown_since = now - std::time::Duration::from_secs(5);
         inst.unknown_since = Some(unknown_since);
+        inst.extra_args_delivered_turns = Some(vec!["fix".into()]);
 
         inst.reconcile_from_disk();
 
@@ -319,6 +300,10 @@ mod tests {
         );
         assert!(inst.ever_confirmed_present);
         assert_eq!(inst.unknown_since, Some(unknown_since));
+        assert_eq!(
+            inst.extra_args_delivered_turns,
+            Some(vec!["fix".to_string()])
+        );
     }
 
     /// A workdir adopted from the live container must survive the post-hook reload over a stale

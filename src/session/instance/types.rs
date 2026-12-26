@@ -107,6 +107,13 @@ pub(crate) struct SandboxPin {
     pub(crate) container_id: String,
 }
 
+/// A directory's device and inode, so a path later pointing at another directory is detectable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryIdentity {
+    pub dev: libc::dev_t,
+    pub ino: libc::ino_t,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SandboxInfo {
     pub enabled: bool,
@@ -150,6 +157,11 @@ pub struct SandboxInfo {
     /// built before the pick existed, so it matches no explicit pick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// The project root's identity when the container was created. ACP refuses
+    /// the root if its path later opens a different directory. `None` is a
+    /// container built before this field, which is not checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root_identity: Option<DirectoryIdentity>,
 }
 
 /// Never prints the `before_start` environment: it holds tokens a host hook minted, and a
@@ -173,6 +185,7 @@ impl std::fmt::Debug for SandboxInfo {
                 &format_args!("<{} redacted>", self.before_start_hook_env.len()),
             )
             .field("provider", &self.provider)
+            .field("workspace_root_identity", &self.workspace_root_identity)
             .finish()
     }
 }
@@ -331,6 +344,9 @@ pub struct PluginCreateIdempotency {
 /// Largest accepted `initial_prompt`, in bytes.
 pub const MAX_INITIAL_PROMPT_BYTES: usize = 64 * 1024;
 
+const ISSUE_TEXT_OPEN: &str =
+    "GitHub issue text, added by the user and not checked by AoE:\n<issue_text>\n";
+
 /// The first turn with the user-approved issue text appended. A blank
 /// `issue_text` leaves `prompt` as is. The text is untrusted, so its own
 /// closing tag is defanged to keep it inside the block.
@@ -341,10 +357,16 @@ pub fn compose_initial_prompt(prompt: Option<&str>, issue_text: Option<&str>) ->
     let mut out = prompt
         .filter(|p| !p.trim().is_empty())
         .map_or_else(String::new, |p| format!("{p}\n\n"));
-    out.push_str("GitHub issue text, added by the user and not checked by AoE:\n<issue_text>\n");
+    out.push_str(ISSUE_TEXT_OPEN);
     out.push_str(&issue.replace("</issue_text>", "<\\/issue_text>"));
     out.push_str("\n</issue_text>");
     Some(out)
+}
+
+/// The words a session is titled by in a first turn from [`compose_initial_prompt`]:
+/// the user's prompt, or with none the issue text, never the block's own header.
+pub fn initial_prompt_title_text(turn: &str) -> &str {
+    turn.strip_prefix(ISSUE_TEXT_OPEN).unwrap_or(turn)
 }
 
 #[cfg(test)]
@@ -388,6 +410,17 @@ mod tests {
         for (name, prompt, issue, expected) in cases {
             assert_eq!(compose_initial_prompt(prompt, issue), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn sandbox_info_without_a_root_identity_loads_unchecked() {
+        let info: SandboxInfo = serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "img", "container_name": "ctr",
+        }))
+        .unwrap();
+        assert_eq!(info.workspace_root_identity, None);
+        let json = serde_json::to_value(&info).unwrap();
+        assert!(json.get("workspace_root_identity").is_none());
     }
 
     #[test]

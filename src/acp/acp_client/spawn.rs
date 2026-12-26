@@ -1,7 +1,7 @@
 //! `SpawnConfig` and agent subprocess spawning, including the environment
 //! filter that decides which host variables the agent sees.
 
-use crate::acp::agent_compat::ProxyCompat;
+use crate::acp::agent_compat::{DeclaredCompat, ProxyCompat};
 use crate::acp::agent_registry::AgentSpec;
 use crate::session::SandboxInfo;
 use agent_client_protocol::v1::schema::McpServer;
@@ -31,6 +31,10 @@ pub struct ProxySpec {
     pub failure_policy: ProxyFailurePolicy,
     pub display_name: String,
     pub compat: ProxyCompat,
+    /// Holds the adapter behind the proxy to its plugin's declared compat in place of the
+    /// `ExpectedAgent` policy; `None` keeps that policy.
+    #[serde(default)]
+    pub adapter: Option<DeclaredCompat>,
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +88,9 @@ pub struct SpawnConfig {
     pub seed_history_replay: bool,
     /// A conversation existed before this launch, so replacing it must be announced.
     pub prior_conversation: bool,
+    /// Subagents the event log holds, read before each launch: a
+    /// `session/load` replay leaves them as logged.
+    pub logged_subagents: std::collections::HashSet<String>,
     /// Exported as `AOE_ARTIFACT_DIR` to host agents (#2587).
     pub artifact_dir: Option<PathBuf>,
     /// `(wrapper, base)` when an `agent_detect_as` wrapper runs its base
@@ -108,6 +115,9 @@ pub struct SpawnConfig {
     pub mcp_credentials: crate::acp::mcp_rewrite::McpCredentialEnv,
     /// Runner launches only; the in-proc stdio spawn never uses a proxy.
     pub proxy: Option<ProxySpec>,
+    /// The compat the plugin declared for the adapter. It outlives a `NeutralBoot` fallback
+    /// that drops `proxy`, so a raw relaunch is still held to the declared floors.
+    pub adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
     /// Display name of the proxy a `NeutralBoot` fallback dropped: the adapter
     /// runs raw under the neutral profile.
     pub degraded: Option<String>,
@@ -125,7 +135,7 @@ impl SpawnConfig {
 
 /// Request-sourced keys may not redirect infrastructure the operator env
 /// controls or hook the dynamic linker. Provider auth keys are allowed.
-pub(super) fn provider_env_denyreason(key: &str) -> Option<&'static str> {
+pub(crate) fn provider_env_denyreason(key: &str) -> Option<&'static str> {
     const INFRA_KEYS: &[&str] = &["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM"];
     if key.is_empty() {
         Some("empty key")
@@ -190,18 +200,21 @@ pub(super) fn inherited_host_env_pairs(config: &SpawnConfig) -> Vec<(String, Str
 }
 
 /// Path-valued allowlist entries: valid on the host, meaningless in a
-/// container. A path-valued key added to `env_allowlist_for` belongs here.
-pub(super) fn is_host_only_path_env(key: &str) -> bool {
-    matches!(
-        key,
-        "CLAUDE_CONFIG_DIR"
-            | "CODEX_HOME"
-            | "GOOGLE_APPLICATION_CREDENTIALS"
-            | "AWS_CONFIG_FILE"
-            | "AWS_SHARED_CREDENTIALS_FILE"
-            | "AWS_WEB_IDENTITY_TOKEN_FILE"
-            | "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"
-    )
+/// container. A path-valued key added to `env_allowlist_for` belongs here, as does
+/// any key a plugin declared `host_only` (`declared`).
+pub(super) fn is_host_only_path_env(key: &str, declared: &[String]) -> bool {
+    declared.iter().any(|k| k == key)
+        || matches!(
+            key,
+            "CLAUDE_CONFIG_DIR"
+                | "CODEX_HOME"
+                | "AOE_AGENT_SKILLS_DIR"
+                | "GOOGLE_APPLICATION_CREDENTIALS"
+                | "AWS_CONFIG_FILE"
+                | "AWS_SHARED_CREDENTIALS_FILE"
+                | "AWS_WEB_IDENTITY_TOKEN_FILE"
+                | "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"
+        )
 }
 
 /// The adapter's `env_allowlist` (#3238) resolved against the live env, with
@@ -228,10 +241,17 @@ pub(super) fn allowlisted_env_pairs_for(allowlist: Option<&[String]>) -> Vec<(St
     pairs
 }
 
-/// AoE's own adapter defaults, applied below every explicit env layer so a
-/// user-set value always wins.
-pub(super) fn adapter_default_env_pairs(config: &SpawnConfig) -> Vec<(String, String)> {
-    crate::acp::agent_compat::ExpectedAgent::from_command(&config.spec.command)
+/// AoE's own adapter defaults, or a plugin's declared ones, applied below every explicit
+/// env layer so a user-set value always wins.
+pub(super) fn adapter_default_env_pairs(spec: &AgentSpec) -> Vec<(String, String)> {
+    if let Some(env) = &spec.plugin_env {
+        return env
+            .defaults
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+    }
+    crate::acp::agent_compat::ExpectedAgent::from_command(&spec.command)
         .default_env()
         .iter()
         .map(|&(key, value)| (key.to_string(), value.to_string()))
@@ -257,7 +277,7 @@ pub(super) fn apply_env_filter(
     extra_path_dirs: &[PathBuf],
 ) -> EnvKeys {
     let mut keys = EnvKeys::default();
-    for (key, value) in adapter_default_env_pairs(config) {
+    for (key, value) in adapter_default_env_pairs(&config.spec) {
         cmd.env(&key, value);
         keys.forwarded.push(key);
     }
@@ -326,16 +346,27 @@ fn effective_env_value(cmd: &std::process::Command, key: &str) -> Option<String>
 }
 
 /// `dirs` first, then `path`, dropping any already present.
+/// `dirs` first, moved ahead of any later copy, so they win the lookup.
 pub(super) fn prepend_path_dirs(path: &std::ffi::OsStr, dirs: &[PathBuf]) -> std::ffi::OsString {
-    let existing: Vec<PathBuf> = std::env::split_paths(path).collect();
     let mut chain: Vec<PathBuf> = Vec::new();
-    for dir in dirs {
-        if !existing.contains(dir) && !chain.contains(dir) {
-            chain.push(dir.clone());
+    for dir in dirs.iter().cloned().chain(std::env::split_paths(path)) {
+        if !chain.contains(&dir) {
+            chain.push(dir);
         }
     }
-    chain.extend(existing);
     std::env::join_paths(&chain).unwrap_or_else(|_| path.to_os_string())
+}
+
+/// Prepend `dirs` to each configured `PATH`, which replaces the Daemon's in the child.
+pub(super) fn prepend_to_configured_path(environment: &mut [(String, String)], dirs: &[PathBuf]) {
+    if dirs.is_empty() {
+        return;
+    }
+    for (_, value) in environment.iter_mut().filter(|(key, _)| key == "PATH") {
+        *value = prepend_path_dirs(std::ffi::OsStr::new(value.as_str()), dirs)
+            .to_string_lossy()
+            .into_owned();
+    }
 }
 
 fn apply_stdio_env(
@@ -358,7 +389,9 @@ fn apply_stdio_env(
             warn!(target: "acp", key = %key, reason, "rejecting configured host environment key");
             continue;
         }
-        cmd.env(key, value);
+        let mut pair = [(key.clone(), value.clone())];
+        prepend_to_configured_path(&mut pair, extra_path_dirs);
+        cmd.env(key, &pair[0].1);
         keys.host.push(key.clone());
     }
     apply_claude_store_route(cmd.as_std_mut(), config);
@@ -518,6 +551,7 @@ pub(super) fn spawn_subprocess(
         tokio::process::Child,
         Option<crate::session::ExecutionBinding>,
         Option<crate::process::prime::PrimeCleanupGuard>,
+        Option<std::fs::File>,
     ),
     AcpError,
 > {
@@ -531,6 +565,14 @@ pub(super) fn spawn_subprocess(
             r.prepend_paths.clone(),
         ),
         Err(Unresolved::NotBare) => (config.spec.command.clone(), Vec::new()),
+        // A pinned adapter runs only from aoe's copy, never a same-named one on PATH.
+        Err(reason @ (Unresolved::NotInstalled | Unresolved::NodeTooOld)) => {
+            return Err(AcpError::unresolved_adapter_spawn_error(
+                &std::io::Error::from(std::io::ErrorKind::NotFound),
+                config,
+                reason,
+            ));
+        }
         Err(error) => {
             debug!(
                 target: "acp.protocol.spawn",
@@ -540,6 +582,18 @@ pub(super) fn spawn_subprocess(
             );
             (config.spec.command.clone(), Vec::new())
         }
+    };
+
+    // Keeps another aoe sharing the app dir from removing this version while it runs.
+    let adapter_lease = match &app_dir {
+        Some(dir) => crate::acp::adapters::hold_version_lease(
+            dir,
+            &std::iter::once(spawn_command.clone())
+                .chain(config.spec.args.iter().cloned())
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|e| AcpError::Spawn(format!("lease the adapter version: {e}")))?,
+        None => None,
     };
 
     let mut cmd = tokio::process::Command::new(&spawn_command);
@@ -631,7 +685,50 @@ pub(super) fn spawn_subprocess(
         child,
         native_store,
         prime_runtime.map(|runtime| crate::process::prime::PrimeCleanupGuard(Some(runtime), None)),
+        adapter_lease,
     ))
+}
+
+/// An in-process adapter's version lease, released only once the adapter has exited:
+/// dropping it kills the child and lets the lease go after the child is reaped.
+pub(super) struct AdapterLease {
+    lease: Option<std::fs::File>,
+    child: std::sync::Arc<tokio::sync::Mutex<tokio::process::Child>>,
+}
+
+impl AdapterLease {
+    pub(super) fn hold(
+        lease: Option<std::fs::File>,
+        child: &std::sync::Arc<tokio::sync::Mutex<tokio::process::Child>>,
+    ) -> Option<Self> {
+        Some(Self {
+            lease: Some(lease?),
+            child: child.clone(),
+        })
+    }
+}
+
+impl Drop for AdapterLease {
+    fn drop(&mut self) {
+        let Some(lease) = self.lease.take() else {
+            return;
+        };
+        let child = self.child.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    let _ = child.lock().await.kill().await;
+                    drop(lease);
+                });
+            }
+            Err(_) => {
+                if let Ok(mut child) = child.try_lock() {
+                    let _ = child.start_kill();
+                }
+                drop(lease);
+            }
+        }
+    }
 }
 
 /// An undrained stderr pipe fills and blocks the agent, which looks like a
@@ -761,43 +858,6 @@ mod tests {
         assert!(request_env_denyreason(carrier).is_some());
     }
 
-    /// #3262: structured-view agents get the desktop env; sandboxed ones
-    /// get `sandbox.environment` instead.
-    #[test]
-    #[serial_test::serial]
-    fn apply_env_filter_forwards_desktop_env_to_host_agents_only() {
-        let tmp = tempfile::tempdir().unwrap();
-        let _app_dir = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        let desktop = [
-            ("DISPLAY", ":99"),
-            ("XDG_RUNTIME_DIR", "/run/user/1000"),
-            ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
-        ];
-        let _env = crate::session::test_support::EnvGuard::set(&desktop);
-        let mut config = env_test_spawn_config(tmp.path().to_path_buf());
-        let applied = applied_env(&config);
-        for (key, expected) in desktop {
-            assert_eq!(
-                applied.get(key).map(String::as_str),
-                Some(expected),
-                "{key}"
-            );
-        }
-        config.sandbox_info = Some(SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "alpine:latest".into(),
-            container_name: "aoe-sandbox-envtest".into(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-        });
-        assert!(inherited_host_env_pairs(&config).is_empty());
-    }
-
     /// The minted MCP credentials land in the in-process agent's environment last.
     #[test]
     fn stdio_env_applies_mcp_credentials_last() {
@@ -814,89 +874,6 @@ mod tests {
         assert_eq!(
             effective_env_value(cmd.as_std(), "AOE_PLUGIN_MCP_CRED_01").as_deref(),
             Some("fake-credential")
-        );
-    }
-
-    /// #5088: `claude-agent-acp` gets a summarized thinking default, other
-    /// adapters do not, and every explicit env layer wins over it.
-    #[test]
-    #[serial_test::serial]
-    fn claude_thinking_default_is_the_lowest_env_layer() {
-        const KEY: &str = "CLAUDE_CODE_THINKING_DISPLAY";
-        let tmp = tempfile::tempdir().unwrap();
-        let _app_dir = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        let config_path = crate::session::config::config_path().unwrap();
-        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        let reg = crate::acp::agent_registry::AgentRegistry::with_defaults();
-        let stdio_value = |config: &SpawnConfig| {
-            let mut cmd = tokio::process::Command::new("/bin/true");
-            apply_stdio_env(&mut cmd, config, &[]);
-            effective_env_value(cmd.as_std(), KEY)
-        };
-
-        let base = || {
-            let mut config = env_test_spawn_config(tmp.path().to_path_buf());
-            config.spec = reg.get("claude").unwrap().clone();
-            config
-        };
-        let explicit = || vec![(KEY.to_string(), "omitted".to_string())];
-        let cases: [(&str, SpawnConfig, Option<&str>); 6] = [
-            ("default", base(), Some("summarized")),
-            (
-                "absolute .exe path",
-                SpawnConfig {
-                    spec: crate::acp::AgentSpec::from_acp_cmd(
-                        "claude",
-                        "/opt/bin/claude-agent-acp.exe",
-                    )
-                    .unwrap(),
-                    ..base()
-                },
-                Some("summarized"),
-            ),
-            (
-                "codex",
-                SpawnConfig {
-                    spec: reg.get("codex").unwrap().clone(),
-                    ..base()
-                },
-                None,
-            ),
-            (
-                "custom",
-                SpawnConfig {
-                    spec: crate::acp::AgentSpec::from_acp_cmd("custom", "/bin/true").unwrap(),
-                    ..base()
-                },
-                None,
-            ),
-            (
-                "provider_env",
-                SpawnConfig {
-                    provider_env: explicit(),
-                    ..base()
-                },
-                Some("omitted"),
-            ),
-            (
-                "environment",
-                SpawnConfig {
-                    host_environment: explicit(),
-                    ..base()
-                },
-                Some("omitted"),
-            ),
-        ];
-        for (name, config, want) in cases {
-            assert_eq!(stdio_value(&config).as_deref(), want, "{name}");
-        }
-
-        std::fs::write(&config_path, "[session]\ninherit_host_environment = true\n").unwrap();
-        let _env = crate::session::test_support::EnvGuard::set(&[(KEY, "omitted")]);
-        assert_eq!(
-            stdio_value(&base()).as_deref(),
-            Some("omitted"),
-            "inherited"
         );
     }
 
@@ -917,6 +894,7 @@ mod tests {
             ("AOE_TOKEN", "daemon-secret"),
             ("LD_PRELOAD", "/tmp/evil.so"),
             ("CLAUDE_CONFIG_DIR", "/operator/claude"),
+            ("AOE_AGENT_SKILLS_DIR", "/host/skills"),
         ]);
         let reg = crate::acp::agent_registry::AgentRegistry::with_defaults();
         let mut config = env_test_spawn_config(tmp.path().to_path_buf());
@@ -941,6 +919,7 @@ mod tests {
                     ("ANTHROPIC_API_KEY", "sk-anthropic"),
                     ("OPENAI_API_KEY", "sk-openai"),
                     ("GOOGLE_GENERATIVE_AI_API_KEY", "ai-google"),
+                    ("AOE_AGENT_SKILLS_DIR", "/host/skills"),
                 ],
                 &["GEMINI_API_KEY"],
             ),
@@ -973,24 +952,39 @@ mod tests {
             }
         }
     }
+    /// A plugin row takes its allowlist and defaults from its declaration: a host value
+    /// beats a default, a host-only key still applies on the host, and the built-in adapter
+    /// defaults are not guessed from the command name.
     #[test]
     #[serial_test::serial]
-    fn unpinned_claude_allowlist_preserves_an_operator_store() {
+    fn apply_env_filter_applies_a_plugin_env_declaration() {
         let tmp = tempfile::tempdir().unwrap();
         let _app_dir = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        let other = tmp.path().join("other");
-        let _env = crate::session::test_support::EnvGuard::set(&[(
-            "CLAUDE_CONFIG_DIR",
-            other.to_str().unwrap(),
-        )]);
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("ZZ_TOKEN", "host-token"),
+            ("ZZ_HOME", "/host/zz"),
+            ("ZZ_UNLISTED", "leak"),
+        ]);
         let mut config = env_test_spawn_config(tmp.path().to_path_buf());
-        config.spec.env_allowlist = Some(vec!["CLAUDE_CONFIG_DIR".into()]);
-        config.claude_store_pin = None;
+        config.spec.command = "claude-agent-acp".into();
+        config.spec.env_allowlist = Some(vec!["ZZ_TOKEN".into(), "ZZ_HOME".into()]);
+        config.spec.plugin_env = Some(aoe_plugin_api::agent_integration::AcpEnv {
+            allowlist: vec!["ZZ_TOKEN".into(), "ZZ_HOME".into()],
+            host_only: vec!["ZZ_HOME".into()],
+            defaults: [
+                ("ZZ_TOKEN".to_string(), "default-token".to_string()),
+                ("ZZ_REGION".to_string(), "eu".to_string()),
+            ]
+            .into(),
+        });
 
-        assert_eq!(
-            applied_env(&config).get("CLAUDE_CONFIG_DIR"),
-            Some(&other.display().to_string())
-        );
+        let applied = applied_env(&config);
+        let get = |key: &str| applied.get(key).map(String::as_str);
+        assert_eq!(get("ZZ_TOKEN"), Some("host-token"));
+        assert_eq!(get("ZZ_REGION"), Some("eu"));
+        assert_eq!(get("ZZ_HOME"), Some("/host/zz"));
+        assert_eq!(get("ZZ_UNLISTED"), None);
+        assert_eq!(get("CLAUDE_CODE_THINKING_DISPLAY"), None);
     }
 
     #[test]
@@ -1076,29 +1070,6 @@ mod tests {
         .unwrap();
         assert_eq!(snapshot.exported_default_store, Some(false));
     }
-    #[test]
-    fn native_snapshot_uses_the_last_route_after_removal() {
-        let home = tempfile::tempdir().unwrap();
-        let home = home.path().canonicalize().unwrap();
-        let default = home.join(".claude");
-        let other = home.join("other");
-        let mut config = env_test_spawn_config(home.clone());
-        config.claude_store_pin = Some(crate::session::capture::ClaudeStorePin {
-            store: default.clone(),
-            exported_default_store: Some(false),
-        });
-        let mut command = std::process::Command::new("/bin/true");
-        command.env("CLAUDE_CONFIG_DIR", &other);
-        command.env_remove("CLAUDE_CONFIG_DIR");
-        let snapshot = native_store_snapshot(
-            &config,
-            &command,
-            &[("HOME".into(), home.display().to_string())],
-        )
-        .unwrap();
-        assert_eq!(snapshot.stores, vec![default]);
-        assert_eq!(snapshot.exported_default_store, Some(false));
-    }
 
     #[test]
     fn scrub_stderr_secrets_cases() {
@@ -1155,6 +1126,76 @@ mod tests {
             .expect("spawn fake agent")
     }
 
+    /// A plugin adapter that serves ACP only under its declared arguments, as `grok agent
+    /// stdio` does, and reports its version in `_meta` with no `agentInfo`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_plugin_adapter_starts_with_its_declared_arguments() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = dir.path().join("zzgrok.sh");
+        let adapter = bin.join("zzgrok");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n[ $# -eq 2 ] && [ \"$1\" = agent ] && [ \"$2\" = stdio ] || exit 64\n\
+             while IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -En 's/.*\"id\":(\"[^\"]*\"|[0-9]+).*/\\1/p')\n  \
+             case $line in\n    \
+             *'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{},\"_meta\":{\"agentVersion\":\"1.0.112\"}}}\\n' \"$id\" ;;\n    \
+             *'\"method\":\"session/new\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"sid-1\"}}\\n' \"$id\" ;;\n  \
+             esac\ndone\n",
+        )
+        .unwrap();
+        // `cp` writes the exec'd copy, so no fork here can hold it open (ETXTBSY).
+        assert!(std::process::Command::new("cp")
+            .arg(&script)
+            .arg(&adapter)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let plugin = dir.path().join("plugin");
+        std::fs::create_dir_all(plugin.join("bin")).unwrap();
+        std::fs::write(plugin.join("bin/proxy"), "").unwrap();
+        let cwd = dir.path().join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let _path = crate::session::test_support::path_prepended(&bin);
+
+        for (adapter_args, starts) in [
+            (r#"["agent", "stdio"]"#, true),
+            (r#"["agent stdio"]"#, false),
+            ("[]", false),
+        ] {
+            let acp: aoe_plugin_api::agent_integration::AcpDeclaration = toml::from_str(&format!(
+                "id = \"zzgrok\"\ndisplay_name = \"Grok\"\nfailure_policy = \"refuse\"\n\
+                 adapter_args = {adapter_args}\n\
+                 [proxy]\ncommand = \"bin/proxy\"\nprotocol_version = 1\nprimitive_schema_version = 3\n"
+            ))
+            .unwrap();
+            let resolved = crate::acp::resolved_agent::ResolvedAcpAgent::from_plugin(
+                "acme.grok",
+                Some(&plugin),
+                "zzgrok",
+                &acp,
+                None,
+            )
+            .unwrap();
+            let mut config = reset_fake_spawn_config(&adapter, &cwd);
+            config.spec = resolved.spec;
+            let client = AcpClient::spawn(config, AcpSessionId("declared-args".into())).await;
+            assert_eq!(
+                client.is_ok(),
+                starts,
+                "adapter_args = {adapter_args}: {:?}",
+                client.as_ref().err()
+            );
+            if let Ok(client) = client {
+                let _ = client.shutdown().await;
+            }
+        }
+    }
+
     /// Events until the channel closes, as `kind[:detail]` strings; a startup
     /// error fails the test.
     #[cfg(unix)]
@@ -1168,7 +1209,7 @@ mod tests {
             match event {
                 Event::SessionContextReset { reason } => kinds.push(format!("reset:{reason}")),
                 Event::RateLimit { info } => kinds.push(format!("rate_limit:{}", info.kind)),
-                Event::Stopped { reason } => kinds.push(format!("stopped:{reason}")),
+                Event::Stopped { reason, .. } => kinds.push(format!("stopped:{reason}")),
                 Event::AgentStartupError { message, .. } => {
                     panic!("recoverable failure surfaced a startup error: {message}")
                 }

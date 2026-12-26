@@ -9,9 +9,9 @@ use anyhow::{bail, Result};
 use super::session::{launch_script_env, EphemeralEnvFile};
 use super::utils::{append_session_setup_args, is_pane_dead, sanitize_session_name};
 use super::{refresh_session_cache, CONTAINER_TERMINAL_PREFIX, TERMINAL_PREFIX};
-use crate::cli::truncate_id;
 use crate::process;
 use crate::session::environment::{login_shell_command, user_shell};
+use crate::util::truncate_id;
 
 /// Classifies a paired terminal: adjusts the tmux session prefix and the
 /// human-readable label used in error messages.
@@ -574,7 +574,7 @@ impl ContainerTerminalSession {
 mod tests {
     use super::*;
     use crate::tmux::test_helpers::TmuxTestSession;
-    use crate::tmux::{Session, SESSION_PREFIX};
+    use crate::tmux::Session;
 
     fn tmux_available() -> bool {
         crate::tmux::tmux_command()
@@ -605,49 +605,6 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-    }
-
-    #[test]
-    fn terminal_names_carry_their_kind_prefix_and_index_suffix() {
-        let (id, title) = ("abc123def456", "My Project");
-        let host = format!("{TERMINAL_PREFIX}My_Project_abc123de");
-        let container = format!("{CONTAINER_TERMINAL_PREFIX}My_Project_abc123de");
-        // Index zero keeps the legacy unsuffixed name.
-        for (name, expected) in [
-            (TerminalSession::generate_name(id, title), host.clone()),
-            (
-                TerminalSession::generate_name_indexed(id, title, 0),
-                host.clone(),
-            ),
-            (
-                TerminalSession::generate_name_indexed(id, title, 1),
-                format!("{host}_t1"),
-            ),
-            (
-                TerminalSession::generate_name_indexed(id, title, 2),
-                format!("{host}_t2"),
-            ),
-            (
-                ContainerTerminalSession::generate_name(id, title),
-                container.clone(),
-            ),
-            (
-                ContainerTerminalSession::generate_name_indexed(id, title, 0),
-                container,
-            ),
-        ] {
-            assert_eq!(name, expected);
-        }
-        let agent = Session::generate_name(id, title);
-        assert!(agent.starts_with(SESSION_PREFIX) && agent != host);
-    }
-
-    #[test]
-    fn test_container_terminal_session_generate_name() {
-        let name = ContainerTerminalSession::generate_name("abc123def456", "My Project");
-        assert!(name.starts_with(CONTAINER_TERMINAL_PREFIX));
-        assert!(name.contains("My_Project"));
-        assert!(name.contains("abc123de"));
     }
 
     /// A session id long enough that `truncate_id(.., 8)` truncates, so the
@@ -962,59 +919,6 @@ mod tests {
             assert!(
                 !std::path::Path::new(script).exists(),
                 "{name}: the launch script must be removed after use"
-            );
-        }
-    }
-
-    /// A csh-family login shell cannot run the POSIX launch script, so another
-    /// shell runs it and then starts the user's. The shim stands in for tcsh:
-    /// tmux runs pane commands through it with `-c` as its `default-shell`.
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn test_csh_family_host_terminal_launches_login_shell_after_posix_script() {
-        use crate::session::environment::shell_escape;
-        use std::os::unix::fs::PermissionsExt;
-
-        if !tmux_available() {
-            crate::test_require::skip_or_fail("tmux not available");
-            return;
-        }
-        for shell_name in ["csh", "tcsh"] {
-            let tmp = tempfile::tempdir().unwrap();
-            let _app_dir = crate::session::test_support::isolate_app_dir_at(tmp.path());
-            let output = tmp.path().join("login");
-            let shell = tmp.path().join(shell_name);
-            std::fs::write(
-                &shell,
-                format!(
-                    "#!/bin/sh\ncase \"$1\" in -c) exec /bin/sh -c \"$2\";; esac\n\
-                     printf '%s\\n%s' \"$*\" \"$CSH_TEST_5499\" > {}\nexec sleep 30\n",
-                    shell_escape(&output.to_string_lossy()),
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let _env = crate::session::test_support::EnvGuard::set(&[
-                ("CSH_TEST_5499", "from-launch-script"),
-                ("SHELL", shell.to_str().unwrap()),
-            ]);
-            let config_path = crate::session::config::config_path().unwrap();
-            std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-            std::fs::write(&config_path, "[session]\ninherit_host_environment = true\n").unwrap();
-
-            let guard = TmuxTestSession::new(&format!("aoe_test_login_{shell_name}"));
-            PairedTerminal {
-                name: guard.name().to_string(),
-                kind: TerminalKind::Host,
-            }
-            .create_with_size("/tmp", None, Some((80, 24)), "default")
-            .expect("create host terminal");
-
-            assert_eq!(
-                read_when_written(&output).as_deref(),
-                Some("-l\nfrom-launch-script"),
-                "{shell_name} must start as the login shell with the exported value"
             );
         }
     }

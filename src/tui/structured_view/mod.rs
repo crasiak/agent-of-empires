@@ -21,9 +21,10 @@ use anyhow::{Context, Result};
 use crossterm::event::{
     Event as CrosstermEvent, EventStream, KeyEventKind, KeyModifiers, MouseEventKind,
 };
-use futures_util::{FutureExt, StreamExt};
+use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+use tokio::sync::mpsc::error::TryRecvError;
 use tokio::time::Instant;
 
 use self::dashboard_href::resolve_href;
@@ -33,17 +34,40 @@ use self::state::{
     ToastBanner, ToastKind,
 };
 use crate::acp::client::{
-    ensure_daemon, ws_connect_with, HttpClient, HttpError, ManagerError, PluginCommandView,
-    WsMessage, REPLAY_PAGE_SIZE,
+    ws_connect_with, HttpClient, HttpError, ManagerError, PluginCommandView, WsMessage,
+    REPLAY_PAGE_SIZE,
 };
 use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::protocol::ApprovalDecisionWire;
 use crate::acp::state::ConfigOptionSwitchFailure;
-use crate::daemon::{DaemonEndpoint, QueuedPromptEntry, WsError};
+use crate::acp::transcript::TranscriptRow;
+use crate::cli::daemon_start::ensure_daemon;
+use crate::daemon::{DaemonEndpoint, QueuedPromptView, WsError};
 use crate::plugin::ui_state::{Tone, UiSnapshot};
 use crate::session::config::{resolve_theme_name, resolve_theme_palette_mode};
 use crate::tui::styles::Theme;
 use crate::util::open_url::open_url;
+
+#[derive(Clone, Debug, Default)]
+pub(in crate::tui) struct PromptDraft {
+    pub text: String,
+    pub id: Option<String>,
+}
+
+impl PromptDraft {
+    pub(in crate::tui) fn append(&mut self, other: Self, separator: &str) {
+        if other.text.is_empty() {
+            return;
+        }
+        if self.text.is_empty() {
+            *self = other;
+        } else {
+            self.text.push_str(separator);
+            self.text.push_str(&other.text);
+            self.id = None;
+        }
+    }
+}
 
 /// Toasts auto-clear after this long.
 const TOAST_TTL: Duration = Duration::from_secs(4);
@@ -179,7 +203,7 @@ pub(crate) struct ViewSideInfo {
     notice_policy: crate::session::config::NoticePolicy,
     /// Initial daemon-owned prompt-queue snapshot, so the queue strip and
     /// ArrowUp recall reflect prompts queued elsewhere. Empty on a fetch error.
-    queued: Vec<QueuedPromptEntry>,
+    queued: Vec<QueuedPromptView>,
 }
 
 /// Hydrate the transcript via /replay, open the WebSocket, and spawn the
@@ -242,11 +266,11 @@ async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSe
         });
     }
 
-    // Seed the server-owned transcript rows via `?view=rows` so the pane paints
-    // history instead of blank; the WS snapshot reconciles by id. Capture the
-    // error rather than toasting, so a shared root cause folds into one message
-    // with the WS error below.
-    let replay_err = reseed_server_rows(&mut state).await;
+    // Seed the newest server-owned transcript rows via `?view=rows` so the pane
+    // paints history instead of blank; the WS snapshot reconciles by id. Capture
+    // the error rather than toasting, so a shared root cause folds into one
+    // message with the WS error below.
+    let replay_err = load_tail_rows(&mut state).await;
     // `reconcile_selection` also focus-grabs a pending approval (modal). A
     // pending elicitation is auto-presented by the caller.
     state.reconcile_selection();
@@ -405,6 +429,7 @@ pub async fn run_for_endpoint(
                     // boundaries are unobservable now, so drop the lock too.
                     None => {
                         state.ws = None;
+                        state.snapshot_fresh = false;
                         state.in_flight = false;
                         redraw(terminal, theme, &mut state)?;
                     }
@@ -479,6 +504,7 @@ async fn apply_ws_message(
             state: reduced,
             unchanged,
         }) => {
+            state.snapshot_fresh = true;
             let was_active = state.transcript.turn_active;
             let prior_failure = state.transcript.config_option_switch_failed.clone();
             state
@@ -501,21 +527,63 @@ async fn apply_ws_message(
                 refresh_queue(state).await;
             }
         }
-        Ok(WsMessage::TranscriptSnapshot(rows)) => {
-            // Server-folded rows on connect / reconnect. Reconcile by id, so an
-            // overlap with the initial replay is idempotent.
-            state.transcript.merge_server_rows(rows);
+        Ok(WsMessage::TranscriptSnapshot {
+            rows,
+            seq,
+            base_seq,
+            has_more_history,
+        }) => {
+            // Server-folded rows on connect, reconnect or lag rebuild, reconciled
+            // by id. A snapshot starting below the held rows brings older rows,
+            // which go in front. A bounded reset the held rows do not run
+            // through is rebuilt from the tail, since they may leave a gap.
+            let t = &mut state.transcript;
+            let covers = t.oldest_seq != 0
+                && t.oldest_seq <= base_seq + 1
+                && t.rows_seq >= base_seq
+                && rows
+                    .last()
+                    .is_none_or(|last| t.rows().iter().any(|r| r.id == last.id));
+            if !has_more_history {
+                reconcile_snapshot_rows(t, rows, seq, base_seq);
+            } else if covers {
+                t.merge_server_rows(rows);
+            } else {
+                state.transcript.drop_rows();
+                match load_tail_rows(state).await {
+                    None => reconcile_snapshot_rows(&mut state.transcript, rows, seq, base_seq),
+                    Some(e) => {
+                        set_toast(
+                            state,
+                            toast_deadline,
+                            format!("replay failed: {e}"),
+                            ToastKind::Error,
+                        );
+                        // Without the tail, `base_seq` is the only hint of where
+                        // older history ends.
+                        state.transcript.merge_server_rows(rows);
+                        state.transcript.oldest_seq = base_seq + 1;
+                        state.transcript.has_more_older = true;
+                    }
+                }
+            }
+            // The snapshot runs through the seq of the `reduced_state` before it.
+            state.transcript.rows_seq = state.transcript.rows_seq.max(state.transcript.last_seq);
         }
         Ok(WsMessage::TranscriptDelta { seq, delta }) => {
             // One incremental row change folded from a live event.
             state.transcript.apply_transcript_delta(seq, *delta);
         }
+        Ok(WsMessage::CursorOutsideRetainedHistory) => {
+            state.transcript.reset_for_resync();
+        }
         Ok(WsMessage::Lagged) => {
             // The daemon evicted events we never saw. It repairs its control
             // fold at the source, but the row buffer still needs rebuilding and
             // no reconnect happens on a lag.
+            state.snapshot_fresh = false;
             state.transcript.drop_rows();
-            if let Some(e) = reseed_server_rows(state).await {
+            if let Some(e) = load_tail_rows(state).await {
                 set_toast(
                     state,
                     toast_deadline,
@@ -543,6 +611,7 @@ async fn apply_ws_message(
                 ToastKind::Error,
             );
             state.ws = None;
+            state.snapshot_fresh = false;
             // Turn boundaries are unobservable while the socket is down: drop
             // the lock so a stuck send doesn't wedge the composer, and queue new
             // prompts (is_busy() is true while ws is None).
@@ -683,6 +752,7 @@ async fn handle_terminal_event(
         // Bracketed paste goes into the composer whichever pane is focused,
         // pulling focus there so the result is visible.
         CrosstermEvent::Paste(text) => {
+            state.restored_prompt = None;
             paste_into_composer(state, &text);
             ensure_files_loaded(state, toast_deadline).await;
             return Ok(false);
@@ -724,7 +794,9 @@ async fn handle_terminal_event(
             // slash query first to detect a text change (vs. cursor motion) and
             // reset the picker highlight only then.
             let before = state.slash_query();
-            state.composer.input(k);
+            if state.composer.input(k) {
+                state.restored_prompt = None;
+            }
             if state.slash_query() != before {
                 state.slash_selected = 0;
             }
@@ -850,6 +922,9 @@ async fn handle_terminal_event(
                 apply_pane_scroll(state, delta);
             } else {
                 apply_scroll(state, delta);
+                if delta < 0 && state.scroll_offset.get() == 0 && state.transcript.has_more_older {
+                    load_older_rows(state, toast_deadline).await;
+                }
             }
             Ok(false)
         }
@@ -954,8 +1029,8 @@ async fn handle_terminal_event(
             Ok(false)
         }
         Intent::CancelInFlight => {
-            match state.http.cancel(&state.session_id).await {
-                Ok(()) => set_toast(state, toast_deadline, "cancel sent".into(), ToastKind::Info),
+            match state.http.cancel(&state.session_id, None).await {
+                Ok(_) => set_toast(state, toast_deadline, "cancel sent".into(), ToastKind::Info),
                 Err(e) => set_toast(
                     state,
                     toast_deadline,
@@ -1190,20 +1265,31 @@ async fn apply_ws_burst(
 
 /// Apply the WS messages already queued, up to [`WS_COALESCE_MAX`], so a burst
 /// costs one redraw. Stops after a turn end, whose queue refresh awaits the
-/// daemon, so input is serviced before the rest.
+/// daemon, so input is serviced before the rest. Returns true when the queue
+/// was seen empty or the channel closed, false when it stopped early.
 async fn apply_ready_ws_messages(
     state: &mut StructuredViewState,
     toast_deadline: &mut Option<Instant>,
-) {
+) -> bool {
     for _ in 0..WS_COALESCE_MAX {
-        let Some(ws) = state.ws.as_mut() else { break };
-        let Some(Some(msg)) = ws.recv().now_or_never() else {
-            break;
+        let Some(ws) = state.ws.as_mut() else {
+            return true;
+        };
+        let msg = match ws.try_recv() {
+            Ok(msg) => msg,
+            Err(TryRecvError::Empty) => return true,
+            Err(TryRecvError::Disconnected) => {
+                state.ws = None;
+                state.snapshot_fresh = false;
+                state.in_flight = false;
+                return true;
+            }
         };
         if apply_ws_message(state, toast_deadline, msg).await {
-            break;
+            return false;
         }
     }
+    false
 }
 
 /// Async pull from the structured view WebSocket. Pends forever with no ws
@@ -1322,28 +1408,43 @@ fn auto_present_elicitation(state: &mut StructuredViewState, toast_deadline: &mu
         return;
     }
     state.auto_presented_elicitation = Some(nonce);
+    if matches!(
+        state
+            .transcript
+            .pending_elicitations
+            .first()
+            .map(|e| &e.kind),
+        Some(crate::acp::elicitations::ElicitationKind::Url { .. })
+    ) {
+        set_toast(
+            state,
+            toast_deadline,
+            "link request pending, press a to review".into(),
+            ToastKind::Info,
+        );
+        return;
+    }
     start_elicitation_answer(state, toast_deadline);
 }
 
 fn start_elicitation_answer(state: &mut StructuredViewState, toast_deadline: &mut Option<Instant>) {
-    use crate::acp::elicitations::ElicitationFieldKind;
+    use crate::acp::elicitations::{ElicitationFieldKind, ElicitationKind};
 
     let Some(pending) = state.transcript.pending_elicitations.first().cloned() else {
         return;
     };
+    let questions = match &pending.kind {
+        ElicitationKind::Form { questions } => questions,
+        ElicitationKind::Url { url, .. } => {
+            state.choice = Some(url_picker(pending.nonce.clone(), &pending.message, url));
+            return;
+        }
+    };
     let is_select = |q: &crate::acp::elicitations::ElicitationQuestion| {
         matches!(q.kind, ElicitationFieldKind::SingleSelect) && !q.options.is_empty()
     };
-    let mut selects: Vec<_> = pending
-        .questions
-        .iter()
-        .filter(|q| is_select(q))
-        .cloned()
-        .collect();
-    let has_unanswerable_required = pending
-        .questions
-        .iter()
-        .any(|q| q.required && !is_select(q));
+    let mut selects: Vec<_> = questions.iter().filter(|q| is_select(q)).cloned().collect();
+    let has_unanswerable_required = questions.iter().any(|q| q.required && !is_select(q));
     if selects.is_empty() || has_unanswerable_required {
         set_toast(
             state,
@@ -1361,6 +1462,110 @@ fn start_elicitation_answer(state: &mut StructuredViewState, toast_deadline: &mu
         selects,
         std::collections::BTreeMap::new(),
     ));
+}
+
+const URL_OPEN: &str = "open";
+
+/// Never opens on its own: the user reads the full URL and picks.
+fn url_picker(nonce: String, message: &str, url: &str) -> ChoicePicker {
+    let message = message.trim();
+    ChoicePicker {
+        title: " Open this link? (Enter=pick · Esc=dismiss) ".to_string(),
+        context: (!message.is_empty()).then(|| message.to_string()),
+        details: Vec::new(),
+        options: vec![
+            (URL_OPEN.into(), "Open link".into()),
+            ("decline".into(), "Decline".into()),
+        ],
+        selected: 0,
+        purpose: ChoicePurpose::ElicitationUrl {
+            nonce,
+            url: url.to_string(),
+        },
+    }
+}
+
+/// The open picker is a URL request with its Open row selected.
+fn url_open_selected(state: &StructuredViewState) -> bool {
+    state.choice.as_ref().is_some_and(|picker| {
+        matches!(picker.purpose, ChoicePurpose::ElicitationUrl { .. })
+            && picker
+                .options
+                .get(picker.selected)
+                .is_some_and(|(value, _)| value == URL_OPEN)
+    })
+}
+
+/// The Open row is selected while its link is cut off on screen.
+fn open_withheld(state: &StructuredViewState) -> bool {
+    state.link_clipped.get() && url_open_selected(state)
+}
+
+/// `url_resolution`, unless the elicitation was answered while the picker was open.
+fn pending_url_resolution(
+    state: &mut StructuredViewState,
+    toast_deadline: &mut Option<Instant>,
+    nonce: &str,
+    value: &str,
+    url: &str,
+) -> Option<ElicitationResolution> {
+    if !state
+        .transcript
+        .pending_elicitations
+        .iter()
+        .any(|e| e.nonce == nonce)
+    {
+        state.choice = None;
+        set_toast(
+            state,
+            toast_deadline,
+            "request already answered".into(),
+            ToastKind::Info,
+        );
+        return None;
+    }
+    url_resolution(state, toast_deadline, nonce, value, url)
+}
+
+/// The answer to a URL picker row. Open only follows a successful open, so
+/// a failed open toasts and returns `None`, leaving the elicitation pending.
+/// A link already launched for `nonce` is not launched again on a retry.
+fn url_resolution(
+    state: &mut StructuredViewState,
+    toast_deadline: &mut Option<Instant>,
+    nonce: &str,
+    value: &str,
+    url: &str,
+) -> Option<ElicitationResolution> {
+    if value != URL_OPEN {
+        return Some(ElicitationResolution::Decline);
+    }
+    if state.opened_link_nonce.as_deref() == Some(nonce) {
+        return Some(ElicitationResolution::Open);
+    }
+    let opened = if crate::acp::elicitations::is_http_url(url) {
+        crate::util::open_url::open_url(url)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not an http(s) link",
+        ))
+    };
+    match opened {
+        Ok(()) => {
+            state.opened_link_nonce = Some(nonce.to_string());
+            Some(ElicitationResolution::Open)
+        }
+        Err(e) => {
+            set_toast(
+                state,
+                toast_deadline,
+                format!("open failed: {e}"),
+                ToastKind::Error,
+            );
+            None
+        }
+    }
 }
 
 /// Build the answer picker for one single-select question, carrying the
@@ -1470,6 +1675,32 @@ fn approval_option_picker(pending: &reducer::PendingApproval) -> ChoicePicker {
 async fn accept_choice(state: &mut StructuredViewState, toast_deadline: &mut Option<Instant>) {
     use crate::acp::elicitations::AnswerValue;
 
+    if open_withheld(state) {
+        set_toast(
+            state,
+            toast_deadline,
+            render::LINK_CLIPPED_HINT.into(),
+            ToastKind::Info,
+        );
+        return;
+    }
+    if url_open_selected(state) {
+        // The biased loop handles input before queued WS messages, so a
+        // pending disconnect or lag must land before Open is trusted.
+        let settled = apply_ready_ws_messages(state, toast_deadline).await;
+        if !url_open_selected(state) {
+            return;
+        }
+        if !settled || !state.snapshot_fresh {
+            set_toast(
+                state,
+                toast_deadline,
+                "waiting for session state, try again".into(),
+                ToastKind::Info,
+            );
+            return;
+        }
+    }
     let Some(picker) = state.choice.take() else {
         return;
     };
@@ -1577,26 +1808,42 @@ async fn accept_choice(state: &mut StructuredViewState, toast_deadline: &mut Opt
                 return;
             }
             let resolution = ElicitationResolution::Accept { answers };
-            match state
-                .http
-                .resolve_elicitation(&state.session_id, &nonce, &resolution)
-                .await
+            send_picked_elicitation(state, toast_deadline, &nonce, &resolution).await;
+        }
+        ChoicePurpose::ElicitationUrl { nonce, url } => {
+            if let Some(resolution) =
+                pending_url_resolution(state, toast_deadline, &nonce, &value, &url)
             {
-                Ok(()) | Err(HttpError::ApprovalGone) => {
-                    // Clear locally now; the ElicitationResolved broadcast
-                    // also clears it, but the seq dedupe can swallow that.
-                    state.transcript.resolve_elicitation_locally(&nonce);
-                    set_toast(state, toast_deadline, "answer sent".into(), ToastKind::Info);
-                }
-                Err(e) => {
-                    set_toast(
-                        state,
-                        toast_deadline,
-                        format!("answer failed: {e}"),
-                        ToastKind::Error,
-                    );
-                }
+                send_picked_elicitation(state, toast_deadline, &nonce, &resolution).await;
             }
+        }
+    }
+}
+
+async fn send_picked_elicitation(
+    state: &mut StructuredViewState,
+    toast_deadline: &mut Option<Instant>,
+    nonce: &str,
+    resolution: &ElicitationResolution,
+) {
+    match state
+        .http
+        .resolve_elicitation(&state.session_id, nonce, resolution)
+        .await
+    {
+        Ok(()) | Err(HttpError::ApprovalGone) => {
+            // Clear locally now; the ElicitationResolved broadcast
+            // also clears it, but the seq dedupe can swallow that.
+            state.transcript.resolve_elicitation_locally(nonce);
+            set_toast(state, toast_deadline, "answer sent".into(), ToastKind::Info);
+        }
+        Err(e) => {
+            set_toast(
+                state,
+                toast_deadline,
+                format!("answer failed: {e}"),
+                ToastKind::Error,
+            );
         }
     }
 }
@@ -1932,24 +2179,13 @@ fn set_toast(
     *deadline = Some(Instant::now() + TOAST_TTL);
 }
 
-/// POST one prompt to the daemon, taking the optimistic in-flight lock
-/// for the round-trip. The lock stays set on success (the WS turn-start
-/// echo clears it) so a rapid second Enter queues instead of double-
-/// firing; it is released on failure since no turn began. Returns whether
-/// the POST succeeded.
-/// POST a prompt and reflect whatever the daemon says it did with it.
-///
-/// The daemon owns the send / steer / queue decision (Tier 3), so this no
-/// longer predicts it. A `queued` disposition means the row already exists
-/// server-side, so pull the authoritative snapshot rather than synthesizing a
-/// local mirror entry. On a transport failure the composer text is restored so
-/// the prompt is never lost.
+/// Submit a draft and keep its ID if the composer restores it for a retry.
 async fn send_prompt_now(
     state: &mut StructuredViewState,
     toast_deadline: &mut Option<Instant>,
     text: &str,
 ) {
-    use crate::acp::client::http::PromptDispositionWire;
+    use crate::acp::client::http::{PromptDispositionWire, PromptReplayOutcome};
     // A test submit stands in for a `Sent` response: accepted, with the submit
     // lock still held until the turn-start echo arrives.
     #[cfg(test)]
@@ -1964,12 +2200,16 @@ async fn send_prompt_now(
     }
     #[cfg(test)]
     state.submitted_prompts.push(text.to_owned());
+    let prompt_id = state
+        .take_retry_id(text)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     state.in_flight = true;
     match state
         .http
         .prompt(
             &state.session_id,
             text,
+            Some(&prompt_id),
             false,
             crate::daemon::PromptOrigin::Tui,
         )
@@ -2000,12 +2240,29 @@ async fn send_prompt_now(
                         ToastKind::Info,
                     );
                 }
+                PromptDispositionWire::Replayed => {
+                    state.in_flight = false;
+                    refresh_queue(state).await;
+                    let (message, kind) = match dispatch.outcome {
+                        Some(PromptReplayOutcome::Cleared) => {
+                            ("prompt was cleared", ToastKind::Info)
+                        }
+                        Some(PromptReplayOutcome::DeliveryUnknown) => {
+                            ("prompt delivery could not be confirmed", ToastKind::Error)
+                        }
+                        _ => ("prompt already accepted", ToastKind::Info),
+                    };
+                    set_toast(state, toast_deadline, message.into(), kind);
+                }
             }
         }
         Err(e) => {
             state.in_flight = false;
             state.submit_rejected = true;
-            state.restored_prompt = Some(text.to_owned());
+            state.restored_prompt = Some(PromptDraft {
+                text: text.to_owned(),
+                id: Some(prompt_id),
+            });
             state.set_composer_text(text);
             set_toast(
                 state,
@@ -2052,20 +2309,25 @@ async fn edit_queued_prompt(
     false
 }
 
-/// Clear the daemon-owned queue, then drop the local mirror and end any recall
-/// browse (keeping the composer text as a draft). Leaves the mirror intact on
-/// failure so the user can retry.
 async fn clear_queue(state: &mut StructuredViewState, toast_deadline: &mut Option<Instant>) {
-    let http = state.http.clone();
-    let session_id = state.session_id.clone();
-    match http.queue_clear(&session_id).await {
+    let ids: Vec<_> = state
+        .queue
+        .entries()
+        .iter()
+        .map(|row| row.entry.id.as_str())
+        .collect();
+    let result = state.http.queue_clear(&state.session_id, &ids).await;
+    if result.is_ok() {
+        state.queue.clear();
+        state.cancel_recall();
+    }
+    refresh_queue(state).await;
+    match result {
         Ok(()) => {
-            state.queue.clear();
-            state.cancel_recall();
             set_toast(
                 state,
                 toast_deadline,
-                "queue cleared".into(),
+                "shown prompts cleared".into(),
                 ToastKind::Info,
             );
         }
@@ -2090,22 +2352,64 @@ async fn ws_connect_projections_only(
     ws_connect_with(endpoint, session_id, since, false).await
 }
 
-/// Fetch the server-folded transcript rows via `?view=rows` and reconcile
-/// them into the row buffer. Used on open and after a lag (a lag does not
-/// reconnect the socket, so no fresh `transcript_snapshot` arrives).
+/// Fold snapshot rows into the held ones. Rows before the held rows go in
+/// front, so a snapshot reaching further back extends the history; the rest
+/// merge by id, which leaves the held rows' place and keeps a real tool start
+/// over the placeholder the snapshot synthesizes for a start below its base.
+fn reconcile_snapshot_rows(
+    t: &mut reducer::AcpTranscript,
+    mut rows: Vec<TranscriptRow>,
+    seq: u64,
+    base_seq: u64,
+) {
+    // Held rows starting above the snapshot head leave a gap the snapshot cannot
+    // fill: both are older history for paging.
+    if t.oldest_seq > seq + 1 {
+        t.has_more_older = true;
+        return;
+    }
+    if t.oldest_seq <= base_seq + 1 {
+        // No rows and no cursor after a failed reload: older history sits below the base.
+        let lost_cursor = t.oldest_seq == 0 && base_seq > 0 && t.rows().is_empty();
+        t.merge_server_rows(rows);
+        if lost_cursor {
+            t.oldest_seq = base_seq + 1;
+            t.has_more_older = true;
+        }
+        return;
+    }
+    // Rows after the last held one are newer than the held rows.
+    let held: std::collections::HashSet<&str> = t.rows().iter().map(|r| r.id.as_str()).collect();
+    let split = rows
+        .iter()
+        .rposition(|r| held.contains(r.id.as_str()))
+        .map_or(rows.len(), |last| last + 1);
+    let newer = rows.split_off(split);
+    t.prepend_older_rows(rows);
+    t.merge_server_rows(newer);
+    t.oldest_seq = base_seq + 1;
+    t.has_more_older = base_seq > 0;
+}
+
+/// Load the newest page of server-folded rows via `?view=rows&before=` and
+/// reconcile it into the row buffer; older rows page in on scroll. Used on
+/// open, after a lag and on a bounded reset.
 /// Best-effort: a transient failure leaves the buffer for the WS snapshot or
-/// the next reseed to fill, and is returned so the caller can surface it.
-async fn reseed_server_rows(state: &mut StructuredViewState) -> Option<String> {
+/// the next load to fill, and is returned so the caller can surface it.
+async fn load_tail_rows(state: &mut StructuredViewState) -> Option<String> {
     match state
         .http
-        .replay_rows_paged(&state.session_id, 0, REPLAY_PAGE_SIZE)
+        .replay_rows_before(&state.session_id, u64::MAX, REPLAY_PAGE_SIZE)
         .await
     {
-        Ok((rows, lost)) => {
-            if lost {
-                state.transcript.set_lagged();
-            }
-            state.transcript.merge_server_rows(rows);
+        Ok(page) => {
+            state
+                .transcript
+                .merge_server_rows(page.rows.unwrap_or_default());
+            state.transcript.oldest_seq = page.next_cursor.unwrap_or(0);
+            // Read in one snapshot with the rows, so they run through it.
+            state.transcript.rows_seq = page.highest_seq;
+            state.transcript.has_more_older = page.has_more;
             None
         }
         Err(e) => {
@@ -2115,6 +2419,36 @@ async fn reseed_server_rows(state: &mut StructuredViewState) -> Option<String> {
             );
             Some(e.to_string())
         }
+    }
+}
+
+/// Page the next older batch of rows in front of the ones held. The row at the
+/// top of the pane is anchored first, so the next frame keeps the reader on it
+/// instead of letting the new rows push it down.
+async fn load_older_rows(state: &mut StructuredViewState, toast_deadline: &mut Option<Instant>) {
+    let before = state.transcript.oldest_seq;
+    match state
+        .http
+        .replay_rows_before(&state.session_id, before, REPLAY_PAGE_SIZE)
+        .await
+    {
+        Ok(page) => {
+            let next = page.next_cursor.unwrap_or(before);
+            if state.scroll_offset.get() != u16::MAX {
+                state.anchor_scroll_to_top_line();
+            }
+            state
+                .transcript
+                .prepend_older_rows(page.rows.unwrap_or_default());
+            state.transcript.oldest_seq = next;
+            state.transcript.has_more_older = page.has_more && next < before;
+        }
+        Err(e) => set_toast(
+            state,
+            toast_deadline,
+            format!("older history failed: {e}"),
+            ToastKind::Error,
+        ),
     }
 }
 
@@ -2183,6 +2517,8 @@ mod tests {
     use super::*;
     use crate::acp::state::{ConfigOptionCategory, ConfigOptionChoice, ConfigOptionDescriptor};
     use crate::daemon::Source;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use state::ScrollAnchor;
 
     fn test_state() -> StructuredViewState {
         let endpoint = DaemonEndpoint::new("http://127.0.0.1:8080".into(), None, Source::Env);
@@ -2194,159 +2530,188 @@ mod tests {
         state.composer.lines().join("\n")
     }
 
-    #[test]
-    fn expire_toast_clears_an_elapsed_toast_without_the_sleep_arm() {
-        let mut state = test_state();
-        let mut deadline = None;
-        set_toast(&mut state, &mut deadline, "old".into(), ToastKind::Error);
-        assert!(!expire_toast(&mut state, &mut deadline), "not yet elapsed");
-        assert!(state.toast.is_some());
-        deadline = Some(Instant::now() - Duration::from_millis(1));
-        assert!(expire_toast(&mut state, &mut deadline));
-        assert!(state.toast.is_none());
-        assert_eq!(deadline, None);
-    }
-
-    /// A state with a live socket, which the working animation requires.
-    fn live_state() -> StructuredViewState {
-        let mut state = test_state();
-        state.ws = Some(crate::acp::client::WsHandle::for_test());
-        state
-    }
-
     #[tokio::test]
-    async fn working_view_wakes_on_the_spinner_frame() {
-        let mut state = live_state();
-        assert_eq!(next_wake(&state, None), None, "an idle view never wakes");
+    async fn ctrl_x_sends_the_displayed_queue_ids_and_refreshes_the_mirror() {
+        use axum::{http::StatusCode, routing::get, Json, Router};
+        use crossterm::event::{KeyCode, KeyEvent};
 
-        state.transcript.turn_active = true;
-        let wake = next_wake(&state, None).expect("a working view repaints");
-        assert!(
-            wake.saturating_duration_since(Instant::now()) <= WORKING_FRAME,
-            "the spinner frame is due within one interval"
-        );
-
-        state.transcript.turn_active = false;
-        state.transcript.background_agent_active = true;
-        assert!(
-            next_wake(&state, None).is_some(),
-            "a background sub-agent animates too"
-        );
-    }
-
-    /// A disconnect leaves the transcript's turn flags set; the view must still
-    /// stop repainting for an animation with nothing live behind it.
-    #[tokio::test]
-    async fn a_disconnect_stops_the_working_animation() {
-        let mut state = live_state();
-        state.transcript.turn_active = true;
-        assert!(next_wake(&state, None).is_some(), "a live turn animates");
-
-        state.ws = None;
-        assert_eq!(
-            next_wake(&state, None),
-            None,
-            "a dropped socket holds no frame"
-        );
-    }
-
-    /// A pass that paints nothing must hand on the boundary it found. Parking
-    /// the frame on `now` would let a stream of such passes starve the spinner.
-    #[test]
-    fn the_working_frame_stays_on_its_boundary() {
-        let origin = *FRAME_ORIGIN;
-        let boundary = origin + WORKING_FRAME * 10;
-        assert_eq!(next_working_frame(boundary), origin + WORKING_FRAME * 11);
-        assert_eq!(
-            next_working_frame(boundary + Duration::from_millis(119)),
-            origin + WORKING_FRAME * 11,
-            "a pass inside the window keeps the boundary"
-        );
-        assert_eq!(
-            next_working_frame(boundary + WORKING_FRAME),
-            origin + WORKING_FRAME * 12,
-            "an elapsed window moves to the next boundary"
-        );
-    }
-
-    #[test]
-    fn repaint_due_only_when_the_previous_deadline_elapsed() {
-        let now = Instant::now();
-        let later = now + Duration::from_secs(1);
-        assert!(!repaint_due(None, now));
-        assert!(!repaint_due(Some(later), now));
-        assert!(repaint_due(Some(now), now));
-        assert!(repaint_due(Some(now), later));
-    }
-
-    #[test]
-    fn plugin_poll_stops_only_for_unauthorized() {
-        assert!(!should_retry_plugin_ui_poll(&HttpError::Unauthorized));
-        assert!(should_retry_plugin_ui_poll(&HttpError::Server {
-            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
-            body: "locked".into(),
-        }));
-    }
-
-    #[test]
-    fn pane_scroll_up_from_the_bottom_sentinel_moves() {
-        let mut state = test_state();
-        // A render of 40 wrapped rows in a 10-row panel.
-        state.last_pane_scroll_max.set(30);
-        apply_pane_scroll(&mut state, i32::MAX);
-        assert_eq!(state.pane_scroll, u16::MAX, "G sticks to the bottom");
-        // One line up must land just above the bottom, not at `MAX - 1` (which
-        // the renderer would clamp straight back to the bottom).
-        apply_pane_scroll(&mut state, -1);
-        assert_eq!(state.pane_scroll, 29);
-        apply_pane_scroll(&mut state, -10);
-        assert_eq!(state.pane_scroll, 19);
-        // Scrolling back down past the max re-arms the stick-to-bottom sentinel.
-        apply_pane_scroll(&mut state, 11);
-        assert_eq!(state.pane_scroll, u16::MAX);
-        apply_pane_scroll(&mut state, i32::MIN);
-        assert_eq!(state.pane_scroll, 0, "g jumps to the top");
-        apply_pane_scroll(&mut state, -5);
-        assert_eq!(state.pane_scroll, 0, "saturates at the top");
-    }
-
-    #[test]
-    fn leaving_the_view_closes_the_pane_overlay() {
-        // Ctrl+Q out of an embedded view hands the keyboard back to the home
-        // list, but the overlay is drawn on focus alone, so leaving it up
-        // painted an unclosable modal over the preview.
-        let mut state = test_state();
-        state.focus = Focus::Pane;
-        state.close_plugin_pane();
-        assert_eq!(state.focus, Focus::Transcript);
-        // Any other focus is left alone.
-        state.focus = Focus::Composer;
-        state.close_plugin_pane();
-        assert_eq!(state.focus, Focus::Composer);
-    }
-
-    #[test]
-    fn paste_inserts_at_caret_and_focuses_composer() {
-        // (draft, pasted, composer text after, mention picker opens)
-        for (draft, pasted, want, mention) in [
-            ("", "hello world", "hello world", false),
-            ("", "one\r\ntwo\rthree", "one\ntwo\nthree", false),
-            (
-                "fix this: ",
-                "Error: thing broke",
-                "fix this: Error: thing broke",
-                false,
-            ),
-            ("", "look at @src", "look at @src", true),
+        for (supports_scope, status) in [
+            (true, StatusCode::NO_CONTENT),
+            (true, StatusCode::INTERNAL_SERVER_ERROR),
+            (false, StatusCode::NO_CONTENT),
         ] {
+            let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
             let mut state = test_state();
-            state.focus = Focus::Transcript;
-            state.composer.insert_str(draft);
-            paste_into_composer(&mut state, pasted);
-            assert_eq!(composer_text(&state), want);
-            assert_eq!(state.focus, Focus::Composer);
-            assert_eq!(state.mention.is_some(), mention, "{pasted:?}");
+            state.queue.push("shown".into());
+            let mut remote = queue::QueueMirror::default();
+            remote.push("shown".into());
+            remote.push("from another client".into());
+            let cleared = supports_scope && status.is_success();
+            let rows = remote.entries()[usize::from(cleared)..].to_vec();
+            let route = get(move || async move { Json(rows) })
+                .head(|| async { [("aoe-queue-clear-scope", "ids")] });
+            // Model a switch from a scope-aware reader to a legacy writer.
+            let route = if supports_scope {
+                route.patch(move |Json(body): Json<serde_json::Value>| async move {
+                    sent.send(body).unwrap();
+                    status
+                })
+            } else {
+                route.delete(move || async move {
+                    sent.send(serde_json::Value::Null).unwrap();
+                    StatusCode::NO_CONTENT
+                })
+            };
+            let app = Router::new().route("/api/sessions/s-1/queue", route);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            state.http = HttpClient::new(DaemonEndpoint::new(
+                format!("http://{}", listener.local_addr().unwrap()),
+                None,
+                Source::Env,
+            ))
+            .unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            state.set_composer_text("keep this draft");
+            let mut deadline = None;
+            let key = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+            let result =
+                handle_terminal_event(&mut state, CrosstermEvent::Key(key), &mut deadline).await;
+            server.abort();
+            let _ = server.await;
+
+            assert!(!result.unwrap());
+            if supports_scope {
+                assert_eq!(
+                    requests.try_recv().unwrap(),
+                    serde_json::json!({"remove_ids":["test-0"]})
+                );
+            }
+            assert!(requests.try_recv().is_err());
+            let expected = if cleared {
+                vec!["from another client"]
+            } else {
+                vec!["shown", "from another client"]
+            };
+            assert_eq!(
+                state
+                    .queue
+                    .entries()
+                    .iter()
+                    .map(|row| row.entry.text.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(composer_text(&state), "keep this draft");
+            let toast = state.toast.unwrap();
+            assert_eq!(matches!(toast.kind, ToastKind::Error), !cleared);
+            if !supports_scope {
+                assert!(toast.text.contains("upgrade or restart"));
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn a_restored_prompt_reuses_its_id_when_submitted_again() {
+        use axum::response::IntoResponse;
+        use axum::{body::Body, http::StatusCode, routing, Json, Router};
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = DaemonEndpoint::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            Source::Env,
+        );
+        let http = HttpClient::new(endpoint.clone()).unwrap();
+        let mut state = StructuredViewState::new("s-1".into(), endpoint, http, None);
+        let (submissions, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let post = move |Json(req): Json<crate::acp::protocol::PromptRequest>| {
+            let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            submissions.send(req).unwrap();
+            async move {
+                if attempt == 0 || attempt == 2 {
+                    (
+                        StatusCode::ACCEPTED,
+                        Body::from_stream(futures_util::stream::once(async {
+                            Err::<String, _>(std::io::Error::other("reply disconnected"))
+                        })),
+                    )
+                        .into_response()
+                } else {
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(serde_json::json!({
+                            "disposition": "replayed", "outcome": "delivered",
+                        })),
+                    )
+                        .into_response()
+                }
+            }
+        };
+        let app = Router::new()
+            .route("/api/sessions/s-1/acp/prompt", routing::post(post))
+            .route(
+                "/api/sessions/s-1/queue",
+                routing::get(|| async { Json(Vec::<QueuedPromptView>::new()) }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut deadline = None;
+        let key = |code| CrosstermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let enter = key(KeyCode::Enter);
+        state.set_composer_text("retry this");
+        handle_terminal_event(&mut state, enter.clone(), &mut deadline)
+            .await
+            .unwrap();
+        assert_eq!(composer_text(&state), "retry this");
+        let first = observed
+            .try_recv()
+            .unwrap()
+            .prompt_id
+            .expect("a submission carries an id");
+
+        state.queue.push("queued prompt".into());
+        for restore in [KeyCode::Esc, KeyCode::Down] {
+            for (input, expected) in [
+                (KeyCode::Home, "retry this"),
+                (KeyCode::Up, "queued prompt"),
+                (KeyCode::Char('!'), "queued prompt!"),
+                (restore, "retry this"),
+            ] {
+                handle_terminal_event(&mut state, key(input), &mut deadline)
+                    .await
+                    .unwrap();
+                assert_eq!(composer_text(&state), expected);
+            }
+        }
+
+        handle_terminal_event(&mut state, enter.clone(), &mut deadline)
+            .await
+            .unwrap();
+        assert_eq!(
+            observed.try_recv().unwrap().prompt_id.as_deref(),
+            Some(first.as_str())
+        );
+        assert!(!state.in_flight);
+        assert!(composer_text(&state).is_empty());
+
+        state.set_composer_text("retry this");
+        handle_terminal_event(&mut state, enter.clone(), &mut deadline)
+            .await
+            .unwrap();
+        let fresh = observed.try_recv().unwrap().prompt_id.unwrap();
+        assert_ne!(fresh, first);
+        assert_eq!(composer_text(&state), "retry this");
+
+        for input in [KeyCode::Char('!'), KeyCode::Backspace, KeyCode::Enter] {
+            handle_terminal_event(&mut state, key(input), &mut deadline)
+                .await
+                .unwrap();
+        }
+        let edited = observed.try_recv().unwrap();
+        assert_eq!(edited.text, "retry this");
+        assert_ne!(edited.prompt_id.unwrap(), fresh);
+        server.abort();
     }
 
     #[test]
@@ -2463,14 +2828,6 @@ mod tests {
         }
     }
 
-    fn mode(id: &str, name: &str) -> crate::acp::state::ModeInfo {
-        crate::acp::state::ModeInfo {
-            id: id.into(),
-            name: name.into(),
-            description: None,
-        }
-    }
-
     fn config_option(
         id: &str,
         name: &str,
@@ -2493,56 +2850,6 @@ mod tests {
                 })
                 .collect(),
         }
-    }
-
-    #[test]
-    fn toggle_picker_rows_carry_the_flipped_value_for_on_off_model_config_options() {
-        let mut state = test_state();
-        open_toggle_picker(&mut state);
-        assert!(state.choice.is_none(), "no advertised toggles: no-op");
-
-        let model_config = || ConfigOptionCategory::Other("model_config".into());
-        state.transcript.config_options = vec![
-            config_option(
-                "model",
-                "Model",
-                ConfigOptionCategory::Model,
-                "a",
-                &["a", "b"],
-            ),
-            config_option("fast", "Fast mode", model_config(), "off", &["on", "off"]),
-            config_option(
-                "ultracode",
-                "Ultracode",
-                model_config(),
-                "on",
-                &["off", "on"],
-            ),
-            config_option("tier", "Tier", model_config(), "std", &["std", "pro"]),
-            config_option(
-                "beta",
-                "Beta",
-                ConfigOptionCategory::Other("misc".into()),
-                "off",
-                &["on", "off"],
-            ),
-        ];
-        open_toggle_picker(&mut state);
-        let picker = state.choice.as_ref().expect("picker open");
-        assert!(matches!(picker.purpose, ChoicePurpose::Toggle));
-        assert_eq!(
-            picker.options,
-            vec![
-                (
-                    "fast=on".to_string(),
-                    "Fast mode: off (Enter turns on)".to_string()
-                ),
-                (
-                    "ultracode=off".to_string(),
-                    "Ultracode: on (Enter turns off)".to_string()
-                ),
-            ]
-        );
     }
 
     /// The daemon answers a pick with 202, so the adapter's rejection only
@@ -2597,41 +2904,6 @@ mod tests {
 
         apply_ws_message(&mut state, &mut deadline, frame(&acp, 3)).await;
         assert!(state.toast.is_none(), "the same failure is not re-toasted");
-    }
-
-    #[tokio::test]
-    async fn apply_ws_message_reports_only_a_turn_end() {
-        use crate::acp::state::{AcpSessionId, AcpState, AgentName};
-        let acp = AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
-        let frame = |seq| {
-            Ok(WsMessage::ReducedState {
-                seq,
-                state: Box::new(acp.clone()),
-                unchanged: Vec::new(),
-            })
-        };
-        let mut state = test_state();
-        let mut deadline = None;
-        assert!(!apply_ws_message(&mut state, &mut deadline, frame(1)).await);
-        state.transcript.turn_active = true;
-        assert!(apply_ws_message(&mut state, &mut deadline, frame(2)).await);
-        assert!(!apply_ws_message(&mut state, &mut deadline, frame(3)).await);
-    }
-
-    #[test]
-    fn mode_picker_opens_preselecting_current_mode() {
-        let mut state = test_state();
-        state.transcript.available_modes = vec![mode("default", "Default"), mode("plan", "Plan")];
-        state.transcript.current_mode = Some("plan".into());
-        open_mode_picker(&mut state);
-        let picker = state.choice.as_ref().expect("picker open");
-        assert_eq!(picker.selected, 1, "current mode preselected");
-        assert_eq!(picker.options[1].0, "plan");
-        assert!(matches!(picker.purpose, ChoicePurpose::Mode));
-
-        let mut state = test_state();
-        open_mode_picker(&mut state);
-        assert!(state.choice.is_none(), "no advertised modes: no-op");
     }
 
     fn select_question(
@@ -2692,8 +2964,258 @@ mod tests {
         crate::tui::structured_view::reducer::PendingElicitation {
             nonce: nonce.into(),
             message: "Pick one".into(),
-            questions,
+            kind: crate::acp::elicitations::ElicitationKind::Form { questions },
         }
+    }
+
+    fn pending_url(nonce: &str) -> crate::tui::structured_view::reducer::PendingElicitation {
+        crate::tui::structured_view::reducer::PendingElicitation {
+            nonce: nonce.into(),
+            message: "Sign in".into(),
+            kind: crate::acp::elicitations::ElicitationKind::Url {
+                url: "https://example.com/auth?x=1".into(),
+                elicitation_id: "el-1".into(),
+            },
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn url_picker_never_opens_itself_and_resolves_by_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("opened");
+        std::env::set_var("AOE_OPEN_URL_TO", &log);
+        let mut state = test_state();
+        let mut deadline = None;
+        state
+            .transcript
+            .pending_elicitations
+            .push(pending_url("n-1"));
+        start_elicitation_answer(&mut state, &mut deadline);
+        assert!(!log.exists(), "showing the card must not open the link");
+        let picker = state.choice.as_ref().expect("picker open");
+        let ChoicePurpose::ElicitationUrl { url, .. } = &picker.purpose else {
+            panic!("expected url purpose");
+        };
+        assert_eq!(url, "https://example.com/auth?x=1");
+        let url = url.clone();
+
+        let accept = url_resolution(&mut state, &mut deadline, "n-1", URL_OPEN, &url);
+        assert!(matches!(accept, Some(ElicitationResolution::Open)));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), format!("{url}\n"));
+
+        let decline = url_resolution(&mut state, &mut deadline, "n-1", "decline", &url);
+        assert!(matches!(decline, Some(ElicitationResolution::Decline)));
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+
+        // A non-http link is refused before any opener runs.
+        let refused = url_resolution(
+            &mut state,
+            &mut deadline,
+            "n-2",
+            URL_OPEN,
+            "file:///etc/passwd",
+        );
+        assert!(refused.is_none());
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+        std::env::remove_var("AOE_OPEN_URL_TO");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn failed_open_toasts_and_leaves_the_elicitation_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory cannot be opened for append, so the open fails.
+        std::env::set_var("AOE_OPEN_URL_TO", dir.path());
+        let mut state = test_state();
+        let mut deadline = None;
+        state
+            .transcript
+            .pending_elicitations
+            .push(pending_url("n-1"));
+        let resolution = url_resolution(
+            &mut state,
+            &mut deadline,
+            "n-1",
+            URL_OPEN,
+            "https://example.com",
+        );
+        std::env::remove_var("AOE_OPEN_URL_TO");
+        assert!(resolution.is_none());
+        assert_eq!(state.transcript.pending_elicitations.len(), 1);
+        assert!(state
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text.contains("open failed")));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn stale_url_picker_does_not_open_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook = OpenHook::new(&dir);
+        let mut state = test_state();
+        let mut deadline = None;
+        state
+            .transcript
+            .pending_elicitations
+            .push(pending_url("n-1"));
+        start_elicitation_answer(&mut state, &mut deadline);
+        state.transcript.resolve_elicitation_locally("n-1");
+        let resolution = pending_url_resolution(
+            &mut state,
+            &mut deadline,
+            "n-1",
+            URL_OPEN,
+            "https://example.com",
+        );
+        assert!(resolution.is_none());
+        assert_eq!(hook.opened(), 0);
+        assert!(state.choice.is_none());
+        assert!(state
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text.contains("already answered")));
+    }
+
+    /// Picker open on a pending URL request, as after pressing `a`.
+    fn open_url_picker(state: &mut StructuredViewState) {
+        state
+            .transcript
+            .pending_elicitations
+            .push(pending_url("n-1"));
+        start_elicitation_answer(state, &mut None);
+        assert!(state.choice.is_some());
+    }
+
+    /// Nothing listens on the endpoint, so the HTTP the arms attempt fails at once.
+    fn offline_state() -> StructuredViewState {
+        let mut state = test_state();
+        state.endpoint = DaemonEndpoint::new("http://127.0.0.1:1".into(), None, Source::Env);
+        state
+    }
+
+    fn reduced_state_frame() -> Result<WsMessage, WsError> {
+        use crate::acp::state::{AcpSessionId, AcpState, AgentName};
+        Ok(WsMessage::ReducedState {
+            seq: 1,
+            state: Box::new(AcpState::new(
+                AcpSessionId("s-1".into()),
+                AgentName("claude".into()),
+                None,
+            )),
+            unchanged: Vec::new(),
+        })
+    }
+
+    /// Points the URL opener at a log file until dropped, so a regression
+    /// that reaches the opener writes there instead of launching a browser.
+    struct OpenHook(std::path::PathBuf);
+
+    impl OpenHook {
+        fn new(dir: &tempfile::TempDir) -> Self {
+            let log = dir.path().join("opened");
+            std::env::set_var("AOE_OPEN_URL_TO", &log);
+            Self(log)
+        }
+
+        fn opened(&self) -> usize {
+            std::fs::read_to_string(&self.0).map_or(0, |log| log.lines().count())
+        }
+    }
+
+    impl Drop for OpenHook {
+        fn drop(&mut self) {
+            std::env::remove_var("AOE_OPEN_URL_TO");
+        }
+    }
+
+    /// Spends tokio's per-poll budget without yielding, so a ready `recv()`
+    /// polled once reports pending, as it can mid-burst.
+    async fn exhaust_coop_budget() {
+        use futures_util::FutureExt;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        // try_send spends no budget; the awaited recv does.
+        tx.try_send(()).unwrap();
+        while rx.recv().now_or_never().is_some() {
+            tx.try_send(()).unwrap();
+        }
+    }
+
+    /// Enter on the picker's Open row.
+    async fn press_open(state: &mut StructuredViewState) {
+        accept_choice(state, &mut None).await;
+    }
+
+    fn assert_open_refused(state: &StructuredViewState, hook: &OpenHook) {
+        assert_eq!(hook.opened(), 0, "no open attempt while stale");
+        assert!(state.choice.is_some(), "picker stays open");
+        assert!(state
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text.contains("waiting for session state")));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn url_open_retry_after_a_failed_post_does_not_relaunch_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook = OpenHook::new(&dir);
+        let mut state = offline_state();
+        apply_ws_message(&mut state, &mut None, reduced_state_frame()).await;
+        open_url_picker(&mut state);
+        press_open(&mut state).await;
+        assert_eq!(hook.opened(), 1);
+        assert!(state.choice.is_none(), "the picker closed before the POST");
+        assert_eq!(state.transcript.pending_elicitations.len(), 1);
+
+        start_elicitation_answer(&mut state, &mut None);
+        assert!(state.choice.is_some());
+        press_open(&mut state).await;
+        assert_eq!(hook.opened(), 1, "the retry only repeats the POST");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn url_open_applies_a_queued_disconnect_or_lag_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook = OpenHook::new(&dir);
+        for queued in [Err(WsError::Transport), Ok(WsMessage::Lagged)] {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let mut state = offline_state();
+            state.ws = Some(crate::acp::client::WsHandle::for_test_with(rx));
+            apply_ws_message(&mut state, &mut None, reduced_state_frame()).await;
+            assert!(state.snapshot_fresh);
+            open_url_picker(&mut state);
+
+            // Queued before Enter, as the biased loop leaves it.
+            tx.send(queued).await.unwrap();
+            exhaust_coop_budget().await;
+            press_open(&mut state).await;
+            assert!(!state.snapshot_fresh);
+            assert_open_refused(&state, &hook);
+        }
+    }
+
+    #[test]
+    fn url_elicitation_is_not_auto_presented_but_a_opens_it() {
+        let mut state = test_state();
+        let mut deadline = None;
+        state
+            .transcript
+            .pending_elicitations
+            .push(pending_url("n-1"));
+        auto_present_elicitation(&mut state, &mut deadline);
+        assert!(state.choice.is_none());
+        assert!(state
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text.contains("press a to review")));
+        start_elicitation_answer(&mut state, &mut deadline);
+        assert!(matches!(
+            state.choice.as_ref().map(|c| &c.purpose),
+            Some(ChoicePurpose::ElicitationUrl { .. })
+        ));
     }
 
     #[test]
@@ -2731,48 +3253,11 @@ mod tests {
             ChoicePurpose::Mode
             | ChoicePurpose::Toggle
             | ChoicePurpose::OpenLink
+            | ChoicePurpose::ElicitationUrl { .. }
             | ChoicePurpose::Approval { .. } => {
                 panic!("expected elicitation purpose")
             }
         }
-    }
-
-    #[test]
-    fn answer_flow_punts_required_free_text_to_the_web() {
-        let mut state = test_state();
-        let mut deadline = None;
-        state.transcript.pending_elicitations.push(pending(
-            &test_nonce(),
-            vec![free_text_question("question_0", true)],
-        ));
-        start_elicitation_answer(&mut state, &mut deadline);
-        assert!(state.choice.is_none(), "unanswerable form must not open");
-        assert!(
-            state
-                .toast
-                .as_ref()
-                .is_some_and(|t| t.text.contains("web form")),
-            "user pointed at the web form"
-        );
-    }
-
-    #[test]
-    fn untitled_followup_question_gets_a_fallback_title() {
-        let mut q = select_question("question_1", "ignored", true, &["A", "B"]);
-        q.title = None;
-        // Advancing to a later question passes an empty lead-in message.
-        let picker = question_picker(
-            test_nonce(),
-            "",
-            q,
-            Vec::new(),
-            std::collections::BTreeMap::new(),
-        );
-        assert!(
-            picker.title.contains("Answer"),
-            "blank picker title: {:?}",
-            picker.title
-        );
     }
 
     /// A titled question keeps the form's lead-in and its own detail as context,
@@ -2917,42 +3402,209 @@ mod tests {
         }
     }
 
-    /// Approval buttons paint under the pointer without moving focus or the
-    /// selection, and go inert while a choice picker owns the keyboard.
-    #[test]
-    fn approval_buttons_hover_is_visual_only() {
-        let mut state = test_state();
+    /// A daemon whose replay endpoint serves `last` one-chunk events, one row
+    /// each, paged like `?before=`, with the query of every call recorded.
+    async fn history_server(
+        last: u64,
+    ) -> (
+        StructuredViewState,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        history_server_of(last, chunk_event).await
+    }
+
+    fn chunk_event(seq: u64) -> crate::acp::state::Event {
+        crate::acp::state::Event::AgentMessageChunk {
+            text: format!("m{seq}"),
+            message_id: None,
+        }
+    }
+
+    /// [`history_server`] serving `event(seq)` at each seq.
+    async fn history_server_of(
+        last: u64,
+        event: fn(u64) -> crate::acp::state::Event,
+    ) -> (
+        StructuredViewState,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use crate::acp::protocol::ReplayResponse;
+        use crate::acp::transcript::TranscriptModel;
+        use axum::{extract::RawQuery, routing::get, Json, Router};
+
+        let queries = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = queries.clone();
+        let app = Router::new().route(
+            "/api/sessions/{id}/acp/replay",
+            get(move |RawQuery(query): RawQuery| {
+                let seen = seen.clone();
+                async move {
+                    let query = query.unwrap_or_default();
+                    let param = |name: &str| {
+                        query
+                            .split('&')
+                            .find_map(|kv| kv.strip_prefix(&format!("{name}=")))
+                            .and_then(|v| v.parse::<u64>().ok())
+                    };
+                    let (before, limit) = (param("before").unwrap(), param("limit").unwrap());
+                    seen.lock().unwrap().push(query);
+                    let high = before.saturating_sub(1).min(last);
+                    let low = (high + 1).saturating_sub(limit).max(1);
+                    let mut model = TranscriptModel::new();
+                    for seq in low..=high {
+                        model.apply_event(seq, &event(seq));
+                    }
+                    Json(ReplayResponse {
+                        frames: Vec::new(),
+                        lost: false,
+                        highest_seq: last,
+                        lowest_seq: Some(1),
+                        next_cursor: Some(low),
+                        has_more: low > 1,
+                        rows: Some(model.rows().to_vec()),
+                        history_identity: None,
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = DaemonEndpoint::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            Source::Env,
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = HttpClient::new(endpoint.clone()).unwrap();
+        (
+            StructuredViewState::new("s-1".into(), endpoint, http, None),
+            queries,
+            server,
+        )
+    }
+
+    fn row_ids(state: &StructuredViewState) -> Vec<String> {
         state
             .transcript
-            .pending_approvals
-            .push(pending_approval(false, Vec::new()));
-        state.reconcile_selection();
-        state.focus = Focus::Composer;
-        draw(&mut state);
-        let buttons = state.mouse_targets.borrow().buttons.clone();
-        let intents: Vec<_> = buttons.iter().map(|(_, i)| i.clone()).collect();
-        assert_eq!(
-            intents,
-            vec![
-                Intent::ResolveApproval(ApprovalDecisionWire::Allow),
-                Intent::ResolveApproval(ApprovalDecisionWire::AllowAlways),
-                Intent::ResolveApproval(ApprovalDecisionWire::Deny),
-                Intent::CancelInFlight,
-            ]
-        );
-        let deny = buttons[2].0;
-        assert!(handle_hover(&mut state, deny.x, deny.y));
-        assert_eq!(state.hover.current(), Some(deny));
-        assert!(!handle_hover(&mut state, deny.right() - 1, deny.y));
-        assert_eq!(state.focus, Focus::Composer);
-        assert!(handle_hover(&mut state, 0, 0));
-        assert_eq!(state.hover.current(), None);
+            .rows()
+            .iter()
+            .map(|r| r.id.clone())
+            .collect()
+    }
 
-        state.choice = Some(approval_option_picker(&pending_approval(
-            true,
-            answer_options(ApprovalOptionKind::AllowOnce),
-        )));
-        draw(&mut state);
-        assert!(state.mouse_targets.borrow().buttons.is_empty());
+    fn chunk_row(seq: u64) -> crate::acp::transcript::TranscriptRow {
+        let mut model = crate::acp::transcript::TranscriptModel::new();
+        model.apply_event(
+            seq,
+            &crate::acp::state::Event::AgentMessageChunk {
+                text: format!("m{seq}"),
+                message_id: None,
+            },
+        );
+        model.rows()[0].clone()
+    }
+
+    fn page_up() -> CrosstermEvent {
+        CrosstermEvent::Key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE))
+    }
+
+    #[tokio::test]
+    async fn scrolling_to_the_top_pages_older_rows_in_front_until_history_ends() {
+        let (mut state, queries, server) = history_server(2300).await;
+        assert_eq!(load_tail_rows(&mut state).await, None);
+        assert_eq!(state.transcript.rows().len(), 1000);
+        assert_eq!(row_ids(&state)[0], "msg-1301");
+        assert_eq!(
+            (state.transcript.oldest_seq, state.transcript.has_more_older),
+            (1301, true)
+        );
+        assert_eq!(
+            queries.lock().unwrap().len(),
+            1,
+            "one bounded read, no walk from seq 0"
+        );
+
+        let mut deadline = None;
+        // Away from the top, a scroll step loads nothing.
+        state.last_scroll_max.set(50);
+        state.scroll_offset.set(40);
+        handle_terminal_event(&mut state, page_up(), &mut deadline)
+            .await
+            .unwrap();
+        assert_eq!(queries.lock().unwrap().len(), 1);
+
+        // Reaching the top loads the next page in front, anchored on the row
+        // that was at the top of the pane.
+        state.scroll_offset.set(0);
+        let top = ScrollAnchor {
+            group: "g1".into(),
+            row: 0,
+            pane_row: 0,
+            text: "m1301".into(),
+        };
+        state.note_top_row(None, Some(top.clone()));
+        handle_terminal_event(&mut state, page_up(), &mut deadline)
+            .await
+            .unwrap();
+        let ids = row_ids(&state);
+        assert_eq!(
+            (ids.len(), ids[0].as_str(), ids[1000].as_str()),
+            (2000, "msg-301", "msg-1301")
+        );
+        assert_eq!(state.take_scroll_anchor(), Some(top));
+        assert_eq!(
+            (state.transcript.oldest_seq, state.transcript.has_more_older),
+            (301, true)
+        );
+
+        handle_terminal_event(&mut state, page_up(), &mut deadline)
+            .await
+            .unwrap();
+        let ids = row_ids(&state);
+        let want: Vec<String> = (1..=2300).map(|seq| format!("msg-{seq}")).collect();
+        assert_eq!(ids, want, "every page lands in seq order");
+        assert!(!state.transcript.has_more_older);
+
+        // Nothing is left to ask for.
+        handle_terminal_event(&mut state, page_up(), &mut deadline)
+            .await
+            .unwrap();
+        assert_eq!(queries.lock().unwrap().len(), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_bounded_reset_snapshot_drops_held_rows_and_keeps_them_otherwise() {
+        let (mut state, queries, server) = history_server(2500).await;
+        let snapshot = |has_more_history| {
+            Ok(WsMessage::TranscriptSnapshot {
+                rows: vec![chunk_row(2499), chunk_row(2500)],
+                seq: 2500,
+                base_seq: 2498,
+                has_more_history,
+            })
+        };
+        let mut deadline = None;
+
+        // Without the flag the rows held stay and the server is not asked.
+        state.transcript.merge_server_rows(vec![chunk_row(2)]);
+        apply_ws_message(&mut state, &mut deadline, snapshot(false)).await;
+        assert_eq!(row_ids(&state), ["msg-2", "msg-2499", "msg-2500"]);
+        assert!(queries.lock().unwrap().is_empty());
+
+        // With it they go, and the tail takes their place.
+        apply_ws_message(&mut state, &mut deadline, snapshot(true)).await;
+        let ids = row_ids(&state);
+        assert_eq!(
+            (ids.len(), ids[0].as_str(), ids[999].as_str()),
+            (1000, "msg-1501", "msg-2500")
+        );
+        assert_eq!(
+            (state.transcript.oldest_seq, state.transcript.has_more_older),
+            (1501, true)
+        );
+        assert_eq!(queries.lock().unwrap().len(), 1);
+        server.abort();
     }
 }

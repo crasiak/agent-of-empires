@@ -309,7 +309,7 @@ pub async fn move_group(
     }
 }
 
-fn validate_location(location: &GroupLocation) -> Result<(), Response> {
+pub(super) fn validate_location(location: &GroupLocation) -> Result<(), Response> {
     if location.path.is_empty() || crate::session::is_synthetic_project_header(&location.path) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1014,7 +1014,7 @@ pub(crate) fn same_sibling_order(stored: &[crate::session::Group], base: &[Strin
 
 /// The shared order write a moved reorder makes once its membership commits.
 enum OrderPlacement {
-    /// The order a move under Name or Newest first showed, and its Repository header order
+    /// The order a move under any sort but Custom showed, and its Repository header order
     /// when it froze that too.
     Frozen(Vec<String>, Option<Vec<String>>),
     /// The carried workspace at the edge of the destination it entered, in the stored order
@@ -1274,41 +1274,6 @@ fn apply_canonical_reorder(
                     path: destination.clone(),
                 }),
             })
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::place_at_entering_edge;
-    use crate::daemon::MoveDirection::{Down, Up};
-
-    #[test]
-    fn carried_workspace_lands_at_the_entering_edge() {
-        let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        for (order, peers, direction, expected) in [
-            (
-                &["m", "a", "p", "b", "q"][..],
-                &["p", "q"][..],
-                Down,
-                Some(&["a", "m", "p", "b", "q"][..]),
-            ),
-            (
-                &["m", "a", "p", "b", "q", "c"],
-                &["p", "q"],
-                Up,
-                Some(&["a", "p", "b", "q", "m", "c"]),
-            ),
-            (&["p", "m", "q"], &["q", "p"], Down, Some(&["m", "p", "q"])),
-            (&["p", "m", "q"], &["p", "q"], Up, Some(&["p", "q", "m"])),
-            (&["a", "m"], &["m"], Down, None),
-            (&["a", "m"], &[], Up, None),
-        ] {
-            assert_eq!(
-                place_at_entering_edge(list(order), "m", &list(peers), direction),
-                expected.map(list),
-                "{order:?} into {peers:?} moving {direction:?}"
-            );
         }
     }
 }

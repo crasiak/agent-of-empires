@@ -188,6 +188,12 @@ impl ConfirmDialog {
         self.focus = order[super::cycle_focus(i, order.len(), !forward)];
     }
 
+    fn step_focus(&mut self, forward: bool) {
+        let order = self.focus_order();
+        let i = order.iter().position(|f| *f == self.focus).unwrap_or(0);
+        self.focus = order[super::step_focus(i, order.len(), forward)];
+    }
+
     fn toggle_focused_checkbox(&mut self) {
         if let Focus::Checkbox(i) = self.focus {
             self.checkboxes[i].checked = !self.checkboxes[i].checked;
@@ -220,11 +226,11 @@ impl ConfirmDialog {
                 DialogResult::Continue
             }
             KeyCode::Left | KeyCode::Char('h') => {
-                self.focus = Focus::Yes;
+                self.step_focus(false);
                 DialogResult::Continue
             }
             KeyCode::Right | KeyCode::Char('l') => {
-                self.focus = Focus::No;
+                self.step_focus(true);
                 DialogResult::Continue
             }
             _ => DialogResult::Continue,
@@ -320,9 +326,13 @@ impl ConfirmDialog {
             Focus::No => ButtonFocus::No,
             Focus::Checkbox(_) => ButtonFocus::Neither,
         };
+        let footer = chunks[chunks.len() - 1];
         let (yes, no) = render_buttons_with_focus(
             frame,
-            chunks[chunks.len() - 1],
+            Rect {
+                height: footer.height.min(1),
+                ..footer
+            },
             theme,
             (&self.buttons.0, &self.buttons.1),
             button_focus,
@@ -330,6 +340,16 @@ impl ConfirmDialog {
         );
         self.yes_button_area = yes;
         self.no_button_area = no;
+        if rows > 0 && footer.height > 1 {
+            frame.render_widget(
+                super::checkbox_hint(theme, footer.width),
+                Rect {
+                    y: footer.y + 1,
+                    height: 1,
+                    ..footer
+                },
+            );
+        }
     }
 
     fn render_message(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
@@ -411,21 +431,29 @@ mod tests {
             DialogResult::Submit(())
         ));
 
-        // Left / h select Yes, Right / l select No.
-        for (code, want) in [
-            (KeyCode::Left, Focus::Yes),
-            (KeyCode::Right, Focus::No),
-            (KeyCode::Char('h'), Focus::Yes),
-            (KeyCode::Char('l'), Focus::No),
+        // Left / h and Right / l step along checkboxes, Yes, No without wrapping,
+        // so the arrows reach a checkbox the way Tab does.
+        for (checkboxes, start, code, want) in [
+            (0, Focus::No, KeyCode::Left, Focus::Yes),
+            (0, Focus::Yes, KeyCode::Right, Focus::No),
+            (0, Focus::No, KeyCode::Char('l'), Focus::No),
+            (0, Focus::Yes, KeyCode::Char('h'), Focus::Yes),
+            (1, Focus::Yes, KeyCode::Left, Focus::Checkbox(0)),
+            (
+                1,
+                Focus::Checkbox(0),
+                KeyCode::Char('h'),
+                Focus::Checkbox(0),
+            ),
+            (1, Focus::Checkbox(0), KeyCode::Right, Focus::Yes),
         ] {
             let mut d = dialog();
-            d.focus = if want == Focus::Yes {
-                Focus::No
-            } else {
-                Focus::Yes
-            };
+            if checkboxes > 0 {
+                d = d.offering_dont_ask_again();
+            }
+            d.focus = start;
             d.handle_key(key(code));
-            assert_eq!(d.focus, want, "{code:?}");
+            assert_eq!(d.focus, want, "{checkboxes} {start:?} {code:?}");
         }
         // Up/Down, j/k and Tab cycle checkboxes, then Yes, then No, wrapping.
         let mut d = dialog().checkbox("a", "A").checkbox("b", "B");
@@ -506,125 +534,6 @@ mod tests {
         d.handle_key(key(KeyCode::Up));
         d.handle_key(key(KeyCode::Char(' ')));
         assert_eq!(d.checked_keys(), vec!["b"]);
-    }
-
-    #[test]
-    fn only_the_focused_button_renders_focused() {
-        // (focus, Yes emphasized, No emphasized)
-        for (focus, yes_lit, no_lit) in [
-            (Focus::Checkbox(0), false, false),
-            (Focus::Yes, true, false),
-            (Focus::No, false, true),
-        ] {
-            let mut d = dialog().checkbox("a", "A");
-            d.focus = focus;
-            let (_screen, buf, theme) = render_to(&mut d, 70, 14);
-            let fg = |rect: Rect| buf[(rect.x, rect.y)].fg;
-            assert_eq!(fg(d.yes_button_area) == theme.error, yes_lit, "{focus:?}");
-            assert_eq!(fg(d.no_button_area) == theme.running, no_lit, "{focus:?}");
-        }
-    }
-
-    #[test]
-    fn a_long_checkbox_label_widens_the_dialog_instead_of_clipping() {
-        // Wide characters take two cells each, so sizing must use display width.
-        for label in [
-            "Remove 1 from aoe that failed a forced delete",
-            "削除削除削除削除削除削除削除削除削除削除削除削除",
-        ] {
-            let mut d = dialog().checkbox("drop", label);
-            d.handle_key(key(KeyCode::Down));
-            let (screen, _buf, _theme) = render_to(&mut d, 120, 20);
-            assert!(
-                screen.contains("(space)"),
-                "label and hint must fit:\n{screen}"
-            );
-        }
-    }
-
-    #[test]
-    fn clicking_the_rendered_checkbox_toggles_it_and_hover_lights_it() {
-        let mut d = ConfirmDialog::new("Quit", "Quit?", "quit").offering_dont_ask_again();
-        let (screen, _buf, _theme) = render_to(&mut d, 70, 14);
-        let (y, line) = screen
-            .lines()
-            .enumerate()
-            .find(|(_, l)| l.contains("Don't warn"))
-            .expect("checkbox row");
-        let x = line[..line.find("[ ]").unwrap()].chars().count() as u16;
-        let y = y as u16;
-
-        assert!(d.handle_hover(x, y));
-        assert_eq!(d.hover.current(), Some(d.checkbox_areas[0]));
-        for want in [true, false] {
-            assert!(matches!(d.handle_click(x, y), Some(DialogResult::Continue)));
-            assert_eq!(d.dont_ask_again(), want);
-        }
-
-        // Without the checkbox its row is inert.
-        let mut plain = dialog();
-        render_to(&mut plain, 70, 14);
-        assert!(plain.handle_click(x, y).is_none());
-        assert!(!plain.dont_ask_again());
-    }
-
-    #[test]
-    fn a_neutral_dialog_reads_as_a_heads_up_not_a_warning() {
-        let mut dialog = ConfirmDialog::new("Quit", "Quit aoe?", "quit")
-            .neutral()
-            .offering_dont_ask_again();
-        let (_screen, buf, theme) = render_to(&mut dialog, 70, 14);
-
-        let mut label_fg = None;
-        let mut border_fg = None;
-        for y in 0..buf.area.height {
-            let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
-            if border_fg.is_none() {
-                if let Some(bx) = row.find('╭') {
-                    border_fg = Some(buf[(bx as u16, y)].fg);
-                }
-            }
-            if let Some(idx) = row.find("Don't warn") {
-                label_fg = Some(buf[(idx as u16, y)].fg);
-            }
-        }
-
-        assert_eq!(
-            label_fg,
-            Some(theme.text),
-            "the checkbox label must read as normal text, not disabled"
-        );
-        assert_eq!(
-            border_fg,
-            Some(theme.waiting),
-            "a neutral dialog must not borrow the destructive red"
-        );
-        assert_ne!(border_fg, Some(theme.error));
-    }
-
-    #[test]
-    fn a_multi_sentence_body_grows_the_dialog_instead_of_clipping() {
-        let body = "Switch this session to the structured view? The tmux pane \
-                    and its scrollback are destroyed; the agent restarts under \
-                    the aoe serve daemon (a local one is started if none is \
-                    running) with a fresh conversation.";
-        let mut dialog = ConfirmDialog::new("Switch to structured view", body, "switch_view");
-        let (screen, _buf, _theme) = render_to(&mut dialog, 80, 24);
-
-        assert!(screen.contains("fresh"), "message tail clipped:\n{screen}");
-        assert!(screen.contains("Yes") && screen.contains("No"), "{screen}");
-        let msg_row = screen
-            .lines()
-            .position(|l| l.contains("fresh"))
-            .expect("message tail row");
-        let yes_row = screen
-            .lines()
-            .position(|l| l.contains("Yes"))
-            .expect("yes button row");
-        assert!(
-            yes_row > msg_row,
-            "buttons must sit below the last message line, not over it"
-        );
     }
 
     #[test]

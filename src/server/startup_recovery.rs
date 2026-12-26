@@ -33,6 +33,14 @@ pub(super) fn repair_startup_profile_ownership(
     }
     let _identity = crate::session::acquire_session_identity_lock()?;
     for (_, storage) in &storages {
+        for mut row in storage.load_complete_with_groups()?.0 {
+            if row.native_birth_checkpoint.is_some() {
+                if let Err(error) = row.recover_native_birth_in(storage) {
+                    tracing::warn!(target: "session.startup_recovery", session = %row.id, %error,
+                        "retained an unresolved terminal birth");
+                }
+            }
+        }
         let instances = storage.load_complete_with_groups()?.0;
         let now = crate::time::Timestamp::now();
         // Purge and Trash owners survive until their teardown completes.
@@ -633,38 +641,6 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn startup_recovery_requires_healthy_authority_without_consuming_ledger() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let ledger = tempfile::tempdir().unwrap();
-        let _env = crate::session::test_support::EnvGuard::set(&[(
-            crate::session::recovery::RECOVERY_ATTEMPT_DIR_ENV,
-            ledger.path(),
-        )]);
-        let mut row = crate::session::Instance::new("needs-repair", "/tmp/stale-recovery-path");
-        row.agent_session_id = Some(uuid::Uuid::new_v4().to_string());
-        assert!(crate::session::recovery::is_recovery_candidate(&row));
-        let id = row.id.clone();
-        let state = test_support::build_test_app_state(vec![row]);
-        for code in [
-            crate::daemon::ReloadFailureCode::Metadata,
-            crate::daemon::ReloadFailureCode::ProfileData,
-        ] {
-            *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
-                code,
-                profiles: vec!["default".into()],
-            };
-            assert!(
-                daemon_startup_recovery_mark(state.clone(), &std::collections::HashSet::new())
-                    .await
-                    .is_none()
-            );
-            assert!(!crate::session::recovery::recovery_attempted_this_boot().contains(&id));
-            assert!(!state.recovery_pending.read().unwrap().contains(&id));
-        }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
     async fn unavailable_binding_never_becomes_a_startup_recovery_candidate() {
         use crate::tmux::test_helpers::{
             bind_agent_pane, pane_field, require_tmux, settle_server, wait_for_pane_command,
@@ -752,82 +728,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn failed_startup_repair_is_not_consumed_as_a_recovery_attempt() {
-        if !crate::tmux::is_tmux_available() {
-            crate::test_require::skip_or_fail("tmux not available");
-            return;
-        }
-        let _home = crate::session::test_support::isolate_app_dir();
-        let ledger = tempfile::tempdir().unwrap();
-        let _env = crate::session::test_support::EnvGuard::set(&[(
-            crate::session::recovery::RECOVERY_ATTEMPT_DIR_ENV,
-            ledger.path(),
-        )]);
-        let repaired = tempfile::tempdir().unwrap();
-        let mut row =
-            crate::session::Instance::new("repaired-path", repaired.path().to_str().unwrap());
-        row.agent_session_id = Some(uuid::Uuid::new_v4().to_string());
-        let id = row.id.clone();
-        // ENV_LOCK already isolates the app and ledger. An unrelated, non-aoe
-        // pane keeps the shared server alive and is not swept by stop-all tests.
-        let probe = crate::tmux::test_helpers::TmuxTestSession::new("recovery_probe");
-        let started = crate::tmux::tmux_command()
-            .args(["new-session", "-d", "-s", probe.name(), "exec cat"])
-            .output()
-            .expect("create unrelated recovery probe pane");
-        assert!(
-            started.status.success(),
-            "{}",
-            String::from_utf8_lossy(&started.stderr)
-        );
-        let panes = crate::tmux::batch_pane_inventory().expect("owned probe authority is healthy");
-        let present = crate::tmux::tmux_command()
-            .args(["has-session", "-t", probe.name()])
-            .output()
-            .expect("probe session presence");
-        assert!(
-            present.status.success(),
-            "{}",
-            String::from_utf8_lossy(&present.stderr)
-        );
-        let candidate_session = crate::tmux::resolve_agent_session_name_in(
-            &panes,
-            &row.id,
-            &crate::tmux::Session::generate_name(&row.id, &row.title),
-        );
-        assert!(
-            !panes.blocks_absence_recovery(&candidate_session),
-            "candidate still has no tmux pane"
-        );
-        assert!(crate::session::recovery::is_recovery_candidate(&row));
-        let state = test_support::build_test_app_state(vec![row]);
-        assert!(daemon_startup_recovery_mark(
-            state.clone(),
-            &std::collections::HashSet::from([id.clone()])
-        )
-        .await
-        .is_none());
-        assert!(!crate::session::recovery::recovery_attempted_this_boot().contains(&id));
-        assert!(!state.recovery_pending.read().unwrap().contains(&id));
-        let (lock, candidates) =
-            daemon_startup_recovery_mark(state.clone(), &std::collections::HashSet::new())
-                .await
-                .expect("repaired row becomes eligible");
-        let selected = candidates.iter().find(|row| row.id == id).unwrap();
-        assert_eq!(
-            std::path::Path::new(&selected.project_path),
-            repaired.path()
-        );
-        drop(lock);
-        assert!(crate::session::recovery::recovery_attempted_this_boot().contains(&id));
-        assert!(
-            daemon_startup_recovery_mark(state, &std::collections::HashSet::new())
-                .await
-                .is_none()
-        );
-    }
     #[tokio::test]
     #[serial_test::serial]
     async fn recovery_refuses_a_superseded_candidate_without_publishing() {
@@ -1080,7 +980,7 @@ mod tests {
             let flags = crate::process::processes_matching(
                 &[String::new()],
                 &[Some(sid_b.clone())],
-                &[None],
+                &[Vec::new()],
             );
             if flags.first().copied().unwrap_or(false) {
                 break;

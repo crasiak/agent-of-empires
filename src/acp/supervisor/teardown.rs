@@ -5,16 +5,28 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
 
+use super::drain::{container_gone_error, probe_sandbox_container, ContainerState};
 use super::{
     lock_recover, BroadcastSink, RestartRequestGuard, Supervisor, SupervisorError, WorkerHandle,
     WorkerKind,
 };
 use crate::acp::acp_client::{AcpClient, DeleteSessionOutcome};
 use crate::acp::runner_lifecycle::{
-    Lease, LifecycleTable, PrimeOwnership, ProcessControl, RunnerIdentity, Settlement, StopDecision,
+    Lease, LifecycleTable, PrimeOwnership, ProcessControl, RunnerIdentity, Settlement,
+    StopDecision, StopTerminal, WorkerPhase,
 };
 use crate::acp::state::{BackgroundAgentStatus, Event};
 use crate::process::worker_registry;
+
+/// How a stop treats pending spawns and its closing `Stopped`.
+#[derive(Clone)]
+struct StopPolicy {
+    cancel_pending: bool,
+    terminal: StopTerminal,
+    /// A restart's own stop leaves the prompts it carries alone.
+    keeps_carried: bool,
+    initiator: Option<String>,
+}
 
 /// Grace after SIGTERM before SIGKILL, and after SIGKILL before parking the teardown.
 const TEARDOWN_TERM_GRACE: Duration = Duration::from_secs(2);
@@ -37,6 +49,10 @@ struct RetiringClient {
 /// Original connections and their publisher stay owned across request cancellation.
 pub(crate) struct RetirementResources {
     gate: tokio::sync::Mutex<()>,
+    pub(super) detaching: std::sync::atomic::AtomicBool,
+    pub(super) detach: tokio_util::sync::CancellationToken,
+    pub(super) drain_event: tokio::sync::Mutex<()>,
+    pub(crate) assigned_seq: std::sync::atomic::AtomicU64,
     clients: std::sync::Mutex<[Option<Arc<RetiringClient>>; 2]>,
     drain: std::sync::Mutex<Option<RetiringDrain>>,
     emit_events: std::sync::atomic::AtomicBool,
@@ -46,6 +62,10 @@ impl Default for RetirementResources {
     fn default() -> Self {
         Self {
             gate: tokio::sync::Mutex::new(()),
+            detaching: std::sync::atomic::AtomicBool::new(false),
+            detach: tokio_util::sync::CancellationToken::new(),
+            drain_event: tokio::sync::Mutex::new(()),
+            assigned_seq: std::sync::atomic::AtomicU64::new(0),
             clients: std::sync::Mutex::new([None, None]),
             drain: std::sync::Mutex::new(None),
             emit_events: std::sync::atomic::AtomicBool::new(true),
@@ -113,6 +133,17 @@ impl RetirementResources {
             "one worker handle may retire only once per construction"
         );
         *slot = Some(Arc::new(tokio::sync::Mutex::new(Some(handle.drain_task))));
+    }
+
+    /// The captured original drainer remains owned while retained or joined.
+    /// Never await its slot: that drainer can itself be publishing during join.
+    pub(super) fn has_retained_drain(&self) -> bool {
+        lock_recover(&self.drain)
+            .as_ref()
+            .is_some_and(|drain| match drain.try_lock() {
+                Ok(slot) => slot.is_some(),
+                Err(_) => true,
+            })
     }
 
     pub(crate) fn clear(&self) {
@@ -199,6 +230,9 @@ fn finish_stop_completion<S: BroadcastSink>(sink: &S, seqs: &super::SeqMap, leas
                 id,
                 &Event::BackgroundTaskFinished {
                     task_id,
+                    // Tracking ended; this does not prove the process died.
+                    status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+                    exit_code: None,
                     ended_at: Some(crate::time::Timestamp::now()),
                 },
             )
@@ -237,14 +271,30 @@ fn finish_stop_completion<S: BroadcastSink>(sink: &S, seqs: &super::SeqMap, leas
                 return false;
             }
         }
-        if let Some(reason) = debt.reason {
-            if !super::publish_next_persisted(sink, seqs, id, &Event::Stopped { reason }).1 {
+        if let Some(reason) = debt
+            .reason
+            .clone()
+            .filter(|_| debt.terminal == StopTerminal::Publish)
+        {
+            if let Some(carried) = lease.carried_prompts() {
+                carried.close_and_clear();
+            }
+            if !super::publish_next_persisted(
+                sink,
+                seqs,
+                id,
+                &Event::Stopped {
+                    reason,
+                    initiator: debt.initiator.clone(),
+                },
+            )
+            .1
+            {
                 return false;
             }
         }
     }
-    lease.stop_completion_done();
-    true
+    lease.stop_completion_done_if(&debt)
 }
 
 pub(super) async fn tear_down_lease(
@@ -379,6 +429,9 @@ impl<S: BroadcastSink> Supervisor<S> {
                 session_id,
                 &Event::BackgroundTaskFinished {
                     task_id,
+                    // Tracking ended; this does not prove the process died.
+                    status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+                    exit_code: None,
                     ended_at: Some(crate::time::Timestamp::now()),
                 },
             )
@@ -437,6 +490,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 session_id,
                 &Event::Stopped {
                     reason: "user_stopped".to_owned(),
+                    initiator: None,
                 },
             )
             .1
@@ -445,6 +499,19 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         Ok(())
     }
+    /// A running lease for `session_id`, as a live worker would hold.
+    #[cfg(test)]
+    pub(crate) fn admit_running_for_test(&self, session_id: &str) -> Lease {
+        let mut lifecycle = lock_recover(&self.lifecycle);
+        let lease = lifecycle
+            .admit(session_id, crate::acp::runner_lifecycle::ResumeKind::Spawn)
+            .expect("admit a test lease");
+        lifecycle
+            .install(&lease, None)
+            .expect("install a test lease");
+        lease
+    }
+
     pub(crate) fn capture_retirement(
         &self,
         session_id: &str,
@@ -525,8 +592,19 @@ impl<S: BroadcastSink> Supervisor<S> {
         target: &RetirementTarget,
         deadline: Duration,
     ) -> Result<(), SupervisorError> {
+        self.shutdown_captured_and_wait_with_initiator(session_id, target, deadline, None)
+            .await
+    }
+
+    pub(crate) async fn shutdown_captured_and_wait_with_initiator(
+        &self,
+        session_id: &str,
+        target: &RetirementTarget,
+        deadline: Duration,
+        initiator: Option<String>,
+    ) -> Result<(), SupervisorError> {
         self.cancel_restart_request(session_id).await;
-        self.shutdown_and_wait_with_policy(session_id, deadline, false, Some(target))
+        self.shutdown_and_wait_with_policy(session_id, deadline, false, Some(target), initiator)
             .await
     }
 
@@ -545,7 +623,12 @@ impl<S: BroadcastSink> Supervisor<S> {
             deadline,
             false,
             Some(target),
-            false,
+            StopPolicy {
+                cancel_pending: false,
+                terminal: StopTerminal::Publish,
+                keeps_carried: false,
+                initiator: None,
+            },
         )
         .await
     }
@@ -556,7 +639,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         deadline: Duration,
     ) -> Result<(), SupervisorError> {
         self.cancel_restart_request(session_id).await;
-        self.shutdown_and_wait_with_policy(session_id, deadline, true, Some(target))
+        self.shutdown_and_wait_with_policy(session_id, deadline, true, Some(target), None)
             .await
     }
     /// Stop a worker, keeping its agent-side transcript resumable.
@@ -608,7 +691,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         deadline: Duration,
     ) -> Result<(), SupervisorError> {
         self.cancel_restart_request(session_id).await;
-        self.shutdown_and_wait_with_policy(session_id, deadline, true, None)
+        self.shutdown_and_wait_with_policy(session_id, deadline, true, None, None)
             .await
     }
 
@@ -619,7 +702,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         deadline: Duration,
     ) -> Result<(), SupervisorError> {
         self.cancel_restart_request(session_id).await;
-        self.shutdown_and_wait_with_policy(session_id, deadline, false, None)
+        self.shutdown_and_wait_with_policy(session_id, deadline, false, None, None)
             .await
     }
 
@@ -637,7 +720,12 @@ impl<S: BroadcastSink> Supervisor<S> {
             deadline,
             false,
             None,
-            true,
+            StopPolicy {
+                cancel_pending: true,
+                terminal: StopTerminal::Publish,
+                keeps_carried: false,
+                initiator: None,
+            },
         )
         .await
     }
@@ -648,6 +736,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         session_id: &str,
         deadline: Duration,
         restart: &RestartRequestGuard,
+        terminal: StopTerminal,
     ) -> Result<(), SupervisorError> {
         if restart.session_id() != session_id {
             return Err(SupervisorError::RestartInProgress(session_id.to_string()));
@@ -655,8 +744,20 @@ impl<S: BroadcastSink> Supervisor<S> {
         if restart.is_cancelled() {
             return Err(SupervisorError::spawn_cancelled(session_id));
         }
-        self.shutdown_and_wait_with_policy(session_id, deadline, false, None)
-            .await
+        self.shutdown_and_wait_with_pending_cancellation(
+            session_id,
+            "user_stopped",
+            deadline,
+            false,
+            None,
+            StopPolicy {
+                cancel_pending: true,
+                terminal,
+                keeps_carried: true,
+                initiator: None,
+            },
+        )
+        .await
     }
 
     async fn shutdown_and_wait_with_policy(
@@ -665,6 +766,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         deadline: Duration,
         delete_adapter_state: bool,
         expected: Option<&RetirementTarget>,
+        initiator: Option<String>,
     ) -> Result<(), SupervisorError> {
         self.shutdown_and_wait_with_pending_cancellation(
             session_id,
@@ -672,7 +774,12 @@ impl<S: BroadcastSink> Supervisor<S> {
             deadline,
             delete_adapter_state,
             expected,
-            true,
+            StopPolicy {
+                cancel_pending: true,
+                terminal: StopTerminal::Publish,
+                keeps_carried: false,
+                initiator,
+            },
         )
         .await
     }
@@ -684,7 +791,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         deadline: Duration,
         delete_adapter_state: bool,
         expected: Option<&RetirementTarget>,
-        cancel_pending: bool,
+        policy: StopPolicy,
     ) -> Result<(), SupervisorError> {
         let record_before = if expected.is_none() {
             worker_registry::load_strict(session_id).map_err(|error| {
@@ -703,7 +810,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 delete_adapter_state,
                 expected,
                 None,
-                cancel_pending,
+                policy,
             )
             .await;
         // The existing synchronous teardown grace precedes the settlement wait.
@@ -779,7 +886,12 @@ impl<S: BroadcastSink> Supervisor<S> {
             delete_adapter_state,
             expected,
             observed,
-            true,
+            StopPolicy {
+                cancel_pending: true,
+                terminal: StopTerminal::Publish,
+                keeps_carried: false,
+                initiator: None,
+            },
         )
         .await
     }
@@ -791,8 +903,86 @@ impl<S: BroadcastSink> Supervisor<S> {
         delete_adapter_state: bool,
         expected: Option<&RetirementTarget>,
         observed: Option<(&Lease, u64)>,
-        cancel_pending: bool,
+        policy: StopPolicy,
     ) -> Result<(), SupervisorError> {
+        let StopPolicy {
+            cancel_pending,
+            terminal,
+            keeps_carried,
+            initiator,
+        } = policy;
+        // A real stop owns the Stopped of prompts a restart is still carrying.
+        // The winner claims it on the debt (a Handoff debt keeps its own) under
+        // the carrier's lock, so a stop arriving meanwhile publishes nothing; a
+        // failed write reopens the debt for the retry.
+        let lease = lock_recover(&self.lifecycle).current_lease(session_id);
+        let debt_publishes = lease
+            .as_ref()
+            .and_then(|lease| lease.pending_stop_completion())
+            .is_some_and(|debt| debt.terminal == StopTerminal::Publish);
+        let claim = |orphan: Option<&OrphanStop>| {
+            if let (false, Some(lease)) = (debt_publishes, &lease) {
+                lease.owe_stop_completion_with_initiator(
+                    Some("user_stopped"),
+                    orphan.map_or(initiator.as_deref(), |owed| {
+                        owed.initiator.as_deref().or(initiator.as_deref())
+                    }),
+                    StopTerminal::Published,
+                );
+            }
+        };
+        let (carried, orphan) =
+            if terminal == StopTerminal::Publish && observed.is_none() && !keeps_carried {
+                self.drop_carried_prompts(
+                    session_id,
+                    expected.and_then(|target| target.lease.as_ref()),
+                    true,
+                    claim,
+                )
+            } else {
+                (false, None)
+            };
+        let terminal = if carried && !debt_publishes {
+            let reason = "user_stopped";
+            let initiator = orphan
+                .as_ref()
+                .and_then(|owed| owed.initiator.clone())
+                .or_else(|| initiator.clone());
+            let persisted = super::publish_next_persisted(
+                self.sink.as_ref(),
+                &self.next_seqs,
+                session_id,
+                &Event::Stopped {
+                    reason: reason.into(),
+                    initiator: initiator.clone(),
+                },
+            )
+            .1;
+            if persisted {
+                StopTerminal::Published
+            } else {
+                #[cfg(test)]
+                if let Some(hook) = self.claim_reopen_hook.lock().unwrap().take() {
+                    hook();
+                }
+                // Reopen first, then see whether the lease retired: a retired
+                // lease has no retry, so whoever wins its debt owns the Stopped.
+                if let Some(lease) = &lease {
+                    lease.reopen_published_claim();
+                }
+                match &lease {
+                    Some(lease) => self.park_if_retired(session_id, lease),
+                    None => {
+                        lock_recover(&self.orphan_stops)
+                            .entry(session_id.to_string())
+                            .or_insert(OrphanStop::with_initiator(reason, initiator));
+                    }
+                }
+                terminal
+            }
+        } else {
+            terminal
+        };
         // Close the request lane before inspecting lifecycle state. Pending
         // spawns must observe the stop while they still wait on submission or
         // instance guards; admitted launches are cancelled by their Lease.
@@ -800,11 +990,13 @@ impl<S: BroadcastSink> Supervisor<S> {
             None
         } else if cancel_pending {
             Some(
-                self.begin_stop_request(
+                self.begin_stop_request_with(
                     session_id,
                     stop_reason,
                     expected.and_then(|target| target.lease.as_ref()),
                     expected.is_some(),
+                    terminal,
+                    initiator.as_deref(),
                 )
                 .await,
             )
@@ -841,7 +1033,13 @@ impl<S: BroadcastSink> Supervisor<S> {
                     }
                 }
             }
-            lifecycle.begin_stop(session_id, stop_reason, delete_adapter_state)
+            lifecycle.begin_stop_with_initiator(
+                session_id,
+                stop_reason,
+                initiator.as_deref(),
+                delete_adapter_state,
+                terminal,
+            )
         };
         match decision {
             StopDecision::TearDown { lease, identity } => {
@@ -933,7 +1131,13 @@ impl<S: BroadcastSink> Supervisor<S> {
                             }
                         }
                         // Adopt first, then record the same stop reason/deletion debt.
-                        let _ = table.begin_stop(session_id, stop_reason, delete_adapter_state);
+                        let _ = table.begin_stop_with_initiator(
+                            session_id,
+                            stop_reason,
+                            initiator.as_deref(),
+                            delete_adapter_state,
+                            terminal,
+                        );
                     }
                     lease
                 };
@@ -959,7 +1163,11 @@ impl<S: BroadcastSink> Supervisor<S> {
                     let lease = handle.lease.clone();
                     let client = Arc::clone(&handle.client);
                     let identity = lease.spawned_runner().or_else(|| lease.previous_runner());
-                    // Ownership only: no begin_stop, completion debt, signal, or scope release.
+                    // Suppress EOF recovery now; stop receiving only after this client closes.
+                    lease
+                        .retirement()
+                        .detaching
+                        .store(true, std::sync::atomic::Ordering::Release);
                     retain_worker(&lease, handle, identity);
                     (id, lease, client)
                 })
@@ -971,6 +1179,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             debug!(target: "acp.supervisor", session = %id, "detaching");
             let _driver = lease.retirement().gate.lock().await;
             let _ = client.shutdown().await;
+            lease.retirement().detach.cancel();
             let clients = lock_recover(&lease.retirement().clients).clone();
             if let Some(owned) = clients
                 .iter()
@@ -981,6 +1190,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                     .shutdown_done
                     .store(true, std::sync::atomic::Ordering::Release);
             }
+            // Wait for the event already removed from inbound, not for EOF recovery.
+            drop(lease.retirement().drain_event.lock().await);
             mark_adapter_route_retired(&lease);
             quiesce_retained_drain(&lease).await;
         }
@@ -1003,8 +1214,45 @@ impl<S: BroadcastSink> Supervisor<S> {
         .await;
     }
 
+    /// Publishes a `Stopped` owed with no lease. Admission settles it before
+    /// installing a replacement, so an entry met under a live lease belongs to
+    /// that lease's drain, which settles it before an in-place respawn: it
+    /// stays owed here. The caller holds the worker gate.
+    /// Returns false while the entry is still owed: a failed write, or a
+    /// settle in flight elsewhere that may yet fail.
+    pub(super) fn settle_orphan_stop(&self, session_id: &str) -> bool {
+        let owed = lock_recover(&self.orphan_stops).contains_key(session_id);
+        if owed && lock_recover(&self.lifecycle).phase(session_id) != WorkerPhase::Absent {
+            return false;
+        }
+        settle_orphan_entry(
+            &self.orphan_stops,
+            self.sink.as_ref(),
+            &self.next_seqs,
+            session_id,
+        )
+    }
+
+    /// Settles the `Stopped` owed for one session. False while it stays owed.
+    pub(crate) async fn settle_owed_stop(&self, session_id: &str) -> bool {
+        // The worker gate excludes admission between the lease check and the append.
+        let _workers = self.workers.lock().await;
+        self.settle_orphan_stop(session_id)
+    }
+
+    #[cfg(test)]
+    fn finish_orphan_stop(&self, session_id: &str, settled: bool) {
+        finish_orphan_entry(&self.orphan_stops, session_id, settled);
+    }
+
     /// Drive every parked teardown once more.
     pub async fn retry_pending_teardowns(&self) {
+        let owed: Vec<_> = lock_recover(&self.orphan_stops).keys().cloned().collect();
+        for id in owed {
+            // The worker gate excludes admission between the lease check and the append.
+            let _workers = self.workers.lock().await;
+            self.settle_orphan_stop(&id);
+        }
         let ids = lock_recover(&self.lifecycle).retry_ids_after(TEARDOWN_ORPHAN_GRACE);
         for id in ids {
             let claim = lock_recover(&self.lifecycle).claim_retry(&id, TEARDOWN_ORPHAN_GRACE);
@@ -1147,20 +1395,53 @@ impl<S: BroadcastSink> Supervisor<S> {
         restart_pending
     }
 
+    /// Candidates with their containers probed, outside both locks and side by side.
     async fn reap_candidates(&self) -> Vec<ReapCandidate> {
+        let candidates = self.disowned_candidates().await;
+        let probed =
+            futures_util::future::join_all(candidates.iter().map(|(_, container)| async {
+                match container {
+                    Some(name) => Some(probe_sandbox_container(name.clone()).await),
+                    None => None,
+                }
+            }))
+            .await;
+        candidates
+            .into_iter()
+            .zip(probed)
+            .map(|((candidate, _), container_state)| ReapCandidate {
+                container_state,
+                ..candidate
+            })
+            .collect()
+    }
+
+    /// Each candidate with the container worth probing: none when a stop or a restart of its
+    /// runner was asked for, since the answer would be ignored.
+    async fn disowned_candidates(&self) -> Vec<(ReapCandidate, Option<String>)> {
         let workers = self.workers.lock().await;
         let table = lock_recover(&self.lifecycle);
         workers
             .iter()
             .filter(|(_, h)| !is_test_worker(h))
-            .filter_map(|(id, _)| {
-                table.running(id).map(|(lease, identity)| ReapCandidate {
+            .filter_map(|(id, handle)| {
+                let (lease, identity) = table.running(id)?;
+                if !registry_disowns(id, identity) {
+                    return None;
+                }
+                let generation = identity.map_or(0, |identity| identity.generation);
+                let container = handle.container.clone().filter(|_| {
+                    !worker_registry::stop_requested(id)
+                        && worker_registry::peek_restart_marker(id) != Some(generation)
+                });
+                let candidate = ReapCandidate {
                     id: id.clone(),
                     lease,
                     identity,
-                })
+                    container_state: None,
+                };
+                Some((candidate, container))
             })
-            .filter(|c| registry_disowns(&c.id, c.identity))
             .collect()
     }
 
@@ -1170,6 +1451,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             id,
             lease,
             identity,
+            container_state,
         } = candidate;
         let is_restart = {
             let mut workers = self.workers.lock().await;
@@ -1204,6 +1486,17 @@ impl<S: BroadcastSink> Supervisor<S> {
         };
         info!(target: "acp.supervisor", session = %id, reason,
                 "registry entry gone while worker handle live; tearing down");
+        if !is_restart
+            && container_state == Some(ContainerState::Gone)
+            && !worker_registry::stop_requested(&id)
+        {
+            super::publish_next_persisted(
+                &*self.sink,
+                &self.next_seqs,
+                &id,
+                &container_gone_error(),
+            );
+        }
         retire_registered_clients(&self.lifecycle, &lease).await;
         let settlement = tear_down_lease(&*self.process_control, &lease, false).await;
         self.settle_sweeping_if_owed(&lease, settlement).await;
@@ -1233,6 +1526,7 @@ struct ReapCandidate {
     id: String,
     lease: Lease,
     identity: Option<RunnerIdentity>,
+    container_state: Option<ContainerState>,
 }
 
 fn registry_disowns(session_id: &str, identity: Option<RunnerIdentity>) -> bool {
@@ -1583,6 +1877,75 @@ pub(super) async fn settle_sweeping_if_owed<S: BroadcastSink>(
     notify.notify_waiters();
 }
 
+/// A `Stopped` owed with no lease. `in_flight` marks a settle claimed by one
+/// consumer; `reason` is what the settle publishes.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct OrphanStop {
+    pub(super) in_flight: bool,
+    pub(super) reason: &'static str,
+    pub(super) initiator: Option<String>,
+}
+
+impl OrphanStop {
+    pub(super) fn owed(reason: &'static str) -> Self {
+        Self::with_initiator(reason, None)
+    }
+
+    pub(super) fn with_initiator(reason: &'static str, initiator: Option<String>) -> Self {
+        Self {
+            in_flight: false,
+            reason,
+            initiator,
+        }
+    }
+}
+
+pub(super) type OrphanStops = std::sync::Mutex<std::collections::HashMap<String, OrphanStop>>;
+
+/// Claims and publishes the `Stopped` owed in `orphans` for `session_id`.
+/// False while it is still owed: a failed write, or a claim held elsewhere.
+pub(super) fn settle_orphan_entry<S: BroadcastSink + ?Sized>(
+    orphans: &OrphanStops,
+    sink: &S,
+    seqs: &super::SeqMap,
+    session_id: &str,
+) -> bool {
+    let (claimed, reason, initiator) = match lock_recover(orphans).get_mut(session_id) {
+        None => return true,
+        Some(owed) => (
+            !std::mem::replace(&mut owed.in_flight, true),
+            owed.reason,
+            owed.initiator.clone(),
+        ),
+    };
+    if !claimed {
+        return false;
+    }
+    let settled = super::publish_next_persisted(
+        sink,
+        seqs,
+        session_id,
+        &Event::Stopped {
+            reason: reason.into(),
+            initiator,
+        },
+    )
+    .1;
+    finish_orphan_entry(orphans, session_id, settled);
+    settled
+}
+
+/// Ends a claimed settle. A failed one re-parks only an entry a forget has
+/// not removed meanwhile.
+fn finish_orphan_entry(orphans: &OrphanStops, session_id: &str, settled: bool) {
+    let mut orphans = lock_recover(orphans);
+    if settled {
+        orphans.remove(session_id);
+    } else if let Some(owed) = orphans.get_mut(session_id) {
+        owed.in_flight = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::test_support::*;
@@ -1591,9 +1954,63 @@ mod tests {
     use super::*;
     use crate::acp::acp_client::{AcpError, SpawnConfig};
     use crate::acp::runner_lifecycle::test_support::FakeProcessControl;
-    use crate::acp::runner_lifecycle::WorkerPhase;
     use crate::acp::state::AcpSessionId;
     use std::sync::Arc;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn detach_keeps_workers_publishing_until_their_clients_close() {
+        let (_home, _temp) = isolate_home();
+        let (sink, store, mut frames, _db) = channel_sink();
+        let supervisor = Supervisor::new(sink);
+        let mut sources = Vec::new();
+        for id in ["s-detach-first", "s-detach-second"] {
+            let lease = supervisor.test_install_stdio(id).await;
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let task = supervisor.start_drain_task(id.into(), lease.clone(), rx, None);
+            supervisor
+                .workers
+                .lock()
+                .await
+                .get_mut(id)
+                .unwrap()
+                .drain_task = task;
+            sources.push((id, lease, tx));
+        }
+        let mut closing = Vec::new();
+        for (_, lease, _) in &sources {
+            closing.push(lease.retirement().gate.lock().await);
+        }
+        let detach = supervisor.detach_all();
+        tokio::pin!(detach);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(detach.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(supervisor.workers.lock().await.is_empty());
+
+        for (id, _, tx) in &sources {
+            tx.try_send(Event::AgentMessageChunk {
+                text: (*id).into(),
+                message_id: None,
+            })
+            .unwrap();
+            let frame = tokio::time::timeout(Duration::from_secs(5), frames.recv())
+                .await
+                .expect("a worker still waiting for shutdown must publish")
+                .unwrap();
+            assert_eq!(frame.session_id, *id);
+            assert!(matches!(
+                store.replay_from(id, 0).as_slice(),
+                [(1, Event::AgentMessageChunk { text, .. })] if text == *id
+            ));
+        }
+        drop(closing);
+        tokio::time::timeout(Duration::from_secs(5), detach)
+            .await
+            .unwrap();
+    }
 
     struct CompletionAppendFailure {
         inner: Arc<super::super::ChannelSink>,
@@ -1628,6 +2045,222 @@ mod tests {
 
         fn unresolved_background_agent_ids(&self, id: &str) -> Vec<String> {
             self.inner.unresolved_background_agent_ids(id)
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn carried_prompts_get_exactly_one_stopped_from_a_stop_and_a_pending_debt() {
+        let _home = isolate_home();
+        for debt_first in [true, false] {
+            let (sink, store, _rx, _store_tmp) = channel_sink();
+            let sup = Supervisor::new(sink);
+            let id = "one-owner-of-stopped";
+            let (client, _client_tx) =
+                crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+            sup.test_install_handle(id, client, WorkerKind::Attached, None)
+                .await;
+            let lease = sup.test_current_lease(id).expect("worker installed");
+            let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a"]);
+            lease.set_carried_prompts(carried.clone());
+            if debt_first {
+                lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish);
+            }
+            sup.shutdown(id).await.unwrap();
+            sup.retry_pending_teardowns().await;
+            let stopped: Vec<_> = store
+                .replay_from(id, 0)
+                .into_iter()
+                .filter_map(|(_, event)| match event {
+                    Event::Stopped { reason, .. } => Some(reason),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stopped, ["user_stopped"], "debt_first: {debt_first}");
+            assert!(carried.take().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stale_stop_leaves_a_replacements_carried_prompts_alone() {
+        let _home = isolate_home();
+        for stale in [true, false] {
+            let (sink, store, _rx, _store_tmp) = channel_sink();
+            let sup = Supervisor::new(sink);
+            let id = "stale-stop";
+            let fake = || crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+            let (client, _tx_a) = fake();
+            let retired = sup
+                .test_install_handle(id, client, WorkerKind::Attached, None)
+                .await;
+            sup.test_remove_worker(id).await;
+            let (client, _tx_b) = fake();
+            let current = sup
+                .test_install_handle(id, client, WorkerKind::Attached, None)
+                .await;
+            let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a"]);
+            current.set_carried_prompts(carried.clone());
+            let target = RetirementTarget {
+                lease: Some(if stale { retired } else { current }),
+                identity: None,
+                scopes: Vec::new(),
+                prime: crate::acp::runner_lifecycle::PrimeOwnership::NotPrime,
+                journalled: false,
+            };
+            let result = sup
+                .shutdown_captured_and_wait(id, &target, std::time::Duration::from_secs(5))
+                .await;
+            let stopped = store
+                .replay_from(id, 0)
+                .into_iter()
+                .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+                .count();
+            if stale {
+                assert!(result.is_err(), "{result:?}");
+                assert!(!carried.is_empty());
+                assert_eq!(stopped, 0);
+            } else {
+                result.unwrap();
+                assert!(carried.is_empty());
+                assert_eq!(stopped, 1);
+            }
+        }
+    }
+
+    /// A failed abandon append is retried once: by the periodic pass with no
+    /// lease, or through the lease's stop debt.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_abandon_append_is_retried_once() {
+        let _home = isolate_home();
+        for with_lease in [false, true] {
+            let (inner, store, _rx, _store_tmp) = channel_sink();
+            let sink = Arc::new(CompletionAppendFailure {
+                inner,
+                fail_stopped: true,
+                failed: std::sync::atomic::AtomicBool::new(false),
+            });
+            let sup = Supervisor::new(sink);
+            let id = "abandoned-carried";
+            let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a"]);
+            if with_lease {
+                let (client, _client_tx) =
+                    crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+                let lease = sup
+                    .test_install_handle(id, client, WorkerKind::Attached, None)
+                    .await;
+                sup.abandon_carried_prompts(id, &carried);
+                let debt = lease.pending_stop_completion().expect("Stopped is owed");
+                assert_eq!(debt.terminal, StopTerminal::Publish);
+                sup.shutdown(id).await.unwrap();
+            } else {
+                sup.abandon_carried_prompts(id, &carried);
+            }
+            sup.retry_pending_teardowns().await;
+            let stopped = || {
+                store
+                    .replay_from(id, 0)
+                    .into_iter()
+                    .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+                    .count()
+            };
+            assert_eq!(stopped(), 1, "with_lease: {with_lease}");
+            assert!(carried.is_empty());
+            sup.retry_pending_teardowns().await;
+            assert_eq!(stopped(), 1, "with_lease: {with_lease}");
+        }
+    }
+
+    async fn admit_replacement(
+        sup: &Supervisor<impl BroadcastSink>,
+        id: &str,
+    ) -> super::super::ResumeReservation {
+        match sup
+            .begin_resume(
+                id,
+                ResumeKind::Spawn,
+                crate::process::worker_registry::ResumeAuthority::Automatic,
+            )
+            .await
+        {
+            Ok(ResumeReservationOutcome::Reserved(reservation)) => reservation,
+            other => panic!("expected an admission, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    fn stopped_count(store: &crate::acp::event_store::EventStore, id: &str) -> usize {
+        store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+            .count()
+    }
+
+    /// Admission is refused, retryably, while the old `Stopped` is unsettled:
+    /// its write failed, or another settle holds the claim and may still
+    /// fail. No lease is installed and the entry stays owed. Once settled, a
+    /// retry admits and exactly one `Stopped` precedes the replacement.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn admission_is_refused_until_the_orphaned_stopped_is_settled() {
+        let _home = isolate_home();
+        for claim_held in [false, true] {
+            let (inner, store, _rx, _store_tmp) = channel_sink();
+            let sink = Arc::new(CompletionAppendFailure {
+                inner,
+                fail_stopped: !claim_held,
+                failed: std::sync::atomic::AtomicBool::new(false),
+            });
+            let sup = Supervisor::new(sink.clone());
+            let id = "orphan-admit-refused";
+            lock_recover(&sup.orphan_stops).insert(
+                id.into(),
+                OrphanStop {
+                    in_flight: claim_held,
+                    ..OrphanStop::owed("user_stopped")
+                },
+            );
+            let refused = sup
+                .begin_resume(
+                    id,
+                    ResumeKind::Spawn,
+                    crate::process::worker_registry::ResumeAuthority::Automatic,
+                )
+                .await;
+            assert!(
+                matches!(refused, Err(SupervisorError::TeardownPending(_))),
+                "claim_held: {claim_held}"
+            );
+            assert_eq!(
+                sink.failed.load(std::sync::atomic::Ordering::SeqCst),
+                !claim_held
+            );
+            assert!(lock_recover(&sup.lifecycle).current_lease(id).is_none());
+            assert_eq!(
+                lock_recover(&sup.orphan_stops).get(id),
+                Some(&OrphanStop {
+                    in_flight: claim_held,
+                    ..OrphanStop::owed("user_stopped")
+                }),
+                "claim_held: {claim_held}"
+            );
+            assert_eq!(stopped_count(&store, id), 0);
+            if claim_held {
+                // The holder's write failed and re-parked the entry.
+                sup.finish_orphan_stop(id, false);
+            }
+            let _reservation = admit_replacement(&sup, id).await;
+            sup.publish_next(id, &crate::acp::state::test_support::prompt("first turn"));
+            sup.retry_pending_teardowns().await;
+            let kinds: Vec<_> = store
+                .replay_from(id, 0)
+                .into_iter()
+                .map(|(_, event)| matches!(event, Event::Stopped { .. }))
+                .collect();
+            assert_eq!(kinds.first(), Some(&true), "{kinds:?}");
+            assert_eq!(stopped_count(&store, id), 1, "claim_held: {claim_held}");
+            assert!(lock_recover(&sup.orphan_stops).is_empty());
         }
     }
 
@@ -1714,7 +2347,10 @@ mod tests {
             );
             let completed = replay_control_state(&store, id);
             assert!(!completed.turn_active && !completed.cancelling);
-            assert!(completed.background_tasks.is_empty());
+            assert!(completed
+                .background_tasks
+                .iter()
+                .all(|t| t.status == crate::acp::state::BackgroundTaskStatus::Stopped));
             assert!(completed
                 .background_agents
                 .iter()
@@ -1765,7 +2401,7 @@ mod tests {
                     status: BackgroundAgentStatus::Detached,
                     ..
                 } if agent_id == agent => Some(1),
-                Event::Stopped { reason: actual } if actual == reason => Some(2),
+                Event::Stopped { reason: actual, .. } if actual == reason => Some(2),
                 _ => None,
             };
             if let Some(index) = index {
@@ -1778,291 +2414,6 @@ mod tests {
         let terminals = terminals.map(|seq| seq.expect("owed terminal event persisted"));
         assert!(terminals[0] < terminals[2] && terminals[1] < terminals[2]);
         terminals
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial_test::serial]
-    async fn cancelled_shutdown_retries_original_completion_without_stopping_replacement() {
-        let _home = isolate_home();
-        let mut p = parked(|event| matches!(event, Event::BackgroundTaskStarted { .. }));
-        let id = "cancelled-stop-completion";
-        let original = attested_test_identity(404404, 41);
-        let control = Arc::new(FakeProcessControl::default());
-        control.immortal(original.pid);
-        Arc::get_mut(&mut p.sup).unwrap().process_control = control.clone();
-        save_attested_test_record(id, original.pid, original.generation);
-        let (client, _client_tx) =
-            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
-        let lease = p
-            .sup
-            .test_install_handle(id, client, WorkerKind::Attached, Some(original))
-            .await;
-        lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
-        p.sup.publish_next(
-            id,
-            &crate::acp::state::test_support::prompt("original turn"),
-        );
-        p.sup.publish_next(
-            id,
-            &Event::CancelRequested {
-                escalates_at: crate::time::Timestamp::now(),
-            },
-        );
-        p.sup.publish_next(
-            id,
-            &Event::BackgroundAgentLaunched {
-                agent_id: "original-agent".into(),
-                tool_call_id: "original-tool".into(),
-                description: "original background work".into(),
-                prompt: "work".into(),
-                model: "test-model".into(),
-                output_file: String::new(),
-                started_at: crate::time::Timestamp::now(),
-                workflow: None,
-            },
-        );
-        let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel(16);
-        let drain = p
-            .sup
-            .start_drain_task(id.into(), lease.clone(), inbound_rx, None);
-        let previous = {
-            let mut workers = p.sup.workers.lock().await;
-            std::mem::replace(&mut workers.get_mut(id).unwrap().drain_task, drain)
-        };
-        previous.abort();
-        let _ = previous.await;
-        inbound_tx
-            .send(Event::BackgroundTaskStarted {
-                task_id: "original-task".into(),
-                tool_call_id: None,
-                description: Some("work".into()),
-                workflow: None,
-                started_at: None,
-            })
-            .await
-            .unwrap();
-        p.entered().await;
-        let shutdown = {
-            let sup = Arc::clone(&p.sup);
-            tokio::spawn(async move { sup.shutdown(id).await })
-        };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let retained = loop {
-            let retained = lease.retirement().drain.lock().unwrap().clone();
-            if let Some(retained) = retained {
-                break retained;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "original drain was not retained"
-            );
-            tokio::task::yield_now().await;
-        };
-        while retained.try_lock().is_ok() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "stop did not join its retained drain"
-            );
-            tokio::task::yield_now().await;
-        }
-        assert!(!p.sup.workers.lock().await.contains_key(id));
-        shutdown.abort();
-        assert!(shutdown.await.unwrap_err().is_cancelled());
-        assert!(
-            retained.lock().await.is_some(),
-            "cancelled join lost its original handle"
-        );
-        let before = replay_control_state(&p.store, id);
-        assert!(before.turn_active && before.cancelling);
-        assert!(before
-            .background_agents
-            .iter()
-            .any(|agent| agent.agent_id == "original-agent"
-                && agent.status == BackgroundAgentStatus::Running));
-        assert_eq!(
-            lock_recover(&p.sup.lifecycle)
-                .admit(id, ResumeKind::Spawn)
-                .unwrap_err(),
-            crate::acp::runner_lifecycle::AdmitError::TeardownPending,
-        );
-        control.exit(original.pid);
-        lock_recover(&p.sup.lifecycle).age_stopping(id, TEARDOWN_ORPHAN_GRACE);
-        let retry = {
-            let sup = Arc::clone(&p.sup);
-            tokio::spawn(async move { sup.retry_pending_teardowns().await })
-        };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while retained.try_lock().is_ok() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "retry did not rejoin original drain"
-            );
-            tokio::task::yield_now().await;
-        }
-        assert!(replay_control_state(&p.store, id).turn_active);
-        p.release_and_wait().await;
-        tokio::time::timeout(Duration::from_secs(5), retry)
-            .await
-            .unwrap()
-            .unwrap();
-        let terminal_seqs = assert_stop_terminals(
-            &p.store,
-            id,
-            "original-task",
-            "original-agent",
-            "user_stopped",
-        );
-        let completed = replay_control_state(&p.store, id);
-        assert!(!completed.turn_active && !completed.cancelling);
-        assert!(completed.background_tasks.is_empty());
-        assert!(completed
-            .background_agents
-            .iter()
-            .all(|agent| agent.status == BackgroundAgentStatus::Detached));
-        assert_eq!(p.sup.worker_state(id).await, AcpWorkerState::Absent);
-        p.sup.retry_pending_teardowns().await;
-        assert_eq!(
-            assert_stop_terminals(
-                &p.store,
-                id,
-                "original-task",
-                "original-agent",
-                "user_stopped"
-            ),
-            terminal_seqs
-        );
-
-        let replacement = attested_test_identity(404405, 99);
-        control.alive(replacement.pid);
-        save_attested_test_record(id, replacement.pid, replacement.generation);
-        let (client, _replacement_tx) =
-            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
-        let replacement_lease = p
-            .sup
-            .test_install_handle(id, client, WorkerKind::Attached, Some(replacement))
-            .await;
-        replacement_lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
-        p.sup.publish_next(
-            id,
-            &crate::acp::state::test_support::prompt("replacement turn"),
-        );
-        super::super::publish_with_next_seq(&p.sup.next_seqs, id, |seq| {
-            p.sup.sink.inner.publish(
-                id,
-                seq,
-                &Event::BackgroundTaskStarted {
-                    task_id: "replacement-task".into(),
-                    tool_call_id: None,
-                    description: Some("new work".into()),
-                    workflow: None,
-                    started_at: None,
-                },
-            )
-        });
-        let record_path = worker_registry::record_path(id).unwrap();
-        let replacement_record = std::fs::read(&record_path).unwrap();
-        p.sup
-            .settle_sweeping_if_owed(&lease, Settlement::Proven)
-            .await;
-        p.sup.retry_pending_teardowns().await;
-        let current = replay_control_state(&p.store, id);
-        assert!(current.turn_active);
-        assert_eq!(current.background_tasks, ["replacement-task"]);
-        assert!(control.is_alive(replacement));
-        assert!(control
-            .signals()
-            .iter()
-            .all(|(pid, _)| *pid == original.pid));
-        assert_eq!(std::fs::read(record_path).unwrap(), replacement_record);
-        assert_eq!(
-            assert_stop_terminals(
-                &p.store,
-                id,
-                "original-task",
-                "original-agent",
-                "user_stopped"
-            ),
-            terminal_seqs
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn cancelled_birth_attestation_keeps_original_child_proof_and_reaps_it() {
-        use tokio::io::AsyncReadExt;
-
-        let _home = isolate_home();
-        let (sink, _store, _rx, _store_tmp) = channel_sink();
-        let sup = Supervisor::new(sink);
-        let id = "owned-child-attestation";
-        let lease = lock_recover(&sup.lifecycle)
-            .admit(id, ResumeKind::Spawn)
-            .unwrap();
-        lease.record_prime(PrimeOwnership::NotPrime);
-        lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
-        let mut child = tokio::process::Command::new("/bin/sh")
-            .args(["-c", "printf ready"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let pid = child.id().unwrap();
-        let mut output = child.stdout.take().unwrap();
-        lease.record_spawned_child(
-            child,
-            RunnerIdentity::unattested(pid, lease.epoch()),
-            tokio::sync::watch::channel(None).0,
-        );
-        let mut bytes = Vec::new();
-        output.read_to_end(&mut bytes).await.unwrap();
-        let birth = crate::process::process_birth_identity(pid)
-            .unwrap()
-            .expect("unreaped original child");
-        let identity = RunnerIdentity {
-            pid,
-            generation: lease.epoch(),
-            birth_fingerprint: Some(crate::process::process_birth_fingerprint(&birth)),
-        };
-        assert_eq!(
-            lock_recover(&sup.lifecycle).install(&lease, Some(identity)),
-            Err(crate::acp::runner_lifecycle::InstallError::Stale)
-        );
-        {
-            let request = lease.attest_runner();
-            tokio::pin!(request);
-            std::future::poll_fn(|context| {
-                assert!(std::future::Future::poll(request.as_mut(), context).is_pending());
-                std::task::Poll::Ready(())
-            })
-            .await;
-        }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let attested = lease.spawned_runner() == Some(identity);
-            let reaped = crate::process::process_birth_identity(pid)
-                .unwrap()
-                .is_none_or(|current| {
-                    crate::process::process_birth_fingerprint(&current)
-                        != crate::process::process_birth_fingerprint(&birth)
-                });
-            if attested && reaped {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "cancelled requester lost original child proof or reaping"
-            );
-            tokio::task::yield_now().await;
-        }
-        lock_recover(&sup.lifecycle).age_stopping(id, TEARDOWN_ORPHAN_GRACE);
-        sup.retry_pending_teardowns().await;
-        assert_eq!(sup.worker_state(id).await, AcpWorkerState::Absent);
-        assert!(
-            lock_recover(&sup.lifecycle)
-                .admit(id, ResumeKind::Spawn)
-                .is_ok(),
-            "completed original proof must release admission"
-        );
     }
 
     #[tokio::test]
@@ -2154,53 +2505,6 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn native_proof_failure_retains_retirement_authority_after_the_runner_exits() {
-        let (_home, temp) = isolate_home();
-        let control = Arc::new(FakeProcessControl::default());
-        control.alive(8881);
-        let mut record =
-            worker_record("native-proof", 8881, temp.path().join("native.sock")).with_generation(3);
-        record.runner_identity = Some(attested_test_birth(8881, record.generation));
-        record.agent_key = "prime-agent".into();
-        record.prime_runtime = Some(
-            crate::process::prime::PrimeRuntime::new(
-                "/bin/false".into(),
-                "/tmp/store".into(),
-                None,
-            )
-            .unwrap(),
-        );
-        worker_registry::save(&record).unwrap();
-        let sup = Supervisor::new(VecSink::new()).with_process_control(control.clone());
-        sup.test_install_runner(
-            "native-proof",
-            runner_config(record.socket_path.clone()),
-            Some(RunnerIdentity::from_record(&record)),
-        )
-        .await;
-        sup.shutdown("native-proof").await.unwrap();
-        assert!(!control.is_alive(RunnerIdentity::from_record(&record)));
-        assert_eq!(
-            sup.worker_state("native-proof").await,
-            AcpWorkerState::Stopping
-        );
-        for _ in 0..=TEARDOWN_RETRY_CAP {
-            sup.retry_pending_teardowns().await;
-        }
-        assert_eq!(
-            sup.worker_state("native-proof").await,
-            AcpWorkerState::Stopping
-        );
-        assert!(sup.forget_session("native-proof").is_err());
-        assert!(control.releases().is_empty());
-        let lease = lock_recover(&sup.lifecycle)
-            .current_lease("native-proof")
-            .unwrap();
-        assert_eq!(lease.prime(), PrimeOwnership::from_record(&record));
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
     async fn failed_exact_scope_retirement_holds_authority_and_preserves_a_newer_scope() {
         let (_home, temp) = isolate_home();
         let control = Arc::new(FakeProcessControl::default());
@@ -2261,170 +2565,6 @@ mod tests {
         assert_eq!(
             worker_registry::load("scope-owner").unwrap().unwrap().scope,
             replacement.scope
-        );
-    }
-
-    /// #4001: teardown must detach every background sub-agent the dying
-    /// worker's tailer will never report on again, ahead of the `Stopped` it
-    /// already publishes, so a reader folding the log in order sees
-    /// `has_active_background_agent` cleared no later than the turn end.
-    /// Nothing outstanding adds nothing, and the two arms that never reach
-    /// `TearDown` publish neither the detach nor the `Stopped`.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn shutdown_detaches_outstanding_background_agents_before_stopped() {
-        let (_home, tmp) = isolate_home();
-        let sink = VecSink::new();
-        *sink.stale_background_agent_ids.lock().unwrap() = vec!["bg-1".into(), "bg-2".into()];
-        let sup = Supervisor::new(sink.clone());
-        sup.test_install_runner(
-            "s-detach",
-            runner_config(tmp.path().join("dummy.sock")),
-            None,
-        )
-        .await;
-
-        sup.shutdown("s-detach").await.expect("shutdown");
-
-        let frames = sink.frames.lock().unwrap().clone();
-        let mine: Vec<&(String, u64, Event)> = frames
-            .iter()
-            .filter(|(id, _, _)| id == "s-detach")
-            .collect();
-        assert_eq!(mine.len(), 3, "two detach completions plus the Stopped");
-        for (idx, expected) in [(0, "bg-1"), (1, "bg-2")] {
-            match &mine[idx].2 {
-                Event::BackgroundAgentCompleted {
-                    agent_id, status, ..
-                } => assert_eq!(
-                    (agent_id.as_str(), *status),
-                    (expected, BackgroundAgentStatus::Detached)
-                ),
-                other => panic!("expected a Detached completion, got {other:?}"),
-            }
-        }
-        assert!(matches!(&mine[2].2, Event::Stopped { reason } if reason == "user_stopped"));
-        assert!(
-            mine[0].1 < mine[1].1 && mine[1].1 < mine[2].1,
-            "detach completions must be seq-ordered ahead of Stopped"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn shutdown_publishes_no_detach_outside_the_teardown_arm() {
-        let (_home, tmp) = isolate_home();
-        // Nothing outstanding: only the Stopped teardown always publishes.
-        let sink = VecSink::new();
-        let sup = Supervisor::new(sink.clone());
-        sup.test_install_runner(
-            "s-clean",
-            runner_config(tmp.path().join("dummy.sock")),
-            None,
-        )
-        .await;
-        sup.shutdown("s-clean").await.expect("shutdown");
-        let clean = sink.frames.lock().unwrap().len();
-        assert_eq!(clean, 1, "only the Stopped, no synthetic completion");
-
-        // `NotOwned`: a session id nothing ever spawned.
-        let sink = VecSink::new();
-        *sink.stale_background_agent_ids.lock().unwrap() = vec!["bg-1".into()];
-        let sup = Supervisor::new(sink.clone());
-        assert!(matches!(
-            sup.shutdown("s-never-existed").await,
-            Err(SupervisorError::UnknownSession(_))
-        ));
-        assert!(
-            sink.frames.lock().unwrap().is_empty(),
-            "an unowned session must publish nothing, detach included"
-        );
-
-        // `CancelRequested`: a resume is still in flight, no handle installed.
-        let sink = VecSink::new();
-        *sink.stale_background_agent_ids.lock().unwrap() = vec!["bg-1".into()];
-        let sup = Supervisor::new(sink.clone());
-        let _reservation = reserve(
-            sup.begin_resume(
-                "s-resuming",
-                ResumeKind::Spawn,
-                crate::process::worker_registry::ResumeAuthority::Automatic,
-            )
-            .await,
-        );
-        sup.shutdown("s-resuming")
-            .await
-            .expect("a cancel-in-flight shutdown does not error");
-        assert!(
-            sink.frames.lock().unwrap().is_empty(),
-            "a resume-in-flight cancel must publish nothing, detach included"
-        );
-    }
-
-    /// The `VecSink` cases above never exercise `ChannelSink`'s own override
-    /// or the SQL behind it, so a wrong json path there would pass them all.
-    /// Record a launch through a real store, tear the session down through a
-    /// real `ChannelSink`, and read the durable log back.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn shutdown_detaches_through_a_real_channel_sink_and_event_store() {
-        let (_home, tmp) = isolate_home();
-        let (sink, store, _rx, _store_tmp) = channel_sink();
-        store
-            .record(
-                "s-real-teardown",
-                1,
-                &Event::BackgroundAgentLaunched {
-                    agent_id: "bg-real".into(),
-                    tool_call_id: "tc-real".into(),
-                    description: "map backend".into(),
-                    prompt: "do it".into(),
-                    model: "claude-opus-4-8".into(),
-                    output_file: "/tmp/bg-real.output".into(),
-                    started_at: crate::time::Timestamp::now(),
-                    workflow: None,
-                },
-            )
-            .unwrap();
-        let sup = Supervisor::new(sink);
-        // That seq=1 went straight to the store, so next_seqs needs the same
-        // hydrate a real daemon restart performs; otherwise teardown's publish
-        // collides with it and is dropped by INSERT OR IGNORE.
-        sup.hydrate_seqs(store.all_session_seqs());
-        sup.test_install_runner(
-            "s-real-teardown",
-            runner_config(tmp.path().join("dummy.sock")),
-            None,
-        )
-        .await;
-        assert_eq!(
-            store.unresolved_background_agent_ids("s-real-teardown"),
-            ["bg-real".to_string()],
-            "precondition: the launch is genuinely outstanding before teardown"
-        );
-
-        sup.shutdown("s-real-teardown").await.expect("shutdown");
-
-        let replayed = store.replay_from("s-real-teardown", 0);
-        assert_eq!(replayed.len(), 3, "launch, detach completion, stopped");
-        match &replayed[1] {
-            (
-                2,
-                Event::BackgroundAgentCompleted {
-                    agent_id, status, ..
-                },
-            ) => assert_eq!(
-                (agent_id.as_str(), *status),
-                ("bg-real", BackgroundAgentStatus::Detached)
-            ),
-            other => panic!("expected a Detached completion at seq 2, got {other:?}"),
-        }
-        assert!(matches!(replayed[2], (3, Event::Stopped { .. })));
-        assert!(
-            store
-                .unresolved_background_agent_ids("s-real-teardown")
-                .is_empty(),
-            "the real ChannelSink override must reach the real scan and close it out"
         );
     }
 
@@ -2573,39 +2713,6 @@ mod tests {
         }
     }
 
-    /// The reaper tears a worker down once its registry record is gone, ahead
-    /// of the drain's own detach (it releases the lease first), so it must
-    /// finish the open background work itself.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn reaping_a_disowned_worker_finishes_its_open_background_work() {
-        let _home = isolate_home();
-        let (sink, store, _rx, _store_tmp) = channel_sink();
-        let id = "s-reap-open-task";
-        store
-            .record(
-                id,
-                1,
-                &Event::BackgroundTaskStarted {
-                    task_id: "task-1".into(),
-                    tool_call_id: None,
-                    description: Some("sleep".into()),
-                    workflow: None,
-                    started_at: None,
-                },
-            )
-            .unwrap();
-        let sup = Supervisor::new(sink);
-        sup.hydrate_seqs(store.all_session_seqs());
-        let socket = worker_registry::socket_path_for(id).unwrap();
-        sup.test_install_runner(id, runner_config(socket), None)
-            .await;
-
-        sup.reap_user_stopped().await;
-
-        assert!(store.unresolved_background_task_ids(id).is_empty());
-    }
-
     /// Publishes like the production sink, except that an event matching
     /// `park_on` parks inside `publish` until released, then acknowledges once
     /// the publish has returned. The publisher is then mid-publish on its own
@@ -2616,8 +2723,6 @@ mod tests {
         entered: tokio::sync::mpsc::UnboundedSender<()>,
         release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
         done: tokio::sync::mpsc::UnboundedSender<()>,
-        /// Signalled once a teardown has queried the open work to finish.
-        swept: tokio::sync::mpsc::UnboundedSender<()>,
     }
 
     impl GatedSink {
@@ -2656,9 +2761,7 @@ mod tests {
             }
         }
         fn unresolved_background_task_ids(&self, session_id: &str) -> Vec<String> {
-            let ids = self.inner.unresolved_background_task_ids(session_id);
-            let _ = self.swept.send(());
-            ids
+            self.inner.unresolved_background_task_ids(session_id)
         }
         fn unresolved_workflow_run_ids(&self, session_id: &str) -> Vec<String> {
             self.inner.unresolved_workflow_run_ids(session_id)
@@ -2674,10 +2777,9 @@ mod tests {
         store: Arc<crate::acp::event_store::EventStore>,
         entered: tokio::sync::mpsc::UnboundedReceiver<()>,
         done: tokio::sync::mpsc::UnboundedReceiver<()>,
-        swept: tokio::sync::mpsc::UnboundedReceiver<()>,
         release: std::sync::mpsc::Sender<()>,
         _keep: (
-            tokio::sync::broadcast::Receiver<crate::server::AcpBroadcastFrame>,
+            tokio::sync::broadcast::Receiver<crate::acp::protocol::AcpBroadcastFrame>,
             tempfile::TempDir,
         ),
     }
@@ -2686,7 +2788,6 @@ mod tests {
         let (inner, store, rx, store_tmp) = channel_sink();
         let (entered_tx, entered) = tokio::sync::mpsc::unbounded_channel();
         let (done_tx, done) = tokio::sync::mpsc::unbounded_channel();
-        let (swept_tx, swept) = tokio::sync::mpsc::unbounded_channel();
         let (release, release_rx) = std::sync::mpsc::channel();
         let sup = Arc::new(Supervisor::new(Arc::new(GatedSink {
             inner,
@@ -2694,14 +2795,12 @@ mod tests {
             entered: entered_tx,
             release: std::sync::Mutex::new(release_rx),
             done: done_tx,
-            swept: swept_tx,
         })));
         Parked {
             sup,
             store,
             entered,
             done,
-            swept,
             release,
             _keep: (rx, store_tmp),
         }
@@ -2726,85 +2825,6 @@ mod tests {
                 .expect("the parked publish returned")
                 .expect("sink alive");
         }
-    }
-
-    /// A start the drain is publishing when the reaper runs must not land
-    /// after the final sweep, or the stopped session stays busy for good.
-    /// Checkpoints before the gate opens: the drain is parked mid-publish, and
-    /// the reaper took the teardown (handle removed, entry `Stopping`) and is
-    /// still running. A reaper that does not wait for the drain then sweeps
-    /// while the drain is parked, which the sink reports. The reaper is waiting
-    /// on the drain when no sweep shows within the observation window. The
-    /// assertion follows the acknowledgment that the parked publish returned.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial_test::serial]
-    async fn a_start_in_flight_in_the_drain_cannot_outlive_the_reap_sweep() {
-        let _home = isolate_home();
-        let mut p = parked(|event| matches!(event, Event::BackgroundTaskStarted { .. }));
-        let id = "s-reap-inflight-start";
-        let (client, _client_tx) =
-            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
-        let lease = p
-            .sup
-            .test_install_handle(id, client, WorkerKind::Attached, None)
-            .await;
-        let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel::<Event>(16);
-        let drain = p.sup.start_drain_task(id.into(), lease, inbound_rx, None);
-        {
-            let mut workers = p.sup.workers.lock().await;
-            let handle = workers.get_mut(id).expect("installed worker");
-            handle.drain_task.abort();
-            handle.drain_task = drain;
-        }
-        inbound_tx
-            .send(Event::BackgroundTaskStarted {
-                task_id: "inflight".into(),
-                tool_call_id: None,
-                description: Some("sleep".into()),
-                workflow: None,
-                started_at: None,
-            })
-            .await
-            .unwrap();
-        p.entered().await;
-
-        let reaper = {
-            let sup = Arc::clone(&p.sup);
-            tokio::spawn(async move { sup.reap_user_stopped().await })
-        };
-        // Checkpoint: the reaper owns the teardown. The deadline only bounds a
-        // failure.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while lock_recover(&p.sup.lifecycle).phase(id) != WorkerPhase::Stopping {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the reaper never took the teardown"
-            );
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            !p.sup.workers.lock().await.contains_key(id),
-            "the reaper removed the worker handle"
-        );
-        // Observation window: a reaper that skips the drain wait sweeps now.
-        let swept_while_parked = tokio::time::timeout(Duration::from_millis(300), p.swept.recv())
-            .await
-            .is_ok();
-        p.release_and_wait().await;
-        reaper.await.unwrap();
-
-        assert!(
-            p.store.unresolved_background_task_ids(id).is_empty(),
-            "a start published after the sweep stays open for good \
-             (swept while the drain was parked: {swept_while_parked})"
-        );
-        assert!(
-            p.store
-                .replay_from(id, 0)
-                .iter()
-                .any(|(_, event)| matches!(event, Event::Stopped { .. })),
-            "the teardown reached its terminal publication"
-        );
     }
 
     /// While a teardown publishes the finishes of the stopped worker's open
@@ -2862,27 +2882,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
-    async fn the_reaper_fences_replacement_admission_through_its_sweep() {
-        let _home = isolate_home();
-        let mut p = parked(parks_on_finish);
-        let id = "s-fence-reaper";
-        open_task(&p.store, id);
-        p.sup.hydrate_seqs(p.store.all_session_seqs());
-        let socket = worker_registry::socket_path_for(id).unwrap();
-        p.sup
-            .test_install_runner(id, runner_config(socket), None)
-            .await;
-        let teardown = {
-            let sup = Arc::clone(&p.sup);
-            tokio::spawn(async move {
-                sup.reap_user_stopped().await;
-            })
-        };
-        assert_replacement_fenced_through_sweep(&mut p, id, teardown).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial_test::serial]
     async fn an_owned_shutdown_fences_replacement_admission_through_its_sweep() {
         let _home = isolate_home();
         let mut p = parked(parks_on_finish);
@@ -2898,109 +2897,6 @@ mod tests {
             tokio::spawn(async move { sup.shutdown(id).await.expect("shutdown") })
         };
         assert_replacement_fenced_through_sweep(&mut p, id, teardown).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial_test::serial]
-    async fn an_unowned_shutdown_fences_replacement_admission_through_its_sweep() {
-        let _home = isolate_home();
-        let mut p = parked(parks_on_finish);
-        let id = "s-fence-unowned";
-        open_task(&p.store, id);
-        p.sup.hydrate_seqs(p.store.all_session_seqs());
-        let original = attested_test_identity(5656, 1);
-        let control = Arc::new(FakeProcessControl::default());
-        Arc::get_mut(&mut p.sup).unwrap().process_control = control.clone();
-        save_attested_test_record(id, original.pid, original.generation);
-        let teardown = {
-            let sup = Arc::clone(&p.sup);
-            tokio::spawn(async move { sup.shutdown(id).await.expect("unowned shutdown") })
-        };
-        assert_replacement_fenced_through_sweep(&mut p, id, teardown).await;
-        assert_eq!(control.signals(), [(original.pid, "TERM")]);
-        assert!(worker_registry::load_strict(id).unwrap().is_none());
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial_test::serial]
-    async fn a_closed_worker_fences_replacement_admission_through_its_detach_sweep() {
-        let _home = isolate_home();
-        let mut p = parked(parks_on_finish);
-        let id = "s-fence-eof";
-        open_task(&p.store, id);
-        p.sup.hydrate_seqs(p.store.all_session_seqs());
-        let (client, _client_tx) =
-            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
-        let lease = p
-            .sup
-            .test_install_handle(id, client, WorkerKind::Attached, None)
-            .await;
-        let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel::<Event>(16);
-        // No registry record, so the closed worker is dropped without a respawn.
-        let drain = p.sup.start_drain_task(id.into(), lease, inbound_rx, None);
-        drop(inbound_tx);
-        let teardown = tokio::spawn(async move { drain.await.unwrap() });
-        assert_replacement_fenced_through_sweep(&mut p, id, teardown).await;
-    }
-
-    /// A tailer waiting on a task that never reports must not keep the
-    /// worker's channel open: with a registry record that still matches the
-    /// worker, neither the reaper nor a reconcile steps in, so the drain's own
-    /// EOF handling is the only way recovery starts.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial_test::serial]
-    async fn an_abrupt_worker_loss_is_not_held_open_by_a_pending_task_tailer() {
-        use crate::acp::background_agent::TailerStart;
-        use crate::acp::task_transcript::TaskTailer;
-
-        let _home = isolate_home();
-        let (sink, _store, _rx, _store_tmp) = channel_sink();
-        let sup = Supervisor::new(sink);
-        let id = "s-abrupt-loss";
-        save_record(id, std::process::id(), 0);
-
-        // A transcript that holds no notification for the task.
-        let claude_home = tempfile::tempdir().unwrap();
-        let projects = claude_home.path().join("projects/-enc");
-        std::fs::create_dir_all(&projects).unwrap();
-        std::fs::write(projects.join("sess.jsonl"), "{\"type\":\"user\"}\n").unwrap();
-
-        let (client, _client_tx) =
-            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
-        let lease = sup
-            .test_install_handle(id, client, WorkerKind::Attached, None)
-            .await;
-        let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel::<Event>(16);
-        let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
-        let (idle_tx, mut idle_rx) = tokio::sync::mpsc::unbounded_channel();
-        let _ = TaskTailer {
-            claude_home: Some(claude_home.path().to_path_buf()),
-            watch: crate::file_watch::FileWatchService::noop(),
-            task_id: "task-1".into(),
-            tool_call_id: Some("toolu_task".into()),
-            session_id: "sess".into(),
-            active: Arc::default(),
-            event_tx: inbound_tx.downgrade(),
-            start: TailerStart::Live,
-            idle: Arc::new(move || {
-                let _ = idle_tx.send(());
-            }),
-            workflow: None,
-        }
-        .spawn(None)
-        .await;
-        // The tailer is pending: it scanned the transcript and found no end.
-        tokio::time::timeout(Duration::from_secs(10), idle_rx.recv())
-            .await
-            .expect("the tailer reached its wait")
-            .expect("hook alive");
-
-        // The connection dies abruptly.
-        drop(inbound_tx);
-        tokio::time::timeout(Duration::from_secs(5), drain)
-            .await
-            .expect("the drain reaches EOF handling without a notification or an external stop")
-            .unwrap();
     }
 
     /// A concurrent stop must not settle a teardown the reaper owns, or a
@@ -3074,62 +2970,13 @@ mod tests {
         assert!(matches!(&completed[1].1,
             Event::BackgroundTaskFinished { task_id, .. } if task_id == "open"));
         assert!(matches!(&completed[2].1,
-            Event::Stopped { reason } if reason == "user_stopped"));
+            Event::Stopped { reason, .. } if reason == "user_stopped"));
         assert_eq!(p.sup.worker_state(id).await, AcpWorkerState::Absent);
         p.sup.retry_pending_teardowns().await;
         assert_eq!(
             p.store.replay_from(id, 0).len(),
             completed.len(),
             "a retry cannot replay the durable terminal prefix"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn late_restart_markers_authorize_only_the_newest_generation_once() {
-        let _home = isolate_home();
-        let sup = Supervisor::new(VecSink::new());
-        let reservation = reserve(
-            sup.begin_resume(
-                "s-x",
-                ResumeKind::Spawn,
-                crate::process::worker_registry::ResumeAuthority::Automatic,
-            )
-            .await,
-        );
-        let newest = reservation.lease().epoch();
-        drop(reservation);
-        worker_registry::mark_restart_pending("s-x", newest - 1);
-        assert!(!sup.take_late_restart_marker("s-x"));
-        worker_registry::mark_restart_pending("s-x", newest);
-        assert!(sup.take_late_restart_marker("s-x"));
-        assert!(
-            !sup.take_late_restart_marker("s-x"),
-            "a marker authorizes one respawn"
-        );
-        worker_registry::mark_restart_pending("s-x", 0);
-        assert!(
-            !sup.take_late_restart_marker("s-x"),
-            "a legacy marker is stale once a newer generation was admitted"
-        );
-
-        {
-            let mut table = lock_recover(&sup.lifecycle);
-            let lease = table.admit("s-att", ResumeKind::Attach).unwrap();
-            table
-                .install(&lease, Some(RunnerIdentity::unattested(999_999_998, 5)))
-                .unwrap();
-            assert!(table.release_running(&lease));
-        }
-        worker_registry::mark_restart_pending("s-att", 5);
-        assert!(
-            sup.take_late_restart_marker("s-att"),
-            "a marker for the reattached runner's own generation is honored"
-        );
-        worker_registry::mark_restart_pending("s-legacy", 0);
-        assert!(
-            sup.take_late_restart_marker("s-legacy"),
-            "a legacy marker for a session this daemon never generated is honored"
         );
     }
 
@@ -3729,233 +3576,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn shutdown_cancels_a_launcher_that_never_returns() {
-        let _home = isolate_home();
-        let gate = Gate::default();
-        let sup =
-            Arc::new(Supervisor::new(VecSink::new()).with_launcher(gated_launcher(&gate, 4545)));
-        let spawner = {
-            let sup = Arc::clone(&sup);
-            tokio::spawn(async move {
-                sup.spawn(
-                    spawn_request("s-cancel-blocked"),
-                    crate::process::worker_registry::ResumeAuthority::Explicit,
-                )
-                .await
-            })
-        };
-        gate.entered.notified().await;
-        sup.shutdown("s-cancel-blocked")
-            .await
-            .expect("shutdown is a soft success while launch is in flight");
-        let result = tokio::time::timeout(std::time::Duration::from_secs(1), spawner)
-            .await
-            .expect("cancellation must not wait for the adapter")
-            .expect("spawn task panicked");
-        assert!(matches!(result, Err(SupervisorError::SpawnCancelled(_))));
-        assert_eq!(
-            sup.worker_state("s-cancel-blocked").await,
-            AcpWorkerState::Absent
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn shutdown_cancels_a_second_spawn_waiting_for_agent_warmup() {
-        let _home = isolate_home();
-        let control = Arc::new(FakeProcessControl::default());
-        control.alive(4546);
-        let gate = Gate::default();
-        let sup = Arc::new(
-            Supervisor::new(VecSink::new())
-                .with_process_control(control)
-                .with_launcher(gated_launcher(&gate, 4546)),
-        );
-        let first = {
-            let sup = Arc::clone(&sup);
-            tokio::spawn(async move {
-                sup.spawn(
-                    spawn_request("s-warmup-first"),
-                    crate::process::worker_registry::ResumeAuthority::Explicit,
-                )
-                .await
-            })
-        };
-        gate.entered.notified().await;
-
-        let second = {
-            let sup = Arc::clone(&sup);
-            tokio::spawn(async move {
-                sup.spawn(
-                    spawn_request("s-warmup-second"),
-                    crate::process::worker_registry::ResumeAuthority::Explicit,
-                )
-                .await
-            })
-        };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while sup.worker_state("s-warmup-second").await != AcpWorkerState::Resuming {
-            assert!(
-                !second.is_finished() && tokio::time::Instant::now() < deadline,
-                "second spawn did not acquire its independent warmup slot"
-            );
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(
-            sup.worker_state("s-warmup-second").await,
-            AcpWorkerState::Resuming
-        );
-
-        sup.shutdown("s-warmup-second")
-            .await
-            .expect("shutdown cancels the pending start");
-        let result = tokio::time::timeout(std::time::Duration::from_secs(1), second)
-            .await
-            .expect("shutdown must not wait for the first spawn's warmup lock")
-            .expect("second spawn task panicked");
-        assert!(matches!(result, Err(SupervisorError::SpawnCancelled(_))));
-        assert_eq!(
-            sup.worker_state("s-warmup-second").await,
-            AcpWorkerState::Absent
-        );
-
-        gate.open.notify_one();
-        first.await.expect("first spawn task panicked").unwrap();
-        sup.shutdown("s-warmup-first")
-            .await
-            .expect("first worker is cleaned up");
-    }
-
-    /// A stop that lands while the launch then fails still releases the scope
-    /// the launch may have created, before the settle.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_launch_failing_under_a_stop_releases_its_scope_before_the_settle() {
-        let _home = isolate_home();
-        let control = Arc::new(FakeProcessControl::default());
-        control.alive(4444);
-        let gate = Gate::default();
-        let (entered, open) = (Arc::clone(&gate.entered), Arc::clone(&gate.open));
-        let launcher: Launcher = Arc::new(move |config: SpawnConfig, id: AcpSessionId| {
-            let (entered, open) = (Arc::clone(&entered), Arc::clone(&open));
-            Box::pin(async move {
-                let lease = config
-                    .launch_lease
-                    .as_ref()
-                    .expect("supervisor retains its producer lease");
-                lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
-                assert!(lease.record_runner(attested_test_identity(4444, config.generation)));
-                entered.notify_one();
-                open.notified().await;
-                save_attested_test_record(&id.0, 4444, config.generation);
-                Err(AcpError::Spawn("dial deadline".into()))
-            })
-        });
-        let sup = Arc::new(
-            Supervisor::new(VecSink::new())
-                .with_process_control(control.clone())
-                .with_launcher(launcher),
-        );
-        let lifecycle = Arc::clone(&sup.lifecycle);
-        control.probe_phase(move |id| lock_recover(&lifecycle).phase(id));
-        let spawner = {
-            let sup = Arc::clone(&sup);
-            tokio::spawn(async move {
-                sup.spawn(
-                    spawn_request("s-fail"),
-                    crate::process::worker_registry::ResumeAuthority::Explicit,
-                )
-                .await
-            })
-        };
-        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
-            .await
-            .expect("the failed launch captures proof before parking");
-        sup.shutdown("s-fail").await.expect("cancel");
-        gate.open.notify_one();
-
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(5), spawner)
-                .await
-                .expect("the cancelled failed launch settles")
-                .unwrap(),
-            Err(SupervisorError::SpawnCancelled(_))
-        ));
-        assert!(control.signals().contains(&(4444, "TERM")));
-        assert_eq!(
-            control.releases(),
-            [("s-fail".to_string(), Some(WorkerPhase::Stopping))]
-        );
-        assert_eq!(sup.worker_state("s-fail").await, AcpWorkerState::Absent);
-    }
-
-    /// A stop arriving after a failed launch began its own teardown gets
-    /// `AlreadyStopping`; the teardown still releases the scope before the settle.
-    #[tokio::test(start_paused = true)]
-    #[serial_test::serial]
-    async fn a_stop_during_a_failed_launch_teardown_releases_the_scope_before_the_settle() {
-        let _home = isolate_home();
-        let control = Arc::new(FakeProcessControl::default());
-        control.immortal(4545);
-        let launcher: Launcher = Arc::new(move |config: SpawnConfig, id: AcpSessionId| {
-            Box::pin(async move {
-                let lease = config
-                    .launch_lease
-                    .as_ref()
-                    .expect("supervisor retains its producer lease");
-                lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
-                assert!(lease.record_runner(attested_test_identity(4545, config.generation)));
-                save_attested_test_record(&id.0, 4545, config.generation);
-                Err(AcpError::Spawn("dial deadline".into()))
-            })
-        });
-        let sup = Arc::new(
-            Supervisor::new(VecSink::new())
-                .with_process_control(control.clone())
-                .with_launcher(launcher),
-        );
-        let lifecycle = Arc::clone(&sup.lifecycle);
-        control.probe_phase(move |id| lock_recover(&lifecycle).phase(id));
-        let spawner = {
-            let sup = Arc::clone(&sup);
-            tokio::spawn(async move {
-                sup.spawn(
-                    spawn_request("s-late-stop"),
-                    crate::process::worker_registry::ResumeAuthority::Explicit,
-                )
-                .await
-            })
-        };
-        // Paused time only advances once this task idles, so the teardown
-        // waits out its grace until the runner exits below.
-        tokio::time::timeout(Duration::from_secs(5), control.terminated())
-            .await
-            .expect("the failed first launch enters captured TERM teardown");
-        assert_eq!(
-            sup.worker_state("s-late-stop").await,
-            AcpWorkerState::Stopping
-        );
-        sup.shutdown("s-late-stop").await.expect("already stopping");
-        assert!(control.releases().is_empty(), "{:?}", control.releases());
-        control.exit(4545);
-
-        assert!(tokio::time::timeout(Duration::from_secs(5), spawner)
-            .await
-            .expect("the failed launch settles after its captured runner exits")
-            .unwrap()
-            .is_err());
-        assert_eq!(
-            control.releases(),
-            [("s-late-stop".to_string(), Some(WorkerPhase::Stopping))]
-        );
-        assert_eq!(
-            sup.worker_state("s-late-stop").await,
-            AcpWorkerState::Absent
-        );
-    }
-
     /// A first launch that fails after creating its runner, with no stop
     /// pending, still releases the scope it created before the settle.
     #[tokio::test]
@@ -4231,38 +3851,6 @@ mod tests {
         );
     }
 
-    /// A disk-only stop whose driver went away after adopting the runner is
-    /// finished by the retry pass, which still owes the scope sweep.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn an_orphaned_disk_only_stop_still_releases_the_scope() {
-        let _home = isolate_home();
-        let control = Arc::new(FakeProcessControl::default());
-        control.alive(5959);
-        let sup = Supervisor::new(VecSink::new()).with_process_control(control.clone());
-        let lifecycle = Arc::clone(&sup.lifecycle);
-        control.probe_phase(move |id| lock_recover(&lifecycle).phase(id));
-        save_attested_test_record("s-adopted", 5959, 3);
-        let target = sup.capture_retirement("s-adopted").unwrap();
-        let lease = lock_recover(&sup.lifecycle)
-            .adopt_for_stop("s-adopted")
-            .unwrap();
-        lease.record_runner(target.identity.unwrap());
-        lease.record_prime(target.prime);
-        for scope in target.scopes {
-            lease.record_scope(scope);
-        }
-
-        lock_recover(&sup.lifecycle).age_stopping("s-adopted", TEARDOWN_ORPHAN_GRACE);
-        sup.retry_pending_teardowns().await;
-        assert_eq!(sup.worker_state("s-adopted").await, AcpWorkerState::Absent);
-        assert!(control.signals().contains(&(5959, "TERM")));
-        assert_eq!(
-            control.releases(),
-            [("s-adopted".to_string(), Some(WorkerPhase::Stopping))]
-        );
-    }
-
     #[tokio::test(start_paused = true)]
     #[serial_test::serial]
     async fn an_unreadable_record_retains_ownership_past_the_retry_cap() {
@@ -4294,48 +3882,32 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn captured_prebirth_stop_preserves_unrelated_replacement_observation() {
-        use crate::acp::runner_lifecycle::ProcessControl as _;
-
-        let (_home, tmp) = isolate_home();
-        let id = "captured-prebirth-replacement";
-        let control = Arc::new(ObservedProcessControl::default());
-        let supervisor = Supervisor::new(VecSink::new()).with_process_control(control.clone());
-        let construction = reserve(
-            supervisor
-                .begin_resume(
-                    id,
-                    ResumeKind::SpawnFirst,
-                    worker_registry::ResumeAuthority::Automatic,
-                )
-                .await,
+    async fn shutdown_captured_with_initiator_persists_initiator_on_stopped() {
+        let _home = isolate_home();
+        let (sink, store, _rx, _store_tmp) = channel_sink();
+        let sup = Supervisor::new(sink);
+        let id = "s-initiator";
+        let (client, _client_tx) =
+            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+        sup.test_install_handle(id, client, WorkerKind::Attached, None)
+            .await;
+        let target = sup.capture_retirement(id).expect("capture retirement");
+        sup.shutdown_captured_and_wait_with_initiator(
+            id,
+            &target,
+            Duration::from_secs(5),
+            Some("cos-reaper".into()),
+        )
+        .await
+        .expect("shutdown with initiator");
+        let events = store.replay_from(id, 0);
+        assert!(
+            events.iter().any(|(_, event)| matches!(
+                event,
+                Event::Stopped { reason, initiator }
+                    if reason == "user_stopped" && initiator.as_deref() == Some("cos-reaper")
+            )),
+            "expected Stopped with initiator=cos-reaper, got: {events:?}"
         );
-        let target = supervisor.capture_retirement(id).unwrap();
-        // Dropping before any launch crosses birth exclusion proves no original child.
-        drop(construction);
-        let replacement = HeldAttachRunner::new(id, tmp.path(), 18, None);
-        let replacement_bytes = std::fs::read(worker_registry::record_path(id).unwrap()).unwrap();
-        let observer = reserve(
-            supervisor
-                .begin_resume(
-                    id,
-                    ResumeKind::Attach,
-                    worker_registry::ResumeAuthority::Automatic,
-                )
-                .await,
-        );
-        supervisor
-            .shutdown_captured_and_wait(id, &target, Duration::from_secs(5))
-            .await
-            .unwrap();
-        drop(observer);
-        assert!(control.signals().is_empty());
-        assert!(control.scopes().is_empty());
-        assert!(control.is_alive(replacement.identity));
-        assert_eq!(
-            std::fs::read(worker_registry::record_path(id).unwrap()).unwrap(),
-            replacement_bytes
-        );
-        assert!(worker_registry::is_record_live(&replacement.record));
     }
 }

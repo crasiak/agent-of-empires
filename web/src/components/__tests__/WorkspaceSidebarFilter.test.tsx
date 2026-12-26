@@ -19,6 +19,7 @@ const pluginEntries = vi.hoisted(() => ({ current: [] as PluginUiEntry[] }));
 vi.mock("../../lib/pluginUiContext", () => ({
   usePluginUiEntries: () => pluginEntries.current,
   usePluginAttention: () => new Set<string>(),
+  usePluginPages: () => [],
 }));
 
 const noop = () => {};

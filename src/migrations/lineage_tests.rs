@@ -1,0 +1,254 @@
+use super::*;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(root: &Path, at: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in fs::read_dir(at).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                walk(root, &path, out);
+            } else {
+                out.insert(
+                    path.strip_prefix(root).unwrap().to_owned(),
+                    fs::read(path).unwrap(),
+                );
+            }
+        }
+    }
+    let mut files = BTreeMap::new();
+    walk(root, root, &mut files);
+    files
+}
+
+#[test]
+#[serial_test::serial]
+fn ambiguous_histories_refuse_before_any_store_or_lock_write() {
+    for cursor in [0, 72, 79, 81, 82] {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let app = crate::session::get_app_dir().unwrap();
+        fs::write(app.join(VERSION_FILE), cursor.to_string()).unwrap();
+        fs::write(
+            app.join("config.toml"),
+            "[session]\nagent_status_hooks = false\n",
+        )
+        .unwrap();
+        fs::write(app.join("retained.db"), b"opaque native history").unwrap();
+        let before = snapshot(&app);
+        let error = run_migrations().unwrap_err().to_string();
+        assert!(error.contains(&format!("cursor {cursor}")), "{error}");
+        assert!(error.contains("history cannot be identified"), "{error}");
+        assert!(error.contains("nothing was changed"), "{error}");
+        assert_eq!(snapshot(&app), before, "cursor {cursor}");
+    }
+    let _home = crate::session::test_support::isolate_app_dir();
+    let app = crate::session::get_app_dir().unwrap();
+    fs::write(
+        app.join("config.toml"),
+        "[session]\nagent_status_hooks = false\n",
+    )
+    .unwrap();
+    let before = snapshot(&app);
+    assert!(
+        run_migrations().is_err(),
+        "missing cursor with existing data is not fresh"
+    );
+    assert_eq!(snapshot(&app), before);
+}
+
+/// Synthetic maintained-fork schema-86 state, constructed here from published fields.
+/// It is not a frozen release capture and contains no live user data.
+#[test]
+#[serial_test::serial]
+fn fork86_upgrades_preserving_policy_and_a_second_run_changes_nothing() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let app = crate::session::get_app_dir().unwrap();
+    fs::write(app.join(VERSION_FILE), b"86").unwrap();
+    fs::write(
+        app.join("config.toml"),
+        "[session]\nagent_status_hooks = false\ndefault_attach_mode = 'tmux'\npi_integration = 'identity'\nrestart_wake_message = 'keep this wake'\nshow_session_colors = true\n",
+    ).unwrap();
+    let profile = app.join("profiles/personal");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(
+        profile.join("config.toml"),
+        "[session]\nagent_status_hooks = false\ndefault_attach_mode = 'tmux'\n",
+    )
+    .unwrap();
+    fs::write(app.join("state.toml"), "projects_more_options_open = true\n[repo_appearances.retained]\nalias = 'Keep alias'\ncolor = 'purple'\n").unwrap();
+    let mut row = crate::session::Instance::new("Synthetic Cursor", "/tmp/synthetic-fork86");
+    row.tool = "cursor".into();
+    row.command = "agent --model x".into();
+    let mut row = serde_json::to_value(row).unwrap();
+    row["opaque_fork_state"] = serde_json::json!({"keep": 17});
+    fs::write(
+        profile.join("sessions.json"),
+        serde_json::to_vec(&vec![row]).unwrap(),
+    )
+    .unwrap();
+    let retained = app.join("native-store.bin");
+    fs::write(&retained, b"native history stays byte-identical").unwrap();
+
+    run_migrations().unwrap();
+    assert_eq!(get_current_version(), CURRENT_VERSION);
+    lineage::admit(&app, CURRENT_VERSION, false).unwrap();
+    let config: toml::Table = fs::read_to_string(app.join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(config["session"]["agent_hooks"].as_bool(), Some(false));
+    assert!(config["session"].get("agent_status_hooks").is_none());
+    assert_eq!(
+        config["session"]["default_attach_mode"].as_str(),
+        Some("live_send")
+    );
+    assert_eq!(
+        config["session"]["pi_integration"].as_str(),
+        Some("identity")
+    );
+    assert_eq!(
+        config["session"]["restart_wake_message"].as_str(),
+        Some("keep this wake")
+    );
+    assert_eq!(
+        config["session"]["show_session_colors"].as_bool(),
+        Some(true)
+    );
+    let config: toml::Table = fs::read_to_string(profile.join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        config["session"]["default_attach_mode"].as_str(),
+        Some("tmux")
+    );
+    assert_eq!(config["session"]["agent_hooks"].as_bool(), Some(false));
+    let state: toml::Table = fs::read_to_string(app.join("state.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(state["projects_more_options"].as_bool(), Some(true));
+    assert_eq!(
+        state["repo_appearances"]["retained"]["alias"].as_str(),
+        Some("Keep alias")
+    );
+    let rows: serde_json::Value =
+        serde_json::from_slice(&fs::read(profile.join("sessions.json")).unwrap()).unwrap();
+    assert_eq!(rows[0]["command"], "cursor-agent --model x");
+    assert_eq!(rows[0]["opaque_fork_state"]["keep"], 17);
+    assert_eq!(
+        fs::read(&retained).unwrap(),
+        b"native history stays byte-identical"
+    );
+    let before = snapshot(&app);
+    run_migrations().unwrap();
+    assert_eq!(snapshot(&app), before);
+}
+
+#[test]
+#[serial_test::serial]
+fn explicitly_marked_fork82_upgrades_retained_history() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let app = crate::session::get_app_dir().unwrap();
+    synthetic_fork_fixture(&app).unwrap();
+    fs::write(app.join(VERSION_FILE), "82").unwrap();
+    let marker = fs::read(app.join(".schema_lineage")).unwrap();
+    let database = app.join("acp_events.db");
+    let schema = crate::events::Schema::new("acp").unwrap();
+    let conn = crate::events::open(&database, &schema).unwrap();
+    let event = serde_json::to_string(&crate::acp::state::Event::ThinkingStarted).unwrap();
+    crate::events::insert_event(&conn, &schema, "retained", 7, &event, 1).unwrap();
+    drop(conn);
+
+    run_migrations().unwrap();
+
+    assert_eq!(get_current_version(), CURRENT_VERSION);
+    assert_eq!(fs::read(app.join(".schema_lineage")).unwrap(), marker);
+    let conn = rusqlite::Connection::open(database).unwrap();
+    let (retained, grouping): (String, Option<String>) = conn.query_row(
+        "SELECT event_json, transcript_grouping FROM acp_events WHERE session_id = 'retained' AND seq = 7",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(retained, event);
+    assert_eq!(grouping, None);
+    drop(conn);
+    let before = snapshot(&app);
+    run_migrations().unwrap();
+    assert_eq!(snapshot(&app), before);
+}
+
+#[test]
+#[serial_test::serial]
+fn interrupted_fork88_resumes_with_proven_lineage() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let app = crate::session::get_app_dir().unwrap();
+    fs::write(app.join(VERSION_FILE), "88").unwrap();
+    fs::write(
+        app.join("config.toml"),
+        "[session]\nagent_status_hooks = false\n",
+    )
+    .unwrap();
+    run_migrations().unwrap();
+    assert_eq!(get_current_version(), CURRENT_VERSION);
+    lineage::admit(&app, CURRENT_VERSION, false).unwrap();
+    let before = snapshot(&app);
+    run_migrations().unwrap();
+    assert_eq!(snapshot(&app), before);
+}
+
+#[test]
+#[serial_test::serial]
+fn interrupted_fresh_production_run_resumes_before82() {
+    const CHILD: &str = "AOE_TEST_INTERRUPT_FRESH_MIGRATION";
+    if std::env::var_os(CHILD).is_some() {
+        let reporter: progress::Reporter = std::sync::Arc::new(|event| {
+            if matches!(event, progress::Event::Finished { version: 1, .. }) {
+                // Exit without unwinding the runner's exclusions or reporter guard.
+                std::process::exit(73);
+            }
+        });
+        run_migrations_with(Some(reporter)).unwrap();
+        panic!("production runner did not reach the interruption checkpoint");
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+    let app = crate::session::get_app_dir().unwrap();
+    assert!(fs::read_dir(&app).unwrap().next().is_none());
+    let output = crate::process::run_with_timeout(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "migrations::lineage_tests::interrupted_fresh_production_run_resumes_before82",
+                "--nocapture",
+            ])
+            .env(CHILD, "1"),
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap()
+    .expect("interrupted migration child exceeded its deadline");
+    assert_eq!(output.status.code(), Some(73), "{output:?}");
+    assert_eq!(fs::read_to_string(app.join(VERSION_FILE)).unwrap(), "1");
+    let marker = fs::read(app.join(".schema_lineage")).unwrap();
+    lineage::admit(&app, 1, false).unwrap();
+    run_migrations().unwrap();
+    assert_eq!(get_current_version(), CURRENT_VERSION);
+    assert_eq!(fs::read(app.join(".schema_lineage")).unwrap(), marker);
+    let before = snapshot(&app);
+    run_migrations().unwrap();
+    assert_eq!(snapshot(&app), before);
+}
+
+#[test]
+#[serial_test::serial]
+fn fresh_install_records_lineage_and_reaches_current_schema() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let app = crate::session::get_app_dir().unwrap();
+    assert!(fs::read_dir(&app).unwrap().next().is_none());
+    run_migrations().unwrap();
+    assert_eq!(get_current_version(), CURRENT_VERSION);
+    lineage::admit(&app, CURRENT_VERSION, false).unwrap();
+    let before = snapshot(&app);
+    run_migrations().unwrap();
+    assert_eq!(snapshot(&app), before);
+}

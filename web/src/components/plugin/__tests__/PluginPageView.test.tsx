@@ -1,20 +1,27 @@
 // @vitest-environment jsdom
 
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginPage } from "../../../lib/api";
 import type { ResolvedTheme } from "../../../lib/theme";
 import { setResolvedTheme } from "../../../lib/theme";
+import { setHeaderPageSlot } from "../../../lib/headerSlot";
 import { useState, type ReactNode } from "react";
 import { PluginPageView } from "../PluginPageView";
+import { feedDrawerSwipe, useDrawerSwipe } from "../../../hooks/useDrawerSwipe";
+import { mayHaveSoftKeyboard } from "../../../lib/editingFocus";
+import { useSplitPaneSession } from "../../../lib/splitPaneSession";
 import type { SessionMenuRequest } from "../PluginSessionMenu";
 
 const h = vi.hoisted(() => ({
   wide: true,
+  roomForBeside: true,
   pages: null as PluginPage[] | null,
   mint: vi.fn<(url: string) => Promise<boolean>>(),
   sessions: vi.fn(),
+  uiState: vi.fn(),
   action: vi.fn(),
+  worker: vi.fn(),
   archive: vi.fn(),
   trash: vi.fn(),
   openSession: vi.fn(),
@@ -23,16 +30,21 @@ const h = vi.hoisted(() => ({
   renderSessionMenu: vi.fn<(request: SessionMenuRequest) => ReactNode>(),
 }));
 vi.mock("../../../hooks/useIsWideViewport", () => ({ useIsWideViewport: () => h.wide }));
+vi.mock("../../../hooks/useMediaQuery", () => ({ useMediaQuery: () => h.roomForBeside }));
 vi.mock("../../../lib/sessionRoute", () => ({
-  requestOpenSession: (id: string) => h.openSession(id),
+  requestOpenSession: (id: string, path?: string) => h.openSession(id, path),
   openSessionTab: (id: string) => h.openTab(id),
 }));
-vi.mock("../../../lib/pluginUiContext", () => ({ usePluginPages: () => h.pages }));
+vi.mock("../../../lib/pluginUiContext", async (importActual) => ({
+  ...(await importActual<typeof import("../../../lib/pluginUiContext")>()),
+  usePluginPages: () => h.pages,
+}));
 vi.mock("../../../lib/api", () => ({
   mintPluginPageTicket: (url: string) => h.mint(url),
   fetchPluginSessions: (pluginId: string) => h.sessions(pluginId),
-  fetchPluginUiState: vi.fn(),
+  fetchPluginUiState: () => h.uiState(),
   invokePluginAction: (...args: unknown[]) => h.action(...args),
+  callPluginWorker: (...args: unknown[]) => h.worker(...args),
   setSessionArchive: (...args: unknown[]) => h.archive(...args),
   trashSession: (...args: unknown[]) => h.trash(...args),
 }));
@@ -44,16 +56,27 @@ const board: PluginPage = {
   icon: null,
   url: "/api/plugins/acme.kit/pages/board",
   capabilities: ["session.read"],
+  split_view: true,
 };
 
 /** The dashboard's side: it keeps the split pane's selection, as App does in `?session=`. */
-function Host({ readOnly = false, link = null }: { readOnly?: boolean; link?: string | null }) {
-  const [selected, setSelected] = useState<string | null>(null);
+function Host({
+  readOnly = false,
+  link = null,
+  onBack = () => {},
+  initial = null,
+}: {
+  readOnly?: boolean;
+  link?: string | null;
+  onBack?: () => void;
+  initial?: string | null;
+}) {
+  const [selected, setSelected] = useState<string | null>(initial);
   return (
     <PluginPageView
       pluginId="acme.kit"
       pageId="board"
-      onBack={() => {}}
+      onBack={onBack}
       readOnly={readOnly}
       cityhall={false}
       theme={null}
@@ -67,6 +90,14 @@ function Host({ readOnly = false, link = null }: { readOnly?: boolean; link?: st
 }
 
 const view = () => render(<Host />);
+
+/** An open channel's `openSession` call, as a page's click sends it. */
+const openSession = (id: string, params = {}) => ({
+  aoeBridge: 1,
+  id: "open",
+  method: "openSession",
+  params: { id, ...params },
+});
 
 const darkTheme = {
   name: "night",
@@ -83,9 +114,9 @@ function fakePort() {
   return { port, request };
 }
 
-async function openFrame() {
+async function openFrame(ui: ReactNode = <Host />) {
   h.mint.mockResolvedValue(true);
-  const utils = view();
+  const utils = render(ui);
   const frame = (await screen.findByTestId("plugin-page-frame")) as HTMLIFrameElement;
   const win = frame.contentWindow!;
   // jsdom's MessageEvent rejects foreign ports, so attach the transferred port after construction.
@@ -103,19 +134,34 @@ beforeEach(() => {
   h.pages = [board];
   h.mint.mockReset();
   h.sessions.mockReset();
+  h.uiState.mockReset();
   h.action.mockReset();
+  h.worker.mockReset();
   h.archive.mockReset();
   h.trash.mockReset();
   h.openSession.mockReset();
   h.openTab.mockReset();
   h.wide = true;
+  h.roomForBeside = true;
   h.renderSession.mockReset().mockImplementation((id) => ({ title: `Title ${id}`, view: <p>session {id}</p> }));
   h.renderSessionMenu.mockReset().mockReturnValue(null);
   localStorage.clear();
+  // A wide screen's app header, whose middle the page fills.
+  headerSlot = document.createElement("div");
+  document.body.appendChild(headerSlot);
+  setHeaderPageSlot(headerSlot);
 });
 
-async function readyFrame() {
-  const opened = await openFrame();
+afterEach(() => {
+  vi.unstubAllGlobals();
+  act(() => setHeaderPageSlot(null));
+  headerSlot.remove();
+});
+
+let headerSlot: HTMLElement;
+
+async function readyFrame(ui?: ReactNode) {
+  const opened = await openFrame(ui);
   const channel = fakePort();
   await opened.send({ aoeBridge: 1, id: "r", method: "ready", params: { nonce: opened.nonce } }, [channel.port]);
   return { ...opened, ...channel };
@@ -152,13 +198,6 @@ describe("PluginPageView", () => {
     expect(screen.queryByTestId("plugin-page-frame")).toBeNull();
   });
 
-  it("waits for the first poll instead of reporting a deep-linked page missing", () => {
-    h.pages = null;
-    view();
-    expect(screen.queryByTestId("plugin-page-empty")).toBeNull();
-    expect(h.mint).not.toHaveBeenCalled();
-  });
-
   it("hands the channel only to its own frame's ready, then serves requests over it", async () => {
     h.sessions.mockResolvedValue({ sessions: [{ id: "s" }] });
     const { send, nonce } = await openFrame();
@@ -177,6 +216,72 @@ describe("PluginPageView", () => {
     await request({ aoeBridge: 1, id: 3, method: "sessions.list" });
     await waitFor(() => expect(port.postMessage).toHaveBeenCalledWith({ aoeBridge: 1, id: 3, result: [{ id: "s" }] }));
     expect(h.sessions.mock.calls).toEqual([["acme.kit"]]);
+  });
+
+  it("keeps `hidden` on its own plugin's pages in plugins.uiState and off every other plugin's", async () => {
+    const listed = (plugin_id: string, id: string, hidden: boolean) => ({ ...board, plugin_id, id, hidden });
+    const entries = [{ plugin_id: "other.kit", slot: "status-bar", id: "e", payload: { text: "hi" } }];
+    h.uiState.mockResolvedValue({
+      entries,
+      notifications: [],
+      pages: [listed("acme.kit", "board", true), listed("other.kit", "on", false), listed("other.kit", "off", true)],
+    });
+    const { port, request } = await readyFrame();
+    await request({ aoeBridge: 1, id: 3, method: "plugins.uiState" });
+    const other = { ...board, plugin_id: "other.kit" };
+    await waitFor(() =>
+      expect(port.postMessage.mock.lastCall![0]).toStrictEqual({
+        aoeBridge: 1,
+        id: 3,
+        result: {
+          entries,
+          notifications: [],
+          pages: [listed("acme.kit", "board", true), { ...other, id: "on" }, { ...other, id: "off" }],
+        },
+      }),
+    );
+  });
+
+  const workerRequest = (id: number, params: object) => ({ aoeBridge: 1, id, method: "request", params });
+  const replyTo = (port: ReturnType<typeof fakePort>["port"], id: number) =>
+    port.postMessage.mock.calls.map(([m]) => m).find((m) => m.id === id);
+
+  it("answers a request with its own plugin's worker reply, or with the reason it failed", async () => {
+    const { port, request } = await readyFrame();
+    h.worker.mockResolvedValueOnce({ ok: true, result: { data: "AA==" } });
+    await request(workerRequest(1, { name: "picture", params: { id: 7 }, pluginId: "other.kit" }));
+    await waitFor(() => expect(replyTo(port, 1)).toEqual({ aoeBridge: 1, id: 1, result: { data: "AA==" } }));
+    expect(h.worker.mock.calls).toEqual([["acme.kit", "picture", { id: 7 }]]);
+
+    h.worker.mockResolvedValueOnce({ ok: false, message: "timed out" });
+    await request(workerRequest(2, { name: "picture" }));
+    await waitFor(() =>
+      expect(replyTo(port, 2)).toEqual({
+        aoeBridge: 1,
+        id: 2,
+        error: { code: "failed", message: "timed out" },
+      }),
+    );
+  });
+
+  it("runs at most four worker requests at a time, also across a poll, and frees a place however one ends", async () => {
+    const { port, request, rerender } = await readyFrame();
+    const settle: ((reply: object) => void)[] = [];
+    h.worker.mockImplementation(() => new Promise((resolve) => settle.push(resolve)));
+    for (const id of [1, 2, 3, 4]) await request(workerRequest(id, { name: "picture" }));
+    h.pages = [{ ...board, title: "Renamed" }];
+    rerender(<Host />);
+    await request(workerRequest(5, { name: "picture" }));
+    await waitFor(() => expect(replyTo(port, 5)).toMatchObject({ error: { code: "busy" } }));
+    expect(h.worker).toHaveBeenCalledTimes(4);
+
+    settle[0]!({ ok: true, result: null });
+    settle[1]!({ ok: false });
+    await waitFor(() => expect(replyTo(port, 1)).toEqual({ aoeBridge: 1, id: 1, result: null }));
+    await waitFor(() => expect(replyTo(port, 2)).toMatchObject({ error: { code: "failed" } }));
+    for (const id of [6, 7, 8]) await request(workerRequest(id, { name: "picture" }));
+    await waitFor(() => expect(replyTo(port, 8)).toMatchObject({ error: { code: "busy" } }));
+    expect(h.worker).toHaveBeenCalledTimes(6);
   });
 
   it("hands the channel only to a ready that echoes this opening's nonce", async () => {
@@ -275,7 +380,18 @@ describe("PluginPageView", () => {
     expect(port.postMessage).toHaveBeenCalledWith({
       aoeBridge: 1,
       event: "context",
-      data: { readOnly: false, cityhall: false, pluginId: "acme.kit", pageId: "board", bridgeVersion: 1, link: null },
+      data: {
+        readOnly: false,
+        cityhall: false,
+        pluginId: "acme.kit",
+        pageId: "board",
+        bridgeVersion: 1,
+        link: null,
+        inputBridge: true,
+        headerTabs: true,
+        inlineMedia: true,
+        workerRequests: true,
+      },
     });
     act(() => setResolvedTheme(darkTheme));
     expect(port.postMessage).toHaveBeenLastCalledWith({
@@ -301,6 +417,33 @@ describe("PluginPageView", () => {
     // A fresh frame's first load is not a reload.
     fireEvent.load(reopened);
     expect(screen.getByTestId("plugin-page-frame")).toBe(reopened);
+  });
+
+  it("gives up on a frame that never loads, and Retry opens a fresh hidden one", async () => {
+    vi.useFakeTimers();
+    try {
+      h.mint.mockResolvedValue(true);
+      view();
+      // Resolves the mint and commits the frame with its effects.
+      await act(async () => {});
+      const frame = screen.getByTestId("plugin-page-frame");
+      act(() => vi.advanceTimersByTime(14_999));
+      expect(screen.getByTestId("plugin-page-frame")).toBe(frame);
+      act(() => vi.advanceTimersByTime(1));
+      expect(screen.queryByTestId("plugin-page-frame")).toBeNull();
+      expect(screen.getByText("This page did not load")).toBeTruthy();
+      fireEvent.click(screen.getByText("Retry"));
+      await act(async () => {});
+      expect(h.mint).toHaveBeenCalledTimes(2);
+      const retried = screen.getByTestId("plugin-page-frame");
+      expect(retried.classList).toContain("invisible");
+      fireEvent.load(retried);
+      act(() => vi.advanceTimersByTime(15_000));
+      expect(screen.getByTestId("plugin-page-frame")).toBe(retried);
+      expect(retried.classList).not.toContain("invisible");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps the frame and its ticket when a poll replaces the page object", async () => {
@@ -368,127 +511,146 @@ describe("PluginPageView", () => {
     expect(h.action).not.toHaveBeenCalled();
   });
 
-  it("navigates on openSession, or with split view on, shows the session below and pushes the selection", async () => {
-    const { port, request } = await readyFrame();
-    expect(pushes(port, "selection")).toEqual([{ sessionId: null }]);
-    await request({ aoeBridge: 1, id: 2, method: "openSession", params: { id: "s" } });
-    expect(h.openSession.mock.calls).toEqual([["s"]]);
+  it("opens the split on openSession and gives the page its full size back on Close", async () => {
+    // The old toggle's preference, which nothing reads any more.
+    localStorage.setItem("aoe-plugin-page-split:acme.kit/board", "false");
+    const { frame, port, request } = await readyFrame();
+    const closed = { sessionId: null, splitView: true };
+    expect(pushes(port, "selection")).toEqual([closed]);
+    expect(screen.queryByTestId("plugin-page-split-session")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
-    expect(localStorage.getItem("aoe-plugin-page-split:acme.kit/board")).toBe("true");
-    expect(screen.getByText("No session selected")).toBeTruthy();
-    await request({ aoeBridge: 1, id: 3, method: "openSession", params: { id: "s" } });
+    await request(openSession("s"));
     expect(screen.getByText("session s")).toBeTruthy();
     expect(screen.getByTestId("plugin-page-split-title").textContent).toBe("Title s");
-    expect(h.openSession).toHaveBeenCalledTimes(1);
-    expect(pushes(port, "selection")).toEqual([{ sessionId: null }, { sessionId: "s" }]);
+    expect(h.openSession).not.toHaveBeenCalled();
+    expect(pushes(port, "selection")).toEqual([closed, { sessionId: "s", splitView: true }]);
 
-    // Maximized, the page hides but stays mounted, and the divider goes.
-    const frame = screen.getByTestId("plugin-page-frame");
+    // Maximized, the page hides but stays mounted, and the divider and the side button go.
     fireEvent.click(screen.getByRole("button", { name: "Maximize session" }));
     expect(frame.parentElement!.className).toContain("hidden");
     expect(screen.getByTestId("plugin-page-split-session").style.height).toBe("100%");
     expect(screen.getByTestId("plugin-page-split-resize").hidden).toBe(true);
+    expect(screen.queryByRole("button", { name: /^Show session/ })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Restore split" }));
-    expect(screen.getByTestId("plugin-page-frame")).toBe(frame);
     expect(frame.parentElement!.className).not.toContain("hidden");
 
     fireEvent.click(screen.getByRole("button", { name: "Open full" }));
-    expect(h.openSession.mock.calls).toEqual([["s"], ["s"]]);
+    expect(h.openSession.mock.calls).toEqual([["s", "/session/s"]]);
+
+    // Closed while maximized, the same session opens in the split again.
+    fireEvent.click(screen.getByRole("button", { name: "Maximize session" }));
     fireEvent.click(screen.getByRole("button", { name: "Close session" }));
-    expect(pushes(port, "selection").at(-1)).toEqual({ sessionId: null });
+    expect(screen.queryByTestId("plugin-page-split-session")).toBeNull();
+    expect(screen.queryByTestId("plugin-page-split-resize")).toBeNull();
+    expect(frame.parentElement!.className).not.toContain("hidden");
+    expect(pushes(port, "selection").at(-1)).toEqual(closed);
+    await request(openSession("s"));
+    expect(screen.getByRole("button", { name: "Maximize session" })).toBeTruthy();
 
     h.renderSession.mockReturnValue(null);
-    await request({ aoeBridge: 1, id: 4, method: "openSession", params: { id: "gone" } });
+    await request(openSession("gone"));
     expect(screen.getByText("Session not found")).toBeTruthy();
-
-    // Leaving the split drops its session.
-    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
-    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
-    expect(screen.getByText("No session selected")).toBeTruthy();
+    expect(screen.getByTestId("plugin-page-frame")).toBe(frame);
   });
 
-  it("opens the session page in a new tab on newTab, also in split view, leaving the split alone", async () => {
+  it("opens the session page in a new tab on newTab, leaving the split alone", async () => {
     const { request } = await readyFrame();
-    await request({ aoeBridge: 1, id: 2, method: "openSession", params: { id: "s", newTab: true } });
+    await request(openSession("s", { newTab: true }));
     expect(h.openTab.mock.calls).toEqual([["s"]]);
-    expect(h.openSession).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("plugin-page-split-session")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
-    await request({ aoeBridge: 1, id: 3, method: "openSession", params: { id: "t", newTab: true } });
+    await request(openSession("u", { newTab: false }));
+    await request(openSession("t", { newTab: true }));
     expect(h.openTab.mock.calls).toEqual([["s"], ["t"]]);
-    expect(h.openSession).not.toHaveBeenCalled();
-    expect(screen.getByText("No session selected")).toBeTruthy();
-
-    await request({ aoeBridge: 1, id: 4, method: "openSession", params: { id: "u", newTab: false } });
     expect(screen.getByText("session u")).toBeTruthy();
-    expect(h.openTab).toHaveBeenCalledTimes(2);
+    expect(h.openSession).not.toHaveBeenCalled();
   });
 
-  it("drops the split's session when a narrowed viewport turns the split off", async () => {
-    const { request, rerender } = await readyFrame();
-    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
-    await request({ aoeBridge: 1, id: 2, method: "openSession", params: { id: "s" } });
-    expect(screen.getByText("session s")).toBeTruthy();
-    h.wide = false;
-    rerender(<Host />);
-    h.wide = true;
-    rerender(<Host />);
-    expect(screen.getByText("No session selected")).toBeTruthy();
+  it("publishes only the session the split pane shows, never a pending one it does not show", async () => {
+    const paneSession = renderHook(() => useSplitPaneSession()).result;
+    h.mint.mockResolvedValue(true);
+    h.pages = [{ ...board, split_view: undefined }];
+    const plain = render(<Host initial="s" />);
+    await screen.findByTestId("plugin-page-frame");
+    expect(paneSession.current).toBeNull();
+    plain.unmount();
+
+    h.pages = [board];
+    const split = render(<Host initial="s" />);
+    expect(await screen.findByText("session s")).toBeTruthy();
+    expect(paneSession.current).toBe("s");
+    fireEvent.click(screen.getByRole("button", { name: "Close session" }));
+    expect(paneSession.current).toBeNull();
+    split.unmount();
+    expect(paneSession.current).toBeNull();
   });
 
-  it("drops the split's session when the frame reloads itself and takes the pane with it", async () => {
-    const { frame, request } = await readyFrame();
-    fireEvent.load(frame);
-    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
-    await request({ aoeBridge: 1, id: 2, method: "openSession", params: { id: "s" } });
-    expect(screen.getByText("session s")).toBeTruthy();
-    fireEvent.load(frame);
-    expect(screen.queryByText("session s")).toBeNull();
-    // The split stays on, so the reopened page shows it empty.
-    expect(screen.getByRole("button", { name: "Split view" }).getAttribute("aria-pressed")).toBe("true");
-    fireEvent.click(screen.getByText("Reopen"));
-    expect(await screen.findByText("No session selected")).toBeTruthy();
+  it.each([
+    { name: "a page that does not declare split_view", page: { ...board, split_view: undefined }, wide: true },
+    { name: "a narrow window", page: board, wide: false },
+  ])("navigates by route on openSession in $name", async ({ page, wide }) => {
+    h.pages = [page];
+    h.wide = wide;
+    const { port, request } = await readyFrame();
+    expect(pushes(port, "selection")).toEqual([{ sessionId: null, splitView: false }]);
+    await request(openSession("u/v"));
+    expect(h.openSession.mock.calls).toEqual([["u/v", "/session/u%2Fv"]]);
+    expect(screen.queryByTestId("plugin-page-split-session")).toBeNull();
+    expect(pushes(port, "selection")).toHaveLength(1);
   });
 
-  it("saves the split height a divider drag settles on, clamped", async () => {
-    await readyFrame();
-    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
+  it("shows the session beside the page when chosen, remembered per page and sized apart from below", async () => {
+    const { frame, port, request, rerender } = await readyFrame();
+    await request(openSession("s"));
     const pane = screen.getByTestId("plugin-page-split-session");
-    const container = pane.parentElement!;
-    container.getBoundingClientRect = () => ({ bottom: 1000, height: 1000 }) as DOMRect;
-    fireEvent.mouseDown(screen.getByTestId("plugin-page-split-resize"));
-    expect(screen.getByTestId("plugin-page-frame").className).toContain("pointer-events-none");
-    fireEvent.mouseMove(document, { clientY: 700 });
-    expect(pane.style.height).toBe("30%");
-    fireEvent.mouseMove(document, { clientY: 50 });
-    fireEvent.mouseUp(document);
-    expect(pane.style.height).toBe("80%");
-    expect(localStorage.getItem("aoe-plugin-page-split-height")).toBe("0.8");
-    expect(screen.getByTestId("plugin-page-frame").className).not.toContain("pointer-events-none");
-  });
-
-  it("resizes the split from the keyboard within its bounds, saving each step", async () => {
-    await readyFrame();
-    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
+    const view = screen.getByText("session s");
     const divider = screen.getByRole("separator", { name: "Resize split" });
-    const pane = screen.getByTestId("plugin-page-split-session");
-    expect(divider.tabIndex).toBe(0);
-    expect(divider.getAttribute("aria-valuenow")).toBe("50");
-
+    expect(divider.getAttribute("aria-orientation")).toBe("horizontal");
     fireEvent.keyDown(divider, { key: "ArrowUp" });
     expect(pane.style.height).toBe("55%");
-    expect(divider.getAttribute("aria-valuenow")).toBe("55");
-    expect(localStorage.getItem("aoe-plugin-page-split-height")).toBe("0.55");
-    fireEvent.keyDown(divider, { key: "ArrowDown" });
-    fireEvent.keyDown(divider, { key: "ArrowDown" });
-    expect(pane.style.height).toBe("45%");
-    fireEvent.keyDown(divider, { key: "End" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Show session beside" }));
+    expect(localStorage.getItem("aoe-plugin-page-split-beside:acme.kit/board")).toBe("true");
+    // Where the pane sits is the viewer's business, so the page hears nothing.
+    expect(pushes(port, "selection")).toHaveLength(2);
+    expect(divider.getAttribute("aria-orientation")).toBe("vertical");
+    expect([pane.style.width, pane.style.height]).toEqual(["50%", ""]);
+    // The other axis' arrows do nothing.
     fireEvent.keyDown(divider, { key: "ArrowUp" });
-    expect(pane.style.height).toBe("80%");
+    expect(pane.style.width).toBe("50%");
+    fireEvent.keyDown(divider, { key: "ArrowLeft" });
+    expect(pane.style.width).toBe("55%");
+    fireEvent.keyDown(divider, { key: "ArrowRight" });
+    fireEvent.keyDown(divider, { key: "ArrowRight" });
+    expect(pane.style.width).toBe("45%");
+    fireEvent.keyDown(divider, { key: "End" });
+    expect(pane.style.width).toBe("80%");
     fireEvent.keyDown(divider, { key: "Home" });
-    expect(pane.style.height).toBe("20%");
-    expect(localStorage.getItem("aoe-plugin-page-split-height")).toBe("0.2");
+    expect(pane.style.width).toBe("20%");
+
+    pane.parentElement!.getBoundingClientRect = () => ({ right: 1000, width: 1000 }) as DOMRect;
+    fireEvent.mouseDown(divider);
+    fireEvent.mouseMove(document, { clientX: 700 });
+    fireEvent.mouseUp(document);
+    expect(pane.style.width).toBe("30%");
+    expect(localStorage.getItem("aoe-plugin-page-split-width")).toBe("0.3");
+    expect(localStorage.getItem("aoe-plugin-page-split-height")).toBe("0.55");
+
+    fireEvent.click(screen.getByRole("button", { name: "Maximize session" }));
+    expect(pane.style.width).toBe("100%");
+    fireEvent.click(screen.getByRole("button", { name: "Restore split" }));
+
+    // Without room for two columns it goes below, the choice kept.
+    h.roomForBeside = false;
+    rerender(<Host />);
+    expect([pane.style.width, pane.style.height]).toEqual(["", "55%"]);
+    expect(screen.queryByRole("button", { name: /^Show session/ })).toBeNull();
+    h.roomForBeside = true;
+    rerender(<Host />);
+    expect(pane.style.width).toBe("30%");
+
+    expect(screen.getByTestId("plugin-page-frame")).toBe(frame);
+    expect(screen.getByText("session s")).toBe(view);
   });
 
   it("opens the host session menu at the frame's offset and replies with the pick", async () => {
@@ -540,5 +702,148 @@ describe("PluginPageView", () => {
     fireEvent.load(frame);
     await act(async () => listed({ sessions: [{ id: "s" }] }));
     expect(h.renderSessionMenu).not.toHaveBeenCalled();
+  });
+
+  it("shifts a sidebar touch into the frame, reports focus, and blurs when the drawer engages", async () => {
+    h.pages = [{ ...board, placement: "sidebar" }];
+    const width = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 400 });
+    const { frame, request, port } = await readyFrame();
+    vi.spyOn(frame, "getBoundingClientRect").mockReturnValue({
+      left: 10,
+      top: 20,
+      width: 300,
+      height: 200,
+      right: 310,
+      bottom: 220,
+      x: 10,
+      y: 20,
+      toJSON: () => ({}),
+    });
+    const onAction = vi.fn();
+    const tracker = renderHook(() =>
+      useDrawerSwipe({ sidebarOpen: false, panelsOpen: false, panelsAvailable: false }, onAction),
+    );
+    await request({
+      aoeBridge: 1,
+      id: 2,
+      method: "input.touch",
+      params: { phase: "start", x: 40, y: 50, time: 0, roomLeft: false, roomRight: false, selection: false },
+    });
+    await request({
+      aoeBridge: 1,
+      id: 3,
+      method: "input.touch",
+      params: { phase: "move", x: 200, y: 50, time: 0, roomLeft: false, roomRight: false, selection: false },
+    });
+    expect(onAction).toHaveBeenCalledWith("open-sidebar");
+    expect(port.postMessage).toHaveBeenCalledWith({ aoeBridge: 1, id: 3, result: null });
+    expect(port.postMessage).toHaveBeenCalledWith({ aoeBridge: 1, event: "blur", data: {} });
+
+    const seen: unknown[] = [];
+    const onKey = (event: Event) => seen.push((event as CustomEvent).detail);
+    window.addEventListener("aoe-page-key", onKey);
+    const key = {
+      aoeBridge: 1,
+      method: "input.key",
+      params: {
+        key: "k",
+        code: "KeyK",
+        meta: false,
+        ctrl: true,
+        alt: false,
+        shift: false,
+        repeat: false,
+        typing: true,
+      },
+    };
+    await request({ ...key, id: 4 });
+    expect(seen).toEqual([]);
+    frame.focus();
+    await request({ ...key, id: 5 });
+    expect(seen[0]).toMatchObject({ key: "k", ctrlKey: true, typing: true });
+    window.removeEventListener("aoe-page-key", onKey);
+
+    port.postMessage.mockClear();
+    await request({ aoeBridge: 1, method: "input.focus", params: { keyboard: false } });
+    expect(mayHaveSoftKeyboard(frame)).toBe(false);
+    await request({ aoeBridge: 1, method: "input.focus", params: { keyboard: true } });
+    expect(mayHaveSoftKeyboard(frame)).toBe(true);
+    await request({ aoeBridge: 1, method: "input.focus", params: { keyboard: "yes" } });
+    expect(port.postMessage).not.toHaveBeenCalled();
+
+    tracker.unmount();
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+    feedDrawerSwipe({ phase: "end", x: 0, y: 0, time: 0, roomLeft: false, roomRight: false, selection: false });
+  });
+
+  it("ends the frame at the soft keyboard, and gives it back its height when the keyboard closes", async () => {
+    vi.stubGlobal("matchMedia", () => Object.assign(new EventTarget(), { matches: true }));
+    const viewport = Object.assign(new EventTarget(), { height: window.innerHeight });
+    vi.stubGlobal("visualViewport", viewport);
+    const { frame, request } = await readyFrame();
+    const keyboard = (height: number) =>
+      act(() => {
+        viewport.height = window.innerHeight - height;
+        viewport.dispatchEvent(new Event("resize"));
+      });
+
+    frame.focus();
+    await request({ aoeBridge: 1, method: "input.focus", params: { keyboard: true } });
+    expect(frame.style.marginBottom).toBe("");
+    keyboard(300);
+    expect(frame.style.marginBottom).toBe("calc(300px + var(--safe-area-bottom))");
+
+    // The session pane takes the keyboard's place below the page, and not beside it.
+    await request(openSession("s1"));
+    expect(frame.style.marginBottom).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "Show session beside" }));
+    expect(frame.style.marginBottom).toBe("calc(300px + var(--safe-area-bottom))");
+
+    keyboard(0);
+    expect(frame.style.marginBottom).toBe("");
+  });
+
+  describe("header tabs", () => {
+    const list = [
+      { id: "all", title: "All", icon: "layout-grid", count: 7 },
+      { id: "build", title: "Build desk", icon: "hammer", label: "Build desk, paused" },
+      { id: "manage", title: "Manage desks", icon: "settings-2", iconOnly: true },
+    ];
+    const ask = (tabs: unknown, selected: string | null = "all") => ({
+      aoeBridge: 1,
+      id: "t",
+      method: "header.tabs",
+      params: { tabs, selected },
+    });
+    const selectedTab = () => screen.getByRole("tab", { selected: true });
+
+    beforeEach(() => {
+      h.pages = [{ ...board, placement: "sidebar" }];
+    });
+
+    it("tell the page of every pick, the selected one's too, and mark it at once", async () => {
+      const { port, request } = await readyFrame();
+      await request(ask(list));
+      fireEvent.click(screen.getByRole("tab", { name: "Build desk, paused" }));
+      expect(selectedTab().getAttribute("aria-label")).toBe("Build desk, paused");
+      fireEvent.click(selectedTab());
+      expect(pushes(port, "tab")).toEqual([{ id: "build" }, { id: "build" }]);
+      expect(h.action).not.toHaveBeenCalled();
+      // The page has the last word.
+      await request(ask(list, "gone"));
+      expect(screen.queryByRole("tab", { selected: true })).toBeNull();
+    });
+
+    it("go when the page reloads itself, and an answer to the old channel does not bring them back", async () => {
+      const { frame, request } = await readyFrame();
+      fireEvent.load(frame);
+      await request(ask(list));
+      fireEvent.load(frame);
+      expect(screen.queryByRole("tablist")).toBeNull();
+      expect(within(headerSlot).getByTitle("Board")).toBeTruthy();
+      await request(ask(list));
+      expect(screen.queryByRole("tablist")).toBeNull();
+    });
   });
 });

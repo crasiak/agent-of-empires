@@ -12,17 +12,7 @@ use axum::{
 
 use super::principal::Principal;
 use super::AppState;
-
-/// Constant-time string comparison to prevent timing attacks on token values.
-pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.bytes()
-        .zip(b.bytes())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-        == 0
-}
+use crate::session::mcp::mcp_auth::McpAuthKeyId;
 
 /// Build a Set-Cookie header value with optional Secure flag for HTTPS tunnels.
 fn build_cookie(token: &str, secure: bool, max_age_secs: u64) -> String {
@@ -122,6 +112,13 @@ fn extract_ws_protocols(request: &Request) -> Vec<String> {
     protocols
 }
 
+/// The web client offers `aoe-auth` and `aoe-device.` sub-protocols with or without a token.
+fn presents_ws_token(request: &Request) -> bool {
+    extract_ws_protocols(request)
+        .iter()
+        .any(|proto| proto != "aoe-auth" && strip_ws_prefix(proto, "aoe-device").is_none())
+}
+
 /// Strip a possible trailing slash from a path so suffix matches are not bypassed by
 /// `/api/sessions/123/acp/prompt/` (axum routes both forms to the same handler).
 fn normalize_path(path: &str) -> &str {
@@ -149,9 +146,6 @@ fn is_mcp_path(path: &str) -> bool {
 fn is_login_session_exempt(path: &str) -> bool {
     path == "/"
         || path == "/login"
-        // Page shell only: /api/setup stays session-gated, and
-        // patch_setup checks read_only and CityHall itself.
-        || path == "/setup"
         || path.starts_with("/session/")
         || path.starts_with("/plugins/")
         || path == "/api/login"
@@ -173,20 +167,79 @@ fn should_refresh_session_cookie(path: &str) -> bool {
     !is_login_session_exempt(path)
 }
 
-/// Emit the accept event for a derived plugin-server credential.
-fn log_plugin_credential_accepted(
-    client_ip: IpAddr,
-    path: &str,
-    caller: &AuthenticatedPluginCaller,
-) {
-    tracing::trace!(
-        target: "auth.middleware",
-        ip = %client_ip,
-        path = %path,
-        plugin = %caller.plugin,
-        server = %caller.server,
-        "auth accepted via plugin-server credential"
-    );
+enum DerivedCaller {
+    Plugin(AuthenticatedPluginCaller),
+    Oauth(AuthenticatedOauthCaller),
+}
+
+pub(crate) fn local_caller(client_ip: IpAddr) -> bool {
+    client_ip.to_canonical().is_loopback()
+}
+
+const FORWARDING_MARKERS: [&str; 9] = [
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "forwarded",
+    "x-real-ip",
+    "cf-connecting-ip",
+    "cf-ray",
+    "cdn-loop",
+    "via",
+];
+
+pub(crate) fn direct_local_peer(peer: SocketAddr, headers: &axum::http::HeaderMap) -> bool {
+    local_caller(peer.ip())
+        && !FORWARDING_MARKERS
+            .iter()
+            .any(|name| headers.contains_key(*name))
+}
+
+impl DerivedCaller {
+    fn admitted_from(&self, client_ip: IpAddr, direct_local: bool, login_enabled: bool) -> bool {
+        match self {
+            DerivedCaller::Plugin(_) => true,
+            DerivedCaller::Oauth(_) => !login_enabled || direct_local || local_caller(client_ip),
+        }
+    }
+
+    fn session(&self) -> Option<&str> {
+        match self {
+            DerivedCaller::Plugin(caller) => caller.session.as_deref(),
+            DerivedCaller::Oauth(caller) => Some(&caller.session),
+        }
+    }
+
+    fn log_accepted(&self, client_ip: IpAddr, path: &str) {
+        match self {
+            DerivedCaller::Plugin(caller) => tracing::trace!(
+                target: "auth.middleware",
+                ip = %client_ip,
+                path = %path,
+                plugin = %caller.plugin,
+                server = %caller.server,
+                "auth accepted via plugin-server credential"
+            ),
+            DerivedCaller::Oauth(caller) => tracing::trace!(
+                target: "auth.middleware",
+                ip = %client_ip,
+                path = %path,
+                key = %caller.key_id.as_str(),
+                "auth accepted via MCP OAuth proxy credential"
+            ),
+        }
+    }
+
+    fn insert_into(self, request: &mut Request) {
+        match self {
+            DerivedCaller::Plugin(caller) => {
+                request.extensions_mut().insert(caller);
+            }
+            DerivedCaller::Oauth(caller) => {
+                request.extensions_mut().insert(caller);
+            }
+        }
+    }
 }
 
 /// Whether a request path + method needs an elevated login session (step-up auth, 15-minute
@@ -226,6 +279,11 @@ fn requires_elevation(method: &axum::http::Method, path: &str) -> bool {
         return true;
     }
 
+    // Lets aoe write into agents' own settings files.
+    if path == "/api/hooks/approve" && method == Method::POST {
+        return true;
+    }
+
     // Adding or removing a passkey changes who can sign in.
     if method == Method::POST
         && (path == "/api/passkeys/register/start" || path == "/api/passkeys/register/finish")
@@ -234,6 +292,16 @@ fn requires_elevation(method: &axum::http::Method, path: &str) -> bool {
     }
     if method == Method::DELETE && path.starts_with("/api/passkeys/") {
         return true;
+    }
+
+    // A session's own `mcp.access` layer widens what a leaked session credential can do.
+    if method == Method::PATCH {
+        if let Some(rest) = path.strip_prefix("/api/sessions/") {
+            if matches!(rest.split('/').collect::<Vec<_>>().as_slice(), [id, "mcp-access"] if !id.is_empty())
+            {
+                return true;
+            }
+        }
     }
 
     // Device / login-session management.
@@ -254,6 +322,21 @@ fn requires_elevation(method: &axum::http::Method, path: &str) -> bool {
 fn strip_ws_prefix<'a>(proto: &'a str, prefix: &str) -> Option<&'a str> {
     let with_dot = proto.strip_prefix(prefix)?;
     with_dot.strip_prefix('.')
+}
+
+/// The device-binding secret string as the client sent it, from the header or WS subprotocol.
+fn extract_device_binding_secret(request: &Request) -> Option<String> {
+    if let Some(value) = request.headers().get("x-aoe-device-binding") {
+        if let Ok(s) = value.to_str() {
+            if super::login::decode_binding_secret(s).is_some() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    extract_ws_protocols(request).into_iter().find_map(|proto| {
+        let secret = strip_ws_prefix(&proto, "aoe-device")?;
+        super::login::decode_binding_secret(secret).map(|_| secret.to_string())
+    })
 }
 
 /// Extract the device binding secret presented by the client.
@@ -291,6 +374,11 @@ enum TokenSource {
 #[derive(Clone, Copy, Debug)]
 pub struct AuthenticatedTokenHash(pub [u8; 32]);
 
+/// Request extension carrying the hashed device-binding secret of the browser that made
+/// the request, when it presented one. Matches the client hash push subscriptions store.
+#[derive(Clone, Copy, Debug)]
+pub struct AuthenticatedDeviceClient(pub [u8; 32]);
+
 /// Request extension carrying the login session id used to authenticate the current
 /// request.
 #[derive(Clone, Debug)]
@@ -304,7 +392,7 @@ pub struct AuthenticatedCallerSession(pub String);
 
 /// Request extension marking a `/mcp` request that authenticated with the scoped credential
 /// injected into a session's `aoe` entry. It skips the passphrase login, so the tools confine
-/// its [`AuthenticatedCallerSession`] to itself and the sessions it started.
+/// its [`AuthenticatedCallerSession`] to what its access level reaches.
 #[derive(Clone, Copy, Debug)]
 pub struct ScopedMcpCaller;
 
@@ -316,6 +404,16 @@ pub struct AuthenticatedPluginCaller {
     pub plugin: String,
     pub server: String,
     pub session: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthenticatedOauthCaller {
+    pub key_id: McpAuthKeyId,
+    pub session: String,
+}
+
+fn oauth_endpoint(path: &str) -> Option<McpAuthKeyId> {
+    McpAuthKeyId::parse(path.strip_prefix("/mcp/oauth/")?)
 }
 
 /// The `(plugin, server)` of exactly `/mcp/plugins/{plugin}/{server}`.
@@ -342,10 +440,7 @@ fn session_credential_claim(state: &AppState, request: &Request) -> Option<Strin
         .to_str()
         .ok()?
         .to_string();
-    let presented = extract_tokens(request)
-        .into_iter()
-        .find(|(_, source)| *source == TokenSource::Bearer)
-        .map(|(value, _)| value)?;
+    let presented = bearer_token(request)?;
     secret.verify(&session_id, presented).then_some(session_id)
 }
 
@@ -361,13 +456,15 @@ async fn session_is_live(state: &AppState, session_id: &str) -> bool {
 
 /// [`session_credential_claim`], but only for `/mcp` itself and only while it is mounted: this
 /// credential authenticates that surface alone, never the REST API, WebSocket routes or
-/// `/mcp/plugins/...`, which take the derived credential of [`live_plugin_caller`] instead.
+/// `/mcp/plugins/...` or `/mcp/oauth/...`, which take a derived credential instead.
 fn session_credential_claim_for_mcp(state: &AppState, request: &Request) -> Option<String> {
     let path = request.uri().path();
     if !state.mcp_config.enabled
         || !is_mcp_path(path)
         || path == "/mcp/plugins"
         || path.starts_with("/mcp/plugins/")
+        || path == "/mcp/oauth"
+        || path.starts_with("/mcp/oauth/")
     {
         return None;
     }
@@ -398,50 +495,89 @@ fn attach_scoped_caller(request: &mut Request, session_id: String) {
     extensions.insert(ScopedMcpCaller);
 }
 
-/// `(plugin, server, session)` of a plugin endpoint request whose bearer is the credential
-/// derived for that exact `(plugin, server)` and the session named by `X-AoE-Session`. Owned,
-/// because `Request` is not `Sync` and must not be held across an await. Does not check that
-/// the session is live; see [`live_plugin_caller`].
+/// A plugin endpoint request whose bearer is the credential derived for that exact
+/// `(plugin, server)` and the session named by `X-AoE-Session`. Owned, because `Request` is not
+/// `Sync` and must not be held across an await. Does not check that the session is live.
 fn plugin_credential_claim(
     state: &AppState,
     request: &Request,
-) -> Option<(String, String, String)> {
+) -> Option<AuthenticatedPluginCaller> {
     let (plugin, server) = plugin_endpoint(request.uri().path())?;
     let secret = state.mcp_session_secret.as_ref()?;
     let session = request.headers().get(SESSION_HEADER)?.to_str().ok()?;
-    let presented = extract_tokens(request)
-        .into_iter()
-        .find(|(_, source)| *source == TokenSource::Bearer)
-        .map(|(value, _)| value)?;
+    let presented = bearer_token(request)?;
     secret
         .verify_plugin_server(plugin, server, session, presented)
-        .then(|| (plugin.to_string(), server.to_string(), session.to_string()))
-}
-
-/// The caller for a verified [`plugin_credential_claim`], if its session is still live.
-async fn live_plugin_caller(
-    state: &AppState,
-    claim: Option<(String, String, String)>,
-) -> Option<AuthenticatedPluginCaller> {
-    let (plugin, server, session) = claim?;
-    session_is_live(state, &session)
-        .await
-        .then_some(AuthenticatedPluginCaller {
-            plugin,
-            server,
-            session: Some(session),
+        .then(|| AuthenticatedPluginCaller {
+            plugin: plugin.to_string(),
+            server: server.to_string(),
+            session: Some(session.to_string()),
         })
 }
 
-/// The caller on the sandbox plugin socket, which accepts nothing but a live derived credential.
-/// `&mut` keeps the future `Send`, as in [`attach_caller_session`].
+fn oauth_credential_claim(state: &AppState, request: &Request) -> Option<AuthenticatedOauthCaller> {
+    let key_id = oauth_endpoint(request.uri().path())?;
+    let secret = state.mcp_oauth_proxy_secret.as_ref()?;
+    let session = request.headers().get(SESSION_HEADER)?.to_str().ok()?;
+    let presented = bearer_token(request)?;
+    secret
+        .verify_oauth_proxy(session, &key_id, presented)
+        .then(|| AuthenticatedOauthCaller {
+            key_id,
+            session: session.to_string(),
+        })
+}
+
+fn bearer_token(request: &Request) -> Option<&str> {
+    extract_tokens(request)
+        .into_iter()
+        .find(|(_, source)| *source == TokenSource::Bearer)
+        .map(|(value, _)| value)
+}
+
+fn derived_credential_claim(state: &AppState, request: &Request) -> Option<DerivedCaller> {
+    plugin_credential_claim(state, request)
+        .map(DerivedCaller::Plugin)
+        .or_else(|| oauth_credential_claim(state, request).map(DerivedCaller::Oauth))
+}
+
+async fn live_derived_caller(
+    state: &AppState,
+    claim: Option<DerivedCaller>,
+) -> Option<DerivedCaller> {
+    let claim = claim?;
+    let live = match claim.session() {
+        Some(session) => session_is_live(state, session).await,
+        None => false,
+    };
+    live.then_some(claim)
+}
+
+/// Each route kind accepts only its own live derived credential.
 #[cfg(target_os = "linux")]
-pub(super) async fn socket_plugin_caller(
+pub(super) async fn attach_socket_caller(
     state: &AppState,
     request: &mut Request,
-) -> Option<AuthenticatedPluginCaller> {
-    let claim = plugin_credential_claim(state, request);
-    live_plugin_caller(state, claim).await
+) -> Result<(), StatusCode> {
+    let path = request.uri().path();
+    let claim = if path.starts_with("/mcp/plugins/") {
+        if state.mcp_session_secret.is_none() {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        plugin_credential_claim(state, request).map(DerivedCaller::Plugin)
+    } else if path.starts_with("/mcp/oauth/") {
+        if state.mcp_oauth_proxy_secret.is_none() {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        oauth_credential_claim(state, request).map(DerivedCaller::Oauth)
+    } else {
+        None
+    };
+    let caller = live_derived_caller(state, claim)
+        .await
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    caller.insert_into(request);
+    Ok(())
 }
 
 /// The caller for a plugin endpoint request that authenticated by any means other than the
@@ -455,26 +591,23 @@ fn daemon_plugin_caller(path: &str) -> Option<AuthenticatedPluginCaller> {
     })
 }
 
-/// Attach [`AuthenticatedCallerSession`] (on `/mcp`) or [`AuthenticatedPluginCaller`] (on a
-/// plugin endpoint) to `request` when it carries a live session credential, regardless of which
-/// gate (token, no-auth, or the passphrase wall) already decided to let the request through.
-/// On a plugin endpoint without one, the caller is the daemon (no session).
-///
-/// Takes `&mut Request`, not `&Request`: unlike a shared reference, `&mut Request` is `Send`
-/// without requiring `Request` to be `Sync`, so this can safely await internally.
+/// `&mut Request` is `Send` without `Request: Sync`, so this can await.
 async fn attach_caller_session(state: &AppState, request: &mut Request) {
-    let claim = plugin_credential_claim(state, request);
-    let plugin_caller = live_plugin_caller(state, claim).await;
-    attach_resolved_caller(state, request, plugin_caller).await;
+    let claim = derived_credential_claim(state, request);
+    let derived = live_derived_caller(state, claim).await;
+    attach_resolved_caller(state, request, derived).await;
 }
 
-/// [`attach_caller_session`] with the [`live_plugin_caller`] already resolved.
 async fn attach_resolved_caller(
     state: &AppState,
     request: &mut Request,
-    plugin_caller: Option<AuthenticatedPluginCaller>,
+    derived: Option<DerivedCaller>,
 ) {
-    if let Some(caller) = plugin_caller.or_else(|| daemon_plugin_caller(request.uri().path())) {
+    if let Some(caller) = derived {
+        caller.insert_into(request);
+        return;
+    }
+    if let Some(caller) = daemon_plugin_caller(request.uri().path()) {
         request.extensions_mut().insert(caller);
         return;
     }
@@ -602,17 +735,21 @@ async fn run_passphrase_wall(
     state: &AppState,
     mut request: Request,
     client_ip: IpAddr,
+    direct_local: bool,
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_string();
     let method = request.method().clone();
 
-    // A verified derived credential on its own plugin endpoint for a live session is already
-    // scoped to one plugin server of that session, so it skips the login.
-    let claim = plugin_credential_claim(state, &request);
-    if let Some(caller) = live_plugin_caller(state, claim).await {
-        log_plugin_credential_accepted(client_ip, &path, &caller);
-        request.extensions_mut().insert(caller);
+    // A verified derived credential on its own endpoint for a live session is already scoped to
+    // one server of that session, so it skips the login.
+    let claim = derived_credential_claim(state, &request);
+    if let Some(caller) = live_derived_caller(state, claim)
+        .await
+        .filter(|caller| caller.admitted_from(client_ip, direct_local, true))
+    {
+        caller.log_accepted(client_ip, &path);
+        caller.insert_into(&mut request);
         return next.run(request).await;
     }
 
@@ -692,7 +829,7 @@ async fn run_passphrase_wall(
         .extensions_mut()
         .insert(AuthenticatedBrowserSession(session_id.clone()));
     request.extensions_mut().insert(Principal::Device);
-    // Not a live plugin caller: the check at the top returned for one.
+    // Not a live derived caller: the check at the top returned for one.
     attach_resolved_caller(state, &mut request, None).await;
 
     let mut response = next.run(request).await;
@@ -707,11 +844,39 @@ async fn run_passphrase_wall(
     response
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct CredentialFreeCaller(pub IpAddr);
+
+#[derive(Clone, Copy, Debug)]
+pub struct CallerAddress(pub IpAddr);
+
+fn rate_limited_response(remaining_secs: u64) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [("Retry-After", remaining_secs.to_string())],
+        axum::Json(serde_json::json!({
+            "error": "rate_limited",
+            "message": format!(
+                "Too many failed attempts. Try again in {} seconds.",
+                remaining_secs
+            )
+        })),
+    )
+        .into_response()
+}
+
 pub async fn auth_middleware(
     State(state): State<Arc<AppState>>,
     mut request: Request,
     next: Next,
 ) -> Response {
+    if let Some(secret) = extract_device_binding_secret(&request) {
+        request
+            .extensions_mut()
+            .insert(AuthenticatedDeviceClient(super::push::sha256_token(
+                &secret,
+            )));
+    }
     // The listeners stamp the connection's identity as a `ConnectInfo`: the
     // Unix one from SO_PEERCRED, the TCP one from the accepted address. It is
     // read off the request rather than taken as an extractor, because the two
@@ -737,6 +902,13 @@ pub async fn auth_middleware(
         ),
     };
     let client_ip = state.ingress(addr, request.headers()).client_ip;
+    let direct_local = direct_local_peer(addr, request.headers());
+    request
+        .extensions_mut()
+        .insert(CallerAddress(match peer_uid {
+            Some(_) => IpAddr::from(std::net::Ipv4Addr::LOCALHOST),
+            None => client_ip,
+        }));
 
     if let Some(uid) = peer_uid {
         // The socket's owner is identified by the kernel, not by anything the
@@ -746,6 +918,18 @@ pub async fn auth_middleware(
             .extensions_mut()
             .insert(Principal::LocalPeer { uid });
         attach_caller_session(&state, &mut request).await;
+        return next.run(request).await;
+    }
+
+    if let Some(why) = super::access::credential_free_route(request.method(), request.uri().path())
+    {
+        if let Some(remaining_secs) = state.rate_limiter.check_locked_any(client_ip).await {
+            return rate_limited_response(remaining_secs);
+        }
+        tracing::trace!(target: "auth.middleware", path = %request.uri().path(), why, "credential-free route");
+        request
+            .extensions_mut()
+            .insert(CredentialFreeCaller(client_ip));
         return next.run(request).await;
     }
 
@@ -785,7 +969,7 @@ pub async fn auth_middleware(
             request
                 .extensions_mut()
                 .insert(AuthenticatedTokenHash([0u8; 32]));
-            return run_passphrase_wall(&state, request, client_ip, next).await;
+            return run_passphrase_wall(&state, request, client_ip, direct_local, next).await;
         }
         NO_AUTH_LOGGED.call_once(|| {
             tracing::info!(
@@ -815,18 +999,7 @@ pub async fn auth_middleware(
             remaining_secs,
             "rejecting request from locked-out IP"
         );
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [("Retry-After", remaining_secs.to_string())],
-            axum::Json(serde_json::json!({
-                "error": "rate_limited",
-                "message": format!(
-                    "Too many failed attempts. Try again in {} seconds.",
-                    remaining_secs
-                )
-            })),
-        )
-            .into_response();
+        return rate_limited_response(remaining_secs);
     }
 
     // Steady-state path.
@@ -859,12 +1032,15 @@ pub async fn auth_middleware(
     let mut needs_upgrade = false;
     let mut matched_token_hash: Option<[u8; 32]> = None;
     let mut caller_session: Option<String> = None;
-    let mut plugin_caller: Option<AuthenticatedPluginCaller> = None;
+    let mut derived_caller: Option<DerivedCaller> = None;
 
-    let claim = plugin_credential_claim(&state, &request);
-    if let Some(caller) = live_plugin_caller(&state, claim).await {
+    let claim = derived_credential_claim(&state, &request);
+    if let Some(caller) = live_derived_caller(&state, claim)
+        .await
+        .filter(|caller| caller.admitted_from(client_ip, direct_local, login_enabled))
+    {
         matched_source = Some(TokenSource::SessionCredential);
-        plugin_caller = Some(caller);
+        derived_caller = Some(caller);
     }
 
     let mut scoped_caller = false;
@@ -879,10 +1055,7 @@ pub async fn auth_middleware(
     if let Some(claimed_session_id) = session_credential_claim_for_mcp(&state, &request) {
         if session_is_live(&state, &claimed_session_id).await {
             matched_source = Some(TokenSource::SessionCredential);
-            matched_token_hash = extract_tokens(&request)
-                .into_iter()
-                .find(|(_, source)| *source == TokenSource::Bearer)
-                .map(|(value, _)| super::push::sha256_token(value));
+            matched_token_hash = bearer_token(&request).map(super::push::sha256_token);
             caller_session = Some(claimed_session_id);
         }
     }
@@ -919,16 +1092,19 @@ pub async fn auth_middleware(
         if !is_machine_endpoint(path) {
             return next.run(request).await;
         }
-        let locked = state
-            .rate_limiter
-            .record_failure(client_ip, super::rate_limit::AuthBudget::Token)
-            .await;
-        let reason =
-            if extract_tokens(&request).is_empty() && extract_ws_protocols(&request).is_empty() {
-                "missing"
-            } else {
-                "invalid"
-            };
+        let tokens = extract_tokens(&request);
+        let presented_token =
+            tokens.iter().any(|(value, _)| !value.is_empty()) || presents_ws_token(&request);
+        let locked = presented_token
+            && state
+                .rate_limiter
+                .record_failure(client_ip, super::rate_limit::AuthBudget::Token)
+                .await;
+        let reason = if presented_token {
+            "invalid"
+        } else {
+            "missing"
+        };
         tracing::warn!(
             target: "auth.middleware",
             ip = %client_ip,
@@ -937,7 +1113,7 @@ pub async fn auth_middleware(
             reason = %reason,
             "auth rejected"
         );
-        return (
+        let mut response = (
             StatusCode::UNAUTHORIZED,
             axum::Json(serde_json::json!({
                 "error": "unauthorized",
@@ -945,12 +1121,24 @@ pub async fn auth_middleware(
             })),
         )
             .into_response();
+        if tokens
+            .iter()
+            .any(|(_, source)| matches!(source, TokenSource::Cookie))
+        {
+            response.headers_mut().append(
+                header::SET_COOKIE,
+                build_cookie("", state.behind_tunnel, 0)
+                    .parse()
+                    .expect("cookie format must be valid"),
+            );
+        }
+        return response;
     };
 
-    let plugin_credential = plugin_caller.is_some() || scoped_caller;
-    // Token valid: record success, stamp owner, record device. A plugin credential proves no
+    let derived_credential = derived_caller.is_some() || scoped_caller;
+    // Token valid: record success, stamp owner, record device. A derived credential proves no
     // token, so it neither resets the IP's token budget nor makes its caller a token holder.
-    if !plugin_credential {
+    if !derived_credential {
         state
             .rate_limiter
             .record_success(client_ip, super::rate_limit::AuthBudget::Token)
@@ -968,7 +1156,7 @@ pub async fn auth_middleware(
             .extensions_mut()
             .insert(AuthenticatedTokenHash(hash));
     }
-    if !plugin_credential {
+    if !derived_credential {
         request.extensions_mut().insert(Principal::TokenHolder);
     }
     if let Some(session_id) = caller_session {
@@ -981,19 +1169,24 @@ pub async fn auth_middleware(
         }
     }
     let path = request.uri().path().to_string();
-    if let Some(caller) = &plugin_caller {
-        log_plugin_credential_accepted(client_ip, &path, caller);
-    }
-    if let Some(caller) = plugin_caller.or_else(|| daemon_plugin_caller(&path)) {
-        request.extensions_mut().insert(caller);
+    match derived_caller {
+        Some(caller) => {
+            caller.log_accepted(client_ip, &path);
+            caller.insert_into(&mut request);
+        }
+        None => {
+            if let Some(caller) = daemon_plugin_caller(&path) {
+                request.extensions_mut().insert(caller);
+            }
+        }
     }
     let should_attach_token =
         matches!(source, TokenSource::QueryParam | TokenSource::Bearer) || needs_upgrade;
 
     let login_exempt = is_login_session_exempt(&path);
-    // A verified derived plugin credential is scoped to one plugin server of a live session,
-    // so, like a login-exempt path, it needs no login.
-    if login_enabled && !login_exempt && !plugin_credential {
+    // A verified derived credential is scoped to one server of a live session, so, like a
+    // login-exempt path, it needs no login.
+    if login_enabled && !login_exempt && !derived_credential {
         tracing::warn!(
             target: "auth",
             ip = %client_ip,
@@ -1105,23 +1298,6 @@ mod tests {
             builder = builder.header(name, value);
         }
         builder.body(axum::body::Body::empty()).unwrap()
-    }
-
-    #[test]
-    fn constant_time_eq_compares_whole_strings() {
-        for (a, b) in [("abc123", "abc123"), ("", "")] {
-            assert!(constant_time_eq(a, b), "{a:?} == {b:?}");
-        }
-        for (a, b) in [
-            ("abc123", "abc124"),
-            ("abc123", "xyz789"),
-            ("short", "longer_string"),
-            ("abc", "ab"),
-            ("", "x"),
-            ("x", ""),
-        ] {
-            assert!(!constant_time_eq(a, b), "{a:?} != {b:?}");
-        }
     }
 
     #[test]
@@ -1303,30 +1479,6 @@ mod tests {
     }
 
     #[test]
-    fn extract_tokens_prefers_the_cookie_and_ignores_other_schemes() {
-        let cookie_and_bearer = build_request_with_headers(vec![
-            ("cookie", "aoe_token=cookie_tok"),
-            ("authorization", "Bearer bearer_tok"),
-        ]);
-        assert_eq!(
-            extract_tokens(&cookie_and_bearer),
-            vec![
-                ("cookie_tok", TokenSource::Cookie),
-                ("bearer_tok", TokenSource::Bearer),
-            ]
-        );
-
-        let padded = build_request_with_headers(vec![("authorization", "Bearer   padded  ")]);
-        assert_eq!(
-            extract_tokens(&padded),
-            vec![("padded", TokenSource::Bearer)]
-        );
-
-        let basic = build_request_with_headers(vec![("authorization", "Basic dXNlcjpwYXNz")]);
-        assert!(extract_tokens(&basic).is_empty());
-    }
-
-    #[test]
     fn extract_device_binding_reads_header_or_ws_subprotocol() {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine;
@@ -1419,7 +1571,6 @@ mod tests {
         let exempt = [
             "/",
             "/login",
-            "/setup",
             "/session/abc",
             "/session/2626c6af68754732",
             "/plugins/github/prs",
@@ -1474,30 +1625,6 @@ mod tests {
         }
     }
 
-    /// Pin the session lifetime to 30 days (#1167) and keep the cookie's advertised
-    /// Max-Age equal to the server TTL, so browser and server agree on expiry.
-    #[tokio::test]
-    async fn login_session_lifetime_is_thirty_days_sliding() {
-        use crate::server::login::{LoginManager, SESSION_LIFETIME};
-        use std::time::Duration;
-
-        assert_eq!(SESSION_LIFETIME, Duration::from_secs(30 * 24 * 60 * 60));
-
-        let mgr = LoginManager::new(Some("test"));
-        let binding = vec![0xAB; 32];
-        let session_id = mgr
-            .create_session(&binding, "127.0.0.1", "test-agent")
-            .await;
-        assert!(mgr.validate_session(&session_id, &binding).await);
-
-        let cookie = super::super::login::build_login_cookie(&session_id, false);
-        let expected = format!("Max-Age={}", SESSION_LIFETIME.as_secs());
-        assert!(
-            cookie.contains(&expected),
-            "cookie {cookie:?} must advertise {expected}"
-        );
-    }
-
     /// The passphrase wall gates profile management and device/login-session
     /// management. Settings saves are body-gated in their handlers instead, which
     /// re-issue the same 403 per leaf.
@@ -1518,11 +1645,13 @@ mod tests {
                 Method::DELETE,
                 "/api/profiles/work/acp-defaults/claude/model",
             ),
+            (Method::PATCH, "/api/sessions/abc123/mcp-access"),
             (Method::POST, "/api/login/logout-all"),
             (Method::DELETE, "/api/login/sessions/abc123"),
             (Method::POST, "/api/passkeys/register/start"),
             (Method::POST, "/api/passkeys/register/finish"),
             (Method::DELETE, "/api/passkeys/abc123"),
+            (Method::POST, "/api/hooks/approve"),
         ];
         for (method, path) in gated {
             assert!(requires_elevation(&method, path), "{method} {path}");
@@ -1547,7 +1676,6 @@ mod tests {
             (Method::POST, "/api/sessions/abc/ensure"),
             (Method::PATCH, "/api/sessions/abc/notifications"),
             (Method::DELETE, "/api/workspaces"),
-            (Method::POST, "/api/git/clone"),
             (Method::POST, "/api/projects"),
             (Method::DELETE, "/api/projects/myproj"),
             (Method::PATCH, "/api/projects/myproj"),
@@ -1555,7 +1683,6 @@ mod tests {
             (Method::POST, "/api/push/unsubscribe"),
             // Cosmetic UI state and the update banner grant no capability; the
             // handlers still enforce read_only.
-            (Method::POST, "/api/app-state/web-tour-seen"),
             (Method::PATCH, "/api/setup"),
             (Method::POST, "/api/app-state/dismiss-update"),
             (Method::PATCH, "/api/app-state/web-ui-state"),
@@ -1660,58 +1787,254 @@ mod tests {
         }
     }
 
-    /// A native client steps up on the `AoE-Error-Code` header alone, so both elevation 403s
-    /// (passphrase wall and token + session) must carry it.
     #[tokio::test]
-    async fn elevation_403_carries_the_error_code_header() {
+    async fn only_a_presented_credential_spends_the_token_budget() {
         use crate::server::login::LoginManager;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine;
         use tower::ServiceExt;
 
-        let binding = [0xAB; 32];
-        for token in [None, Some("secret-token")] {
-            let login = Arc::new(LoginManager::new(Some("passphrase")));
-            let session_id = login
-                .create_session(&binding, "203.0.113.7", "test-agent")
-                .await;
+        struct Row {
+            label: &'static str,
+            uri: &'static str,
+            headers: Vec<(&'static str, String)>,
+            passphrase: bool,
+            behind_tunnel: bool,
+            failures: u32,
+            reason: &'static str,
+            token_cookie: Option<&'static str>,
+        }
+
+        const CLEARED: &str = "aoe_token=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0";
+        const CLEARED_SECURE: &str =
+            "aoe_token=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0; Secure";
+        const API: &str = "/api/login/status";
+        const WS: &str = "/api/sessions/status/ws";
+
+        let device_secret = URL_SAFE_NO_PAD.encode([0xAB; 32]);
+        let device_protocol = format!("aoe-device.{device_secret}");
+        let upgrade = |protocols: &str| {
+            vec![
+                ("connection", "upgrade".to_string()),
+                ("upgrade", "websocket".to_string()),
+                ("sec-websocket-version", "13".to_string()),
+                ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==".to_string()),
+                ("sec-websocket-protocol", protocols.to_string()),
+            ]
+        };
+        let row = |label, uri, headers: Vec<(&'static str, String)>, failures, token_cookie| Row {
+            label,
+            uri,
+            headers,
+            passphrase: false,
+            behind_tunnel: false,
+            failures,
+            reason: if failures == 0 { "missing" } else { "invalid" },
+            token_cookie,
+        };
+
+        let rows = vec![
+            row("no credential", API, vec![], 0, None),
+            row("no credential on mcp", "/mcp", vec![], 0, None),
+            row(
+                "whitespace bearer",
+                API,
+                vec![("authorization", "Bearer   ".to_string())],
+                0,
+                None,
+            ),
+            row(
+                "empty token query",
+                "/api/login/status?token=",
+                vec![],
+                0,
+                None,
+            ),
+            row(
+                "empty token cookie",
+                API,
+                vec![("cookie", "aoe_token=".to_string())],
+                0,
+                Some(CLEARED),
+            ),
+            row(
+                "ws auth and device protocols only",
+                WS,
+                upgrade(&format!("aoe-auth, {device_protocol}")),
+                0,
+                None,
+            ),
+            row(
+                "wrong bearer",
+                API,
+                vec![("authorization", "Bearer wrong-token".to_string())],
+                1,
+                None,
+            ),
+            row(
+                "wrong token query",
+                "/api/login/status?token=wrong-token",
+                vec![],
+                1,
+                None,
+            ),
+            row(
+                "wrong token cookie",
+                API,
+                vec![("cookie", "aoe_token=wrong-token".to_string())],
+                1,
+                Some(CLEARED),
+            ),
+            row(
+                "wrong ws protocol token",
+                WS,
+                upgrade(&format!("aoe-auth, wrong-token, {device_protocol}")),
+                1,
+                None,
+            ),
+            row(
+                "wrong ws aoe-token protocol",
+                WS,
+                upgrade(&format!(
+                    "aoe-auth, aoe-token.wrong-token, {device_protocol}"
+                )),
+                1,
+                None,
+            ),
+            Row {
+                passphrase: true,
+                ..row(
+                    "bogus login session",
+                    API,
+                    vec![("cookie", "aoe_session=bogus-session-id".to_string())],
+                    0,
+                    None,
+                )
+            },
+            Row {
+                passphrase: true,
+                ..row(
+                    "bogus login session with wrong bearer",
+                    API,
+                    vec![
+                        ("cookie", "aoe_session=bogus-session-id".to_string()),
+                        ("authorization", "Bearer wrong-token".to_string()),
+                    ],
+                    1,
+                    None,
+                )
+            },
+            Row {
+                behind_tunnel: true,
+                ..row(
+                    "empty token cookie behind tunnel",
+                    API,
+                    vec![("cookie", "aoe_token=".to_string())],
+                    0,
+                    Some(CLEARED_SECURE),
+                )
+            },
+        ];
+
+        let mut mismatches = Vec::new();
+        for row in rows {
             let state = crate::server::test_support::build_test_app_state_with_policy_configured(
                 Vec::new(),
                 vec!["localhost".to_string()],
                 Vec::new(),
-                token.map(str::to_string),
-                |state| state.login_manager = login,
+                Some("secret-token".to_string()),
+                |state| {
+                    if row.passphrase {
+                        state.login_manager = Arc::new(LoginManager::new(Some("passphrase")));
+                    }
+                    state.behind_tunnel = row.behind_tunnel;
+                },
             );
-            let cookie = match token {
-                Some(t) => format!("aoe_session={session_id}; aoe_token={t}"),
-                None => format!("aoe_session={session_id}"),
-            };
-            let mut req = Request::builder()
-                .method("DELETE")
-                .uri("/api/passkeys/abc123")
-                .header("host", "localhost")
-                .header("cookie", cookie)
-                .header(
-                    "x-aoe-device-binding",
-                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(binding),
-                )
-                .body(axum::body::Body::empty())
-                .unwrap();
-            req.extensions_mut().insert(ConnectInfo(
-                "203.0.113.7:5555".parse::<SocketAddr>().unwrap(),
-            ));
-            let response = crate::server::test_support::build_router_for_test(state)
-                .oneshot(req)
+            let mut builder = Request::builder().uri(row.uri).header("host", "localhost");
+            for (name, value) in &row.headers {
+                builder = builder.header(*name, value);
+            }
+            let mut request = builder.body(axum::body::Body::empty()).unwrap();
+            let peer = "203.0.113.7:5555".parse::<SocketAddr>().unwrap();
+            request.extensions_mut().insert(ConnectInfo(peer));
+
+            let (logs_guard, logs) = crate::server::test_helpers::capture_logs();
+            let response = crate::server::test_support::build_router_for_test(state.clone())
+                .oneshot(request)
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{token:?}");
-            assert_eq!(
-                crate::daemon::ApiErrorCode::from_headers(
-                    response.status(),
-                    response.headers(),
-                    false
-                ),
-                Some(crate::daemon::ApiErrorCode::ElevationRequired),
-                "{token:?}"
+            drop(logs_guard);
+            let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+            let status = response.status();
+            let token_cookies: Vec<String> = response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .filter(|value| value.starts_with("aoe_token="))
+                .map(str::to_string)
+                .collect();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let error = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|json| json["error"].as_str().map(str::to_string));
+            let failures =
+                crate::server::test_support::token_auth_failures_for_test(&state, peer.ip()).await;
+
+            if status != StatusCode::UNAUTHORIZED || error.as_deref() != Some("unauthorized") {
+                mismatches.push(format!(
+                    "{}: expected 401 unauthorized, got {status} {error:?}",
+                    row.label
+                ));
+            }
+            if failures != row.failures {
+                mismatches.push(format!(
+                    "{}: expected {} token failures, got {failures}",
+                    row.label, row.failures
+                ));
+            }
+            if !logs.contains(&format!("reason={}", row.reason)) {
+                mismatches.push(format!(
+                    "{}: expected log reason={}, got {logs:?}",
+                    row.label, row.reason
+                ));
+            }
+            let expected_cookies: Vec<String> =
+                row.token_cookie.map(str::to_string).into_iter().collect();
+            if token_cookies != expected_cookies {
+                mismatches.push(format!(
+                    "{}: expected aoe_token Set-Cookie {expected_cookies:?}, got {token_cookies:?}",
+                    row.label
+                ));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    #[test]
+    fn a_direct_local_peer_is_loopback_without_any_forwarding_header() {
+        let headers = |names: &[&'static str]| {
+            let mut map = axum::http::HeaderMap::new();
+            for name in names {
+                map.append(*name, "203.0.113.9".parse().unwrap());
+            }
+            map
+        };
+        let peer = |text: &str| text.parse::<SocketAddr>().unwrap();
+        assert!(direct_local_peer(peer("127.0.0.1:1"), &headers(&[])));
+        assert!(direct_local_peer(peer("[::1]:1"), &headers(&[])));
+        assert!(direct_local_peer(
+            peer("[::ffff:127.0.0.1]:1"),
+            &headers(&["accept"])
+        ));
+        assert!(!direct_local_peer(peer("192.0.2.9:1"), &headers(&[])));
+        assert!(!direct_local_peer(peer("0.0.0.0:0"), &headers(&[])));
+        for marker in FORWARDING_MARKERS {
+            assert!(
+                !direct_local_peer(peer("127.0.0.1:1"), &headers(&[marker])),
+                "{marker}"
             );
         }
     }

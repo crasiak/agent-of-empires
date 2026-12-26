@@ -35,22 +35,6 @@ type RowColumnCell = (String, Option<Tone>, usize);
 /// A session's cells and the display width they occupy together.
 type MeasuredCells = (Vec<RowColumnCell>, usize);
 
-/// One session's `row-column` cells, truncated to the shared budget, plus the
-/// display width they occupy. Separate from rendering so the column width can be
-/// computed across every listed session before any row is painted: every row
-/// pads to that one width, so a session with no cell leaves a blank of the same
-/// size instead of shifting the path column (#2948). Returns width 0 when no
-/// plugin pushed anything, which keeps the row identical to before this slot
-/// rendered at all.
-///
-/// Budgets in terminal cells, not chars: plugin text is arbitrary, and a wide
-/// glyph (an emoji status marker, CJK) paints two cells while counting as one
-/// char, which would under-measure the column and shift the path after all.
-#[cfg(test)]
-fn row_column_cells(state: &RemoteHomeState, session_id: &str) -> MeasuredCells {
-    row_column_cells_with_budget(state, session_id, ROW_COLUMN_MAX_WIDTH)
-}
-
 fn row_column_cells_with_budget(
     state: &RemoteHomeState,
     session_id: &str,
@@ -95,11 +79,6 @@ fn selected_row_style(style: Style, theme: &Theme) -> Style {
     }
 }
 
-/// The picker lists structured rows only, so the reachable values are
-/// `agent_handshake_required`, `fork_pending`, `no_target`, and absent (older
-/// daemon). The rest are terminal-only and stay unreachable here until the
-/// daemon can answer `session/load` capability for a structured row the way
-/// `structured_fork_capable` answers `session/fork`.
 fn context_resume_summary(availability: Option<ContextResumeAvailability>) -> &'static str {
     match availability {
         Some(ContextResumeAvailability::Available) => "ctx:yes",
@@ -131,6 +110,7 @@ fn context_resume_detail(availability: Option<ContextResumeAvailability>) -> &'s
         None => "not reported",
     }
 }
+
 pub fn render(frame: &mut Frame, area: Rect, theme: &Theme, state: &RemoteHomeState) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -302,7 +282,6 @@ fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme, state: &RemoteHom
             Style::default().fg(theme.hint),
         ));
     }
-    let selected = state.sessions.get(state.cursor);
     spans.push(Span::styled(
         " j/k=navigate · Enter=open · F4=highlights · r=refresh · q=quit ",
         Style::default().fg(theme.hint),
@@ -317,11 +296,11 @@ fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme, state: &RemoteHom
             Style::default().fg(theme.hint),
         ));
     }
-    if let Some(session) = selected {
+    if let Some(session) = state.sessions.get(state.cursor) {
         spans.push(Span::styled(
             format!(
                 " · context resume: {} ",
-                context_resume_detail(session.context_resume),
+                context_resume_detail(session.context_resume)
             ),
             Style::default().fg(theme.dimmed),
         ));
@@ -357,9 +336,7 @@ mod tests {
                 color: None,
                 trashed: false,
                 status: "idle".to_string(),
-                context_resume: Some(ContextResumeAvailability::Indeterminate {
-                    reason: ContextResumeIndeterminateReason::AgentHandshakeRequired,
-                }),
+                context_resume: None,
             })
             .collect();
         state.plugin_ui = serde_json::from_value(json!({
@@ -503,7 +480,7 @@ mod tests {
     fn plugin_cells_are_capped_to_the_budget() {
         let long = "x".repeat(ROW_COLUMN_MAX_WIDTH + 20);
         let state = state_with(&["s1"], json!([row_column("s1", &long)]));
-        let (cells, width) = row_column_cells(&state, "s1");
+        let (cells, width) = row_column_cells_with_budget(&state, "s1", ROW_COLUMN_MAX_WIDTH);
         assert_eq!(width, ROW_COLUMN_MAX_WIDTH);
         assert!(cells[0].0.ends_with('…'));
         let painted = rows(&state);
@@ -517,7 +494,7 @@ mod tests {
                 row_column("s1", "dropped")
             ]),
         );
-        let (cells, width) = row_column_cells(&state, "s1");
+        let (cells, width) = row_column_cells_with_budget(&state, "s1", ROW_COLUMN_MAX_WIDTH);
         assert_eq!(cells.len(), 1);
         assert_eq!(width, ROW_COLUMN_MAX_WIDTH);
     }
@@ -537,7 +514,7 @@ mod tests {
                 row_badge("s1", json!({"tooltip": "wip"})),
             ]),
         );
-        let (cells, width) = row_column_cells(&state, "s1");
+        let (cells, width) = row_column_cells_with_budget(&state, "s1", ROW_COLUMN_MAX_WIDTH);
         assert!(width <= ROW_COLUMN_MAX_WIDTH, "{width} cells");
         let texts: Vec<&str> = cells.iter().map(|(t, _, _)| t.as_str()).collect();
         // Itemized badge: each item's text (tooltip when text is absent).
@@ -560,7 +537,7 @@ mod tests {
                 ]})
             )]),
         );
-        let (cells, width) = row_column_cells(&long_badge, "s1");
+        let (cells, width) = row_column_cells_with_budget(&long_badge, "s1", ROW_COLUMN_MAX_WIDTH);
         assert_eq!(width, ROW_COLUMN_MAX_WIDTH);
         assert!(cells[0].0.ends_with('…'), "{:?}", cells[0].0);
 
@@ -587,7 +564,7 @@ mod tests {
         let wide = "検査失敗検査失敗検査失敗中";
         assert_eq!(wide.chars().count(), 13);
         let state = state_with(&["s1"], json!([row_column("s1", wide)]));
-        let (cells, width) = row_column_cells(&state, "s1");
+        let (cells, width) = row_column_cells_with_budget(&state, "s1", ROW_COLUMN_MAX_WIDTH);
         assert!(width <= ROW_COLUMN_MAX_WIDTH, "{width} cells");
         assert!(cells[0].0.ends_with('…'));
         // The four CJK chars paint 8 cells, followed by the two-cell gap.
@@ -616,7 +593,7 @@ mod tests {
             ]),
         );
         for id in ["s1", "s2"] {
-            let (cells, width) = row_column_cells(&state, id);
+            let (cells, width) = row_column_cells_with_budget(&state, id, ROW_COLUMN_MAX_WIDTH);
             assert!(width <= ROW_COLUMN_MAX_WIDTH, "{id}: {width} cells");
             let painted: usize = cells
                 .iter()

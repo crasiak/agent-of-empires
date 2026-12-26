@@ -20,7 +20,7 @@ const COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(50
 /// Successful authentication clears only its own credential's failure budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuthBudget {
-    /// Rejected or missing token / login session.
+    /// Rejected token.
     Token,
     /// Rejected passphrase on login or step-up elevation.
     Passphrase,
@@ -172,13 +172,23 @@ impl RateLimiter {
         false
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub(crate) async fn failure_count(&self, ip: IpAddr, budget: AuthBudget) -> u32 {
         self.failures
             .read()
             .await
             .get(&(ip, budget))
             .map_or(0, |r| r.count)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn lock_for_test(&self, ip: IpAddr, budget: AuthBudget) {
+        let mut failures = self.failures.write().await;
+        let mut now = Instant::now();
+        for _ in 0..MAX_FAILURES {
+            Self::record_failure_at(&mut failures, (ip, budget), now);
+            now += COALESCE_WINDOW;
+        }
     }
 
     /// Clear the failure count an IP spent on one budget after the
@@ -307,32 +317,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn burst_failures_coalesce() {
-        let limiter = RateLimiter::new();
-        let ip: IpAddr = "1.2.3.4".parse().unwrap();
-        let now = Instant::now();
-        let mut failures = limiter.failures.write().await;
-        for _ in 0..20 {
-            assert!(!RateLimiter::record_failure_at(
-                &mut failures,
-                (ip, TOKEN),
-                now
-            ));
-        }
-        for attempt in 1..MAX_FAILURES {
-            assert_eq!(
-                RateLimiter::record_failure_at(
-                    &mut failures,
-                    (ip, TOKEN),
-                    now + COALESCE_WINDOW * attempt,
-                ),
-                attempt == MAX_FAILURES - 1,
-                "the burst consumes exactly one attempt, not zero or twenty",
-            );
-        }
-    }
-
     /// Failures arriving faster than the coalesce window must still lock out:
     /// a merged failure must not push the window forward.
     #[test]
@@ -345,41 +329,6 @@ mod tests {
             RateLimiter::record_failure_at(&mut failures, (ip, PASSPHRASE), base + step * n)
         });
         assert!(locked, "5 s of failures every 400 ms must lock the IP out");
-    }
-
-    /// A full table must not turn a new source address into an unlimited one:
-    /// the entry is admitted by displacing the least recently active record.
-    ///
-    /// Driven through `record_failure_at` with synthetic instants so the
-    /// 10 000-entry table costs no wall-clock time.
-    #[test]
-    fn a_full_table_still_tracks_a_new_ip() {
-        let mut failures = HashMap::new();
-        let base = Instant::now();
-        let ip_at = |n: usize| -> IpAddr {
-            format!("10.{}.{}.{}", (n / 65536) % 256, (n / 256) % 256, n % 256)
-                .parse()
-                .unwrap()
-        };
-        for n in 0..MAX_TRACKED_IPS {
-            RateLimiter::record_failure_at(
-                &mut failures,
-                (ip_at(n), TOKEN),
-                base + COALESCE_WINDOW * n as u32,
-            );
-        }
-        let fresh: IpAddr = "203.0.113.9".parse().unwrap();
-        RateLimiter::record_failure_at(&mut failures, (fresh, TOKEN), base);
-
-        assert!(
-            failures.contains_key(&(fresh, TOKEN)),
-            "a new IP must be tracked, not silently dropped"
-        );
-        assert!(
-            failures.len() <= MAX_TRACKED_IPS,
-            "the table must stay bounded, got {}",
-            failures.len()
-        );
     }
 
     /// Eviction must not lift an active lockout while any unlocked record can

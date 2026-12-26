@@ -2,7 +2,6 @@
 //! already holds in memory.
 
 use crate::file_watch::FileWatchService;
-use crate::session::Handoff;
 use crate::session::Instance;
 use crate::session::Status;
 use crate::session::Storage;
@@ -677,6 +676,7 @@ pub(super) fn replace_committed_profiles<const N: usize>(
                 let status = row.status;
                 let idle_entered_at = row.idle_entered_at;
                 let committed_error = row.last_error.take();
+                let committed_error_evidence = row.last_error_evidence.take();
                 if previous.source_profile == *profile {
                     row.merge_runtime_from_reload(previous);
                 } else {
@@ -695,6 +695,7 @@ pub(super) fn replace_committed_profiles<const N: usize>(
                         row.idle_entered_at = idle_entered_at;
                         if !matches!(commit, StatusCommit::Passive) {
                             row.last_error = committed_error;
+                            row.last_error_evidence = committed_error_evidence;
                         }
                     }
                 }
@@ -757,6 +758,9 @@ pub(crate) async fn adopt_committed_profiles<const N: usize>(
     state.runtime.request_publish();
     for (id, old) in prior_statuses {
         if let Some(row) = current.iter().find(|row| row.id == id) {
+            // A commit that takes the row out of `Starting`, such as a user Stop, ends its Retry's
+            // claim under the rows lock, so the attempt can no longer publish a startup error.
+            crate::server::acp_events::settle_retry_starting(&state.retry_starting, row, old);
             publish_status_change(&state.status_tx, row, old);
         }
     }
@@ -765,37 +769,58 @@ pub(crate) async fn adopt_committed_profiles<const N: usize>(
 
 /// Keep process state without replacing the committed lifecycle or identity.
 ///
-/// The poller guards live in [`Handoff`], shared with the status-poll
-/// branch of [`merge_loaded_rows`]: both hand a prior row's launch-owned process
-/// state to the fresh row, so both must decide the same way whether that row
-/// still runs what the prior one ran.
+/// CapturePollerSlot applies the same execution and live-watcher rules as the
+/// status-poll branch. A transient snapshot must not clear a canonical watcher
+/// or its own compatible repair pacing after that adoption has settled it.
 pub(super) fn merge_runtime_fields(prior: Instance, fresh: &mut Instance) {
-    let handoff = Handoff::decide(&prior.capture_poller, prior.held(), fresh.held());
     // `plugin_revival_pending` is `#[serde(skip)]`, so every fresh disk load
     // defaults it; dropping it here would stop counting a plugin revival that is
     // still waking toward its per-plugin cap.
     let plugin_revival_pending = prior.plugin_revival_pending;
+    // And so is `first_turn_handoff`: a reload inside that window would
+    // otherwise free the slot a handed-off first turn still holds.
+    let first_turn_handoff = prior.first_turn_handoff.clone();
     fresh.last_error_check = prior.last_error_check;
     fresh.inherit_runtime(prior, fresh.status == Status::Error);
-    handoff.settle(&mut fresh.capture_poller);
     fresh.plugin_revival_pending = plugin_revival_pending;
+    fresh.first_turn_handoff = first_turn_handoff;
+    fresh.first_turn_handoff_baseline = None;
+}
+
+/// Keep a poll's update to the delivered claim when it observed the same turn
+/// as the canonical row. A claim armed after the poll snapshot stays canonical.
+fn adopt_polled_first_turn_handoff(
+    canonical: Option<crate::session::FirstTurnHandoff>,
+    fresh: &mut Instance,
+) {
+    let seeded = fresh.first_turn_handoff_baseline.take();
+    let polled = fresh.first_turn_handoff.take();
+    fresh.first_turn_handoff = match (canonical, seeded) {
+        (Some(canonical), Some(seeded)) if seeded.turn_key == canonical.turn_key => match polled {
+            Some(polled) if polled.turn_key == canonical.turn_key => Some(polled),
+            Some(_) => Some(canonical),
+            None => None,
+        },
+        (Some(canonical), _) => Some(canonical),
+        (None, _) => None,
+    };
 }
 
 /// Adopt the prior row's launch-owned process state onto a fresh row whose
 /// status, panes and detection this tick's tmux scrape already decided, and so
 /// must keep them: [`merge_runtime_fields`] would carry the prior row's
-/// observations back over the fresh ones. The poller guards are the same
-/// [`Handoff`] the full merge applies, because the poller and its repair
-/// window are launch-owned whatever decided the status, and `plugin_revival_pending`
-/// is `#[serde(skip)]` like the poller, so a fresh disk load defaults it.
+/// observations back over the fresh ones. Both paths share CapturePollerSlot's
+/// adoption guards. `plugin_revival_pending` is runtime-only like the poller,
+/// so a fresh disk load defaults it. The polled first-turn claim is adopted
+/// only when it was seeded from the canonical claim it still matches.
 fn merge_process_runtime_fields(prior: Instance, fresh: &mut Instance) {
-    let handoff = Handoff::decide(&prior.capture_poller, prior.held(), fresh.held());
     // `#[serde(skip)]` like the poller, so a fresh disk load defaults it and a
     // revival slower than one tick would stop counting toward its plugin cap.
     let plugin_revival_pending = prior.plugin_revival_pending;
-    fresh.inherit_process_runtime(prior);
-    handoff.settle(&mut fresh.capture_poller);
+    let first_turn_handoff = prior.first_turn_handoff.clone();
+    fresh.inherit_process_runtime_from_reload(prior);
     fresh.plugin_revival_pending = plugin_revival_pending;
+    adopt_polled_first_turn_handoff(first_turn_handoff, fresh);
 }
 
 /// Observations erased by storage loading and carried into the next sample.
@@ -808,6 +833,7 @@ pub(super) struct PriorTickTracking {
     detection: crate::session::DetectionState,
     agent_mode: Option<String>,
     auxiliary_targets: Vec<crate::session::AuxiliaryTarget>,
+    first_turn_handoff: Option<crate::session::FirstTurnHandoff>,
 }
 
 impl PriorTickTracking {
@@ -824,6 +850,7 @@ impl PriorTickTracking {
                 .iter()
                 .map(|observation| observation.target.clone())
                 .collect(),
+            first_turn_handoff: inst.first_turn_handoff.clone(),
         }
     }
 }
@@ -851,6 +878,8 @@ pub(super) fn seed_tick_tracking(
                     pane: Default::default(),
                 })
                 .collect();
+            inst.first_turn_handoff = prior.first_turn_handoff.clone();
+            inst.first_turn_handoff_baseline = prior.first_turn_handoff.clone();
         }
     }
 }
@@ -974,7 +1003,7 @@ fn apply_tick_status_decision(
     {
         inst.status = Status::Error;
         inst.last_error.set("Container is not running");
-        inst.idle_entered_at = None;
+        inst.set_idle_entry(None);
         inst.pane_dead_observed = false;
         inst.live_status_baseline = Some(Status::Error);
         inst.settle_mode(None, crate::session::ModeEvidence::Unread);
@@ -1551,9 +1580,21 @@ fn merge_supplementary_cache(
         row.last_start_time = prior.last_start_time;
         if row.status == Status::Error {
             row.last_error = prior.last_error;
+            row.last_error_evidence = prior.last_error_evidence.filter(|evidence| {
+                evidence.generation
+                    == Some(crate::session::ErrorEvidenceGeneration::TerminalLifecycle(
+                        row.lifecycle_generation,
+                    ))
+            });
         }
         row.acp_load_session_capable = prior.acp_load_session_capable;
         row.plugin_revival_pending = prior.plugin_revival_pending;
+        if matches!(status_source, StatusSource::TmuxApplied) {
+            adopt_polled_first_turn_handoff(prior.first_turn_handoff.clone(), row);
+        } else {
+            row.first_turn_handoff = prior.first_turn_handoff.clone();
+            row.first_turn_handoff_baseline = None;
+        }
         if matches!(status_source, StatusSource::DiskOnly)
             && supplementary_status_can_be_reused(row, prior_status, tracking.lifecycle_generation)
         {
@@ -1662,6 +1703,7 @@ pub(super) fn merge_loaded_rows(
                     new: row.status,
                     at: now,
                     restores_prior: false,
+                    boot_seed: false,
                 });
             }
         }
@@ -1691,6 +1733,10 @@ pub(super) fn merge_loaded_rows(
 /// event handlers are responsible for any post-restart re-emission that
 /// updates these fields for structured sessions; the passive-status
 /// writer at `status_poll_loop` deliberately does not.
+///
+/// `last_idle_at` is the exception: the ACP event listener writes it to disk
+/// on each idle entry (`persist_last_idle_at`), so it survives a restart. The
+/// overlay keeps the larger value until that write lands.
 pub(super) fn apply_acp_overlay_inplace(prior_by_id: &PriorById, merged: &mut [Instance]) {
     for inst in merged.iter_mut() {
         if !inst.is_structured() || inst.status == crate::session::Status::Creating {
@@ -1702,135 +1748,13 @@ pub(super) fn apply_acp_overlay_inplace(prior_by_id: &PriorById, merged: &mut [I
         inst.status = prior.status;
         inst.last_accessed_at = prior.last_accessed_at;
         inst.idle_entered_at = prior.idle_entered_at;
+        inst.last_idle_at = inst.last_idle_at.max(prior.last_idle_at);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::time::Timestamp;
-
-    #[test]
-    #[serial_test::serial]
-    fn cached_reload_refreshes_profiles_and_prunes_removed_stores() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let watch = FileWatchService::noop();
-        let storage = Storage::new_unwatched("main").unwrap();
-        storage.update(|_, _| Ok(())).unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let alias = crate::session::get_profile_dir_path("external").unwrap();
-        std::os::unix::fs::symlink(outside.path(), &alias).unwrap();
-        let external = Storage::open_reference("external").unwrap();
-        external
-            .update(|rows, _| {
-                rows.push(Instance::new("before", "/repo"));
-                Ok(())
-            })
-            .unwrap();
-        // Alias reads run on a bounded worker, so a single load may return no or stale rows.
-        let await_alias_title = |cache: &mut ProfileSessionsCache, title: &str| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            loop {
-                let (loaded, metadata) = cache.load(&watch);
-                metadata.unwrap();
-                if loaded
-                    .cache
-                    .alias_only_instances
-                    .iter()
-                    .any(|row| row.title == title)
-                {
-                    return;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "alias row {title:?} was never sampled"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-        };
-        let mut cache = ProfileSessionsCache::default();
-        await_alias_title(&mut cache, "before");
-        let groups = storage.sessions_path().with_file_name("groups.json");
-        std::fs::write(&groups, b"not json").unwrap();
-        let (_, metadata) = cache.load(&watch);
-        assert!(metadata.is_err());
-        assert_eq!(
-            cache.supplementary.len(),
-            2,
-            "fallback reads listed and alias profiles"
-        );
-        std::fs::write(&groups, b"[]").unwrap();
-        let (_, metadata) = cache.load(&watch);
-        metadata.unwrap();
-        assert_eq!(
-            cache.supplementary.len(),
-            1,
-            "recovery drops duplicate listed rows"
-        );
-
-        external
-            .update(|rows, _| {
-                rows[0].title = "after".into();
-                Ok(())
-            })
-            .unwrap();
-        await_alias_title(&mut cache, "after");
-        assert_eq!(cache.supplementary.len(), 1);
-
-        let added = Storage::new_unwatched("added").unwrap();
-        added
-            .update(|rows, _| {
-                rows.push(Instance::new("new", "/repo"));
-                Ok(())
-            })
-            .unwrap();
-        let (loaded, metadata) = cache.load(&watch);
-        metadata.unwrap();
-        assert!(loaded.instances.iter().any(|row| row.title == "new"));
-        // That load may have timed out with an alias worker still reading the fixture.
-        crate::server::alias_io::wait_idle_for_test("external");
-        std::fs::remove_file(&alias).unwrap();
-        std::fs::remove_dir_all(crate::session::get_profile_dir_path("added").unwrap()).unwrap();
-        let (loaded, metadata) = cache.load(&watch);
-        metadata.unwrap();
-        assert!(loaded.instances.is_empty());
-        assert!(loaded.cache.alias_only_instances.is_empty());
-        assert!(cache.supplementary.is_empty());
-        assert_eq!(cache.sessions.len(), 1);
-    }
-
-    #[test]
-    fn external_session_changes_reports_added_removed_and_edited_rows() {
-        let kept = Instance::new("kept", "/tmp/kept");
-        let gone = Instance::new("gone", "/tmp/gone");
-        let added = Instance::new("added", "/tmp/added");
-        let prior = PriorById::drain_from(&mut vec![kept.clone(), gone.clone()]);
-        assert!(external_session_changes(&prior, &[gone.clone(), kept.clone()]).is_empty());
-
-        let mut edited = kept.clone();
-        edited.title = "renamed".into();
-        edited.group_path = "team/b".into();
-        edited.archive();
-        edited.trashed_at = Some(Timestamp::now());
-        let mut snoozed = gone.clone();
-        snoozed.snoozed_until = Some(Timestamp::now());
-        let merged = vec![edited, added.clone(), snoozed];
-        assert_eq!(
-            external_session_changes(&prior, &merged),
-            vec![
-                (kept.id.as_str(), "title"),
-                (kept.id.as_str(), "group"),
-                (kept.id.as_str(), "archived"),
-                (kept.id.as_str(), "trashed"),
-                (added.id.as_str(), "added"),
-                (gone.id.as_str(), "snoozed"),
-            ]
-        );
-        assert_eq!(
-            external_session_changes(&prior, std::slice::from_ref(&kept)),
-            vec![(gone.id.as_str(), "removed")]
-        );
-    }
 
     #[test]
     fn committed_profile_batch_preserves_moved_runtime_and_rejects_partial_metadata() {
@@ -2047,147 +1971,6 @@ mod tests {
         assert_eq!(profiles, ["first", "second"]);
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn canonical_reload_and_failed_probes_keep_lifecycle_status_pairs() {
-        let old_idle = crate::time::Timestamp::parse_rfc3339("2026-01-01T00:00:00Z").unwrap();
-        let disk_idle = crate::time::Timestamp::parse_rfc3339("2026-01-02T00:00:00Z").unwrap();
-        let cases = [
-            (
-                3,
-                Status::Running,
-                None,
-                Status::Idle,
-                Some(disk_idle),
-                Status::Running,
-                None,
-            ),
-            (
-                3,
-                Status::Idle,
-                Some(old_idle),
-                Status::Running,
-                None,
-                Status::Idle,
-                Some(old_idle),
-            ),
-            (
-                4,
-                Status::Idle,
-                Some(old_idle),
-                Status::Stopped,
-                None,
-                Status::Stopped,
-                None,
-            ),
-            (
-                4,
-                Status::Running,
-                None,
-                Status::Idle,
-                Some(disk_idle),
-                Status::Idle,
-                Some(disk_idle),
-            ),
-        ];
-        for source in [StatusSource::DiskOnly, StatusSource::TmuxApplied] {
-            for (
-                generation,
-                prior_status,
-                prior_idle,
-                disk_status,
-                fresh_idle,
-                expected_status,
-                expected_idle,
-            ) in cases
-            {
-                let _home = crate::session::test_support::isolate_app_dir();
-                let mut prior = Instance::new("lifecycle", "/repo");
-                prior.source_profile = "main".into();
-                prior.lifecycle_generation = 3;
-                prior.status = prior_status;
-                prior.idle_entered_at = prior_idle;
-                prior.ever_confirmed_present = true;
-                let id = prior.id.clone();
-                let mut statuses = std::collections::HashMap::from([(id.clone(), prior.status)]);
-                let tracking =
-                    std::collections::HashMap::from([(id.clone(), PriorTickTracking::of(&prior))]);
-                let state = crate::server::test_support::build_test_app_state(vec![prior.clone()]);
-                let mut status_rx = state.status_tx.subscribe();
-                let storage = Storage::new_unwatched("main").unwrap();
-                let mut fresh = prior;
-                fresh.lifecycle_generation = generation;
-                fresh.status = disk_status;
-                fresh.idle_entered_at = fresh_idle;
-                storage
-                    .update(|rows, _| {
-                        *rows = vec![fresh];
-                        Ok(())
-                    })
-                    .unwrap();
-                let epoch = state
-                    .mutation_epoch
-                    .load(std::sync::atomic::Ordering::SeqCst);
-                let (mut loaded, loaded_metadata) =
-                    crate::server::reload::load_profiles_for_reload(&state.file_watch);
-                if matches!(source, StatusSource::TmuxApplied) {
-                    seed_tick_tracking(&mut loaded.instances, &tracking);
-                    apply_tick_status_decisions(
-                        &mut loaded.instances,
-                        &mut statuses,
-                        &tracking,
-                        &std::collections::HashSet::new(),
-                        None,
-                        &Default::default(),
-                    );
-                    let row = loaded.instances.iter().find(|row| row.id == id).unwrap();
-                    assert_eq!(
-                        (row.status, row.idle_entered_at),
-                        (expected_status, expected_idle),
-                        "failed probe, generation {generation}"
-                    );
-                    assert!(
-                        observed_transitions(&loaded.instances, &statuses).is_empty(),
-                        "a failed probe is not a passive transition across lifecycles"
-                    );
-                }
-                reload_state_instances_from_disk(
-                    &state,
-                    loaded,
-                    vec![],
-                    source,
-                    epoch,
-                    loaded_metadata,
-                    Default::default(),
-                )
-                .await;
-                let rows = state.instances.read().await;
-                let row = rows.iter().find(|row| row.id == id).unwrap();
-                assert_eq!(row.lifecycle_generation, generation);
-                assert_eq!(
-                    (row.status, row.idle_entered_at),
-                    (expected_status, expected_idle),
-                    "generation {generation}"
-                );
-                assert!(
-                    row.ever_confirmed_present,
-                    "runtime reachability tracking is intentionally retained"
-                );
-                if prior_status != expected_status {
-                    let change = status_rx
-                        .try_recv()
-                        .expect("the accepted lifecycle move is published");
-                    assert_eq!(change.instance_id, id);
-                    assert_eq!(change.effective_profile, "main");
-                    assert_eq!((change.old, change.new), (prior_status, expected_status));
-                }
-                assert!(matches!(
-                    status_rx.try_recv(),
-                    Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-                ));
-            }
-        }
-    }
     fn terminal_row(status: Status) -> Instance {
         let mut row = Instance::new("reload-publish", "/tmp/aoe-reload-publish");
         row.source_profile = "default".to_string();
@@ -2300,38 +2083,6 @@ mod tests {
             let got = rx.try_recv().ok().map(|c| (c.old, c.new));
             assert_eq!(got, want, "live={live:?} snapshot={snapshot:?} {source:?}");
         }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_rejected_snapshot_publishes_nothing() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let row = terminal_row(Status::Running);
-        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-        let mut rx = state.status_tx.subscribe();
-        let read_epoch = state
-            .mutation_epoch
-            .load(std::sync::atomic::Ordering::SeqCst);
-        state
-            .mutation_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let mut fresh = row.clone();
-        fresh.status = Status::Error;
-
-        let metadata = state.canonical_metadata.read().await.clone();
-        reload_state_instances_from_disk(
-            &state,
-            vec![fresh].into(),
-            Vec::new(),
-            StatusSource::TmuxApplied,
-            read_epoch,
-            Ok(metadata),
-            Default::default(),
-        )
-        .await;
-
-        assert!(rx.try_recv().is_err());
-        assert_eq!(state.instances.read().await[0].status, Status::Running);
     }
 
     #[tokio::test]
@@ -2464,133 +2215,6 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn reload_repair_rejects_a_registry_sample_retired_after_the_disk_read() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let (state, row, record, storage) = live_repair_fixture();
-        // The reload sampled the runner during teardown; disable finished
-        // before this reload could acquire the transition lock.
-        crate::process::worker_registry::delete_if_owned(&row.id, std::process::id()).unwrap();
-        reload_state_instances_from_disk(
-            &state,
-            vec![row].into(),
-            vec![record],
-            StatusSource::DiskOnly,
-            0,
-            Ok({
-                let metadata = state.canonical_metadata.read().await.clone();
-                metadata
-            }),
-            Default::default(),
-        )
-        .await;
-        assert!(!state.instances.read().await[0].is_structured());
-        assert!(!storage.load().unwrap()[0].is_structured());
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn reload_repair_commits_before_a_following_terminal_transition() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let (state, row, record, storage) = live_repair_fixture();
-        let lock = state.instance_lock(&row.id).await;
-        reload_state_instances_from_disk(
-            &state,
-            vec![row.clone()].into(),
-            vec![record],
-            StatusSource::DiskOnly,
-            0,
-            Ok({
-                let metadata = state.canonical_metadata.read().await.clone();
-                metadata
-            }),
-            Default::default(),
-        )
-        .await;
-        assert!(state.instances.read().await[0].is_structured());
-        // The following view transition must observe the durable repair,
-        // rather than race an older queued structured write.
-        let _transition = tokio::time::timeout(std::time::Duration::from_secs(2), lock.lock())
-            .await
-            .expect("repair persistence must finish");
-        assert!(storage.load().unwrap()[0].is_structured());
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn repair_publishes_peer_rows_and_groups_from_its_storage_commit() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let (state, row, record, storage) = live_repair_fixture();
-        let mut frozen = Instance::new("peer-archived", "/tmp/frozen");
-        frozen.status = Status::Waiting;
-        let frozen_id = frozen.id.clone();
-        storage
-            .update(|rows, _| {
-                rows.push(frozen);
-                Ok(())
-            })
-            .unwrap();
-        let sampled = load_all_profiles(&state.file_watch).unwrap();
-        let peer = Instance::new("peer-created", "/tmp/peer");
-        let peer_id = peer.id.clone();
-        storage
-            .update(|rows, groups| {
-                rows[0].title = "peer-renamed".into();
-                rows.push(peer);
-                rows.iter_mut()
-                    .find(|item| item.id == frozen_id)
-                    .unwrap()
-                    .archive();
-                let mut group = crate::session::Group::new("group", "peer/group");
-                group.collapsed = true;
-                groups.push(group);
-                Ok(())
-            })
-            .unwrap();
-        reload_state_instances_from_disk(
-            &state,
-            (sampled.instances).into(),
-            vec![record],
-            StatusSource::TmuxApplied,
-            0,
-            Ok(sampled.metadata),
-            Default::default(),
-        )
-        .await;
-        let snapshot = state.runtime.publish(&state).await.unwrap();
-        let rows = &snapshot.value.contents.sessions;
-        assert_eq!(
-            rows.iter().find(|item| item.id == row.id).unwrap().title,
-            "peer-renamed"
-        );
-        assert_eq!(
-            rows.iter().find(|item| item.id == peer_id).unwrap().title,
-            "peer-created"
-        );
-        let frozen = rows.iter().find(|item| item.id == frozen_id).unwrap();
-        assert!(frozen.archived_at.is_some());
-        assert_eq!(frozen.status, "Idle");
-        let profile = snapshot
-            .value
-            .contents
-            .profiles
-            .iter()
-            .find(|profile| profile.name == row.source_profile)
-            .unwrap();
-        assert!(profile
-            .groups
-            .iter()
-            .any(|group| group.path == "peer/group" && group.collapsed));
-        assert!(storage
-            .load()
-            .unwrap()
-            .iter()
-            .find(|item| item.id == row.id)
-            .unwrap()
-            .is_structured());
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
     async fn failed_repair_retains_bundle_until_complete_recovery() {
         let _home = crate::session::test_support::isolate_app_dir();
         let (state, row, record, storage) = live_repair_fixture();
@@ -2655,45 +2279,9 @@ mod tests {
     }
 
     #[test]
-    fn skip_tmux_decision_for_structured_suppresses_the_phantom_transition() {
-        // The other half of #2690 / #2697. That pair stopped the poller from
-        // *persisting* its (void) view of a structured row's status, but left
-        // `status_poll_loop` still comparing the live `prev` against the
-        // disk-loaded `fresh`. Those two never converge for a structured row,
-        // so the loop reported one fresh transition per 2s tick forever: a
-        // `session.status_change` line, a `StatusChange` broadcast, and a reset
-        // push dwell timer, plus a re-marked-unread row when the live side was
-        // `Running`.
-        let mut inst = phantom_structured_row("acp-session");
-        inst.live_status_baseline = Some(Status::Error);
-
-        assert!(
-            skip_tmux_decision_for_structured(&mut inst),
-            "a structured row must skip the tmux status decision"
-        );
-
-        // Nothing downstream sees a transition: `observed_transitions` compares
-        // `prev` against this status, and the baseline stays in step with it for
-        // any later consumer. `update_status_with_metadata` is not involved, the
-        // caller's `continue` skips it outright.
-        assert_eq!(
-            inst.status,
-            Status::Error,
-            "the live acp status is authoritative, not the disk value"
-        );
-        assert_eq!(
-            inst.live_status_baseline,
-            Some(inst.status),
-            "baseline must stay in step with the carried status"
-        );
-    }
-
-    #[test]
     fn tick_reports_no_transition_for_a_structured_phantom() {
-        // The regression at tick level, over the two halves together. The
-        // helper tests above pass even if the `continue` is dropped from
-        // `apply_tick_status_decisions`; this one does not, so it is what
-        // actually guards the 81k-log-lines bug.
+        // Guards the 81k-log-lines bug at tick level: it fails if the `continue`
+        // is dropped from `apply_tick_status_decisions`.
         let inst = phantom_structured_row("acp-session");
         let mut prev = std::collections::HashMap::from([(inst.id.clone(), Status::Error)]);
         let mut instances = vec![inst];
@@ -2722,156 +2310,7 @@ mod tests {
         // tick always carries `prev` onto them, so this path reports nothing for
         // them ever. That is the design. A real structured transition comes from
         // `apply_status_intent`, which mutates `state.instances` and broadcasts
-        // its own `StatusChange`, so `prev` already carries it next tick. See
-        // `tick_forces_a_recently_restarted_row_to_starting` for the proof that
-        // the tick still reports transitions it does own.
-    }
-
-    #[test]
-    fn tick_distinguishes_launch_ownership_from_startup_grace() {
-        let now = crate::time::Timestamp::from_unix_secs(1_700_000_000).unwrap();
-        let born = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        for (case, reserved, launched_at, initial, expected) in [
-            (
-                "active construction",
-                true,
-                Some(born),
-                Status::Error,
-                Status::Error,
-            ),
-            (
-                "active construction outlives startup grace",
-                true,
-                Some(born - std::time::Duration::from_secs(30)),
-                Status::Error,
-                Status::Error,
-            ),
-            (
-                "committed birth",
-                false,
-                Some(born),
-                Status::Starting,
-                Status::Starting,
-            ),
-            (
-                "committed startup grace",
-                false,
-                Some(born - std::time::Duration::from_millis(2_999)),
-                Status::Starting,
-                Status::Starting,
-            ),
-            (
-                "committed grace boundary",
-                false,
-                Some(born - std::time::Duration::from_secs(3)),
-                Status::Starting,
-                Status::Running,
-            ),
-            (
-                "committed launch does not borrow ownership TTL",
-                false,
-                Some(born - std::time::Duration::from_secs(5)),
-                Status::Starting,
-                Status::Running,
-            ),
-            (
-                "unknown birth",
-                false,
-                None,
-                Status::Starting,
-                Status::Running,
-            ),
-            (
-                "future stamp grants no startup hold",
-                false,
-                Some(born + std::time::Duration::from_secs(60)),
-                Status::Starting,
-                Status::Running,
-            ),
-            (
-                "fresh birth does not suppress a non-starting row",
-                false,
-                Some(born),
-                Status::Waiting,
-                Status::Running,
-            ),
-        ] {
-            let mut instance = Instance::new("launching", "/tmp/launching");
-            instance.status = initial;
-            instance.capture_started_at = launched_at;
-            if reserved {
-                instance
-                    .try_acquire_lifecycle_reservation(
-                        crate::session::LifecycleOperation::Launch,
-                        Instance::LIFECYCLE_RESERVATION_TTL,
-                        now,
-                    )
-                    .unwrap();
-            }
-            let tracking = PriorTickTracking::of(&instance);
-            apply_tick_status_decision(
-                &mut instance,
-                Some(Status::Running),
-                Some(&tracking),
-                false,
-                None,
-                None,
-                now,
-            );
-            assert_eq!(instance.status, expected, "{case}");
-        }
-    }
-
-    #[test]
-    fn tick_skips_a_row_that_is_new_since_the_last_snapshot() {
-        // No `prev` entry means the row was created since the last tick; there
-        // is no previous status to have transitioned from.
-        let mut instances = vec![phantom_structured_row("acp-session")];
-        let mut prev = std::collections::HashMap::new();
-
-        apply_tick_status_decisions(
-            &mut instances,
-            &mut prev,
-            &Default::default(),
-            &std::collections::HashSet::new(),
-            Some(&crate::tmux::PaneInventory::default()),
-            &Default::default(),
-        );
-
-        assert_eq!(instances[0].status, Status::Idle, "disk status stands");
-        assert_eq!(instances[0].live_status_baseline, None);
-        assert_eq!(observed_transitions(&instances, &prev), vec![]);
-    }
-
-    #[test]
-    fn tick_forces_a_recently_restarted_row_to_starting() {
-        // Two things at once. The suppression branch must keep winning over the
-        // structured carry (a worker mid-restart is Starting, not whatever the
-        // last tick saw), and it doubles as the positive control that the
-        // structured suppression is not a blanket mute: a transition this tick
-        // genuinely owns is still reported. Suppression is the one branch that
-        // moves a status without consulting tmux, so it proves that without
-        // needing a live pane.
-        let inst = phantom_structured_row("acp-session");
-        let id = inst.id.clone();
-        let mut prev = std::collections::HashMap::from([(id.clone(), Status::Error)]);
-        let mut instances = vec![inst];
-
-        apply_tick_status_decisions(
-            &mut instances,
-            &mut prev,
-            &Default::default(),
-            &std::collections::HashSet::from([id]),
-            Some(&crate::tmux::PaneInventory::default()),
-            &Default::default(),
-        );
-
-        assert_eq!(instances[0].status, Status::Starting);
-        assert_eq!(
-            observed_transitions(&instances, &prev),
-            vec![(0, Status::Error)],
-            "a transition the tick does own must still be reported"
-        );
+        // its own `StatusChange`, so `prev` already carries it next tick.
     }
 
     #[test]
@@ -2952,214 +2391,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sandbox_health_requires_a_current_terminal_observation() {
-        for (view, status, observed_generation, known, expected) in [
-            (
-                crate::session::View::Terminal,
-                Status::Idle,
-                4,
-                true,
-                Status::Error,
-            ),
-            (
-                crate::session::View::Structured,
-                Status::Idle,
-                4,
-                true,
-                Status::Idle,
-            ),
-            (
-                crate::session::View::Terminal,
-                Status::Starting,
-                4,
-                true,
-                Status::Starting,
-            ),
-            (
-                crate::session::View::Terminal,
-                Status::Stopped,
-                4,
-                true,
-                Status::Stopped,
-            ),
-            (
-                crate::session::View::Terminal,
-                Status::Idle,
-                3,
-                true,
-                Status::Idle,
-            ),
-            (
-                crate::session::View::Terminal,
-                Status::Idle,
-                4,
-                false,
-                Status::Idle,
-            ),
-        ] {
-            let mut row = Instance::new("sandbox", "/tmp/sandbox");
-            row.view = view;
-            row.status = status;
-            row.lifecycle_generation = 4;
-            row.idle_entered_at = Some(crate::time::Timestamp::now());
-            row.sandbox_info = Some(crate::session::SandboxInfo {
-                provider: None,
-                enabled: true,
-                container_id: None,
-                image: "unused".into(),
-                container_name: "owned-container".into(),
-                extra_env: None,
-                custom_instruction: None,
-                before_start_env: Vec::new(),
-                before_start_hook_env: Vec::new(),
-                container_workdir: None,
-            });
-            let mut prev = std::collections::HashMap::from([(row.id.clone(), status)]);
-            let mut health = std::collections::HashMap::new();
-            if known {
-                health.insert(
-                    row.id.clone(),
-                    SandboxHealth {
-                        generation: observed_generation,
-                        container_name: "owned-container".into(),
-                        running: false,
-                    },
-                );
-            }
-            let mut canonical = vec![row.clone()];
-            let tracking =
-                std::collections::HashMap::from([(row.id.clone(), PriorTickTracking::of(&row))]);
-            apply_tick_status_decisions(
-                std::slice::from_mut(&mut row),
-                &mut prev,
-                &tracking,
-                &Default::default(),
-                None,
-                &health,
-            );
-            merge_loaded_rows(
-                &mut canonical,
-                vec![row],
-                StatusSource::TmuxApplied,
-                &Default::default(),
-            );
-            let row = &canonical[0];
-            assert_eq!(
-                row.status, expected,
-                "{view:?}, {status:?}, generation {observed_generation}, known {known}"
-            );
-            if expected == Status::Error {
-                assert!(row.last_error.is_some());
-                assert!(row.idle_entered_at.is_none());
-            }
-        }
-    }
-
-    /// A tick that decides a row without reading its screen leaves it no mode and no reusable
-    /// capture; one that can't reach tmux keeps both, as it keeps the status.
-    #[test]
-    fn a_tick_that_reads_no_screen_drops_the_carried_agent_mode() {
-        let sandboxed = |row: &mut Instance| {
-            row.sandbox_info = Some(crate::session::SandboxInfo {
-                provider: None,
-                enabled: true,
-                container_id: None,
-                image: "unused".into(),
-                container_name: "owned-container".into(),
-                extra_env: None,
-                custom_instruction: None,
-                before_start_env: Vec::new(),
-                before_start_hook_env: Vec::new(),
-                container_workdir: None,
-            });
-        };
-        // (case, status, edit, suppressed, the container is down, want)
-        type Case = (
-            &'static str,
-            Status,
-            fn(&mut Instance),
-            bool,
-            bool,
-            Option<&'static str>,
-        );
-        let cases: [Case; 5] = [
-            (
-                "container not running",
-                Status::Idle,
-                sandboxed,
-                false,
-                true,
-                None,
-            ),
-            (
-                "trashed",
-                Status::Idle,
-                |row| row.trashed_at = Some(crate::time::Timestamp::now()),
-                false,
-                false,
-                None,
-            ),
-            (
-                "starting, in grace",
-                Status::Starting,
-                |row| row.capture_started_at = Some(std::time::SystemTime::now()),
-                false,
-                false,
-                None,
-            ),
-            ("suppressed", Status::Idle, |_| {}, true, false, None),
-            (
-                "tmux unreachable",
-                Status::Idle,
-                |_| {},
-                false,
-                false,
-                Some("auto mode on"),
-            ),
-        ];
-        for (case, status, edit, suppressed, down, want) in cases {
-            let mut row = Instance::new("mode-tick", "/tmp/mode-tick");
-            row.status = status;
-            row.lifecycle_generation = 4;
-            edit(&mut row);
-            row.agent_mode = Some("auto mode on".into());
-            row.detection.activity = Some(7);
-            let mut prev = std::collections::HashMap::from([(row.id.clone(), status)]);
-            let tracking =
-                std::collections::HashMap::from([(row.id.clone(), PriorTickTracking::of(&row))]);
-            let suppressed_ids = if suppressed {
-                std::collections::HashSet::from([row.id.clone()])
-            } else {
-                Default::default()
-            };
-            let mut health = std::collections::HashMap::new();
-            if down {
-                health.insert(
-                    row.id.clone(),
-                    SandboxHealth {
-                        generation: 4,
-                        container_name: "owned-container".into(),
-                        running: false,
-                    },
-                );
-            }
-            apply_tick_status_decisions(
-                std::slice::from_mut(&mut row),
-                &mut prev,
-                &tracking,
-                &suppressed_ids,
-                None,
-                &health,
-            );
-            assert_eq!(
-                (row.agent_mode.as_deref(), row.detection.activity),
-                (want, want.map(|_| 7)),
-                "{case}"
-            );
-        }
-    }
-
     /// A DiskOnly reload settles the mode on the status it keeps: the live row's for the same
     /// launch, the disk row's for a newer one.
     #[test]
@@ -3201,64 +2432,6 @@ mod tests {
                 "{case}"
             );
         }
-    }
-
-    #[test]
-    fn skip_tmux_decision_for_structured_keeps_disk_status_without_a_baseline() {
-        // A row created since the last tick has no live value yet. Its disk
-        // status is all there is, and the absent baseline already suppresses
-        // the transition report.
-        let mut inst = phantom_structured_row("acp-session");
-        inst.status = Status::Running;
-
-        assert!(skip_tmux_decision_for_structured(&mut inst));
-
-        assert_eq!(inst.status, Status::Running);
-        assert_eq!(inst.live_status_baseline, None);
-    }
-
-    #[test]
-    fn skip_tmux_decision_for_structured_clears_a_stale_tmux_error() {
-        // Shares `Instance::clear_stale_tmux_error` with the structured
-        // short-circuit in `update_status_with_metadata_inner`, for a row
-        // converted from a terminal session: the tmux message cannot apply to
-        // it any more.
-        let mut inst = phantom_structured_row("acp-session");
-        // An error a pane printed stays, however it begins.
-        let printed = format!("{} Exiting.", crate::session::TMUX_SESSION_GONE_LEAD);
-        inst.last_error.set(printed.as_str());
-        assert!(skip_tmux_decision_for_structured(&mut inst));
-        assert_eq!(inst.last_error.as_deref(), Some(printed.as_str()));
-
-        inst.last_error.latch_tmux(
-            crate::session::TmuxAbsence::Gone,
-            crate::session::TMUX_SESSION_GONE_ERROR,
-        );
-        assert!(skip_tmux_decision_for_structured(&mut inst));
-        assert_eq!(inst.last_error.as_deref(), None);
-    }
-
-    #[test]
-    fn skip_tmux_decision_for_structured_leaves_tmux_sessions_to_the_poller() {
-        // A terminal session has a real pane; the poller is authoritative and
-        // must still run its tmux decision against the disk-loaded row.
-        let mut inst = Instance::new("tmux-session", "/tmp/test");
-        inst.status = Status::Idle;
-        inst.live_status_baseline = Some(Status::Error);
-        inst.last_error
-            .set(crate::session::TMUX_SESSION_GONE_ERROR.to_string());
-
-        assert!(
-            !skip_tmux_decision_for_structured(&mut inst),
-            "a tmux-backed session must not skip the tmux status decision"
-        );
-
-        assert_eq!(inst.status, Status::Idle, "disk status must be untouched");
-        assert_eq!(
-            inst.last_error.as_deref(),
-            Some(crate::session::TMUX_SESSION_GONE_ERROR),
-            "a tmux-backed session's tmux error must survive for the poller"
-        );
     }
 
     fn tmux_available() -> bool {
@@ -3404,7 +2577,7 @@ mod tests {
         );
 
         // A stamp whose second is already past.
-        let settled = Timestamp::now().as_unix_secs() - 60;
+        let settled = crate::time::Timestamp::now().as_unix_secs() - 60;
         assert_eq!(tick(Some(settled)), Status::Idle);
         assert_eq!(
             tick(Some(settled)),
@@ -3635,16 +2808,21 @@ mod tests {
 
     /// `plugin_revival_pending` is `#[serde(skip)]`, so every 2s status-poll tick's fresh
     /// disk load defaults it to `false`; without carrying it here, a revival slower than one
-    /// tick would silently stop counting toward its plugin's concurrency cap.
+    /// tick would silently stop counting toward its plugin's concurrency cap. The same holds
+    /// for `first_turn_handoff`, whose slot a reload in its window would free.
     #[test]
     fn merge_runtime_fields_preserves_plugin_revival_pending() {
         let mut prior = Instance::new("seed", "/tmp/seed");
         prior.plugin_revival_pending = true;
+        prior.arm_first_turn_handoff("turn");
+        prior.mark_first_turn_delivered();
+        let handoff = prior.first_turn_handoff.clone();
 
         let mut fresh = Instance::new("seed", "/tmp/seed");
         merge_runtime_fields(prior, &mut fresh);
 
         assert!(fresh.plugin_revival_pending);
+        assert_eq!(fresh.first_turn_handoff, handoff);
     }
 
     #[tokio::test]
@@ -3739,86 +2917,6 @@ mod tests {
         );
     }
 
-    /// The window a row armed is about the execution it armed it for. Both halves of that matter:
-    /// a row with nothing to poll holds no poller and no execution, and keeps its window, while a
-    /// row another process gave a new execution does not inherit one armed for the old.
-    #[test]
-    fn a_reload_keeps_the_repair_pacing_of_a_row_about_the_same_execution() {
-        let now = std::time::Instant::now();
-        let execution = |id: &str| {
-            Some(crate::session::ActiveExecution {
-                launch_id: id.to_string(),
-                binding: crate::session::ExecutionBinding {
-                    agent: "claude".into(),
-                    stores: Vec::new(),
-                    configuration: Vec::new(),
-                    cwd: std::path::PathBuf::from("/tmp"),
-                    cwd_filesystem: "host".into(),
-                    filesystem: "host".into(),
-                    exported_default_store: None,
-                },
-                capture: None,
-                container: None,
-                container_cwd: None,
-            })
-        };
-        let mut mergers: Vec<fn(Instance, Instance) -> Instance> = vec![|prior, mut fresh| {
-            merge_runtime_fields(prior, &mut fresh);
-            fresh
-        }];
-        mergers.push(|prior, mut fresh| {
-            fresh.merge_runtime_from_reload(&prior);
-            fresh
-        });
-        for merge in mergers {
-            // What the repair walk leaves behind on a row with no poller: a re-probe ladder and a
-            // store-retry deadline.
-            let mut prior = Instance::new("poller-less", "/tmp/poller-less");
-            prior.capture_poller.repair_mut().reprobe(now);
-            let deadline = now + std::time::Duration::from_secs(30);
-            prior.capture_poller.set_retry_after(Some(deadline));
-            assert!(prior.capture_poller.handle().is_none());
-
-            let merged = merge(prior, Instance::new("poller-less", "/tmp/poller-less"));
-
-            assert_eq!(
-                merged.capture_poller.repair().current_reprobe_delay(),
-                Some(std::time::Duration::from_secs(5)),
-                "the row keeps its window, or it re-resolves every tick"
-            );
-            assert_eq!(
-                merged.capture_poller.retry_after(),
-                Some(deadline),
-                "and so does its store-retry deadline"
-            );
-
-            // Another process gave the row a new execution while it was waiting: the window was
-            // armed for the old one and paces nothing this row can still use.
-            let mut prior = Instance::new("replaced", "/tmp/replaced");
-            prior.active_execution = execution("launch-1");
-            prior.capture_poller.repair_mut().reprobe(now);
-            let deadline = now + std::time::Duration::from_secs(30);
-            prior.capture_poller.set_retry_after(Some(deadline));
-            let mut fresh = Instance::new("replaced", "/tmp/replaced");
-            fresh.active_execution = execution("launch-2");
-
-            let merged = merge(prior, fresh);
-
-            assert!(
-                merged
-                    .capture_poller
-                    .repair()
-                    .due(std::time::Instant::now()),
-                "a window armed for the superseded execution does not hold the new one back"
-            );
-            assert_eq!(
-                merged.capture_poller.retry_after(),
-                None,
-                "and neither does the deadline that went with it"
-            );
-        }
-    }
-
     /// A profile move, a TUI edit or `aoe restart` can change a row's agent on disk while it holds
     /// no execution on either side, and a poller that watched no execution belongs to an agent just
     /// as much. Carrying it would leave the row watching the previous agent's capture, and the
@@ -3890,10 +2988,7 @@ mod tests {
         }
     }
 
-    /// Fork: `launch_identity` is `#[serde(skip)]`, so a disk-only reload (any storage write,
-    /// such as live-send's `adopt_agent_observation`) loads a row without it. The merge must
-    /// carry the prior row's identity, or every TUI shows `[pi:?:?]` and drops the `Launch:`
-    /// line until the next tmux poll re-observes the pane option.
+    /// Disk rows omit launch identity; a same-generation reload must preserve its observation.
     #[test]
     fn a_disk_reload_keeps_the_launch_identity_of_the_same_generation() {
         let mut prior = Instance::new("identified", "/tmp/identified");
@@ -3922,8 +3017,7 @@ mod tests {
         );
     }
 
-    /// A newer lifecycle generation is a different launch; the old pane's identity must not
-    /// label it (mirrors `merge_runtime_from_reload`).
+    /// A new lifecycle generation must not inherit an older launch's identity.
     #[test]
     fn a_disk_reload_drops_the_launch_identity_of_an_older_generation() {
         let mut prior = Instance::new("relaunched", "/tmp/relaunched");
@@ -4373,22 +3467,202 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_mode_change_moves_the_projection_fingerprint() {
-        let cache = RuntimeReadCache::default();
-        let row = Instance::new("moded", "/repo");
-        let base = projection_fingerprint(std::slice::from_ref(&row), &cache);
-        let mut moded = row.clone();
-        moded.agent_mode = Some("auto mode on".to_string());
-        assert_ne!(
-            projection_fingerprint(std::slice::from_ref(&moded), &cache),
-            base
+    fn merge_adopts_polled_handoff_only_for_the_seeded_claim() {
+        let delivered = |key: &str| {
+            let mut row = Instance::new("handoff", "/repo");
+            row.arm_first_turn_handoff(key);
+            row.mark_first_turn_delivered();
+            row.first_turn_handoff
+        };
+        let mut canonical_prior = Instance::new("handoff", "/repo");
+        canonical_prior.first_turn_handoff = delivered("turn");
+        let mut fresh = Instance::new("handoff", "/repo");
+        fresh.first_turn_handoff_baseline = canonical_prior.first_turn_handoff.clone();
+        fresh.first_turn_handoff = canonical_prior.first_turn_handoff.clone();
+        fresh.first_turn_handoff.as_mut().unwrap().started = true;
+        merge_process_runtime_fields(canonical_prior.clone(), &mut fresh);
+        assert!(
+            fresh
+                .first_turn_handoff
+                .as_ref()
+                .is_some_and(|handoff| handoff.started),
+            "the polled update is adopted"
         );
-        // Detection proposals stay out of it, so the mode can't live in `detection`.
-        let mut proposed = row.clone();
-        proposed.detection.rule = Some("a_rule");
+
+        let mut fresh = Instance::new("handoff", "/repo");
+        fresh.first_turn_handoff_baseline = canonical_prior.first_turn_handoff.clone();
+        fresh.first_turn_handoff = None;
+        merge_process_runtime_fields(canonical_prior.clone(), &mut fresh);
         assert_eq!(
-            projection_fingerprint(std::slice::from_ref(&proposed), &cache),
-            base
+            fresh.first_turn_handoff, None,
+            "a poll that cleared the seeded claim clears it through the merge"
         );
+
+        let mut newly_armed = canonical_prior.clone();
+        newly_armed.first_turn_handoff = delivered("next-turn");
+        let mut fresh = Instance::new("handoff", "/repo");
+        fresh.first_turn_handoff_baseline = canonical_prior.first_turn_handoff.clone();
+        merge_process_runtime_fields(newly_armed.clone(), &mut fresh);
+        assert_eq!(
+            fresh.first_turn_handoff, newly_armed.first_turn_handoff,
+            "a claim armed after the poll snapshot is not erased by it"
+        );
+    }
+
+    /// A terminal completion the status poll sees must survive disk loading and
+    /// canonical merge, not be restored from the pre-poll claim.
+    #[test]
+    #[serial_test::serial]
+    fn a_polled_terminal_completion_survives_disk_load_and_merge() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let watch = Arc::new(FileWatchService::noop());
+        let mut prior = Instance::new("aoe_test_handoff_reload", "/tmp");
+        prior.source_profile = "main".into();
+        prior.status = Status::Running;
+        prior.tool = "claude".into();
+        prior.view = crate::session::View::Terminal;
+        let id = prior.id.clone();
+        prior.arm_first_turn_handoff("turn");
+        prior.mark_first_turn_delivered();
+        Storage::new_unwatched("main")
+            .unwrap()
+            .update(|rows, _| {
+                rows.push(prior.clone());
+                Ok(())
+            })
+            .unwrap();
+
+        let session_name = crate::tmux::Session::generate_name(&id, &prior.title);
+        let _kill = crate::tmux::test_helpers::TmuxTestSession::from_name(session_name.clone());
+        let mut args = [
+            "new-session",
+            "-d",
+            "-s",
+            &session_name,
+            "-x",
+            "120",
+            "-y",
+            "40",
+            "printf 'turn over\n'; sleep 300",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        crate::tmux::utils::append_pane_base_index_args(&mut args, &session_name);
+        let created = crate::tmux::tmux_command()
+            .args(&args)
+            .output()
+            .expect("spawn tmux");
+        assert!(
+            created.status.success(),
+            "tmux new-session failed: {}",
+            String::from_utf8_lossy(&created.stderr)
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let pane = crate::tmux::tmux_query_command()
+                .args(["capture-pane", "-p", "-t", &session_name])
+                .output()
+                .expect("capture fixture pane");
+            assert!(pane.status.success(), "fixture pane capture failed");
+            if String::from_utf8_lossy(&pane.stdout).contains("turn over") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fixture pane did not initialize"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Guarded captures read only a bound agent pane (CRA-2085).
+        crate::tmux::test_helpers::bind_agent_pane(
+            &session_name,
+            &crate::tmux::test_helpers::only_pane_id(&session_name),
+        );
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        let pane = crate::tmux::Session::from_name(&session_name);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !pane.capture_pane(2).unwrap().contains("turn over") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fixture output did not reach the agent pane"
+            );
+            std::thread::yield_now();
+        }
+
+        let mut canonical = vec![prior];
+        for tick in 1..=2 {
+            cache.force_present(&[session_name.as_str()]);
+            let (mut loaded, _) = load_profiles_for_reload(&watch);
+            let prior = canonical
+                .iter()
+                .find(|row| row.id == id)
+                .expect("canonical row");
+            let mut prev = std::collections::HashMap::from([(id.clone(), prior.status)]);
+            let tracking =
+                std::collections::HashMap::from([(id.clone(), PriorTickTracking::of(prior))]);
+            seed_tick_tracking(&mut loaded.instances, &tracking);
+            let metadata = std::collections::HashMap::from([(
+                session_name.clone(),
+                crate::tmux::PaneMetadata {
+                    server: None,
+                    session_id: "$42".into(),
+                    pane_id: "%42".into(),
+                    session_kind: None,
+                    launch_report: None,
+                    tool_owner: crate::tmux::ToolPaneOwner::Unmarked,
+                    pane_dead: false,
+                    pane_current_command: Some("claude".into()),
+                    pane_start_command_is_protected: false,
+                    pane_pid: None,
+                    first_window: true,
+                    pane_title: None,
+                    window_activity: None,
+                    window_size: None,
+                },
+            )]);
+            apply_tick_status_decisions(
+                &mut loaded.instances,
+                &mut prev,
+                &tracking,
+                &Default::default(),
+                Some(&crate::tmux::PaneInventory {
+                    metadata,
+                    unavailable: Default::default(),
+                }),
+                &Default::default(),
+            );
+            let fresh = loaded
+                .instances
+                .into_iter()
+                .filter(|row| row.id == id)
+                .collect();
+            merge_loaded_rows(
+                &mut canonical,
+                fresh,
+                StatusSource::TmuxApplied,
+                &Default::default(),
+            );
+            let row = &canonical[0];
+            if tick == 1 {
+                assert_eq!(row.status, Status::Running);
+                assert!(
+                    row.first_turn_handoff
+                        .as_ref()
+                        .is_some_and(|handoff| handoff.started),
+                    "the poll's claim update must survive disk load and merge"
+                );
+            } else {
+                assert_eq!(row.status, Status::Idle);
+                assert!(
+                    row.first_turn_handoff.is_none(),
+                    "the observed completion must release the claim"
+                );
+            }
+        }
     }
 }

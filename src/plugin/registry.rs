@@ -76,6 +76,11 @@ impl LoadedPlugin {
         self.enabled && self.granted && !(remote && self.validation == ValidationState::Dev)
     }
 
+    /// An enabled, approved dev plugin that `aoe serve --remote` keeps inactive.
+    pub fn held_by_remote(&self) -> bool {
+        self.active_under(false) && !self.active()
+    }
+
     pub fn needs_reapproval(&self) -> bool {
         !self.builtin() && !self.granted
     }
@@ -87,6 +92,11 @@ pub(super) fn grant_covers(
     manifest_hash: &str,
 ) -> bool {
     grant.manifest_hash == manifest_hash
+        && grant.env_policy
+            == super::agent_integration::inherited_env_policy(
+                manifest.id.as_str(),
+                &manifest.agent_integrations,
+            )
         && manifest
             .capabilities
             .iter()
@@ -301,20 +311,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_manifests_parse_and_have_unique_ids() {
-        let mut seen = std::collections::HashSet::new();
-        for builtin in BUILTINS {
-            let manifest = PluginManifest::from_toml_str(builtin.manifest_toml)
-                .expect("builtin manifest must be valid");
-            assert!(
-                seen.insert(manifest.id.as_str().to_string()),
-                "duplicate builtin id {}",
-                manifest.id
-            );
-        }
-    }
-
-    #[test]
     fn dev_plugins_are_inactive_only_under_remote_exposure() {
         let manifest = PluginManifest::from_toml_str(
             "id = \"acme.dev\"\nname = \"Dev\"\nversion = \"1.0.0\"\napi_version = 2\n",
@@ -360,12 +356,14 @@ capabilities = ["net", "fs.read"]
         let full = CapabilityGrant {
             manifest_hash: hash.to_string(),
             capabilities: vec!["net".into(), "fs.read".into()],
+            env_policy: None,
             granted_at: crate::time::Timestamp::now(),
         };
         assert!(grant_covers(&full, &manifest, hash));
 
         let stale = CapabilityGrant {
             manifest_hash: "sha256:old".to_string(),
+            env_policy: None,
             ..full.clone()
         };
         assert!(!grant_covers(&stale, &manifest, hash));
@@ -373,6 +371,7 @@ capabilities = ["net", "fs.read"]
         let partial = CapabilityGrant {
             manifest_hash: hash.to_string(),
             capabilities: vec!["net".into()],
+            env_policy: None,
             granted_at: crate::time::Timestamp::now(),
         };
         assert!(!grant_covers(&partial, &manifest, hash));

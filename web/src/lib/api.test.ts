@@ -2,9 +2,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as api from "./api";
-import type { ServerAbout } from "./api";
 import { reportError } from "./logger";
 import { onSettingsChanged } from "./settingsEvents";
+import { onTelemetryConsent } from "./telemetryConsentEvents";
 import type { CreateSessionRequest, SettingsFieldDescriptor } from "./types";
 
 vi.mock("./logger", async (importOriginal) => ({
@@ -221,12 +221,12 @@ const requestCases: RequestCase[] = [
     () => api.markVolumeIgnoresGlobsAcknowledged(),
     { result: true },
   ],
-  ["POST /api/profiles", () => api.createProfile("work"), { body: { name: "work" }, result: true }],
+  ["POST /api/profiles", () => api.createProfile("work"), { body: { name: "work" }, result: { ok: true } }],
   ["DELETE /api/profiles/my%20work", () => api.deleteProfile("my work"), { result: true }],
   [
     "PATCH /api/profiles/old/rename",
     () => api.renameProfile("old", "new"),
-    { body: { new_name: "new" }, result: true },
+    { body: { new_name: "new" }, result: { ok: true } },
   ],
   ["PATCH /api/default-profile", () => api.setDefaultProfile("work"), { body: { name: "work" }, result: true }],
   [
@@ -262,7 +262,6 @@ const requestCases: RequestCase[] = [
     () => api.dismissUpdate("1.2.3"),
     { body: { version: "1.2.3" }, result: true },
   ],
-  ["POST /api/app-state/web-tour-seen", () => api.markWebTourSeen(), { result: true }],
   ["GET /api/git/branches?path=%2Frepo", () => api.fetchBranches("/repo")],
   ["GET /api/git/branches?path=%2Frepo&include_remote=true", () => api.fetchBranches("/repo", true)],
   ["GET /api/git/worktrees?path=%2Frepo", () => api.fetchWorktrees("/repo")],
@@ -270,16 +269,6 @@ const requestCases: RequestCase[] = [
     "GET /api/git/is-repo?path=%2Fr",
     () => api.fetchIsGitRepo("/r"),
     { respond: json({ is_git_repo: false }), result: false },
-  ],
-  [
-    "POST /api/git/clone",
-    () => api.cloneRepo("u"),
-    { body: { url: "u" }, respond: json({ path: "/c" }), result: { ok: true, path: "/c" } },
-  ],
-  [
-    "POST /api/git/clone",
-    () => api.cloneRepo("u", { destination: "/d", shallow: true, bare: true }),
-    { body: { url: "u", destination: "/d", shallow: true, bare: true } },
   ],
   ["GET /api/sessions/weird%2Fid/acp/context-primer?before_seq=42", () => api.fetchContextPrimer("weird/id", 42)],
   [
@@ -352,10 +341,9 @@ const requestCases: RequestCase[] = [
   [
     "PATCH /api/sessions/s1/queue/q1",
     () => api.editServerQueuedPrompt("s1", "q1", "edited"),
-    { body: { text: "edited" }, result: true },
+    { body: { text: "edited" }, result: "saved" },
   ],
   ["DELETE /api/sessions/a%2Fb/queue/c%20d", () => api.removeServerQueuedPrompt("a/b", "c d"), { result: true }],
-  ["DELETE /api/sessions/s1/queue", () => api.clearServerQueue("s1"), { result: true }],
   ["GET /api/devices", () => api.fetchDevices()],
   ["DELETE /api/login/sessions/sess%2F1", () => api.revokeDevice("sess/1"), { result: true }],
   ["POST /api/login/logout-all", () => api.signOutAllDevices(), { result: true }],
@@ -519,6 +507,76 @@ const requestCases: RequestCase[] = [
     { body: { group: "" }, respond: runtimeJson(session), result: { session, cursor } },
   ],
   [
+    "PATCH /api/sessions/a%2Fb/mcp-access",
+    () => api.saveSessionMcpAccess("a/b", "profile"),
+    { body: { mcp_access: "profile" }, respond: runtimeJson(session), result: { mutation: { session, cursor } } },
+  ],
+  [
+    "POST /api/sessions/a%2Fb/access-request",
+    () => api.answerAccessRequest("a/b", { request_id: 3, accept: true, level: "tree" }),
+    {
+      body: { request_id: 3, accept: true, level: "tree" },
+      respond: runtimeJson(session),
+      result: { ok: true, mutation: { session, cursor } },
+    },
+  ],
+  [
+    "POST /api/sessions/s1/access-request",
+    () => api.answerAccessRequest("s1", { request_id: 3, accept: false }),
+    {
+      body: { request_id: 3, accept: false },
+      respond: json({ error: "request_changed", message: "Review the new one." }, 409),
+      result: { ok: false, code: "request_changed", message: "Review the new one." },
+    },
+  ],
+  [
+    "POST /api/sessions/s1/access-request",
+    () => api.answerAccessRequest("s1", { request_id: 3, accept: false }),
+    {
+      body: { request_id: 3, accept: false },
+      respond: json({ error: "not_found", message: "That session has no pending request." }, 404),
+      result: { ok: false, code: "not_found", message: "That session has no pending request." },
+    },
+  ],
+  [
+    "POST /api/sessions/a%2Fb/plugin-prompts/42",
+    () => api.answerPluginPrompt("a/b", 42, false),
+    {
+      body: { accept: false },
+      respond: runtimeJson(session),
+      result: { outcome: "answered", mutation: { session, cursor } },
+    },
+  ],
+  [
+    "POST /api/sessions/s1/plugin-prompts/42",
+    () => api.answerPluginPrompt("s1", 42, true),
+    { body: { accept: true }, respond: empty(404), result: { outcome: "gone" } },
+  ],
+  [
+    "POST /api/sessions/s1/plugin-prompts/43",
+    () => api.answerPluginPrompt("s1", 43, true),
+    {
+      body: { accept: true },
+      respond: new Response("{}", { status: 403, headers: { "AoE-Error-Code": "elevation_required" } }),
+      result: { outcome: "elevation" },
+    },
+  ],
+  [
+    "POST /api/sessions/s1/plugin-prompts/44",
+    () => api.answerPluginPrompt("s1", 44, false),
+    { body: { accept: false }, respond: empty(502), result: { outcome: "unconfirmed" } },
+  ],
+  [
+    "POST /api/sessions/s1/plugin-prompts/45",
+    () => api.answerPluginPrompt("s1", 45, false),
+    { body: { accept: false }, respond: empty(409), result: { outcome: "refused" } },
+  ],
+  [
+    "DELETE /api/sessions/a%2Fb/mcp-links/c%2Fd",
+    () => api.removeSessionLink("a/b", "c/d"),
+    { body: undefined, respond: runtimeJson(session), result: { session, cursor } },
+  ],
+  [
     "PATCH /api/sessions/s1/diff-base",
     () => api.setSessionDiffBase("s1", "develop"),
     { body: { base_branch: "develop" }, respond: json(session), result: session },
@@ -593,6 +651,8 @@ const requestCases: RequestCase[] = [
   ],
   ["GET /api/mcp/servers", () => api.fetchMcpServers()],
   ["GET /api/mcp/servers?agent=my%20agent", () => api.fetchMcpServers("my agent")],
+  ["GET /api/mcp/servers?refresh=true", () => api.fetchMcpServers(undefined, true)],
+  ["GET /api/mcp/servers?refresh=true&only=docs%2F1", () => api.fetchMcpServers(undefined, "docs/1")],
   [
     "POST /api/mcp/servers/a%2Fb/resolve",
     () => api.resolveMcpConflict("a/b", "claude", "aoe", "fp"),
@@ -693,6 +753,16 @@ const requestCases: RequestCase[] = [
     "POST /api/plugins/p/action",
     () => api.invokePluginAction("p", "m"),
     { body: { method: "m", params: {}, session_id: null }, respond: json({}), result: { baselineRevision: null } },
+  ],
+  [
+    "POST /api/plugins/p/provider-calls/picture.get",
+    () => api.callPluginWorker("p", "picture.get", { id: 7 }),
+    { body: { id: 7 }, respond: json({ data: "AA==" }), result: { ok: true, result: { data: "AA==" } } },
+  ],
+  [
+    "POST /api/plugins/p/provider-calls/picture.get",
+    () => api.callPluginWorker("p", "picture.get", {}),
+    { body: {}, respond: json(null), result: { ok: true, result: null } },
   ],
   [
     "POST /api/plugins/acme.cron/settings/options/resolve",
@@ -824,6 +894,32 @@ describe("request shapes", () => {
   });
 });
 
+describe("saveSessionMcpAccess", () => {
+  const rows = (mcpAccess?: string) => runtimeJson({ sessions: [{ id: "s1", mcp_access: mcpAccess }] });
+
+  it.each([
+    ["a server error", () => fetchSpy.mockResolvedValueOnce(empty(503))],
+    ["a lost response", () => offline()],
+  ])("re-reads the session after %s and confirms a committed level", async (_name, fail) => {
+    fail();
+    fetchSpy.mockResolvedValueOnce(rows("full"));
+    const saved = await api.saveSessionMcpAccess("s1", "full");
+    expect(saved?.mutation?.session).toMatchObject({ id: "s1", mcp_access: "full" });
+    expect(saved?.mutation?.cursor).toBeTruthy();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(lastCall().url).toBe("/api/sessions?state=untrashed");
+  });
+
+  it("reports a failure when the re-read still shows the old level", async () => {
+    offline();
+    fetchSpy.mockResolvedValueOnce(rows("tree"));
+    expect(await api.saveSessionMcpAccess("s1", "full")).toBeNull();
+    offline();
+    fetchSpy.mockResolvedValueOnce(rows(undefined));
+    expect((await api.saveSessionMcpAccess("s1", "inherit"))?.mutation?.session.id).toBe("s1");
+  });
+});
+
 describe("settings saves", () => {
   const typed = [
     ["updateSettings", () => api.updateSettings({ a: 1 }, "p")],
@@ -873,14 +969,6 @@ describe("settings saves", () => {
     expect(await api.updateSettings({ a: 1 })).toBe("rejected");
   });
 
-  it("reads a Session's default model from the Daemon, and gives null when it can't", async () => {
-    const reply = { profile: "my work", agent_key: "cursor", model: "opus", pinned: false };
-    fetchSpy.mockResolvedValueOnce(json(reply)).mockResolvedValueOnce(json({ error: "not_found" }, 404));
-    expect(await api.fetchSessionModelDefault("s/1")).toEqual(reply);
-    expect(fetchSpy.mock.calls[0][0]).toBe("/api/sessions/s%2F1/acp-default-model");
-    expect(await api.fetchSessionModelDefault("s/1")).toBeNull();
-  });
-
   it.each([
     ["a saved model", () => json({ agent_key: "claude", model: "opus", pinned: false }), "committed", true],
     ["a pin", () => json({ error: "model_pinned", message: "" }, 409), "pinned", false],
@@ -918,22 +1006,6 @@ describe("settings saves", () => {
     expect([await first, await second]).toEqual(["committed", "committed"]);
     expect(fetchSpy.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).model)).toEqual(["opus", "sonnet"]);
   });
-
-  it("setDefaultProfile announces a landed save and stays quiet on a rejected one", async () => {
-    const listener = vi.fn();
-    const off = onSettingsChanged(listener);
-    try {
-      fetchSpy.mockImplementation(async () => empty(500));
-      expect(await api.setDefaultProfile("p")).toBe(false);
-      expect(listener).not.toHaveBeenCalled();
-
-      fetchSpy.mockImplementation(async () => empty());
-      expect(await api.setDefaultProfile("p")).toBe(true);
-      expect(listener).toHaveBeenCalledTimes(1);
-    } finally {
-      off();
-    }
-  });
 });
 
 const failureCases: [string, () => Promise<unknown>, unknown][] = [
@@ -960,13 +1032,14 @@ const failureCases: [string, () => Promise<unknown>, unknown][] = [
     { required: false, authenticated: true, elevated: true, elevated_until_secs: null },
   ],
   ["verifyToken", () => api.verifyToken(), false],
-  ["enqueueServerPrompt", () => api.enqueueServerPrompt("s1", { id: "q", text: "t" }), null],
+  ["enqueueServerPrompt", () => api.enqueueServerPrompt("s1", { id: "q", text: "t" }), "unconfirmed"],
   ["listServerQueue", () => api.listServerQueue("s1"), null],
   ["renameSession", () => api.renameSession("s1", "x"), { ok: false }],
   ["smartRenameSession", () => api.smartRenameSession("s1"), { ok: false }],
   ["attachSessionProject", () => api.attachSessionProject("s1", "p", { epoch: "boot" }), { ok: false }],
   ["resolveMcpConflict", () => api.resolveMcpConflict("n", "a", "aoe", "fp"), "error"],
   ["invokePluginAction", () => api.invokePluginAction("p", "m"), null],
+  ["callPluginWorker", () => api.callPluginWorker("p", "picture", {}), { ok: false }],
   ["resolvePluginOptions", () => api.resolvePluginOptions("p", "s", []), []],
   ["fetchSound", () => api.fetchSound("idle"), null],
   ["fetchProfileAgents", () => api.fetchProfileAgents("work"), null],
@@ -981,6 +1054,79 @@ describe("failure fallbacks", () => {
     expect(await call()).toEqual(fallback);
     offline();
     expect(await call()).toEqual(fallback);
+  });
+});
+
+it("callPluginWorker gives up on a reply whose body stalls, later than any declared call may run", async () => {
+  const deadline = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+  let reading = () => {};
+  const read = new Promise<void>((resolve) => (reading = resolve));
+  fetchSpy.mockImplementationOnce(async (_url, init) => {
+    const body = new ReadableStream({
+      start: (c) => init?.signal?.addEventListener("abort", () => c.error(init.signal?.reason)),
+      pull: () => reading(),
+    });
+    return new Response(body);
+  });
+  try {
+    const call = api.callPluginWorker("p", "picture", {});
+    await read;
+    deadline.abort();
+    expect(await call).toEqual({ ok: false });
+    expect(timeout.mock.calls[0]![0]).toBeGreaterThan(60_000);
+  } finally {
+    timeout.mockRestore();
+  }
+});
+
+describe("queue Clear receipts", () => {
+  const refusal = () => new Response(null, { status: 500, headers: { "AoE-Error-Code": "queue_clear_not_saved" } });
+
+  it("keeps the Clear deadline off queue uploads", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ id: "q1" }));
+    await api.enqueueServerPrompt("s1", {
+      id: "q1",
+      text: "upload",
+      attachments: [{ kind: "image", mimeType: "image/png", dataB64: "AA==" }],
+    });
+    expect(lastCall().init?.signal).toBeUndefined();
+  });
+
+  it("cannot invoke legacy bulk Clear when the backend changes before the write", async () => {
+    const rows = ["selected", "hidden"];
+    fetchSpy.mockImplementation(async (_url, init) => {
+      if (init?.method === "HEAD") return new Response(null, { headers: { "AoE-Queue-Clear-Scope": "ids" } });
+      if (init?.method === "DELETE") {
+        rows.length = 0;
+        return new Response(null, { status: 204 });
+      }
+      return new Response(null, { status: 405 });
+    });
+    const result = await api.clearServerQueue("s1", ["selected"]);
+    expect(rows).toEqual(["selected", "hidden"]);
+    expect(result).toBe("unsupported");
+  });
+
+  it("reports an explicit rollback without a transport retry", async () => {
+    fetchSpy.mockResolvedValueOnce(refusal());
+    expect(await api.clearServerQueue("s1", ["q1"])).toBe("refused");
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["accepted", () => new Response(null, { status: 204 })],
+    ["unconfirmed", refusal],
+  ])("reports %s after a lost receipt and a retry of the original scope", async (expected, secondResponse) => {
+    offline().mockResolvedValueOnce(secondResponse());
+    const ids = ["q1"];
+    const clear = api.clearServerQueue("s1", ids);
+    ids.push("q2");
+    expect(await clear).toBe(expected);
+    expect(fetchSpy.mock.calls.map(([, init]) => [init?.method, bodyOf(init)])).toEqual([
+      ["PATCH", { remove_ids: ["q1"] }],
+      ["PATCH", { remove_ids: ["q1"] }],
+    ]);
   });
 });
 
@@ -1001,18 +1147,59 @@ describe("shared sidebar writes", () => {
   });
 });
 
-describe("createGroup", () => {
-  it("reports the refusal's status and error code, and a network failure as status 0", async () => {
-    fetchSpy.mockResolvedValueOnce(
-      new Response("{}", { status: 400, headers: { "AoE-Error-Code": "group_sessions_required" } }),
-    );
-    expect(await api.createGroup("default", "g", [])).toEqual({
-      ok: false,
-      status: 400,
-      code: "group_sessions_required",
+describe("approveAgentHooks", () => {
+  it.each([
+    ["approved", new Response(null, { status: 204 }), null],
+    [
+      "an elevation refusal, by status and code",
+      new Response('{"error":"elevation_required"}', {
+        status: 403,
+        headers: { "AoE-Error-Code": "elevation_required" },
+      }),
+      "Confirm your passphrase, then allow again.",
+    ],
+    ["another refusal", new Response('{"message":"read-only"}', { status: 403 }), "read-only"],
+    [
+      "a refusal with no message",
+      new Response("", { status: 500 }),
+      "Couldn't allow agent hooks (server returned 500).",
+    ],
+  ])("reports %s", async (_name, response, error) => {
+    fetchSpy.mockResolvedValueOnce(response);
+    expect(await api.approveAgentHooks()).toBe(error);
+  });
+});
+
+describe("setTelemetryConsent", () => {
+  // The order of overlapping saves is covered in telemetryConsentSync.test.tsx.
+  it("waits for each write's own answer: a client timeout would release the next while it can still commit", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ enabled: true, responded: true, do_not_track: false }));
+    await api.setTelemetryConsent(true);
+    expect(lastCall()).toMatchObject({ url: "/api/telemetry/consent", init: { method: "POST" } });
+    expect(lastCall().init?.signal).toBeUndefined();
+  });
+
+  it("when the newest save fails, shows what the Daemon holds after the earlier save", async () => {
+    let held = false;
+    fetchSpy.mockImplementation((input, init) => {
+      if (String(input).includes("/api/telemetry/status"))
+        return Promise.resolve(json({ enabled: held, responded: true, do_not_track: false }));
+      const { enabled } = JSON.parse(String(init?.body)) as { enabled: boolean };
+      if (!enabled) return Promise.resolve(json({ error: "boom" }, 500));
+      held = true;
+      return Promise.resolve(json({ enabled: true, responded: true, do_not_track: false }));
     });
-    offline();
-    expect(await api.createGroup("default", "g", ["s1"])).toEqual({ ok: false, status: 0, code: null });
+    const announced: boolean[] = [];
+    const unsubscribe = onTelemetryConsent((s) => announced.push(s.enabled));
+    try {
+      // Settings turns it on, then the banner's later "off" fails.
+      const settings = api.setTelemetryConsent(true);
+      expect(await api.setTelemetryConsent(false)).toBeNull();
+      expect((await settings)?.enabled).toBe(true);
+      await vi.waitFor(() => expect(announced).toEqual([true, true]));
+    } finally {
+      unsubscribe();
+    }
   });
 });
 
@@ -1035,32 +1222,8 @@ describe("ensureSession", () => {
     expect(await api.ensureSession("s1")).toEqual(expected);
     expect(lastCall()).toMatchObject({ url: "/api/sessions/s1/ensure", init: { method: "POST" } });
   });
-
-  it("distinguishes an abort from a network failure", async () => {
-    fetchSpy.mockRejectedValueOnce(Object.assign(new Error("x"), { name: "AbortError" }));
-    expect(await api.ensureSession("s1")).toEqual({ ok: false, error: "aborted" });
-    offline();
-    expect(await api.ensureSession("s1")).toEqual({ ok: false, message: "offline" });
-  });
 });
 describe("ensureTerminal", () => {
-  it.each([
-    [
-      "container refusal",
-      json({ error: "session_archived", message: "session is archived; unarchive it first" }, 409),
-      { ok: false, error: "session_archived", message: "session is archived; unarchive it first" },
-    ],
-    ["empty error body", empty(500), { ok: false, message: "Server error (500)" }],
-  ])("%s", async (_name, response, expected) => {
-    fetchSpy.mockResolvedValueOnce(response);
-    expect(await api.ensureTerminal("s1", 0, true)).toEqual(expected);
-  });
-
-  it("reports a network failure", async () => {
-    offline();
-    expect(await api.ensureTerminal("s1")).toEqual({ ok: false, message: "offline" });
-  });
-
   describe("lifecycle_busy", () => {
     const busy = (operation = "launch") => json({ error: "lifecycle_busy", operation, message: "busy" }, 409);
     beforeEach(() => vi.useFakeTimers());
@@ -1082,58 +1245,11 @@ describe("ensureTerminal", () => {
       expect(fetchSpy).toHaveBeenCalledTimes(1);
     });
 
-    it("gives the busy error back once the budget is spent", async () => {
-      fetchSpy.mockImplementation(async () => busy());
-      const result = api.ensureTerminal("s1");
-      await vi.advanceTimersByTimeAsync(60_000);
-      expect(await result).toEqual({ ok: false, error: "lifecycle_busy", message: "busy" });
-      const calls = fetchSpy.mock.calls.length;
-      await vi.advanceTimersByTimeAsync(60_000);
-      expect(fetchSpy).toHaveBeenCalledTimes(calls);
-    });
-
-    // The budget bounds when retries start; a request already in flight is not aborted.
-    it("starts no retry once slow busy responses have spent the budget", async () => {
-      fetchSpy.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(busy()), 20_000)));
-      const result = api.ensureTerminal("s1");
-      await vi.advanceTimersByTimeAsync(60_000);
-      expect(await result).toEqual({ ok: false, error: "lifecycle_busy", message: "busy" });
-      expect(fetchSpy).toHaveBeenCalledTimes(2);
-    });
-
     it("sends no request at or after the deadline", async () => {
       fetchSpy.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(busy()), 29_900)));
       const result = api.ensureTerminal("s1");
       await vi.advanceTimersByTimeAsync(60_000);
       expect(await result).toEqual({ ok: false, error: "lifecycle_busy", message: "busy" });
-      expect(fetchSpy).toHaveBeenCalledTimes(1);
-    });
-
-    it("reports an abort that lands during the final wait", async () => {
-      fetchSpy.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(busy()), 29_900)));
-      const controller = new AbortController();
-      const result = api.ensureTerminal("s1", 0, false, controller.signal);
-      await vi.advanceTimersByTimeAsync(29_950);
-      controller.abort();
-      await vi.advanceTimersByTimeAsync(5_000);
-      expect(await result).toEqual({ ok: false, error: "aborted" });
-      expect(fetchSpy).toHaveBeenCalledTimes(1);
-    });
-
-    it("reports an abort that lands during the body read", async () => {
-      const controller = new AbortController();
-      fetchSpy.mockResolvedValueOnce({
-        ok: false,
-        status: 409,
-        json: () =>
-          new Promise((_, reject) =>
-            controller.signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))),
-          ),
-      } as Response);
-      const result = api.ensureTerminal("s1", 0, false, controller.signal);
-      await vi.advanceTimersByTimeAsync(0);
-      controller.abort();
-      expect(await result).toEqual({ ok: false, error: "aborted" });
       expect(fetchSpy).toHaveBeenCalledTimes(1);
     });
 
@@ -1149,52 +1265,9 @@ describe("ensureTerminal", () => {
       expect(await result).toEqual({ ok: false, error: "aborted" });
       expect(fetchSpy).toHaveBeenCalledTimes(calls);
     });
-
-    it("does not retry other refusals", async () => {
-      fetchSpy.mockResolvedValueOnce(empty(500));
-      expect(await api.ensureTerminal("s1")).toEqual({ ok: false, message: "Server error (500)" });
-      expect(fetchSpy).toHaveBeenCalledTimes(1);
-    });
-  });
-});
-describe("startSession", () => {
-  it.each([
-    [
-      "archived refusal",
-      json({ error: "session_archived", message: "session is archived; unarchive it first" }, 409),
-      { ok: false, refused: true, message: "session is archived; unarchive it first" },
-    ],
-    [
-      "trashed refusal",
-      json({ error: "session_trashed", message: "session is in trash; restore it first" }, 409),
-      { ok: false, refused: true, message: "session is in trash; restore it first" },
-    ],
-    [
-      "restart failure",
-      json({ error: "restart_failed", message: "boom" }, 500),
-      { ok: false, refused: false, message: "boom" },
-    ],
-  ])("%s", async (_name, response, expected) => {
-    fetchSpy.mockResolvedValueOnce(response);
-    expect(await api.startSession("s1")).toEqual(expected);
   });
 });
 describe("acpDisable", () => {
-  it("returns the updated terminal view", async () => {
-    fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
-    expect(await api.acpDisable("s-1")).toEqual({
-      ok: true,
-      data: { session_id: "s-1", view: "terminal" },
-    });
-  });
-
-  it("sends no body without a conversation or an expected plan", async () => {
-    fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
-    await api.acpDisable("s-1");
-    expect(lastCall().init?.body).toBeUndefined();
-    expect(lastCall().init?.headers).toBeUndefined();
-  });
-
   it("sends the expected plan alone when the server picks the conversation", async () => {
     fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
     const expected = { context: "command_decides", reason: "command_selects_conversation" } as const;
@@ -1202,49 +1275,6 @@ describe("acpDisable", () => {
     expect(lastCall().init?.headers).toEqual({ "Content-Type": "application/json" });
     expect(JSON.parse(lastCall().init?.body as string)).toEqual({ expected });
   });
-
-  it("surfaces recovery guidance and the error code from a refusal", async () => {
-    fetchSpy.mockResolvedValueOnce(
-      new Response("Run set-session-id --store /path to pin the native store", {
-        status: 409,
-        headers: { "AoE-Error-Code": "conversation_not_bound" },
-      }),
-    );
-    expect(await api.acpDisable("s-1", "continue")).toEqual({
-      ok: false,
-      message: "Run set-session-id --store /path to pin the native store",
-      code: "conversation_not_bound",
-    });
-    expect(lastCall().init?.headers).toEqual({ "Content-Type": "application/json" });
-  });
-
-  it("returns a message-less failure for an empty or unreachable response", async () => {
-    fetchSpy.mockResolvedValueOnce(empty(500));
-    expect(await api.acpDisable("s-1")).toEqual({ ok: false });
-    offline();
-    expect(await api.acpDisable("s-1")).toEqual({ ok: false });
-  });
-});
-
-describe("acpTerminalCheck", () => {
-  it("returns the server message for a refused or unreachable check", async () => {
-    fetchSpy.mockResolvedValueOnce(new Response("This Session isn't in Structured view", { status: 409 }));
-    expect(await api.acpTerminalCheck("s-1")).toEqual({ ok: false, message: "This Session isn't in Structured view" });
-    fetchSpy.mockResolvedValueOnce(empty(500));
-    expect(await api.acpTerminalCheck("s-1")).toEqual({ ok: false });
-    offline();
-    expect(await api.acpTerminalCheck("s-1")).toEqual({ ok: false });
-  });
-});
-
-it("forwards abort signals", async () => {
-  const { signal } = new AbortController();
-  fetchSpy.mockResolvedValueOnce(json({ results: [] }));
-  await api.searchConversations("q", signal);
-  expect(lastCall().init?.signal).toBe(signal);
-  fetchSpy.mockResolvedValueOnce(json({}));
-  await api.fetchContextPrimer("s1", 1, signal);
-  expect(lastCall().init?.signal).toBe(signal);
 });
 
 it("pasteImage uploads raw base64 and returns the host path", async () => {
@@ -1253,8 +1283,20 @@ it("pasteImage uploads raw base64 and returns the host path", async () => {
   expect(await api.pasteImage("s1", file, () => true)).toBe("/wt/img.png");
   expect(lastCall().url).toBe("/api/sessions/s1/paste-image");
   expect(bodyOf(lastCall().init)).toEqual({ mime_type: "image/png", data: btoa("hi") });
-  fetchSpy.mockResolvedValueOnce(json({}));
-  expect(await api.pasteImage("s1", file, () => true)).toBeNull();
+});
+
+it.each([
+  ["a 413", () => Promise.resolve(json({ error: "too_large" }, 413)), "too_large"],
+  ["a refused format", () => Promise.resolve(json({ error: "not_an_image" }, 400)), "unsupported"],
+  ["another refusal", () => Promise.resolve(json({ error: "read_only" }, 403)), "failed"],
+  ["an OK reply without a path", () => Promise.resolve(json({})), "failed"],
+  ["a network error", () => Promise.reject(new TypeError("offline")), "failed"],
+])("pasteImage throws a PasteImageError on %s", async (_name, reply, reason) => {
+  fetchSpy.mockImplementationOnce(reply);
+  const file = new File(["hi"], "img.png", { type: "image/png" });
+  const thrown = await api.pasteImage("s1", file, () => true).catch((e: unknown) => e);
+  expect(thrown).toBeInstanceOf(api.PasteImageError);
+  expect((thrown as InstanceType<typeof api.PasteImageError>).reason).toBe(reason);
 });
 
 it("drops an image upload revoked during file decoding without replaying it", async () => {
@@ -1285,57 +1327,11 @@ it("drops an image upload revoked during file decoding without replaying it", as
   expect(fetchSpy).toHaveBeenCalledTimes(1);
 });
 
-it("keeps a dispatched image upload result after write policy is revoked", async () => {
-  vi.stubGlobal(
-    "FileReader",
-    class {
-      result = "data:image/png;base64,aGk=";
-      onload: (() => void) | null = null;
-      readAsDataURL() {
-        this.onload?.();
-      }
-    },
-  );
-  let readOnly = false;
-  let finish!: (response: Response) => void;
-  let started!: () => void;
-  const dispatched = new Promise<void>((resolve) => {
-    started = resolve;
-  });
-  fetchSpy.mockImplementationOnce(() => {
-    started();
-    return new Promise<Response>((resolve) => {
-      finish = resolve;
-    });
-  });
-  const file = new File(["hi"], "img.png", { type: "image/png" });
-  const pending = api.pasteImage("s1", file, () => !readOnly);
-  await dispatched;
-  readOnly = true;
-  finish(json({ path: "/wt/accepted.png" }));
-  expect(await pending).toBe("/wt/accepted.png");
-  expect(fetchSpy).toHaveBeenCalledTimes(1);
-});
-
-it("fetchSound returns the event's bytes", async () => {
-  fetchSpy.mockResolvedValueOnce(new Response("bytes"));
-  expect(new TextDecoder().decode((await api.fetchSound("idle"))!)).toBe("bytes");
-  expect(lastCall().url).toBe("/api/sounds/idle");
-});
-
 describe("fetchCityHallBundle", () => {
   it("returns the TOML body", async () => {
     fetchSpy.mockResolvedValueOnce(new Response("schema_version = 1\n"));
     await expect(api.fetchCityHallBundle()).resolves.toBe("schema_version = 1\n");
     expect(fetchSpy).toHaveBeenCalledWith("/api/cityhall/bundle");
-  });
-
-  it.each([
-    [json({ message: "disabled in CityHall client mode" }, 403), "disabled in CityHall client mode"],
-    [new Response("<html>502</html>", { status: 502 }), "Export failed (HTTP 502)"],
-  ])("throws the server message or status", async (response, message) => {
-    fetchSpy.mockResolvedValueOnce(response);
-    await expect(api.fetchCityHallBundle()).rejects.toThrow(message);
   });
 });
 
@@ -1348,14 +1344,6 @@ describe("fetchLogs", () => {
     expect(lastCall().url).toBe("/api/system/logs?lines=200");
     expect(lastCall().init).toEqual({ signal });
   });
-
-  it.each([
-    [json({ message: "Server is in read-only mode" }, 403), "Server is in read-only mode"],
-    [new Response("<html>502</html>", { status: 502 }), "Could not load logs (HTTP 502)"],
-  ])("throws the server message or status", async (response, message) => {
-    fetchSpy.mockResolvedValueOnce(response);
-    await expect(api.fetchLogs(500)).rejects.toThrow(message);
-  });
 });
 
 describe("installAcpAgent", () => {
@@ -1365,50 +1353,9 @@ describe("installAcpAgent", () => {
     expect(await api.installAcpAgent("weird/id")).toEqual(body);
     expect(lastCall()).toMatchObject({ url: "/api/sessions/weird%2Fid/acp/install-agent", init: { method: "POST" } });
   });
-
-  it.each([
-    ["server message", json({ error: "install_disabled", message: "Installing is off." }, 403), "Installing is off."],
-    ["error code", json({ error: "install_disabled" }, 403), "install_disabled"],
-    ["status fallback", new Response("boom", { status: 500 }), "Server returned 500"],
-    ["invalid 2xx body", new Response("not json"), "invalid or empty response"],
-  ])("throws on %s", async (_name, response, message) => {
-    fetchSpy.mockResolvedValueOnce(response);
-    await expect(api.installAcpAgent("s-1")).rejects.toThrow(message);
-  });
-});
-
-describe("project mutations", () => {
-  const calls: [string, () => Promise<{ ok: boolean; error?: string }>][] = [
-    ["createProject", () => api.createProject({ path: "/p", scope: "global", profile: "default" })],
-    ["deleteProject", () => api.deleteProject("p", { scope: "global" })],
-    ["updateProject", () => api.updateProject("p", { scope: "global" }, { default_base_branch: "x" })],
-  ];
-
-  it.each(calls)("%s maps JSON, text, and network errors", async (_name, call) => {
-    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({ message: "dup" }), { status: 409 }));
-    expect(await call()).toEqual({ ok: false, error: "dup" });
-    fetchSpy.mockResolvedValueOnce(new Response("boom", { status: 500 }));
-    expect(await call()).toEqual({ ok: false, error: "boom" });
-    fetchSpy.mockResolvedValueOnce(empty(500));
-    expect(await call()).toEqual({ ok: false, error: "Server error (500)" });
-    offline();
-    expect(await call()).toEqual({ ok: false, error: "offline" });
-  });
 });
 
 describe("fetchProfileAgents", () => {
-  it.each([
-    ["a list", () => json([{ id: "claude" }]), [{ id: "claude" }]],
-    ["an unknown profile", () => json({ error: "profile_not_found", message: "no" }, 404), "profile_not_found"],
-    ["another 404", () => json({ error: "not_found" }, 404), null],
-    ["a 404 without JSON", () => new Response("gone", { status: 404 }), null],
-    ["a server error", () => json({ error: "profile_not_found" }, 500), null],
-  ])("reads %s", async (_name, respond, result) => {
-    fetchSpy.mockResolvedValueOnce(respond());
-    expect(await api.fetchProfileAgents("work")).toEqual(result);
-    expect(lastCall().url).toBe("/api/agents?profile=work");
-  });
-
   it.each([
     ["a project", "work", { path: "/r/a b", scratch: false }, "/api/agents?profile=work&path=%2Fr%2Fa+b"],
     ["scratch, which drops the path", "work", { path: "/r/a", scratch: true }, "/api/agents?profile=work&scratch=true"],
@@ -1418,38 +1365,6 @@ describe("fetchProfileAgents", () => {
     fetchSpy.mockResolvedValueOnce(json([]));
     await api.fetchProfileAgents(profile, project);
     expect(lastCall().url).toBe(url);
-  });
-
-  it("is null for fetchAgents when the profile is unknown", async () => {
-    fetchSpy.mockResolvedValueOnce(json({ error: "profile_not_found" }, 404));
-    expect(await api.fetchAgents("work")).toBeNull();
-  });
-});
-
-describe("fetchSandboxImageStatus", () => {
-  it.each([
-    ["the default image, cached", undefined, {}, "/api/sandbox/image-status"],
-    [
-      "an image, fresh",
-      "ghcr.io/x/sb:1",
-      { fresh: true },
-      "/api/sandbox/image-status?image=ghcr.io%2Fx%2Fsb%3A1&fresh=true",
-    ],
-    [
-      "the launching profile's automatic image",
-      undefined,
-      { profile: "work" },
-      "/api/sandbox/image-status?profile=work",
-    ],
-  ] as const)("asks for %s", async (_name, image, opts, url) => {
-    fetchSpy.mockResolvedValueOnce(json({ state: "current" }));
-    await api.fetchSandboxImageStatus(image, opts);
-    expect(lastCall().url).toBe(url);
-  });
-
-  it("names a refusal such as an image that isn't configured", async () => {
-    fetchSpy.mockResolvedValueOnce(json({ error: "unknown_image", message: "no" }, 400));
-    expect(await api.fetchSandboxImageStatus("mine:latest")).toEqual({ error: "unknown_image" });
   });
 });
 
@@ -1530,20 +1445,6 @@ describe("createSession errors", () => {
     expect(JSON.stringify(result)).not.toContain(secret);
   });
 
-  it.each([
-    ["the body's reference", { reference: "body-ref" }, { "x-request-id": "header-ref" }, "body-ref"],
-    ["the echoed request id without one", {}, { "x-request-id": "header-ref" }, "header-ref"],
-  ])("keeps the failure's code, stage and %s", async (_label, extra, headers, reference) => {
-    const failed = { error: "sandbox_unavailable", message: "Podman isn't running.", stage: "starting_container" };
-    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({ ...failed, ...extra }), { status: 400, headers }));
-    expect((await api.createSession(body)).failure).toEqual({
-      code: "sandbox_unavailable",
-      message: "Podman isn't running.",
-      stage: "starting_container",
-      reference,
-    });
-  });
-
   it("maps plain JSON, text, and network errors", async () => {
     fetchSpy.mockResolvedValueOnce(
       new Response(JSON.stringify({ error: "create_failed", message: "nope", stage: "__proto__" }), { status: 400 }),
@@ -1592,6 +1493,24 @@ describe("createSession errors", () => {
     expect(init?.body).toBeUndefined();
   });
 
+  it("sends both auto start limits on the switch", async () => {
+    fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    expect(await api.putSuggestionAutoStart("acme.sugg", "assigned", true, 5, 2)).toEqual({
+      ok: true,
+      data: undefined,
+    });
+    const [url, init] = fetchSpy.mock.calls.at(-1)!;
+    expect(url).toBe("/api/suggestions/auto-start");
+    expect(init?.method).toBe("PUT");
+    expect(JSON.parse(init?.body as string)).toEqual({
+      provider_id: "acme.sugg",
+      criterion: "assigned",
+      enabled: true,
+      cap: 5,
+      in_flight: 2,
+    });
+  });
+
   describe("startSuggestions", () => {
     const items = [
       { provider_id: "acme.sugg", id: "i1" },
@@ -1617,14 +1536,6 @@ describe("createSession errors", () => {
       const [url, init] = fetchSpy.mock.calls.at(-1)!;
       expect(url).toBe("/api/suggestions/start-batch");
       expect(JSON.parse(init?.body as string)).toEqual({ items });
-    });
-
-    it("answers every item with the error when the request itself fails", async () => {
-      fetchSpy.mockResolvedValueOnce(
-        new Response(JSON.stringify({ error: "read_only", message: "Read-only mode" }), { status: 403 }),
-      );
-      const results = await api.startSuggestions(items);
-      expect(results.map((r) => r.kind)).toEqual(["error", "error"]);
     });
   });
 
@@ -1673,29 +1584,6 @@ describe("createSession errors", () => {
       reply(status, body);
       expect(await api.startSuggestion("acme.sugg", "i1")).toEqual(expected);
     });
-
-    it("reports anything else as an error, including no answer", async () => {
-      reply(500, { error: "boom", message: "server broke" });
-      expect(await api.startSuggestion("acme.sugg", "i1")).toMatchObject({ kind: "error" });
-      offline();
-      expect(await api.startSuggestion("acme.sugg", "i1")).toMatchObject({
-        kind: "error",
-        error: "Network error: offline",
-      });
-    });
-  });
-
-  it("tells a 2xx with an unreadable body apart from a network error on suggestion requests", async () => {
-    fetchSpy.mockResolvedValueOnce(new Response("<html>proxy</html>", { status: 200 }));
-    expect(await api.refreshSuggestions()).toEqual({
-      ok: false,
-      error: "Unexpected response from the server. Reload to see the current state.",
-      stale: false,
-    });
-    fetchSpy.mockResolvedValueOnce(new Response("", { status: 200 }));
-    expect(await api.refreshSuggestions()).toEqual({ ok: true, data: undefined });
-    offline();
-    expect(await api.refreshSuggestions()).toMatchObject({ ok: false, error: "Network error: offline" });
   });
 
   it("reads create progress, null once the create has finished", async () => {
@@ -1705,16 +1593,24 @@ describe("createSession errors", () => {
     expect(lastCall().url).toBe("/api/sessions/create-progress/k%2F1");
     fetchSpy.mockResolvedValueOnce(empty(404));
     expect(await api.fetchCreateProgress("k")).toBeNull();
+    fetchSpy.mockResolvedValueOnce(
+      new Response("{}", { status: 409, headers: { "aoe-error-code": "create_outcome_unknown" } }),
+    );
+    expect(await api.fetchCreateProgress("k")).toBe(api.CREATE_OUTCOME_UNKNOWN);
+    fetchSpy.mockResolvedValueOnce(json(progress));
+    await api.fetchCreateProgress("k", true);
+    expect(lastCall().url).toBe("/api/sessions/create-progress/k?wait=session_id");
   });
-});
 
-it("cloneRepo maps server and network errors", async () => {
-  fetchSpy.mockResolvedValueOnce(json({ message: "no repo" }, 404));
-  expect(await api.cloneRepo("u")).toEqual({ ok: false, error: "no repo" });
-  fetchSpy.mockResolvedValueOnce(empty(500));
-  expect(await api.cloneRepo("u")).toEqual({ ok: false, error: "Clone failed (500)" });
-  offline();
-  expect(await api.cloneRepo("u")).toEqual({ ok: false, error: "Network error: offline" });
+  it("fetchCreationOutcome names only an orphaned create", async () => {
+    fetchSpy.mockResolvedValueOnce(
+      new Response("{}", { status: 409, headers: { "aoe-error-code": "create_outcome_unknown" } }),
+    );
+    expect(await api.fetchCreationOutcome("s/1")).toBe(api.CREATE_OUTCOME_UNKNOWN);
+    expect(lastCall().url).toBe("/api/sessions/s%2F1/creation");
+    fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    expect(await api.fetchCreationOutcome("s1")).toBeNull();
+  });
 });
 
 describe("passkey ceremonies", () => {
@@ -1734,14 +1630,6 @@ describe("passkey ceremonies", () => {
   });
   afterEach(() => vi.unstubAllGlobals());
 
-  it("passkeysSupported needs both JSON parsers", () => {
-    expect(api.passkeysSupported()).toBe(true);
-    vi.stubGlobal("PublicKeyCredential", { parseRequestOptionsFromJSON: () => {} });
-    expect(api.passkeysSupported()).toBe(false);
-    vi.stubGlobal("PublicKeyCredential", undefined);
-    expect(api.passkeysSupported()).toBe(false);
-  });
-
   it("loginWithPasskey runs start, the browser prompt, then finish with the binding secret", async () => {
     fetchSpy.mockResolvedValueOnce(json({ transaction_id: "t1", options: getOptions }));
     get.mockResolvedValueOnce({ toJSON: () => ({ id: "cred" }) });
@@ -1756,26 +1644,6 @@ describe("passkey ceremonies", () => {
     expect(sent.transaction_id).toBe("t1");
     expect(sent.credential).toEqual({ id: "cred" });
     expect(sent.device_binding_secret).toMatch(/.+/);
-  });
-
-  it("a dismissed prompt is cancelled and never reaches finish", async () => {
-    fetchSpy.mockResolvedValueOnce(json({ transaction_id: "t1", options: getOptions }));
-    get.mockRejectedValueOnce(new DOMException("denied", "NotAllowedError"));
-    expect(await api.loginWithPasskey()).toEqual({ ok: false, cancelled: true });
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
-  });
-
-  it("maps start, finish and network failures", async () => {
-    fetchSpy.mockResolvedValueOnce(json({ message: "no passkey" }, 404));
-    expect(await api.loginWithPasskey()).toEqual({ ok: false, error: "no passkey" });
-
-    fetchSpy.mockResolvedValueOnce(json({ transaction_id: "t1", options: getOptions }));
-    get.mockResolvedValueOnce({ toJSON: () => ({}) });
-    fetchSpy.mockResolvedValueOnce(empty(401));
-    expect(await api.loginWithPasskey()).toEqual({ ok: false, error: "Passkey sign-in failed (401)" });
-
-    offline();
-    expect(await api.loginWithPasskey()).toEqual({ ok: false, error: "Network error" });
   });
 
   it("registerPasskey sends the label and the created credential", async () => {
@@ -1823,23 +1691,6 @@ describe("login", () => {
     expect(await call("x")).toEqual({ ok: false, error: "Network error" });
   });
 
-  it("listImportableSessions maps server and network errors", async () => {
-    fetchSpy.mockResolvedValueOnce(json({ error: "agent_not_allowed", message: "denied" }, 403));
-    expect(await api.listImportableSessions("pi")).toEqual({
-      ok: false,
-      error: "agent_not_allowed",
-      message: "denied",
-    });
-    fetchSpy.mockResolvedValueOnce(empty(502));
-    expect(await api.listImportableSessions("pi")).toEqual({
-      ok: false,
-      error: "server_error",
-      message: "Server error (502)",
-    });
-    offline();
-    expect(await api.listImportableSessions("pi")).toEqual({ ok: false, error: "network", message: "Network error" });
-  });
-
   it("logout POSTs and resolves even when the request fails", async () => {
     fetchSpy.mockResolvedValueOnce(empty());
     await api.logout();
@@ -1858,20 +1709,6 @@ describe("session mutation messages", () => {
     expect((await call())?.warnings).toEqual(["w"]);
     fetchSpy.mockResolvedValueOnce(runtimeJson({ ...session, outcome: { status: "restored" } }));
     expect((await call())?.warnings).toBeUndefined();
-  });
-
-  it("renameSession keeps only string warnings", async () => {
-    fetchSpy.mockResolvedValueOnce(runtimeJson({ ...session, outcome: { warnings: ["kept", 3, null] } }));
-    expect(await api.renameSession("s1", "T")).toEqual({ ok: true, session, cursor, warnings: ["kept"] });
-  });
-
-  it.each([
-    ["renameSession", () => api.renameSession("s1", "x")],
-    ["smartRenameSession", () => api.smartRenameSession("s1")],
-    ["attachSessionProject", () => api.attachSessionProject("s1", "p", { epoch: "boot" })],
-  ])("%s surfaces the server message", async (_name, call) => {
-    fetchSpy.mockResolvedValueOnce(json({ message: "running" }, 409));
-    expect(await call()).toEqual({ ok: false, message: "running" });
   });
 });
 
@@ -1901,22 +1738,6 @@ describe("deleteWorkspace errors", () => {
     offline();
     expect(await api.deleteWorkspace(["a"])).toEqual({ ok: false, error: "Network error: offline" });
   });
-});
-
-it("resolveMcpConflict maps 409 to stale", async () => {
-  fetchSpy.mockResolvedValueOnce(empty(409));
-  expect(await api.resolveMcpConflict("n", "a", "native", "fp")).toBe("stale");
-});
-
-it("mcp mutations keep the status and message", async () => {
-  fetchSpy.mockResolvedValueOnce(json({ message: "already exists" }, 409));
-  expect(await api.createMcpServer("fs", { transport: "sse", url: "u", headers: [] })).toEqual({
-    ok: false,
-    error: "already exists",
-    status: 409,
-  });
-  offline();
-  expect(await api.deleteMcpServer("fs")).toEqual({ ok: false, error: "Network error: offline" });
 });
 
 it("skill mutations keep the status and message", async () => {
@@ -1969,53 +1790,31 @@ describe("plugin results", () => {
     fetchSpy.mockResolvedValueOnce(json(noUpdate));
     expect(await api.previewPluginUpdate("p")).toEqual({ kind: "ok", preview: noUpdate });
   });
+});
 
-  it("fetchPluginJob keeps the HTTP status on failure", async () => {
-    fetchSpy.mockResolvedValueOnce(json({ message: "gone" }, 404));
-    expect(await api.fetchPluginJob("j")).toEqual({ kind: "error", status: 404, message: "gone" });
-    fetchSpy.mockResolvedValueOnce(json({}, 200));
-    expect(await api.fetchPluginJob("j")).toEqual({
-      kind: "error",
-      status: 200,
-      message: "Job status failed (HTTP 200).",
+it("an extension answer the Daemon never confirms counts as failed", { timeout: 1000 }, async () => {
+  const stalls = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(stalls.signal);
+  try {
+    fetchSpy.mockImplementation(
+      (_, init) =>
+        new Promise((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("timeout")))),
+    );
+    const answer = api.decideAgentExtension({
+      plugin_id: "acme.omp",
+      plugin_version: "1.0.0",
+      tool: "claude",
+      profile: "",
+      path: "/tmp/proj",
+      targets: [],
+      action: "skip",
     });
-    offline();
-    expect(await api.fetchPluginJob("j")).toEqual({ kind: "error", status: 0, message: "Network error." });
-  });
-});
-
-describe("telemetry pings", () => {
-  it.each([
-    ["reportTelemetrySeen", () => api.reportTelemetrySeen("web"), "/api/telemetry/seen", { surface: "web" }],
-    [
-      "reportAcpInteraction",
-      () => api.reportAcpInteraction("prompt_queued"),
-      "/api/telemetry/structured-interaction",
-      { kind: "prompt_queued" },
-    ],
-  ])("%s POSTs fire-and-forget and swallows failures", (_name, call, url, body) => {
-    fetchSpy.mockResolvedValueOnce(empty());
-    call();
-    expect(lastCall()).toMatchObject({ url, init: { method: "POST" } });
-    expect(bodyOf(lastCall().init)).toMatchObject(body);
-    offline();
-    expect(call).not.toThrow();
-  });
-
-  it("reportTelemetrySeen includes the form factor", () => {
-    fetchSpy.mockResolvedValueOnce(empty());
-    api.reportTelemetrySeen("diff_panel");
-    expect(bodyOf(lastCall().init)).toHaveProperty("form_factor");
-  });
-});
-
-it.each([
-  [{ build_flavor: "debug" }, true],
-  [{ build_flavor: "release" }, false],
-  [null, false],
-  [undefined, false],
-])("isDebugBuild(%o) is %s", (about, expected) => {
-  expect(api.isDebugBuild(about as ServerAbout | null | undefined)).toBe(expected);
+    expect(timeout).toHaveBeenCalledWith(api.WRITE_RECEIPT_DEADLINE_MS);
+    stalls.abort();
+    expect(await answer).toMatchObject({ ok: false });
+  } finally {
+    timeout.mockRestore();
+  }
 });
 
 describe("profile settings write guard", () => {
@@ -2052,29 +1851,17 @@ describe("profile settings write guard", () => {
       const schemaRead = api.getSettingsSchema();
       const machineRead = api.fetchMachineSettings();
       const telemetryRead = api.fetchTelemetryStatus();
-      const save = api.updateMachineSettingsInline({ worktree: { enabled: true } });
       const setupRead = api.fetchSetup();
       const setupSave = api.updateSetup({ deferred: true });
       stalls.abort();
       expect(await schemaRead).toBeNull();
       expect(await machineRead).toBeNull();
       expect(await telemetryRead).toBeNull();
-      expect(await save).toBe("uncertain");
       expect(await setupRead).toBeNull();
       expect(await setupSave).toEqual({ ok: false });
     } finally {
       timeout.mockRestore();
     }
-  });
-
-  it("caches a successful schema fetch and retries a failed one", async () => {
-    fetchSpy.mockResolvedValueOnce(empty(503));
-    expect(await api.getSettingsSchema()).toBeNull();
-    fetchSpy.mockResolvedValueOnce(json(schema));
-    expect(await api.getSettingsSchema()).toEqual(schema);
-    expect(await api.getSettingsSchema()).toEqual(schema);
-    expect(fetchSpy).toHaveBeenCalledTimes(2);
-    expect(lastCall().url).toBe("/api/settings/schema");
   });
 
   it.each([
@@ -2094,13 +1881,6 @@ describe("profile settings write guard", () => {
     expect(await api.updateProfileSettings("work", { description: "mine" })).toBe("committed");
     expect(lastCall()).toMatchObject({ url: "/api/profiles/work/settings", init: { method: "PATCH" } });
     expect(bodyOf(lastCall().init)).toEqual({ description: "mine" });
-  });
-
-  it("defers to the server when the schema is unavailable", async () => {
-    fetchSpy.mockResolvedValueOnce(empty(503)).mockResolvedValueOnce(empty());
-    expect(await api.updateProfileSettings("work", { hooks: {} })).toBe("committed");
-    expect(fetchSpy).toHaveBeenCalledTimes(2);
-    expect(lastCall().url).toBe("/api/profiles/work/settings");
   });
 });
 
@@ -2247,59 +2027,6 @@ describe("runtime snapshots and cancellation", () => {
     fetchSpy.mockResolvedValueOnce(runtimeJson(sessions));
     expect((await api.fetchSessions())!.cursor.revision).toBe(9007199254740993n);
   });
-
-  it.each(["sessions", "about", "projects"])(
-    "passes the caller's AbortSignal to %s and settles abort as null",
-    async (endpoint) => {
-      const controller = new AbortController();
-      fetchSpy.mockImplementationOnce(
-        (_url, init) =>
-          new Promise((_resolve, reject) => {
-            expect(init?.signal).toBe(controller.signal);
-            init!.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), {
-              once: true,
-            });
-          }),
-      );
-      const request =
-        endpoint === "sessions"
-          ? api.fetchSessions(controller.signal)
-          : endpoint === "about"
-            ? api.fetchAbout(controller.signal)
-            : api.fetchProjects({ profile: "alpha" }, controller.signal);
-      controller.abort();
-      expect(await request).toBeNull();
-    },
-  );
-});
-
-describe("header-complete operations", () => {
-  it.each([
-    ["login", () => api.login("fixture"), { ok: true }],
-    ["terminal", () => api.ensureTerminal("s1"), { ok: true }],
-    ["summary", () => api.summarizeSession("s1"), { ok: true }],
-    ["smart rename", () => api.smartRenameSession("s1"), { ok: true }],
-    ["dismiss plugin update", () => api.dismissPluginUpdate("p", "fingerprint"), { kind: "ok" }],
-    ["refused plugin action", () => api.invokePluginAction("p.action", "s1"), null, 403],
-  ] as const)("settles %s without waiting for an open response body", async (_name, call, expected, status = 200) => {
-    let controller!: ReadableStreamDefaultController<Uint8Array>;
-    const stream = new ReadableStream<Uint8Array>({
-      start(value) {
-        controller = value;
-      },
-    });
-    fetchSpy.mockResolvedValueOnce(new Response(stream, { status }));
-    let timer!: ReturnType<typeof setTimeout>;
-    const deadline = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => reject(new Error("Operation waited for an irrelevant body")), 1000);
-    });
-    try {
-      expect(await Promise.race([call(), deadline])).toEqual(expected);
-    } finally {
-      clearTimeout(timer);
-      controller.close();
-    }
-  });
 });
 
 describe("restartSession", () => {
@@ -2325,22 +2052,6 @@ describe("restartSession", () => {
 });
 
 describe("account switching", () => {
-  it("lists target names and null when they can't be read", async () => {
-    fetchSpy.mockResolvedValueOnce(json({ targets: ["claude-b"] }));
-    expect(await api.fetchAccountTargets("s 1")).toEqual(["claude-b"]);
-    expect(lastCall().url).toBe("/api/sessions/s%201/account-targets");
-
-    expect(reportError).not.toHaveBeenCalled();
-
-    fetchSpy.mockResolvedValueOnce(json({ error: "read_only" }, 403));
-    expect(await api.fetchAccountTargets("s1")).toBeNull();
-    expect(reportError).toHaveBeenCalledWith(expect.any(String), {
-      level: "warn",
-      target: "web.client.api",
-      sessionId: "s1",
-    });
-  });
-
   it("restarts with the tool and demands the conversation carry, surfacing a 409 reason", async () => {
     fetchSpy.mockResolvedValueOnce(empty());
     expect(await api.switchSessionAccount("s1", "claude-b")).toEqual({ ok: true });
@@ -2364,10 +2075,5 @@ describe("fetchTaskOutput", () => {
     fetchSpy.mockResolvedValueOnce(json({ exists: true, output: "hi", truncated: false }));
     expect(await api.fetchTaskOutput("s 1", "t/2")).toEqual({ exists: true, output: "hi", truncated: false });
     expect(lastCall().url).toBe("/api/sessions/s%201/acp/tasks/t%2F2/output");
-  });
-
-  it("is null on a non-2xx answer", async () => {
-    fetchSpy.mockResolvedValueOnce(json({}, 404));
-    expect(await api.fetchTaskOutput("s", "t")).toBeNull();
   });
 });

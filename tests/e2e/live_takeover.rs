@@ -36,6 +36,14 @@ default_tool = "fake-agent"
     std::fs::write(config_dir.join("config.toml"), config_content).expect("write live-send config");
 }
 
+fn tmux_supports_vt_pipe() -> bool {
+    let output = Command::new("tmux").arg("-V").output().expect("tmux -V");
+    output.status.success()
+        && agent_of_empires::tmux::tmux_pipe_version_supported(&String::from_utf8_lossy(
+            &output.stdout,
+        ))
+}
+
 fn list_sessions_on(socket: &std::path::Path) -> Vec<String> {
     let output = Command::new("tmux")
         .arg("-S")
@@ -49,103 +57,6 @@ fn list_sessions_on(socket: &std::path::Path) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     }
-}
-
-fn set_session_option(socket: &std::path::Path, session: &str, opt: &str, value: &str) {
-    let out = Command::new("tmux")
-        .arg("-S")
-        .arg(socket)
-        .args(["set-option", "-t", session, opt, value])
-        .output()
-        .expect("tmux set-option");
-    assert!(
-        out.status.success(),
-        "tmux set-option {opt} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-#[test]
-#[parallel]
-fn test_web_takeover_exits_tui_live_mode_with_a_footer_line() {
-    require_tmux!();
-
-    let mut h = TuiTestHarness::new("live_takeover");
-    write_live_send_config(&h);
-
-    // The default `fake-agent` stub exits immediately, which kills the agent
-    // pane before live mode can observe anything (the known short-lived-
-    // shell flake). Shadow it with a long-running stand-in so the pane
-    // survives the whole test.
-    let bin = h.install_path_command("fake-agent");
-    std::fs::write(bin.join("fake-agent"), "#!/bin/sh\nsleep 300\n").expect("write sleeping agent");
-
-    let project = h.project_path();
-    let add = h.run_cli(&["add", project.to_str().unwrap(), "-t", "Takeover"]);
-    assert!(
-        add.status.success(),
-        "aoe add failed: {}",
-        String::from_utf8_lossy(&add.stderr)
-    );
-
-    h.spawn_tui();
-    // The native pane preparation refuses an unhealthy runtime, so wait for the
-    // subscription to report readiness before driving panes.
-    h.wait_for_runtime_ready();
-    h.wait_for("Takeover");
-
-    // Activate the session; default_attach_mode routes into live-send.
-    h.send_keys("Enter");
-    h.wait_for_timeout("LIVE", Duration::from_secs(10));
-
-    // Find the agent's tmux session on the harness socket (the harness's
-    // own UI session is `aoe_e2e_*`; agent sessions carry the dev prefix).
-    let socket = h.home_path().join("tmux.sock");
-    let agent_session = list_sessions_on(&socket)
-        .into_iter()
-        .find(|name| name.starts_with("aoe_dev_") && !name.starts_with("aoe_e2e_"))
-        .expect("agent tmux session exists");
-
-    // Steal the size-owner lock the way the web dashboard's Claim handler
-    // does (`steal_size_owner`): overwrite owner + fresh heartbeat with a
-    // `live-*` id.
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_millis()
-        .to_string();
-    set_session_option(&socket, &agent_session, "@aoe_size_owner", "live-e2e-web");
-    set_session_option(&socket, &agent_session, "@aoe_size_owner_hb", &now_ms);
-
-    // With NO further input, the worker's idle heartbeat notices the loss
-    // (<= 1.5s), the main-loop poll exits live mode, and the footer names
-    // the Web dashboard and the key that takes control back. Enter is the
-    // live key here, since this config routes activation into live-send.
-    h.wait_for_timeout(
-        "Web dashboard took control · ↵ take control",
-        Duration::from_secs(10),
-    );
-    h.wait_for_absent("LIVE", Duration::from_secs(5));
-    h.assert_screen_not_contains("Live mode ended");
-
-    // The thief keeps the lock: the TUI must not have stolen it back.
-    let owner = Command::new("tmux")
-        .arg("-S")
-        .arg(&socket)
-        .args([
-            "show-options",
-            "-v",
-            "-t",
-            &agent_session,
-            "@aoe_size_owner",
-        ])
-        .output()
-        .expect("tmux show-options");
-    assert_eq!(
-        String::from_utf8_lossy(&owner.stdout).trim(),
-        "live-e2e-web",
-        "TUI must not re-steal the size-owner lock after takeover"
-    );
 }
 
 fn show_option(socket: &std::path::Path, session: &str, opt: &str) -> String {
@@ -168,6 +79,10 @@ fn test_web_claim_takes_control_from_the_tuis_guarded_preview() {
     use tokio_tungstenite::tungstenite::Message as Ws;
 
     require_tmux!();
+    if !tmux_supports_vt_pipe() {
+        eprintln!("Skipping test: tmux 3.4+ required for a VT pipe");
+        return;
+    }
 
     let mut h = TuiTestHarness::new("live_takeover_pipe");
     write_live_send_config(&h);

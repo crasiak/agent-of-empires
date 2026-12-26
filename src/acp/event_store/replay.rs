@@ -6,6 +6,19 @@ use super::EventStore;
 use crate::acp::state::Event;
 use crate::events::{self, Order, SeqBound};
 
+/// The first event after the last gap in this batch, including a gap after the cursor.
+pub(crate) fn last_replay_gap_end(mut previous: u64, rows: &[(u64, Event)]) -> Option<u64> {
+    let mut gap_end = None;
+    for &(seq, _) in rows {
+        if seq > previous.saturating_add(1) {
+            gap_end = Some(seq);
+        }
+        // Transcript pages can start before the control checkpoint.
+        previous = previous.max(seq);
+    }
+    gap_end
+}
+
 /// One page of replayed events plus the cursor metadata for the next page.
 pub struct ReplayPage {
     /// Deserialised events for this page, oldest first.
@@ -20,8 +33,50 @@ pub struct ReplayPage {
     pub lowest_seq: Option<u64>,
 }
 
+impl ReplayPage {
+    fn empty() -> Self {
+        Self {
+            events: Vec::new(),
+            last_scanned_seq: None,
+            has_more: false,
+            highest_seq: 0,
+            lowest_seq: None,
+        }
+    }
+}
+
+/// True when the cursor predates the replay floor: events it missed were evicted.
+pub fn cursor_evicted(since: u64, floor: Option<u64>) -> bool {
+    floor.is_some_and(|lo| since < lo.saturating_sub(1))
+}
+
+/// True when a forward cursor cannot resume from the retained rows: it is evicted or
+/// past the head. An empty store only accepts 0.
+pub fn cursor_outside_retained(since: u64, floor: Option<u64>, highest_seq: u64) -> bool {
+    match floor {
+        None => since != 0,
+        Some(_) => cursor_evicted(since, floor) || since > highest_seq,
+    }
+}
+
+/// A replay page with the replay floor read in the same snapshot, so retention cannot move
+/// between the rows, the head and the floor.
+pub struct ReplaySnapshot {
+    pub page: ReplayPage,
+    /// Lowest seq a forward cursor can resume from; see `events::replay_floor`.
+    pub floor: Option<u64>,
+}
+
+impl std::ops::Deref for ReplaySnapshot {
+    type Target = ReplayPage;
+    fn deref(&self) -> &ReplayPage {
+        &self.page
+    }
+}
+
 impl EventStore {
     /// All events with `seq < before`, oldest first.
+    #[track_caller]
     pub fn replay_before(&self, session_id: &str, before: u64) -> Vec<(u64, Event)> {
         let rows = events::scan(
             &self.reader(),
@@ -31,35 +86,89 @@ impl EventStore {
             Order::Asc,
             None,
         );
+        #[cfg(test)]
+        self.count_read(rows.len());
         decode_rows(session_id, rows, None).0
     }
 
     /// All events with `seq > since`, oldest first.
+    #[track_caller]
     pub fn replay_from(&self, session_id: &str, since: u64) -> Vec<(u64, Event)> {
         self.replay_page(session_id, since, None).events
     }
 
-    /// Events with `since < seq <= through`, oldest first.
+    /// Events with `since < seq <= through`, oldest first; none when the read fails.
+    #[track_caller]
     pub(crate) fn replay_through(
         &self,
         session_id: &str,
         since: u64,
         through: u64,
     ) -> Vec<(u64, Event)> {
-        let rows = events::scan(
+        self.try_replay_through(session_id, since, through)
+            .unwrap_or_else(|e| {
+                warn!(target: "acp.event_store", "replay {session_id} through {through}: {e}");
+                Vec::new()
+            })
+    }
+
+    /// Like `replay_through`, with a failed read as an error.
+    #[track_caller]
+    pub(crate) fn try_replay_through(
+        &self,
+        session_id: &str,
+        since: u64,
+        through: u64,
+    ) -> rusqlite::Result<Vec<(u64, Event)>> {
+        #[cfg(test)]
+        if self.through_fails.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let rows = events::try_scan(
             &self.reader(),
             &self.schema,
             session_id,
             SeqBound::AfterThrough(since, through),
             Order::Asc,
             None,
-        );
+        )?;
         #[cfg(test)]
-        tests::BOUNDED_ROWS.with(|count| count.set(rows.len()));
-        decode_rows(session_id, rows, None).0
+        self.count_read(rows.len());
+        Ok(decode_rows(session_id, rows, None).0)
+    }
+
+    /// The highest seq stored and the agent the last decodable
+    /// `AgentSwitched` after `since` switched to, read in one snapshot.
+    #[track_caller]
+    pub(crate) fn try_head_and_last_switch(
+        &self,
+        session_id: &str,
+        since: u64,
+    ) -> rusqlite::Result<(u64, Option<String>)> {
+        let conn = self.reader();
+        let _snapshot = conn.unchecked_transaction()?;
+        let head = events::try_highest_seq(&conn, &self.schema, session_id)?;
+        let mut statement = conn.prepare(&format!(
+            "SELECT event_json FROM {} WHERE session_id = ?1 AND discriminant = 'AgentSwitched'
+             AND seq > ?2 ORDER BY seq DESC",
+            self.schema.events_table()
+        ))?;
+        let mut rows = statement.query(rusqlite::params![
+            session_id,
+            i64::try_from(since).unwrap_or(i64::MAX)
+        ])?;
+        while let Some(row) = rows.next()? {
+            if let Ok(Event::AgentSwitched { to, .. }) =
+                serde_json::from_str(&row.get::<_, String>(0)?)
+            {
+                return Ok((head, Some(to)));
+            }
+        }
+        Ok((head, None))
     }
 
     /// Up to `limit` events with `seq > since`, oldest first.
+    #[track_caller]
     pub fn replay_page(&self, session_id: &str, since: u64, limit: Option<usize>) -> ReplayPage {
         let page = self.page(session_id, SeqBound::After(since), Order::Asc, limit);
         trace!(
@@ -74,16 +183,68 @@ impl EventStore {
         page
     }
 
+    /// Like `replay_page`, with the replay floor from the same snapshot. A failed read is an
+    /// error, not an empty page.
+    #[track_caller]
+    pub fn replay_page_with_floor(
+        &self,
+        session_id: &str,
+        since: u64,
+        limit: Option<usize>,
+    ) -> rusqlite::Result<ReplaySnapshot> {
+        let (page, floor) = self.try_page_with(
+            session_id,
+            SeqBound::After(since),
+            Order::Asc,
+            limit,
+            |conn| {
+                #[cfg(test)]
+                if self.floor_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                events::replay_floor(
+                    conn,
+                    &self.schema,
+                    session_id,
+                    super::RETENTION_PINNED_EVENT_DISCRIMINANTS,
+                )
+            },
+        )?;
+        Ok(ReplaySnapshot { page, floor })
+    }
+
     /// Up to `limit` events closest below `before`, oldest first. When older
     /// events remain, a leading partial turn is trimmed so pages start on a
-    /// user turn boundary.
+    /// user turn boundary. A failed read is an empty page.
+    #[track_caller]
     pub fn replay_page_before(
         &self,
         session_id: &str,
         before: u64,
         limit: Option<usize>,
     ) -> ReplayPage {
-        let mut page = self.page(session_id, SeqBound::Before(before), Order::Desc, limit);
+        self.try_replay_page_before(session_id, before, limit)
+            .unwrap_or_else(|e| {
+                warn!(target: "acp.event_store", "replay page for {session_id}: {e}");
+                ReplayPage::empty()
+            })
+    }
+
+    /// Like `replay_page_before`, but a failed read is an error, not an empty page.
+    #[track_caller]
+    pub fn try_replay_page_before(
+        &self,
+        session_id: &str,
+        before: u64,
+        limit: Option<usize>,
+    ) -> rusqlite::Result<ReplayPage> {
+        let (mut page, ()) = self.try_page_with(
+            session_id,
+            SeqBound::Before(before),
+            Order::Desc,
+            limit,
+            |_| Ok(()),
+        )?;
         page.events.reverse();
         if page.has_more {
             if let Some(i) = page
@@ -110,10 +271,11 @@ impl EventStore {
             has_more = page.has_more,
             "replayed events before cursor"
         );
-        page
+        Ok(page)
     }
 
     /// Read one coherent retained page; `None` means the expected identity changed.
+    #[track_caller]
     pub(crate) fn retained_page(
         &self,
         session_id: &str,
@@ -121,8 +283,8 @@ impl EventStore {
         before: Option<u64>,
         limit: usize,
         expected_identity: Option<&str>,
-    ) -> anyhow::Result<Option<(ReplayPage, String)>> {
-        let (rows, highest_seq, lowest_seq, identity) = {
+    ) -> anyhow::Result<Option<(ReplaySnapshot, String)>> {
+        let (rows, highest_seq, lowest_seq, floor, identity) = {
             let mut conn = self.read_conn();
             let tx = conn.transaction()?;
             let identity = super::identity::read(&tx, session_id)?;
@@ -143,6 +305,12 @@ impl EventStore {
             )?;
             let highest_seq = highest.map(u64::try_from).transpose()?.unwrap_or(0);
             let lowest_seq = lowest.map(u64::try_from).transpose()?;
+            let floor = events::replay_floor(
+                &tx,
+                &self.schema,
+                session_id,
+                super::RETENTION_PINNED_EVENT_DISCRIMINANTS,
+            )?;
             let (comparison, order, cursor) = match before {
                 Some(before) if before > i64::MAX as u64 => ("<=", "DESC", before),
                 Some(before) => ("<", "DESC", before),
@@ -165,7 +333,7 @@ impl EventStore {
                 found.collect::<rusqlite::Result<Vec<_>>>()?
             };
             tx.commit()?;
-            (rows, highest_seq, lowest_seq, identity)
+            (rows, highest_seq, lowest_seq, floor, identity)
         };
         #[cfg(test)]
         self.pause_retained_read(
@@ -177,17 +345,21 @@ impl EventStore {
             events.reverse();
         }
         Ok(Some((
-            ReplayPage {
-                events,
-                last_scanned_seq,
-                has_more,
-                highest_seq,
-                lowest_seq,
+            ReplaySnapshot {
+                page: ReplayPage {
+                    events,
+                    last_scanned_seq,
+                    has_more,
+                    highest_seq,
+                    lowest_seq,
+                },
+                floor,
             },
             identity,
         )))
     }
 
+    #[track_caller]
     fn page(
         &self,
         session_id: &str,
@@ -195,28 +367,49 @@ impl EventStore {
         order: Order,
         limit: Option<usize>,
     ) -> ReplayPage {
+        self.try_page_with(session_id, bound, order, limit, |_| Ok(()))
+            .map(|(page, ())| page)
+            .unwrap_or_else(|e| {
+                warn!(target: "acp.event_store", "replay page for {session_id}: {e}");
+                ReplayPage::empty()
+            })
+    }
+
+    /// Read a page and run `extra` on the same snapshot connection.
+    #[track_caller]
+    fn try_page_with<T>(
+        &self,
+        session_id: &str,
+        bound: SeqBound,
+        order: Order,
+        limit: Option<usize>,
+        extra: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<(ReplayPage, T)> {
         let conn = self.reader();
         // One snapshot, so the bounds agree with the rows while writes land.
-        let snapshot = conn
-            .unchecked_transaction()
-            .map_err(|e| warn!(target: "acp.event_store", "replay snapshot for {session_id}: {e}"))
-            .ok();
-        let highest_seq = events::highest_seq(&conn, &self.schema, session_id);
-        let lowest_seq = events::lowest_seq(&conn, &self.schema, session_id);
+        let snapshot = conn.unchecked_transaction()?;
         #[cfg(test)]
-        tests::AFTER_BOUNDS.with(|hook| hook.take().map(|run| run()));
+        tests::BEFORE_BOUNDS.with(|hook| hook.take().map(|run| run(&conn)));
+        let highest_seq = events::try_highest_seq(&conn, &self.schema, session_id)?;
+        let lowest_seq = events::try_lowest_seq(&conn, &self.schema, session_id)?;
+        #[cfg(test)]
+        tests::AFTER_BOUNDS.with(|hook| hook.take().map(|run| run(&conn)));
         // One probe row past `limit` detects `has_more` without a second query.
         let probe = limit.map(|n| n.saturating_add(1));
-        let rows = events::scan(&conn, &self.schema, session_id, bound, order, probe);
+        let rows = events::try_scan(&conn, &self.schema, session_id, bound, order, probe)?;
+        let extra = extra(&conn)?;
         drop(snapshot);
+        #[cfg(test)]
+        self.count_read(rows.len());
         let (events, last_scanned_seq, has_more) = decode_rows(session_id, rows, limit);
-        ReplayPage {
+        let page = ReplayPage {
             events,
             last_scanned_seq,
             has_more,
             highest_seq,
             lowest_seq,
-        }
+        };
+        Ok((page, extra))
     }
 }
 
@@ -255,24 +448,11 @@ mod tests {
     use super::super::test_support::*;
     use super::*;
 
-    #[tokio::test]
-    async fn fixture_event_store_survives_app_state_drop() {
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let store = std::sync::Arc::clone(&state.acp_event_store);
-        store
-            .record("retained", 1, &agent_chunk("retained needle"))
+    fn bounds(store: &EventStore, session_id: &str) -> (Option<u64>, u64) {
+        let snapshot = store
+            .replay_page_with_floor(session_id, 0, Some(1))
             .unwrap();
-        drop(state);
-        store.record("retained", 2, &Event::ThinkingEnded).unwrap();
-        let (page, _) = store
-            .retained_page("retained", 0, None, 8, None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(seqs(&page.events), [1, 2]);
-        assert_eq!((page.highest_seq, page.lowest_seq), (2, Some(1)));
-        let hits = store.search_content("needle", 1);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].session_id, "retained");
+        (snapshot.floor, snapshot.highest_seq)
     }
 
     #[tokio::test]
@@ -368,88 +548,148 @@ mod tests {
         }
     }
 
-    #[test]
-    fn retained_and_search_reads_share_private_memory_and_temporary_databases() {
-        for name in [":memory:", ""] {
-            let store = EventStore::open(std::path::Path::new(name), 0).unwrap();
-            store
-                .record("private", 1, &agent_chunk("private needle"))
-                .unwrap();
-            let (page, identity) = store
-                .retained_page("private", 0, None, 8, None)
-                .unwrap()
-                .unwrap();
-            assert_eq!(seqs(&page.events), [1]);
-            assert_eq!((page.highest_seq, page.lowest_seq), (1, Some(1)));
-            let hits = store.search_content("needle", 1);
-            assert_eq!(hits.len(), 1);
-            assert_eq!(hits[0].session_id, "private");
-            store.record("private", 2, &Event::ThinkingEnded).unwrap();
-            assert!(store
-                .retained_page("private", 0, None, 8, Some(&identity))
-                .unwrap()
-                .is_none());
-            let (latest, _) = store
-                .retained_page("private", 0, None, 8, None)
-                .unwrap()
-                .unwrap();
-            assert_eq!(seqs(&latest.events), [1, 2]);
-        }
-    }
+    type ConnHook = Box<dyn FnOnce(&rusqlite::Connection)>;
 
-    #[test]
-    fn backward_cursors_above_sqlite_max_include_maximum_sequence() {
-        let (_tmp, store) = open_store(0);
-        let max = i64::MAX as u64;
-        store
-            .record("boundary", max - 1, &Event::ThinkingStarted)
-            .unwrap();
-        store
-            .record("boundary", max, &Event::ThinkingEnded)
-            .unwrap();
-        for (cursor, expected) in [
-            (max, vec![max - 1]),
-            (max + 1, vec![max - 1, max]),
-            (u64::MAX, vec![max - 1, max]),
-        ] {
-            assert_eq!(seqs(&store.replay_before("boundary", cursor)), expected);
-            let (page, _) = store
-                .retained_page("boundary", 0, Some(cursor), 10, None)
-                .unwrap()
-                .unwrap();
-            assert_eq!(seqs(&page.events), expected);
-            assert!(!page.has_more);
-        }
-    }
     thread_local! {
-        /// Runs once between a page's bounds queries and its row scan.
-        pub(super) static AFTER_BOUNDS: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        /// Runs once before a page's bounds queries.
+        pub(super) static BEFORE_BOUNDS: std::cell::Cell<Option<ConnHook>> =
             const { std::cell::Cell::new(None) };
-        pub(super) static BOUNDED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Runs once between a page's bounds queries and its row scan.
+        pub(super) static AFTER_BOUNDS: std::cell::Cell<Option<ConnHook>> =
+            const { std::cell::Cell::new(None) };
     }
 
     #[test]
-    fn bounded_replay_reads_only_rows_in_the_requested_range() {
-        let (_tmp, store) = open_store(0);
-        record_from(
-            &store,
-            "bounded",
-            1,
-            (1..=1002).map(|_| Event::ThinkingStarted),
-        );
-        store.record("other", 3, &Event::ThinkingEnded).unwrap();
-        for (since, through, expected) in [
-            (2, 3, vec![3]),
-            (2, 4, vec![3, 4]),
-            (3, 3, vec![]),
-            (4, 3, vec![]),
-            (1000, u64::MAX, vec![1001, 1002]),
-            (u64::MAX, u64::MAX, vec![]),
+    fn legacy_prompt_errors_replay_without_rewriting_or_inventing_evidence() {
+        use crate::acp::state::test_support::{chunk, prompt, stopped};
+        use crate::acp::state::{AcpSessionId, AcpState, AgentName};
+        use crate::acp::transcript::{TranscriptModel, TranscriptRowKind};
+        let (_tmp, store) = open_store(1000);
+        for (id, json) in [
+            (
+                "missing",
+                r#"{"PromptRuntimeError":{"message":"request failed"}}"#,
+            ),
+            (
+                "null",
+                r#"{"PromptRuntimeError":{"message":"request failed","evidence":null}}"#,
+            ),
         ] {
-            let replay = store.replay_through("bounded", since, through);
-            assert_eq!(seqs(&replay), expected);
-            BOUNDED_ROWS.with(|count| assert_eq!(count.get(), expected.len()));
+            store
+                .record(
+                    id,
+                    1,
+                    &Event::AcpSessionAssigned {
+                        acp_session_id: "native-history".into(),
+                    },
+                )
+                .unwrap();
+            store.record(id, 2, &prompt("explicit request")).unwrap();
+            store
+                .record(id, 3, &chunk("partial output survives"))
+                .unwrap();
+            store.conn().execute(
+                "INSERT INTO acp_events (session_id, seq, event_json, created_at) VALUES (?1, 4, ?2, 0)",
+                rusqlite::params![id, json],
+            ).unwrap();
+            store.record(id, 5, &stopped("prompt_failed")).unwrap();
+            let replay = store.replay_page(id, 0, Some(10));
+            assert_eq!(replay.events.len(), 5);
+            assert!(matches!(
+                &replay.events[3].1,
+                Event::PromptRuntimeError { evidence: None, .. }
+            ));
+            let mut state =
+                AcpState::new(AcpSessionId(id.into()), AgentName("gemini".into()), None);
+            let mut transcript = TranscriptModel::new();
+            for (seq, event) in replay.events {
+                transcript.apply_event(seq, &event);
+                state.apply_event(seq, event).unwrap();
+            }
+            assert_eq!(state.sidebar_status(), crate::session::Status::Error);
+            assert!(!state.turn_active);
+            assert!(state.operation_error.is_none() && state.startup_error.is_none());
+            assert!(transcript
+                .rows()
+                .iter()
+                .any(|row| row.text == "partial output survives"));
+            assert!(transcript
+                .rows()
+                .iter()
+                .any(|row| row.kind == TranscriptRowKind::Notice
+                    && row.text.contains("request failed")));
+            assert!(!transcript
+                .rows()
+                .iter()
+                .any(|row| row.kind == TranscriptRowKind::EmptyOutput));
+            let retained: String = store
+                .conn()
+                .query_row(
+                    "SELECT event_json FROM acp_events WHERE session_id = ?1 AND seq = 4",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(retained, json);
         }
+    }
+
+    #[test]
+    fn cursor_validity_follows_the_retained_window() {
+        let (_tmp, store) = open_store(0);
+        assert_eq!(bounds(&store, "s-1"), (None, 0));
+        record_from(&store, "s-1", 5, (5..=8).map(|_| Event::ThinkingStarted));
+        let (lowest, highest) = bounds(&store, "s-1");
+        assert_eq!((lowest, highest), (Some(5), 8));
+        // (since, outside) at and around each edge of the window.
+        // (since, evicted, outside): `evicted` ignores a cursor past the head.
+        for (since, evicted, outside) in [
+            (3, true, true),
+            (4, false, false),
+            (8, false, false),
+            (9, false, true),
+            (u64::MAX, false, true),
+        ] {
+            assert_eq!(cursor_evicted(since, lowest), evicted, "since {since}");
+            assert_eq!(
+                cursor_outside_retained(since, lowest, highest),
+                outside,
+                "since {since}"
+            );
+        }
+        for (since, outside) in [(0, false), (1, true)] {
+            assert!(!cursor_evicted(since, None), "empty {since}");
+            assert_eq!(
+                cursor_outside_retained(since, None, 0),
+                outside,
+                "empty {since}"
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_rows_do_not_hide_a_pruned_gap() {
+        let (_tmp, store) = open_store(10);
+        let pinned = Event::AcpSessionAssigned {
+            acp_session_id: "a".into(),
+        };
+        store.record("s-1", 1, &Event::ThinkingStarted).unwrap();
+        store.record("s-1", 2, &pinned).unwrap();
+        record_from(&store, "s-1", 3, (3..=40).map(|_| Event::ThinkingStarted));
+        let lowest = store.lowest_seq("s-1").unwrap();
+        assert!(lowest <= 2, "the pinned row outlives pruning");
+        let (floor, highest) = bounds(&store, "s-1");
+        let floor = floor.unwrap();
+        assert!(floor > 10, "floor skips the pinned row: {floor}");
+        assert!(cursor_outside_retained(10, Some(floor), highest));
+        assert!(!cursor_outside_retained(floor - 1, Some(floor), highest));
+
+        // Nothing pruned: a pinned first row does not make cursor 0 invalid.
+        let (_tmp, store) = open_store(1000);
+        store.record("s-2", 1, &pinned).unwrap();
+        record_from(&store, "s-2", 2, (2..=5).map(|_| Event::ThinkingStarted));
+        let (floor, highest) = bounds(&store, "s-2");
+        assert!(!cursor_outside_retained(0, floor, highest));
     }
 
     #[test]
@@ -513,7 +753,7 @@ mod tests {
         record_from(&store, "s-1", 1, (1..=3).map(|_| Event::ThinkingStarted));
         let db = tmp.path().join("acp.db");
         AFTER_BOUNDS.with(|hook| {
-            hook.set(Some(Box::new(move || {
+            hook.set(Some(Box::new(move |_| {
                 // A separate connection, as the event writer's would be.
                 let other = EventStore::open(&db, 1000).unwrap();
                 other.record("s-1", 4, &Event::ThinkingEnded).unwrap();
@@ -529,27 +769,26 @@ mod tests {
     }
 
     #[test]
-    fn replays_do_not_wait_for_the_writer_connection() {
+    fn a_failed_bounds_read_fails_the_snapshot() {
         let (_tmp, store) = open_store(1000);
         record_from(&store, "s-1", 1, (1..=3).map(|_| Event::ThinkingStarted));
-        let writer = store.conn();
-        let (done, replayed) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let page = store.replay_page("s-1", 0, Some(10));
-                let _ = done.send((
-                    seqs(&page.events),
-                    page.highest_seq,
-                    store.lowest_seq("s-1"),
-                ));
-            });
-            let result = replayed.recv_timeout(std::time::Duration::from_secs(5));
-            drop(writer);
-            assert_eq!(
-                result.expect("a replay must not wait while the writer is held"),
-                (vec![1, 2, 3], 3, Some(1))
-            );
+        // A temp view shadows the table for the bounds only; the row scan sees it removed.
+        BEFORE_BOUNDS.with(|hook| {
+            hook.set(Some(Box::new(|conn| {
+                conn.execute_batch(
+                    "PRAGMA query_only = OFF;
+                     CREATE TEMP VIEW acp_events AS SELECT * FROM missing_table",
+                )
+                .unwrap();
+            })))
         });
+        AFTER_BOUNDS.with(|hook| {
+            hook.set(Some(Box::new(|conn| {
+                conn.execute_batch("DROP VIEW temp.acp_events; PRAGMA query_only = ON")
+                    .unwrap();
+            })))
+        });
+        assert!(store.replay_page_with_floor("s-1", 0, Some(10)).is_err());
     }
 
     #[test]

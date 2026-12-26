@@ -11,12 +11,12 @@ impl HomeView {
         let Some(mut view) = self.structured_preview.take() else {
             return false;
         };
-        let held = view.take_held_text();
-        if !held.trim().is_empty() {
+        let held = view.take_held_draft();
+        if !held.text.trim().is_empty() {
             self.pending_paste_for_structured_view
                 .entry(view.session_id().to_owned())
                 .or_default()
-                .push_str(&held);
+                .push_draft(held);
         }
         true
     }
@@ -48,6 +48,7 @@ impl HomeView {
             DefaultTerminalMode::Container => TerminalMode::Container,
         };
         let strict_hotkeys = resolved.session.strict_hotkeys;
+        let sandbox_by_default = resolved.sandbox.enabled_by_default;
         let confirm_before_quit = resolved.session.confirm_before_quit;
         let host_tab_title = resolved.session.host_tab_title;
         let idle_decay_window =
@@ -126,6 +127,7 @@ impl HomeView {
             group_by,
             row_tag_mode: resolved.session.row_tag,
             show_session_colors: resolved.session.show_session_colors,
+            one_letter_profile_tags: false,
             show_activity_age: resolved.session.show_activity_age,
             show_structured_badge: resolved.session.show_structured_badge,
             hide_snoozed_with_stopped: resolved.session.hide_snoozed_with_stopped,
@@ -177,13 +179,15 @@ impl HomeView {
             pending_repo_trust_recovery: None,
             hooks_install_dialog: None,
             pending_hooks_install_data: None,
+            extension_install_dialog: None,
+            pending_extension_install_data: None,
+            pending_extension_offer: None,
+            pending_extension_decision: None,
             volume_ignores_glob_dialog: None,
             pending_volume_ignores_glob_data: None,
-            intro_dialog: None,
-            pending_intro_theme: None,
+            welcome_dialog: None,
+            browser_handoff: None,
             no_agents_dialog: None,
-            first_session_agent: None,
-            intro_acp_save: None,
             changelog_dialog: None,
             info_dialog: None,
             afk_dialog: None,
@@ -206,6 +210,7 @@ impl HomeView {
             sandbox_login_retiring: Vec::new(),
             sandbox_login_clock: Default::default(),
             sandbox_login_selection: None,
+            mcp_login_dialog: None,
             command_palette: None,
             session_search: None,
             serve_view: None,
@@ -216,11 +221,16 @@ impl HomeView {
             dashboard_launch: None,
             dashboard_stop: None,
             update_confirm_dialog: None,
-            telemetry_consent_dialog: None,
+            telemetry_ask: false,
+            telemetry_ask_targets: Vec::new(),
+            setting_notices: Vec::new(),
+            setting_notice_dismiss: None,
             tips_dialog: None,
             tips_unseen,
             pending_tip_pop: None,
             tips_badge_rect: None,
+            web_link_rect: None,
+            web_link_hover: Default::default(),
             tips_badge_hovered: false,
             send_message_dialog: None,
             permission_response_dialog: None,
@@ -268,6 +278,7 @@ impl HomeView {
             pending_stop_auxiliary: None,
             pending_legacy_tool_preparation: None,
             pending_image_pull: None,
+            hidden_pull: None,
             confirm_checked: Vec::new(),
             pending_switch_view_session: None,
             structured_preview: None,
@@ -329,6 +340,7 @@ impl HomeView {
                 .as_ref()
                 .is_some_and(|config| config.app_state.used_system_health),
             structured_pending_approvals: HashMap::new(),
+            structured_subagents: HashMap::new(),
             structured_approval_poller: crate::tui::approval_poller::StructuredApprovalPoller::new(
             ),
             session_feed: crate::tui::session_feed::SessionFeed::new(),
@@ -368,13 +380,22 @@ impl HomeView {
             manual_unread_hold: None,
             terminal_modes: HashMap::new(),
             default_terminal_mode,
+            sandbox_by_default,
             strict_hotkeys,
             confirm_before_quit,
             host_tab_title,
             active_tui_count: 1,
             serve_running: false,
+            serve_url: None,
             serve_probe: crate::tui::worker::Worker::spawn("aoe-serve-probe", |()| {
-                crate::cli::serve::web_daemon_pid().is_some()
+                let running = crate::cli::serve::web_daemon_pid().is_some();
+                // A build without the dashboard bundle serves only the API: no page to link.
+                let url = (running && cfg!(feature = "web"))
+                    .then(|| {
+                        crate::cli::serve::local_browser_url(&crate::cli::serve::read_serve_urls())
+                    })
+                    .flatten();
+                ServeProbe { running, url }
             }),
             serve_probe_in_flight: false,
             idle_decay_window,
@@ -431,7 +452,10 @@ impl HomeView {
             hide_stopped_in_groups: false,
             hide_empty_groups: resolved.session.hide_empty_groups,
             needs_you_only: false,
+            sessions_filter: Default::default(),
+            session_filter_dialog: None,
             needs_you_kept: None,
+            sessions_filter_kept: None,
             group_totals: HashMap::new(),
             opener_exits: Vec::new(),
             restart_cooldown_at: std::collections::HashMap::new(),
@@ -538,6 +562,7 @@ impl HomeView {
     /// Refresh read-only presentation metadata, retaining the last acknowledged canonical projection.
     pub fn reload(&mut self) {
         self.refresh_shortcut_bar_tip();
+        self.drop_telemetry_ask_if_answered();
         self.reload_storage_only();
     }
 

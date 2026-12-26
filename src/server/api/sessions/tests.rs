@@ -20,85 +20,6 @@ async fn assert_response_status(
 
 #[tokio::test]
 #[serial_test::serial]
-async fn structured_purge_waits_for_a_pending_runner_retirement() -> anyhow::Result<()> {
-    use crate::acp::runner_lifecycle::{test_support::FakeProcessControl, ProcessControl};
-    use crate::acp::supervisor::test_support::{recording_gated_launcher, spawn_request, Gate};
-    use crate::process::worker_registry;
-    use std::sync::{atomic::Ordering, Arc};
-    let _home = crate::session::test_support::isolate_app_dir();
-    let mut row = Instance::new("purge pending handshake", "/tmp");
-    row.view = crate::session::View::Structured;
-    row.source_profile = "default".into();
-    crate::server::test_support::seed_instances_on_disk_for_test(
-        &row.source_profile,
-        vec![row.clone()],
-    );
-    let control = Arc::new(FakeProcessControl::default());
-    control.alive(4848);
-    let gate = Gate::default();
-    let (launcher, deleted) = recording_gated_launcher(
-        &gate,
-        4848,
-        &row.id,
-        "native-purge-id",
-        Some(crate::process::ProcessBirthIdentity {
-            boot_id: "fixture-boot".into(),
-            start_id: format!("gated-original-4848-{}", row.id),
-        }),
-    );
-    let state = crate::server::test_support::build_test_app_state_impl(
-        vec![row.clone()],
-        Vec::new(),
-        Vec::new(),
-        None,
-        false,
-        |_| {},
-        |supervisor| {
-            supervisor
-                .with_process_control(control.clone())
-                .with_launcher(launcher)
-        },
-    );
-    let reservation = state
-        .acp_supervisor
-        .reserve_spawn(
-            &row.id,
-            crate::acp::supervisor::ResumeKind::SpawnFirst,
-            crate::process::worker_registry::ResumeAuthority::Explicit,
-        )
-        .await?;
-    let lease = reservation.lease().clone();
-    let mut request = spawn_request(&row.id);
-    request.source_profile = Some(row.source_profile.clone());
-    let supervisor = state.acp_supervisor.clone();
-    let spawner = tokio::spawn(async move { supervisor.spawn_inner(request, reservation).await });
-    gate.entered.notified().await;
-    let retirement = state.acp_supervisor.capture_retirement(&row.id)?;
-    let identity = retirement.identity.expect("the gated runner was born");
-    let finishing = super::delete::finish_structured_purge(&state, &row.id, &retirement);
-    tokio::pin!(finishing);
-    assert!(
-        futures_util::poll!(&mut finishing).is_pending(),
-        "purge cannot mark structured cleanup complete before retirement"
-    );
-    assert!(state.acp_supervisor.test_cancel_requested(&lease));
-    assert!(matches!(
-        state.acp_supervisor.forget_session(&row.id),
-        Err(crate::acp::supervisor::SupervisorError::TeardownPending(_))
-    ));
-    gate.open.notify_one();
-    finishing.await?;
-    assert!(spawner.await?.is_err());
-    assert!(deleted.load(Ordering::SeqCst));
-    assert!(control.signals().contains(&(4848, "TERM")));
-    assert!(!control.is_alive(identity));
-    assert!(worker_registry::load(&row.id)?.is_none());
-    assert!(!state.acp_supervisor.is_owned(&row.id).await);
-    Ok(())
-}
-
-#[tokio::test]
-#[serial_test::serial]
 async fn committed_purge_preserves_a_reused_rows_structured_projection() -> anyhow::Result<()> {
     use crate::session::deletion::{DeletionRequest, PurgeTransaction};
     for recovered_with_replacement_worker in [false, true] {
@@ -174,6 +95,7 @@ async fn committed_purge_preserves_a_reused_rows_structured_projection() -> anyh
         let submission_held = state.session_service.prompt_submission(&row.id).await;
         let sentinel = crate::acp::Event::Stopped {
             reason: "replacement transcript sentinel".into(),
+            initiator: None,
         };
         state.acp_event_store.record(&row.id, 17, &sentinel)?;
         let replacement_commands = if recovered_with_replacement_worker {
@@ -233,7 +155,7 @@ async fn committed_purge_preserves_a_reused_rows_structured_projection() -> anyh
             "original purge erased replacement event counter"
         );
         assert!(state.acp_event_store.replay_from(&row.id, 0).iter().any(|(_, event)| {
-        matches!(event, crate::acp::Event::Stopped { reason } if reason == "replacement transcript sentinel")
+        matches!(event, crate::acp::Event::Stopped { reason, .. } if reason == "replacement transcript sentinel")
     }));
         assert_eq!(storage.load()?[0].title, replacement.title);
         assert!(scratch.exists());
@@ -320,325 +242,6 @@ async fn removed_row_pruning_keeps_held_and_queued_instance_and_submission_autho
     assert!(super::delete::release_removed_session_locks(&state, &row.id, "default").await?);
     assert!(!state.instance_locks.read().await.contains_key(&row.id));
     assert_eq!(state.session_service.prompt_locks_len().await, 0);
-    Ok(())
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn committed_purge_settles_only_its_live_preconfiguration_producer() -> anyhow::Result<()> {
-    use crate::session::deletion::{DeletionRequest, PurgeTransaction};
-    for (tool, window, replacement) in [
-        ("claude", 0, false),
-        ("prime-agent", 0, false),
-        ("claude", 1, false),
-        ("prime-agent", 1, false),
-        ("claude", 2, false),
-        ("prime-agent", 2, false),
-        ("claude", 3, false),
-        ("prime-agent", 3, false),
-        ("claude", 4, false),
-        ("prime-agent", 4, false),
-        ("claude", 0, true),
-        ("prime-agent", 0, true),
-    ] {
-        let recovered = window != 0;
-        let _home = crate::session::test_support::isolate_app_dir();
-        crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
-        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
-        let mut row = Instance::new("preconfiguration producer", "");
-        let scratch = crate::session::scratch::provision_scratch_dir(&row.id)?;
-        row.project_path = scratch.to_string_lossy().into_owned();
-        row.scratch = true;
-        row.view = crate::session::View::Structured;
-        row.source_profile = "default".into();
-        row.tool = tool.into();
-        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
-        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        let producer = state
-            .acp_supervisor
-            .reserve_spawn(
-                &row.id,
-                crate::acp::supervisor::ResumeKind::SpawnFirst,
-                crate::process::worker_registry::ResumeAuthority::Explicit,
-            )
-            .await?;
-        let producer_lease = producer.lease().clone();
-        producer_lease.set_admission(Some(crate::acp::supervisor::LaunchAdmission {
-            store: Arc::new(Storage::open_unwatched(&row.source_profile)?),
-            generation: row.lifecycle_generation,
-            namespace: Some(state.profile_namespace.clone()),
-        }));
-        let retirement = state.acp_supervisor.capture_retirement(&row.id)?;
-        assert!(retirement.identity.is_none());
-        assert_eq!(
-            retirement.prime,
-            crate::acp::runner_lifecycle::PrimeOwnership::Unresolved
-        );
-        let frozen = retirement.clone();
-        let request = DeletionRequest {
-            session_id: row.id.clone(),
-            instance: row.clone(),
-            delete_worktree: false,
-            delete_branch: false,
-            delete_sandbox: false,
-            force_delete: true,
-            detach_hooks: true,
-            keep_scratch: false,
-        };
-        let committed = tokio::task::spawn_blocking(move || {
-            let Ok(transaction) = PurgeTransaction::reserve_unwatched(request)? else {
-                anyhow::bail!("preconfiguration purge must reserve its row");
-            };
-            transaction
-                .begin_irreversible(Some(&frozen))
-                .map_err(|result| anyhow::anyhow!(result.errors.join("; ")))
-        })
-        .await??;
-        let mut committed = if recovered {
-            drop(committed);
-            tokio::task::spawn_blocking(|| {
-                crate::session::deletion::recover_committed_purge(
-                    &mut std::collections::HashSet::new(),
-                )
-            })
-            .await??
-            .expect("live producer owner must recover")
-        } else {
-            committed
-        };
-        if replacement {
-            drop(producer);
-            assert!(producer_lease.was_cancelled_before_birth());
-            assert!(producer_lease.spawned_runner().is_none());
-            let storage = Arc::new(Storage::open_unwatched("default")?);
-            let mut newer_row = row.clone();
-            newer_row.title = "replacement row".into();
-            newer_row.lifecycle_generation += 2;
-            storage.update(|rows, _| {
-                rows.push(newer_row.clone());
-                Ok(())
-            })?;
-            let newer = state
-                .acp_supervisor
-                .reserve_spawn(
-                    &row.id,
-                    crate::acp::supervisor::ResumeKind::SpawnFirst,
-                    crate::process::worker_registry::ResumeAuthority::Explicit,
-                )
-                .await?;
-            newer
-                .lease()
-                .set_admission(Some(crate::acp::supervisor::LaunchAdmission {
-                    store: storage.clone(),
-                    generation: newer_row.lifecycle_generation,
-                    namespace: Some(state.profile_namespace.clone()),
-                }));
-            let mut current = state.acp_supervisor.capture_retirement(&row.id)?;
-            assert!(
-                committed.ensure_retirement_target(&mut current).is_err(),
-                "an old owner cannot cancel a newer producer epoch"
-            );
-            assert!(
-                super::delete::finish_structured_purge(&state, &row.id, &retirement)
-                    .await
-                    .is_err()
-            );
-            assert!(
-                !newer.lease().cancellation().is_cancelled(),
-                "a frozen old request cannot cancel an unborn replacement"
-            );
-            committed.complete_retirement(&retirement)?;
-            assert!(
-                state
-                    .acp_supervisor
-                    .acknowledge_retirement(&retirement)
-                    .is_err(),
-                "an old durable receipt cannot acknowledge the newer lease"
-            );
-            let result =
-                tokio::task::spawn_blocking(move || committed.finish(|_, _| Ok(()))).await?;
-            assert!(
-                !result.success,
-                "positive old no-child proof cannot erase a replacement row"
-            );
-            assert!(scratch.exists());
-            assert_eq!(storage.load()?[0].title, "replacement row");
-            drop(newer);
-            continue;
-        }
-        let mut retirement = if recovered {
-            drop(retirement);
-            committed.capture_retirement_target(|id| {
-                state
-                    .acp_supervisor
-                    .capture_retirement(id)
-                    .map_err(Into::into)
-            })?
-        } else {
-            retirement
-        };
-        committed.ensure_retirement_target(&mut retirement)?;
-        committed.release_retirement_exclusion();
-        let cancellation = producer.lease().cancellation().clone();
-        let producer = if window == 4 {
-            drop(producer);
-            assert!(producer_lease.was_cancelled_before_birth());
-            assert!(producer_lease.spawned_runner().is_none());
-            None
-        } else {
-            Some(producer)
-        };
-        let cleanup_state = state.clone();
-        let target = retirement.clone();
-        let id = row.id.clone();
-        let finishing = tokio::spawn(async move {
-            super::delete::finish_structured_purge(&cleanup_state, &id, &target).await
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(5), cancellation.cancelled()).await?;
-        if window != 4 {
-            assert!(
-                !finishing.is_finished(),
-                "cancellation alone must not finish a live producer"
-            );
-        }
-        let (mut committed, retirement) = if recovered {
-            if window >= 2 {
-                drop(producer);
-                assert!(producer_lease.was_cancelled_before_birth());
-                assert!(producer_lease.spawned_runner().is_none());
-                state.acp_supervisor.retry_pending_teardowns().await;
-                let settled =
-                    tokio::time::timeout(std::time::Duration::from_secs(10), finishing).await?;
-                settled??;
-                committed.complete_retirement(&retirement)?;
-                if window == 2 {
-                    use crate::acp::runner_lifecycle::{
-                        LifecycleTable, PrimeOwnership, ResumeKind,
-                    };
-                    let epoch = retirement.lease.as_ref().unwrap().epoch();
-                    let mut restarted = LifecycleTable::new(epoch);
-                    let replacement = restarted.admit(&row.id, ResumeKind::Spawn).unwrap();
-                    assert_eq!(replacement.epoch(), epoch);
-                    restarted.begin_stop(&row.id, "user_stopped", true);
-                    assert!(restarted.abandon(&replacement));
-                    let mut foreign = crate::acp::supervisor::RetirementTarget {
-                        lease: Some(replacement.clone()),
-                        identity: None,
-                        scopes: Vec::new(),
-                        prime: PrimeOwnership::NotPrime,
-                        journalled: false,
-                    };
-                    assert!(committed.ensure_retirement_target(&mut foreign).is_err(),
-                        "same SID and numeric epoch in a new construction cannot borrow the old durable proof");
-                    assert!(scratch.exists());
-                    assert!(
-                        replacement.was_cancelled_before_birth(),
-                        "the foreign construction completed its own real cancellation barrier"
-                    );
-                    assert!(
-                        state
-                            .acp_supervisor
-                            .capture_retirement(&row.id)?
-                            .lease
-                            .is_some(),
-                        "rejected foreign authority cannot release the original journal debt"
-                    );
-                }
-                if window == 3 {
-                    state.acp_supervisor.acknowledge_retirement(&retirement)?;
-                }
-                drop(retirement);
-                drop(committed);
-            } else {
-                finishing.abort();
-                assert!(finishing.await.unwrap_err().is_cancelled());
-                drop(retirement);
-                drop(committed);
-                drop(producer);
-                assert!(producer_lease.was_cancelled_before_birth());
-                assert!(producer_lease.spawned_runner().is_none());
-                state.acp_supervisor.retry_pending_teardowns().await;
-            }
-            let mut committed = tokio::task::spawn_blocking(|| {
-                crate::session::deletion::recover_committed_purge(
-                    &mut std::collections::HashSet::new(),
-                )
-            })
-            .await??
-            .expect("interrupted exact-epoch owner must recover");
-            let retirement = committed.capture_retirement_target(|id| {
-                state
-                    .acp_supervisor
-                    .capture_retirement(id)
-                    .map_err(Into::into)
-            })?;
-            tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                super::delete::finish_structured_purge(&state, &row.id, &retirement),
-            )
-            .await??;
-            (committed, retirement)
-        } else {
-            drop(producer);
-            assert!(producer_lease.was_cancelled_before_birth());
-            assert!(producer_lease.spawned_runner().is_none());
-            state.acp_supervisor.retry_pending_teardowns().await;
-            let settled =
-                tokio::time::timeout(std::time::Duration::from_secs(10), finishing).await?;
-            settled??;
-            (committed, retirement)
-        };
-        if window != 3 {
-            assert!(
-                matches!(
-                    state
-                        .acp_supervisor
-                        .reserve_spawn(
-                            &row.id,
-                            crate::acp::supervisor::ResumeKind::SpawnFirst,
-                            crate::process::worker_registry::ResumeAuthority::Explicit
-                        )
-                        .await,
-                    Err(crate::acp::supervisor::SupervisorError::TeardownPending(_))
-                ),
-                "completed construction remains admission-fenced before durable acknowledgement"
-            );
-        }
-        committed.complete_retirement(&retirement)?;
-        state.acp_supervisor.acknowledge_retirement(&retirement)?;
-        let result = tokio::task::spawn_blocking(move || committed.finish(|_, _| Ok(()))).await?;
-        assert!(result.success, "{result:?}");
-        assert!(!scratch.exists());
-        assert!(Storage::open_unwatched("default")?.load()?.is_empty());
-        assert!(!state.acp_supervisor.is_owned(&row.id).await);
-        assert!(crate::session::deletion::recover_committed_purge(
-            &mut std::collections::HashSet::new()
-        )?
-        .is_none());
-        assert!(state
-            .acp_supervisor
-            .capture_retirement(&row.id)?
-            .lease
-            .is_none());
-        let next = state
-            .acp_supervisor
-            .reserve_spawn(
-                &row.id,
-                crate::acp::supervisor::ResumeKind::SpawnFirst,
-                crate::process::worker_registry::ResumeAuthority::Explicit,
-            )
-            .await?;
-        drop(next);
-        assert!(
-            state
-                .acp_supervisor
-                .capture_retirement(&row.id)?
-                .lease
-                .is_none(),
-            "ordinary cancellation cannot retain a journal acknowledgement debt"
-        );
-    }
     Ok(())
 }
 
@@ -849,6 +452,7 @@ async fn create_receipts_include_published_rows_and_idempotent_retries() -> anyh
             axum::extract::Query(create::CreateSessionQuery { wait: None }),
             None,
             None,
+            None,
             axum::http::HeaderMap::new(),
             Ok(Json(body)),
         )
@@ -908,182 +512,12 @@ async fn create_receipts_include_published_rows_and_idempotent_retries() -> anyh
 
 #[tokio::test]
 #[serial_test::serial]
-async fn an_always_yolo_agent_records_yolo_mode_whatever_the_request_says() -> anyhow::Result<()> {
-    if !crate::tmux::is_tmux_available() {
-        crate::test_require::skip_or_fail("tmux not available");
-        return Ok(());
-    }
-    let _home = crate::session::test_support::isolate_app_dir();
-    crate::session::config::update_app_state(|state| {
-        state.has_acknowledged_agent_hooks = true;
-    })?;
-    let adapters = crate::session::test_support::stub_claude_adapter_on_agent_path();
-    crate::session::test_support::write_stub_adapter(adapters.path(), "pi-acp");
-    crate::session::test_support::write_stub_adapter(adapters.path(), "own-pi-acp");
-    crate::session::config::update_config(|config| {
-        for (name, base) in [("my-pi", "pi"), ("own-pi", "pi")] {
-            config
-                .session
-                .custom_agents
-                .insert(name.into(), base.into());
-            config
-                .session
-                .agent_detect_as
-                .insert(name.into(), base.into());
-        }
-        config
-            .session
-            .agent_acp_cmd
-            .insert("own-pi".into(), "own-pi-acp".into());
-    })?;
-    let project = tempfile::tempdir()?;
-    let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
-    let state =
-        crate::server::test_support::build_test_app_state_with_launcher(Vec::new(), launcher);
-    let storage = Storage::new("always-yolo", state.file_watch.clone())?;
-    *state.canonical_metadata.write().await =
-        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-    let mut panes = Vec::new();
-    let mut guarded = std::collections::HashSet::new();
-    // A structured session runs the agent `agent_name` picks, not `tool`.
-    let terminal = serde_json::json!({ "command_override": "sleep 120" });
-    let structured = |agent: &str| serde_json::json!({ "view": "structured", "agent_name": agent });
-    for (tool, extra, expected) in [
-        ("pi", terminal.clone(), true),
-        ("claude", terminal.clone(), false),
-        ("pi", structured("claude"), false),
-        ("claude", structured("pi"), true),
-        // A custom agent without its own adapter runs the base it inherits.
-        ("claude", structured("my-pi"), true),
-        // One with its own adapter runs that in a structured session, and the base CLI in a terminal.
-        ("claude", structured("own-pi"), false),
-        ("own-pi", terminal, true),
-    ] {
-        let label = format!("{tool} {extra}");
-        let mut body = serde_json::json!({
-            "title": format!("yolo {tool}"), "path": project.path(),
-            "tool": tool, "profile": "always-yolo", "yolo_mode": false,
-        });
-        body.as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        let body = serde_json::from_value(body)?;
-        let response = create_session(
-            State(state.clone()),
-            axum::extract::Query(create::CreateSessionQuery { wait: None }),
-            None,
-            None,
-            axum::http::HeaderMap::new(),
-            Ok(Json(body)),
-        )
-        .await
-        .into_response();
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
-        for instance in storage.load()? {
-            if !guarded.insert(instance.id.clone()) {
-                continue;
-            }
-            panes.push(crate::tmux::test_helpers::TmuxTestSession::from_name(
-                crate::tmux::Session::generate_name(&instance.id, &instance.title),
-            ));
-        }
-        assert_eq!(
-            status,
-            StatusCode::CREATED,
-            "{label}: {}",
-            String::from_utf8_lossy(&bytes)
-        );
-        let row: SessionResponse = serde_json::from_slice(&bytes)?;
-        assert_eq!(row.yolo_mode, expected, "{label}");
-    }
-    Ok(())
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn a_workspace_keeps_its_launch_repo_agent_detect_as() -> anyhow::Result<()> {
-    if !crate::tmux::is_tmux_available() {
-        crate::test_require::skip_or_fail("tmux not available");
-        return Ok(());
-    }
-    let _home = crate::session::test_support::isolate_app_dir();
-    crate::session::config::update_app_state(|state| {
-        state.has_acknowledged_agent_hooks = true;
-    })?;
-    let adapters = crate::session::test_support::stub_claude_adapter_on_agent_path();
-    crate::session::test_support::write_stub_adapter(adapters.path(), "pi-acp");
-    let workspaces = tempfile::tempdir()?;
-    crate::session::config::update_config(|config| {
-        config
-            .session
-            .custom_agents
-            .insert("my-pi".into(), "pi".into());
-        config.worktree.workspace_path_template =
-            format!("{}/{{session-id}}", workspaces.path().display());
-    })?;
-    let (project, _repo) = crate::git::test_support::init_repo();
-    std::fs::create_dir(project.path().join(".agent-of-empires"))?;
-    std::fs::write(
-        project.path().join(".agent-of-empires/config.toml"),
-        "[session.agent_detect_as]\nmy-pi = \"pi\"\n",
-    )?;
-    let (launched_tx, mut launched) = tokio::sync::mpsc::unbounded_channel();
-    let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, _id| {
-        let _ = launched_tx.send(config);
-        Box::pin(async {
-            Err::<crate::acp::acp_client::AcpClient, _>(crate::acp::acp_client::AcpError::Spawn(
-                "test launcher".into(),
-            ))
-        })
-    });
-    let state =
-        crate::server::test_support::build_test_app_state_with_launcher(Vec::new(), launcher);
-    let _storage = Storage::new("detect", state.file_watch.clone())?;
-    *state.canonical_metadata.write().await =
-        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-
-    let (status, json) = post_create(
-        &state,
-        serde_json::json!({
-            "title": "detect", "path": project.path(), "tool": "my-pi", "view": "structured",
-            "profile": "detect",
-            "worktree_branch": "feat/detect", "create_new_branch": true, "workspace": true,
-        }),
-    )
-    .await;
-    let instance = state.instances.read().await.first().cloned();
-    if let Some(instance) = &instance {
-        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(
-            crate::tmux::Session::generate_name(&instance.id, &instance.title),
-        );
-    }
-    assert_eq!(status, StatusCode::CREATED, "{json}");
-    let instance = instance.expect("created row");
-    let checkout = &instance.workspace_info.as_ref().expect("workspace").repos[0].worktree_path;
-    assert_eq!(instance.view, crate::session::View::Structured, "{json}");
-    let launch = tokio::time::timeout(std::time::Duration::from_secs(30), launched.recv())
-        .await?
-        .expect("structured creation launches the agent");
-    assert_eq!(launch.agent_key, "pi");
-    assert_eq!(
-        launch.wrapper_substitution,
-        Some(("my-pi".to_string(), "pi".to_string()))
-    );
-    assert_eq!(launch.cwd, std::path::Path::new(&instance.project_path));
-    assert_eq!(launch.config_path, std::path::Path::new(checkout));
-    let restart = crate::server::api::acp::spawn_request_for(&instance, "pi".into(), None);
-    assert_eq!(restart.config_path, std::path::Path::new(checkout));
-    Ok(())
-}
-
-#[tokio::test]
-#[serial_test::serial]
 async fn canonical_fork_refusals_do_not_create_sessions() -> anyhow::Result<()> {
     async fn request(state: Arc<AppState>, body: serde_json::Value) -> axum::response::Response {
         create_session(
             State(state),
             axum::extract::Query(create::CreateSessionQuery { wait: None }),
+            None,
             None,
             None,
             axum::http::HeaderMap::new(),
@@ -1606,164 +1040,6 @@ async fn startup_reconcile_keeps_worktree_after_failed_trash_teardown() -> anyho
 
 #[tokio::test]
 #[serial_test::serial]
-async fn trash_retry_releases_missing_worktree_for_direct_purge() -> anyhow::Result<()> {
-    for (relocated, committed, obstruction) in [
-        (false, false, "none"),
-        (true, false, "none"),
-        (true, true, "none"),
-        (true, true, "original"),
-        (false, false, "holding"),
-        (false, false, "dangling"),
-        (false, false, "dangling_current_slash"),
-        (false, false, "dangling_current_dot"),
-        (false, false, "loop"),
-        (false, false, "dangling_parent"),
-        (false, false, "file_parent"),
-        (false, false, "unknown_original"),
-    ] {
-        let _home = crate::session::test_support::isolate_app_dir();
-        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
-        crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
-        let root = tempfile::tempdir()?;
-        let main = root.path().join("main");
-        let worktree = root.path().join("worktree");
-        let repo = git2::Repository::init(&main)?;
-        let signature = git2::Signature::now("Test", "test@example.com")?;
-        let tree = repo.find_tree(repo.index()?.write_tree()?)?;
-        repo.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])?;
-        crate::git::GitWorktree::new(main.clone())?.create_worktree(
-            "missing-trash",
-            &worktree,
-            true,
-            None,
-        )?;
-        let mut row = Instance::new("missing trash", worktree.to_str().unwrap());
-        row.source_profile = "receipt".into();
-        row.worktree_info = Some(crate::session::WorktreeInfo {
-            branch: "missing-trash".into(),
-            main_repo_path: main.to_string_lossy().into_owned(),
-            managed_by_aoe: true,
-            created_at: crate::time::Timestamp::now(),
-            base_branch: None,
-        });
-        row.try_acquire_lifecycle_reservation(
-            crate::session::LifecycleOperation::Trash,
-            Instance::LIFECYCLE_RESERVATION_TTL,
-            crate::time::Timestamp::now()
-                - Instance::LIFECYCLE_RESERVATION_TTL
-                - crate::time::Duration::seconds(1),
-        )?;
-        row.trash();
-        let mut moved = row.clone();
-        if relocated {
-            assert!(matches!(
-                crate::session::trash::relocate_worktree_to_trash(&mut moved),
-                crate::session::trash::RelocateOutcome::Relocated { .. }
-            ));
-        }
-        std::fs::remove_dir_all(&moved.project_path)?;
-        if committed {
-            row = moved;
-        }
-        let holding = crate::session::trash::trash_holding_path(&worktree, &row.id).unwrap();
-        for path in [std::path::Path::new(&row.project_path), &worktree, &holding] {
-            assert!(matches!(path.try_exists(), Ok(false)));
-        }
-        let parent = holding.parent().unwrap();
-        match obstruction {
-            "none" => {}
-            "original" => std::fs::create_dir_all(&worktree)?,
-            "holding" => std::fs::create_dir_all(&holding)?,
-            "dangling" => {
-                std::fs::create_dir_all(parent)?;
-                std::os::unix::fs::symlink(root.path().join("gone"), &holding)?;
-                assert!(std::fs::symlink_metadata(&holding)?
-                    .file_type()
-                    .is_symlink());
-                assert!(matches!(holding.try_exists(), Ok(false)));
-            }
-            "dangling_current_slash" | "dangling_current_dot" => {
-                std::os::unix::fs::symlink(root.path().join("gone"), &worktree)?;
-                let suffix = if obstruction == "dangling_current_slash" {
-                    "/"
-                } else {
-                    "/."
-                };
-                row.project_path = format!("{}{suffix}", worktree.display());
-            }
-            "loop" => {
-                std::os::unix::fs::symlink(parent, parent)?;
-                assert!(holding.try_exists().is_err());
-            }
-            "dangling_parent" => {
-                std::os::unix::fs::symlink(root.path().join("gone"), parent)?;
-                assert!(matches!(holding.try_exists(), Ok(false)));
-            }
-            "file_parent" => {
-                std::fs::write(parent, b"not a directory")?;
-                assert!(holding.try_exists().is_err());
-            }
-            "unknown_original" => row.project_path = holding.to_string_lossy().into_owned(),
-            _ => unreachable!(),
-        }
-        let id = row.id.clone();
-        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-        let storage = Storage::new("receipt", state.file_watch.clone())?;
-        storage.update(|rows, _| {
-            rows.push(row.clone());
-            Ok(())
-        })?;
-        *state.canonical_metadata.write().await =
-            crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-        let response = trash_session(State(state.clone()), Path(id.clone()), None)
-            .await
-            .into_response();
-        assert_eq!(response.status(), StatusCode::OK);
-        let stored = storage
-            .load()?
-            .into_iter()
-            .find(|item| item.id == id)
-            .unwrap();
-        assert!(stored.is_trashed());
-        assert_eq!(stored.trashed_at, row.trashed_at);
-        assert_eq!(stored.trash_lifecycle_id, row.trash_lifecycle_id);
-        assert_eq!(stored.lifecycle_generation, row.lifecycle_generation + 1);
-        assert_eq!(stored.project_path, row.project_path);
-        assert_eq!(stored.pre_trash_project_path, row.pre_trash_project_path);
-        let blocked = obstruction != "none";
-        assert_eq!(
-            stored.lifecycle_reservation.is_some(),
-            blocked,
-            "relocated={relocated}, committed={committed}, obstruction={obstruction}"
-        );
-        let before = std::fs::read(storage.sessions_path())?;
-        if !blocked {
-            let response = trash_session(State(state.clone()), Path(id.clone()), None)
-                .await
-                .into_response();
-            assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(std::fs::read(storage.sessions_path())?, before);
-        }
-        let response = delete_session(State(state), Path(id.clone()), None)
-            .await
-            .into_response();
-        if blocked {
-            assert_eq!(response.status(), StatusCode::CONFLICT);
-            assert_eq!(
-                response.headers()[crate::daemon::ERROR_CODE_HEADER],
-                crate::daemon::ApiErrorCode::TrashIncomplete.as_str(),
-            );
-            assert_eq!(std::fs::read(storage.sessions_path())?, before);
-        } else {
-            assert_eq!(response.status(), StatusCode::OK);
-            assert!(!storage.load()?.iter().any(|item| item.id == id));
-        }
-    }
-    Ok(())
-}
-
-#[tokio::test]
-#[serial_test::serial]
 async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Result<()> {
     for (startup, moved_before_crash, recreated, shared_original) in [
         (false, false, false, false),
@@ -2079,9 +1355,13 @@ async fn lifecycle_requests_reject_a_peer_reservation_without_acknowledging_it(
             "start" => start_session(State(state.clone()), Path(id.clone()), Ok(None))
                 .await
                 .into_response(),
-            "stop" => stop_session(State(state.clone()), Path(id.clone()))
-                .await
-                .into_response(),
+            "stop" => stop_session(
+                State(state.clone()),
+                Path(id.clone()),
+                axum::body::Bytes::new(),
+            )
+            .await
+            .into_response(),
             "archive" => update_session_archive(
                 State(state.clone()),
                 Path(id.clone()),
@@ -2157,9 +1437,46 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         "profile_collision",
         "missing_profile",
         "empty_profile",
+        "non_exclusive_pane",
+        "late_split",
+        "late_split_with_edit",
+        "atomic_split_with_edit",
+        "late_exit_with_edit",
+        "deferred_split_with_edit",
+        #[cfg(unix)]
+        "sandbox_late_split",
+        #[cfg(unix)]
+        "sandbox_atomic_split",
     ] {
+        let sandbox_split = matches!(refusal, "sandbox_late_split" | "sandbox_atomic_split");
+        let atomic_split = matches!(refusal, "atomic_split_with_edit" | "sandbox_atomic_split");
+        let late_exit = refusal == "late_exit_with_edit";
+        let deferred_split = refusal == "deferred_split_with_edit";
+        let concurrent_edit = late_exit
+            || deferred_split
+            || matches!(refusal, "late_split_with_edit" | "atomic_split_with_edit");
+        let late_split = late_exit
+            || deferred_split
+            || sandbox_split
+            || atomic_split
+            || matches!(refusal, "late_split" | "late_split_with_edit");
         let _home = crate::session::test_support::isolate_app_dir();
-        let mut row = Instance::new("restart refusal", "/tmp/restart-refusal");
+        crate::session::test_support::mark_fork_lineage(&crate::session::get_app_dir()?);
+        if late_split {
+            crate::session::config::update_app_state(|state| {
+                state.has_acknowledged_agent_hooks = true;
+            })?;
+        }
+        let project = tempfile::tempdir()?;
+        let split_case = refusal == "non_exclusive_pane" || late_split;
+        let mut row = Instance::new(
+            "restart refusal",
+            if split_case {
+                project.path().to_str().unwrap()
+            } else {
+                "/tmp/restart-refusal"
+            },
+        );
         row.source_profile = "receipt".into();
         row.tool = "claude".into();
         row.command = "original-wrapper".into();
@@ -2167,6 +1484,11 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         row.agent_session_id = Some("original-session".into());
         row.snooze(30);
         row.status = Status::Running;
+        #[cfg(unix)]
+        let runtime = sandbox_split.then(|| {
+            crate::session::test_support::sandbox_needing_login(project.path(), &mut row);
+            crate::session::test_support::existing_container_runtime(project.path(), "claude", true)
+        });
         if refusal == "reserved" {
             row.try_acquire_lifecycle_reservation(
                 crate::session::LifecycleOperation::Launch,
@@ -2176,6 +1498,49 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         }
         let before = row.clone();
         let id = row.id.clone();
+        let split_pane = |name: &str| -> anyhow::Result<()> {
+            let output = crate::tmux::tmux_command()
+                .args(["split-window", "-d", "-t", name, "exec sleep 60"])
+                .output()?;
+            anyhow::ensure!(output.status.success(), "split failed: {:?}", output);
+            Ok(())
+        };
+        let _pane_guard = if split_case {
+            if !crate::tmux::is_tmux_available() {
+                crate::test_require::skip_or_fail("tmux not available");
+                continue;
+            }
+            let tmux = row.tmux_session()?;
+            tmux.create(
+                project.path().to_str().unwrap(),
+                Some("exec sleep 60"),
+                "receipt",
+            )?;
+            if refusal == "non_exclusive_pane" {
+                split_pane(tmux.name())?;
+            }
+            if late_exit {
+                let pane = crate::tmux::test_helpers::only_pane_id(tmux.name());
+                let output = crate::tmux::tmux_command()
+                    .args(["set-option", "-p", "-t", &pane, "remain-on-exit", "on"])
+                    .output()?;
+                anyhow::ensure!(output.status.success(), "{output:?}");
+                crate::tmux::test_helpers::wait_for_pane_command(&pane, "sleep");
+            }
+            Some(crate::tmux::test_helpers::TmuxTestSession::from_name(
+                tmux.name(),
+            ))
+        } else {
+            None
+        };
+        let target = if split_case {
+            let tmux = row.tmux_session()?;
+            let pane = crate::tmux::test_helpers::pane_field(tmux.name(), "#{pane_id}:#{pane_pid}");
+            assert!(!pane.is_empty());
+            Some(pane)
+        } else {
+            None
+        };
         let state = crate::server::test_support::build_test_app_state_configured(
             vec![row.clone()],
             |state| {
@@ -2202,7 +1567,7 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
                 profiles: Vec::new(),
             };
         }
-        let response = restart_session(
+        let request = restart_session(
             State(state.clone()),
             Path(id.clone()),
             None,
@@ -2221,15 +1586,106 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
                     _ => "--replacement".into(),
                 }),
                 unsnooze: true,
+                skip_on_launch: true,
                 ..Default::default()
             }))),
-        )
-        .await
-        .into_response();
+        );
+        let response = if atomic_split {
+            use crate::tmux::test_helpers::pane_field;
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let tmux = before.tmux_session()?;
+            let entered = Arc::new(AtomicBool::new(false));
+            let observed = entered.clone();
+            let profile = before.source_profile.clone();
+            let _guard = crate::tmux::utils::owned_probe_test_support::SharedBeforeRemoval::install(
+                pane_field(tmux.name(), "#{socket_path}"),
+                pane_field(tmux.name(), "#{pane_id}"),
+                move |target| {
+                    let storage = Storage::new_unwatched(&profile).unwrap();
+                    let admitted = storage.load().unwrap().remove(0);
+                    assert_eq!(admitted.tool, "codex");
+                    assert!(admitted.lifecycle_reservation.is_some());
+                    assert_eq!(admitted.is_sandboxed(), sandbox_split);
+                    if concurrent_edit {
+                        storage
+                            .update(|rows, _| {
+                                rows[0].extra_args = "--concurrent".into();
+                                Ok(())
+                            })
+                            .unwrap();
+                    }
+                    split_pane(&target.identity.pane_id).unwrap();
+                    observed.store(true, Ordering::Release);
+                },
+            );
+            let response = Box::pin(request).await;
+            assert!(
+                entered.load(Ordering::Acquire),
+                "the atomic teardown command must be reached"
+            );
+            response.into_response()
+        } else if late_split {
+            let (entered, release) = lifecycle::launch_hook_gate::arm(
+                &id,
+                if sandbox_split {
+                    lifecycle::launch_hook_gate::Stage::BeforeSandboxRetirement
+                } else {
+                    lifecycle::launch_hook_gate::Stage::BeforeHooks
+                },
+            );
+            let (response, split) = tokio::join!(Box::pin(request), async {
+                tokio::time::timeout(std::time::Duration::from_secs(10), entered).await??;
+                let admitted = storage.load()?.remove(0);
+                assert!(admitted.lifecycle_reservation.is_some());
+                assert_eq!(admitted.tool, "codex");
+                assert_eq!(admitted.is_sandboxed(), sandbox_split);
+                if concurrent_edit {
+                    storage.update(|rows, _| {
+                        rows[0].extra_args = "--concurrent".into();
+                        Ok(())
+                    })?;
+                }
+                let tmux = before.tmux_session()?;
+                if late_exit {
+                    let pane = crate::tmux::test_helpers::only_pane_id(tmux.name());
+                    let output = crate::tmux::tmux_command()
+                        .args(["send-keys", "-t", &pane, "C-c"])
+                        .output()?;
+                    anyhow::ensure!(output.status.success(), "{output:?}");
+                    crate::tmux::test_helpers::wait_for_pane_dead(&pane);
+                } else {
+                    split_pane(tmux.name())?;
+                }
+                let failed_write = deferred_split.then(|| storage.fail_writes_for_test());
+                release.send(()).expect("restart waits for the pane change");
+                anyhow::Ok(failed_write)
+            });
+            if let Some(failed_write) = split? {
+                let response = response.into_response();
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let still_admitted = storage.load()?.remove(0);
+                assert_eq!(still_admitted.tool, "codex");
+                assert!(still_admitted.lifecycle_reservation.is_some());
+                drop(failed_write);
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    state.runtime.work.drain(),
+                )
+                .await?;
+                response
+            } else {
+                response.into_response()
+            }
+        } else {
+            Box::pin(request).await.into_response()
+        };
         assert!(!response.status().is_success(), "{refusal}");
-        assert!(!response
-            .headers()
-            .contains_key(crate::daemon::RUNTIME_REVISION_HEADER));
+        if !late_split {
+            assert!(!response
+                .headers()
+                .contains_key(crate::daemon::RUNTIME_REVISION_HEADER));
+        }
         if matches!(
             refusal,
             "missing_profile" | "empty_profile" | "invalid_extra_args"
@@ -2240,6 +1696,41 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
                 crate::daemon::RuntimeHealth::Healthy
             ));
         }
+        let mut refusal_body = None;
+        if let Some(pane) = target {
+            if !deferred_split {
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+                refusal_body = Some(String::from_utf8(bytes.to_vec())?);
+            }
+            let tmux = before.tmux_session()?;
+            if late_exit {
+                assert_eq!(
+                    crate::tmux::test_helpers::only_pane_id(tmux.name()),
+                    pane.split_once(':').unwrap().0
+                );
+                assert_eq!(
+                    crate::tmux::test_helpers::pane_field(tmux.name(), "#{pane_dead}"),
+                    "1"
+                );
+            } else {
+                assert_eq!(
+                    crate::tmux::test_helpers::pane_field(tmux.name(), "#{pane_id}:#{pane_pid}"),
+                    pane
+                );
+                assert_eq!(
+                    crate::tmux::test_helpers::pane_field(tmux.name(), "#{window_panes}"),
+                    "2"
+                );
+            }
+        }
+        #[cfg(unix)]
+        if let Some((_runtime, calls)) = runtime.as_ref() {
+            assert!(!std::fs::read_to_string(calls)
+                .unwrap_or_default()
+                .lines()
+                .any(|line| line.starts_with("rm ")));
+        }
         let stored = storage.load()?;
         let live = state.instances.read().await;
         for row in [
@@ -2248,15 +1739,154 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         ] {
             assert_eq!(row.tool, before.tool, "{refusal}");
             assert_eq!(row.command, before.command, "{refusal}");
-            assert_eq!(row.extra_args, before.extra_args, "{refusal}");
-            assert_eq!(row.snoozed_until, before.snoozed_until, "{refusal}");
-            assert_eq!(row.agent_session_id, before.agent_session_id, "{refusal}");
             assert_eq!(
-                row.lifecycle_generation, before.lifecycle_generation,
+                row.extra_args,
+                if concurrent_edit {
+                    "--concurrent"
+                } else {
+                    &before.extra_args
+                },
                 "{refusal}"
             );
+            assert_eq!(row.snoozed_until, before.snoozed_until, "{refusal}");
+            assert_eq!(
+                row.conversation_state(),
+                before.conversation_state(),
+                "{refusal}"
+            );
+            assert_eq!(
+                row.lifecycle_generation,
+                before.lifecycle_generation + u64::from(late_split),
+                "{refusal}"
+            );
+            if late_split {
+                assert!(row.lifecycle_reservation.is_none(), "{refusal}");
+            }
             assert_eq!(row.status, Status::Running, "{refusal}");
         }
+        if let Some(body) = refusal_body {
+            let cause = if late_exit {
+                "ownership_unproven"
+            } else {
+                "non_exclusive_pane"
+            };
+            assert!(body.contains(cause), "{refusal}: {body}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn terminal_stop_fences_the_target_and_keeps_the_existing_noop() -> anyhow::Result<()> {
+    use crate::daemon::{ERROR_CODE_HEADER, RUNTIME_EPOCH_HEADER};
+    use tower::ServiceExt;
+
+    let _home = crate::session::test_support::isolate_app_dir();
+    let project = tempfile::tempdir()?;
+    let mut row = Instance::new("stopped Terminal", project.path().to_str().unwrap());
+    row.source_profile = "default".into();
+    row.view = crate::session::View::Terminal;
+    row.status = Status::Stopped;
+    let id = row.id.clone();
+    let state = crate::server::test_support::build_test_app_state_with_policy(
+        vec![row.clone()],
+        vec!["localhost".into()],
+        Vec::new(),
+        None,
+    );
+    let storage = Storage::new("default", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(row);
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    let epoch = state
+        .runtime
+        .publish(&state)
+        .await?
+        .value
+        .cursor
+        .epoch
+        .clone();
+    let app = crate::server::test_support::build_router_for_test(state);
+    let request = |route: &str, epoch: Option<&str>, profile: &str| {
+        let mut builder = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/api/sessions/{id}/{route}"))
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .extension(axum::extract::ConnectInfo(
+                crate::server::peer::ConnectionPeer::UnixOwner {
+                    uid: nix::unistd::geteuid().as_raw(),
+                },
+            ));
+        if let Some(epoch) = epoch {
+            builder = builder.header(RUNTIME_EPOCH_HEADER, epoch);
+        }
+        builder
+            .body(if route == "stop" {
+                axum::body::Body::empty()
+            } else {
+                axum::body::Body::from(serde_json::json!({"expected_profile": profile}).to_string())
+            })
+            .unwrap()
+    };
+    for (request_epoch, profile, code) in [
+        (None, "default", "runtime_epoch_mismatch"),
+        (
+            Some("previous-daemon-lifetime"),
+            "default",
+            "runtime_epoch_mismatch",
+        ),
+        (Some(epoch.as_str()), "different-profile", "stale_target"),
+    ] {
+        let before = std::fs::read(storage.sessions_path())?;
+        let response = app
+            .clone()
+            .oneshot(request("stop-terminal", request_epoch, profile))
+            .await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers()[ERROR_CODE_HEADER], code);
+        assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    }
+
+    storage.update(|rows, _| {
+        rows[0].view = crate::session::View::Structured;
+        Ok(())
+    })?;
+    let before = std::fs::read(storage.sessions_path())?;
+    let refusal = app
+        .clone()
+        .oneshot(request("stop-terminal", Some(&epoch), "default"))
+        .await?;
+    assert_eq!(refusal.status(), StatusCode::CONFLICT);
+    assert_eq!(refusal.headers()[ERROR_CODE_HEADER], "stale_target");
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    storage.update(|rows, _| {
+        rows[0].view = crate::session::View::Terminal;
+        Ok(())
+    })?;
+
+    for (route, outcome) in [("stop", None), ("stop-terminal", Some("already_stopped"))] {
+        let response = app
+            .clone()
+            .oneshot(request(route, Some(&epoch), "default"))
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[RUNTIME_EPOCH_HEADER], epoch);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+        let body: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(body["id"], id);
+        assert_eq!(
+            body.get("outcome").and_then(serde_json::Value::as_str),
+            outcome
+        );
+        let saved = storage.load()?;
+        assert_eq!(saved[0].status, Status::Stopped);
+        assert!(saved[0].lifecycle_reservation.is_none());
     }
     Ok(())
 }
@@ -2609,6 +2239,8 @@ async fn archived_session_cannot_be_started_or_ensured() -> anyhow::Result<()> {
 #[serial_test::serial]
 async fn structured_stop_start_receipts_include_the_committed_peer_bundle() -> anyhow::Result<()> {
     let _guard = crate::session::test_support::isolate_app_dir();
+    // Structured stops settle through migration admission, which needs a known lineage.
+    crate::session::test_support::mark_fork_lineage(&crate::session::get_app_dir().unwrap());
     let mut row = Instance::new("lifecycle receipt", "/tmp/lifecycle-receipt");
     row.source_profile = "receipt".into();
     row.view = crate::session::View::Structured;
@@ -2633,9 +2265,13 @@ async fn structured_stop_start_receipts_include_the_committed_peer_bundle() -> a
     })?;
     for stopped in [true, true, false, false] {
         let response = if stopped {
-            stop_session(State(state.clone()), Path(id.clone()))
-                .await
-                .into_response()
+            stop_session(
+                State(state.clone()),
+                Path(id.clone()),
+                axum::body::Bytes::new(),
+            )
+            .await
+            .into_response()
         } else {
             start_session(State(state.clone()), Path(id.clone()), Ok(None))
                 .await
@@ -2682,123 +2318,6 @@ async fn structured_stop_start_receipts_include_the_committed_peer_bundle() -> a
         assert_eq!(stored.status == Status::Stopped, stopped);
         assert_eq!(stored.idle_dormant_since.is_some(), stopped);
     }
-    Ok(())
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn archive_receipts_publish_committed_status_and_peer_rows() -> anyhow::Result<()> {
-    let _guard = crate::session::test_support::isolate_app_dir();
-    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
-    let mut row = Instance::new("archive receipt", "/tmp/archive-receipt");
-    row.source_profile = "receipt".into();
-    row.status = Status::Waiting;
-    let id = row.id.clone();
-    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-    let storage = Storage::new("receipt", state.file_watch.clone())?;
-    storage.update(|rows, _| {
-        rows.push(row);
-        Ok(())
-    })?;
-    *state.canonical_metadata.write().await =
-        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-    state.runtime.publish(&state).await?;
-    let peer = Instance::new("peer", "/tmp/archive-peer");
-    let peer_id = peer.id.clone();
-    storage.update(|rows, _| {
-        rows.push(peer);
-        Ok(())
-    })?;
-    for (archived, kill_pane, expected_status) in [
-        (true, false, Status::Idle),
-        (false, false, Status::Idle),
-        (true, true, Status::Stopped),
-        (false, false, Status::Stopped),
-    ] {
-        let response = update_session_archive(
-            State(state.clone()),
-            Path(id.clone()),
-            Ok(Json(UpdateArchiveBody {
-                archived,
-                kill_pane,
-            })),
-        )
-        .await
-        .into_response();
-        assert_eq!(response.status(), StatusCode::OK);
-        let receipt = response
-            .headers()
-            .get(crate::daemon::RUNTIME_REVISION_HEADER)
-            .expect("archive must acknowledge its published commit")
-            .to_str()?
-            .parse::<u64>()?;
-        let snapshot = state.runtime.snapshot(&state).await?;
-        assert_eq!(receipt, snapshot.value.cursor.revision);
-        assert!(snapshot
-            .value
-            .contents
-            .sessions
-            .iter()
-            .any(|row| row.id == peer_id));
-        let row = snapshot
-            .value
-            .contents
-            .sessions
-            .iter()
-            .find(|row| row.id == id)
-            .unwrap();
-        assert_eq!(row.archived_at.is_some(), archived);
-        assert_eq!(row.status, expected_status.wire_str());
-    }
-    Ok(())
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn engagement_unsinks_archived_and_snoozed_row_in_one_canonical_commit() -> anyhow::Result<()>
-{
-    let _guard = crate::session::test_support::isolate_app_dir();
-    let mut row = Instance::new("engagement", "/tmp/engagement");
-    row.source_profile = "receipt".into();
-    row.archive();
-    row.snooze(30);
-    row.last_accessed_at = Some(crate::time::Timestamp::now() - crate::time::Duration::days(1));
-    let previous_access = row.last_accessed_at;
-    let id = row.id.clone();
-    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-    let storage = Storage::new("receipt", state.file_watch.clone())?;
-    storage.update(|rows, _| {
-        rows.push(row);
-        Ok(())
-    })?;
-    *state.canonical_metadata.write().await =
-        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-    state.runtime.publish(&state).await?;
-    let response = touch_session_access(State(state.clone()), Path(id.clone()))
-        .await
-        .into_response();
-    assert_eq!(response.status(), StatusCode::OK);
-    let snapshot = state.runtime.snapshot(&state).await?;
-    assert_eq!(
-        response.headers()[crate::daemon::RUNTIME_REVISION_HEADER]
-            .to_str()?
-            .parse::<u64>()?,
-        snapshot.value.cursor.revision
-    );
-    let disk = storage.load()?;
-    let stored = disk.iter().find(|row| row.id == id).unwrap();
-    assert!(!stored.is_archived());
-    assert!(stored.snoozed_until.is_none());
-    assert!(stored.last_accessed_at > previous_access);
-    let published = snapshot
-        .value
-        .contents
-        .sessions
-        .iter()
-        .find(|row| row.id == id)
-        .unwrap();
-    assert!(published.archived_at.is_none());
-    assert!(published.snoozed_until.is_none());
     Ok(())
 }
 
@@ -3096,96 +2615,6 @@ async fn access_refuses_a_trashed_row_with_its_own_code() -> anyhow::Result<()> 
     );
     Ok(())
 }
-#[tokio::test]
-#[serial_test::serial]
-async fn archive_and_trash_receipts_discard_killed_auxiliary_observations() -> anyhow::Result<()> {
-    use crate::session::{AuxiliaryTarget, PanePresence};
-    if !crate::tmux::is_tmux_available() {
-        crate::test_require::skip_or_fail("tmux not available");
-        return Ok(());
-    }
-    for archive in [true, false] {
-        let _home = crate::session::test_support::isolate_app_dir();
-        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
-        let project = tempfile::tempdir()?;
-        let mut row = Instance::new("auxiliary receipt", project.path().to_str().unwrap());
-        row.source_profile = "receipt".into();
-        row.status = Status::Stopped;
-        let id = row.id.clone();
-        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-        let storage = Storage::new("receipt", state.file_watch.clone())?;
-        storage.update(|rows, _| {
-            rows.push(row.clone());
-            Ok(())
-        })?;
-        *state.canonical_metadata.write().await =
-            crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-        let mut panes = Vec::new();
-        for index in [0, 1] {
-            let name =
-                crate::server::pane::respawn_paired_if_dead(&state, &id, &row, index).await?;
-            panes.push(crate::tmux::test_helpers::TmuxTestSession::from_name(name));
-        }
-        let response = if archive {
-            update_session_archive(
-                State(state.clone()),
-                Path(id.clone()),
-                Ok(Json(UpdateArchiveBody {
-                    archived: true,
-                    kill_pane: true,
-                })),
-            )
-            .await
-            .into_response()
-        } else {
-            trash_session(
-                State(state.clone()),
-                Path(id.clone()),
-                Some(Json(TrashSessionBody {
-                    kill_pane: true,
-                    ..Default::default()
-                })),
-            )
-            .await
-            .into_response()
-        };
-        assert_eq!(response.status(), StatusCode::OK);
-        let receipt = response
-            .headers()
-            .get(crate::daemon::RUNTIME_REVISION_HEADER)
-            .unwrap()
-            .to_str()?
-            .parse::<u64>()?;
-        let snapshot = state.runtime.snapshot(&state).await?;
-        assert_eq!(snapshot.value.cursor.revision, receipt);
-        let published = snapshot
-            .value
-            .contents
-            .sessions
-            .iter()
-            .find(|item| item.id == id)
-            .unwrap();
-        assert_eq!(
-            published
-                .auxiliary
-                .iter()
-                .find(|item| item.target == AuxiliaryTarget::Host { index: 0 })
-                .map(|item| item.pane.state),
-            Some(PanePresence::Absent),
-            "archive={archive}"
-        );
-        assert!(
-            !published
-                .auxiliary
-                .iter()
-                .any(|item| item.target == AuxiliaryTarget::Host { index: 1 }
-                    && item.pane.state == PanePresence::Alive),
-            "archive={archive}: {:?}",
-            published.auxiliary
-        );
-    }
-    Ok(())
-}
 
 #[tokio::test]
 #[serial_test::serial]
@@ -3372,6 +2801,120 @@ async fn purge_receipt_publishes_removal_and_committed_peer_rows() -> anyhow::Re
     Ok(())
 }
 
+/// A pane Session has no worker of its own, but a plugin may have recorded its turns, so a
+/// permanent purge must drop those rows too.
+#[tokio::test]
+#[serial_test::serial]
+async fn permanent_purge_removes_a_pane_sessions_provided_turn() -> anyhow::Result<()> {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
+    let mut row = Instance::new("pane transcript", "/tmp/pane-transcript-purge");
+    row.source_profile = "pane-transcript".into();
+    row.status = Status::Stopped;
+    let id = row.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    let storage = Storage::new("pane-transcript", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(row);
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    state.runtime.publish(&state).await?;
+    let turn = [
+        crate::acp::state::Event::AgentMessageChunk {
+            text: "reading the file".into(),
+            message_id: Some("turn-1#0".into()),
+        },
+        crate::acp::state::Event::Stopped {
+            reason: "prompt_complete".into(),
+            initiator: None,
+        },
+    ];
+    assert!(
+        matches!(
+            state.acp_event_store.append_provider_turn(
+                &id,
+                "turn-1",
+                state.acp_event_store.highest_seq(&id) + 1,
+                &turn
+            )?,
+            crate::acp::event_store::TurnAppend::Appended { .. }
+        ),
+        "the pane turn must be recorded before the purge"
+    );
+    assert!(state.acp_event_store.highest_seq(&id) > 0);
+
+    let response = delete_session(State(state.clone()), Path(id.clone()), None)
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        state.acp_event_store.highest_seq(&id),
+        0,
+        "a permanent purge must drop a pane session's provided turns"
+    );
+    assert!(state.acp_event_store.replay_from(&id, 0).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_failed_pane_purge_keeps_the_provided_turn_of_the_surviving_session() -> anyhow::Result<()>
+{
+    let _guard = crate::session::test_support::isolate_app_dir();
+    crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
+    let mut row = Instance::new("pane transcript kept", "/tmp/pane-transcript-kept");
+    row.source_profile = "pane-transcript-kept".into();
+    row.status = Status::Stopped;
+    let id = row.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    let storage = Storage::new("pane-transcript-kept", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(row);
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    state.runtime.publish(&state).await?;
+    let turn = [
+        crate::acp::state::Event::AgentMessageChunk {
+            text: "reading the file".into(),
+            message_id: Some("turn-1#0".into()),
+        },
+        crate::acp::state::Event::Stopped {
+            reason: "prompt_complete".into(),
+            initiator: None,
+        },
+    ];
+    assert!(
+        matches!(
+            state.acp_event_store.append_provider_turn(
+                &id,
+                "turn-1",
+                state.acp_event_store.highest_seq(&id) + 1,
+                &turn
+            )?,
+            crate::acp::event_store::TurnAppend::Appended { .. }
+        ),
+        "the pane turn must be recorded before the purge"
+    );
+    // The row survives, so its turns must too: the purge never removed the Session.
+    let failed_writes = storage.fail_writes_for_test();
+    let response = delete_session(State(state.clone()), Path(id.clone()), None)
+        .await
+        .into_response();
+    assert!(!response.status().is_success());
+    drop(failed_writes);
+    assert!(
+        !state.acp_event_store.replay_from(&id, 0).is_empty(),
+        "a purge that kept the session row must keep its provided turns"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn purge_of_a_busy_session_names_the_holder_and_retries_after_release() -> anyhow::Result<()>
@@ -3450,57 +2993,6 @@ async fn purge_of_a_busy_session_names_the_holder_and_retries_after_release() ->
         .into_response();
     assert_eq!(retried.status(), StatusCode::OK);
     assert!(storage.load()?.is_empty());
-    Ok(())
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn purge_of_a_retained_handoff_reports_busy_launch_over_http() -> anyhow::Result<()> {
-    use axum::body::to_bytes;
-    let _guard = crate::session::test_support::isolate_app_dir();
-    crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
-    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
-    let mut row = Instance::new("owed handoff", "/tmp/owed-handoff");
-    row.source_profile = "owed".into();
-    row.status = Status::Stopped;
-    row.terminal_handoff = Some(Box::new(crate::session::test_support::launch_owed_handoff(
-        &row,
-    )));
-    row.trash();
-    let id = row.id.clone();
-    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-    let storage = Storage::new("owed", state.file_watch.clone())?;
-    storage.update(|rows, _| {
-        rows.push(row);
-        Ok(())
-    })?;
-    *state.canonical_metadata.write().await =
-        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-    state.runtime.publish(&state).await?;
-
-    let single = delete_session(State(state.clone()), Path(id.clone()), None)
-        .await
-        .into_response();
-    assert_eq!(single.status(), StatusCode::CONFLICT);
-    let body: serde_json::Value =
-        serde_json::from_slice(&to_bytes(single.into_body(), usize::MAX).await?)?;
-    assert_eq!(body["error"], "lifecycle_busy");
-    assert_eq!(body["operation"], "launch");
-
-    let batch = delete_workspace(
-        State(state.clone()),
-        Some(Json(DeleteWorkspaceBody {
-            session_ids: vec![id.clone()],
-            ..Default::default()
-        })),
-    )
-    .await
-    .into_response();
-    assert_eq!(batch.status(), StatusCode::CONFLICT);
-    let body: serde_json::Value =
-        serde_json::from_slice(&to_bytes(batch.into_body(), usize::MAX).await?)?;
-    assert_eq!(body["busy"][0]["id"], id.as_str());
-    assert_eq!(storage.load()?.len(), 1);
     Ok(())
 }
 
@@ -3615,194 +3107,6 @@ async fn workspace_purge_keeps_owner_when_a_sibling_was_restored() -> anyhow::Re
         .iter()
         .any(|row| row.id == sibling_id && row.trashed_at.is_none()));
     Ok(())
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn overlapping_workspace_purges_complete_without_lock_inversion() -> anyhow::Result<()> {
-    let _guard = crate::session::test_support::isolate_app_dir();
-    crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
-    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
-    let mut rows = vec![
-        Instance::new("left", "/tmp/purge-overlap"),
-        Instance::new("right", "/tmp/purge-overlap"),
-    ];
-    for row in &mut rows {
-        row.source_profile = "purge-overlap".into();
-        row.status = Status::Stopped;
-    }
-    let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
-    let state = crate::server::test_support::build_test_app_state(rows.clone());
-    let storage = Storage::new("purge-overlap", state.file_watch.clone())?;
-    storage.update(|stored, _| {
-        stored.extend(rows);
-        Ok(())
-    })?;
-    *state.canonical_metadata.write().await =
-        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-    let left_gate = state.session_service.prompt_submission(&ids[0]).await;
-    let right_gate = state.session_service.prompt_submission(&ids[1]).await;
-    let mut claims = state.session_service.watch_submission_claims();
-    let launch = |owner: String, sibling: String| {
-        let state = state.clone();
-        tokio::spawn(async move {
-            let plan = vec![
-                (sibling, DeleteSessionBody::default()),
-                (owner.clone(), DeleteSessionBody::default()),
-            ];
-            purge_workspace_artifacts(&state, owner, plan, false).await
-        })
-    };
-    let mut left = launch(ids[0].clone(), ids[1].clone());
-    let mut right = launch(ids[1].clone(), ids[0].clone());
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        claims.recv().await.unwrap();
-        claims.recv().await.unwrap();
-    })
-    .await?;
-    drop(right_gate);
-    drop(left_gate);
-    let completed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        tokio::join!(&mut left, &mut right)
-    })
-    .await;
-    if completed.is_err() {
-        left.abort();
-        right.abort();
-    }
-    let (left, right) =
-        completed.expect("overlapping purge commands must not hold each other indefinitely");
-    let (mut deleted, _, left_failed, _, _) = left?;
-    let (right_deleted, _, right_failed, _, _) = right?;
-    assert!(left_failed.is_empty() && right_failed.is_empty());
-    deleted.extend(right_deleted);
-    deleted.sort();
-    let mut expected = ids;
-    expected.sort();
-    assert_eq!(deleted, expected);
-    assert!(storage.load()?.is_empty());
-    assert!(state.instances.read().await.is_empty());
-    Ok(())
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn pin_completion_is_reflected_in_the_canonical_snapshot() {
-    use tower::ServiceExt;
-
-    let _home = crate::session::test_support::isolate_app_dir();
-    let profile = "pin-reflection";
-    let seed = Instance::new("pin-target", "/tmp/repo");
-    let id = seed.id.clone();
-    Storage::new_unwatched(profile)
-        .unwrap()
-        .update(|rows, _| {
-            rows.push(seed);
-            Ok(())
-        })
-        .unwrap();
-    let loaded =
-        crate::server::reload::load_all_profiles(&crate::file_watch::FileWatchService::noop())
-            .unwrap();
-    let state = crate::server::test_support::build_test_app_state_with_policy(
-        loaded.instances,
-        vec!["localhost".into()],
-        Vec::new(),
-        None,
-    );
-
-    *state.canonical_metadata.write().await = loaded.metadata;
-    let before = state.runtime.publish(&state).await.unwrap();
-    let mut peer = Instance::new("peer-target", "/tmp/peer");
-    let peer_id = peer.id.clone();
-    peer.group_path = "peer/group".into();
-    Storage::new_unwatched(profile)
-        .unwrap()
-        .update(|rows, groups| {
-            rows.push(peer);
-            let mut group = crate::session::Group::new("group", "peer/group");
-            group.collapsed = true;
-            groups.push(group);
-            Ok(())
-        })
-        .unwrap();
-    let app = crate::server::test_support::build_router_for_test(state.clone());
-    let request = |epochs: &[&str]| {
-        let mut request = axum::http::Request::builder()
-            .method("PATCH")
-            .uri(format!("/api/sessions/{id}/pin"))
-            .header("host", "localhost")
-            .header("content-type", "application/json")
-            .extension(axum::extract::ConnectInfo(
-                crate::server::peer::ConnectionPeer::UnixOwner {
-                    uid: nix::unistd::geteuid().as_raw(),
-                },
-            ));
-        for epoch in epochs {
-            request = request.header(crate::daemon::RUNTIME_EPOCH_HEADER, *epoch);
-        }
-        request
-            .body(axum::body::Body::from(r#"{"pinned":true}"#))
-            .unwrap()
-    };
-    let epoch = before.value.cursor.epoch.as_str();
-    for invalid in [&["previous-daemon-lifetime"][..], &[epoch, epoch][..]] {
-        let response = app.clone().oneshot(request(invalid)).await.unwrap();
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert_eq!(
-            response.headers()[crate::daemon::ERROR_CODE_HEADER],
-            "runtime_epoch_mismatch"
-        );
-    }
-    assert_eq!(
-        state.runtime.snapshot(&state).await.unwrap().value.cursor,
-        before.value.cursor
-    );
-    let response = app.oneshot(request(&[epoch])).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let reflected = state.runtime.snapshot(&state).await.unwrap();
-    let row = reflected
-        .value
-        .contents
-        .sessions
-        .iter()
-        .find(|row| row.id == id)
-        .unwrap();
-    assert!(
-        row.pinned_at.is_some(),
-        "a completed pin must already be visible in the shared snapshot"
-    );
-    assert_eq!(reflected.value.cursor.epoch, before.value.cursor.epoch);
-    assert!(reflected.value.cursor.revision > before.value.cursor.revision);
-    assert_eq!(
-        response.headers()[crate::daemon::RUNTIME_EPOCH_HEADER],
-        reflected.value.cursor.epoch.as_str()
-    );
-    assert_eq!(
-        response.headers()[crate::daemon::RUNTIME_REVISION_HEADER]
-            .to_str()
-            .unwrap()
-            .parse::<u64>()
-            .unwrap(),
-        reflected.value.cursor.revision
-    );
-    assert!(reflected
-        .value
-        .contents
-        .sessions
-        .iter()
-        .any(|row| { row.id == peer_id && row.group_path == "peer/group" }));
-    let profile = reflected
-        .value
-        .contents
-        .profiles
-        .iter()
-        .find(|entry| entry.name == profile)
-        .unwrap();
-    assert!(profile
-        .groups
-        .iter()
-        .any(|group| { group.path == "peer/group" && group.collapsed }));
 }
 
 #[tokio::test]
@@ -3973,96 +3277,6 @@ async fn abandon_purge_requires_current_ownership_without_waiting_for_teardown(
     })
     .await?;
     assert!(!storage.load()?.iter().any(|row| row.id == id));
-    Ok(())
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn abandon_purge_preserves_read_only_and_cityhall_policy() -> anyhow::Result<()> {
-    use crate::session::LifecycleOperation;
-    use tower::ServiceExt;
-
-    for (read_only, cityhall, structured, expected) in [
-        (true, false, false, StatusCode::FORBIDDEN),
-        (false, true, false, StatusCode::FORBIDDEN),
-        (false, true, true, StatusCode::ACCEPTED),
-    ] {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let mut row = Instance::new("policy purge", "/tmp/abandon-policy");
-        row.status = Status::Stopped;
-        if structured {
-            row.view = crate::session::View::Structured;
-        }
-        let generation = row.try_acquire_lifecycle_reservation(
-            LifecycleOperation::Purge,
-            Instance::LIFECYCLE_RESERVATION_TTL,
-            crate::time::Timestamp::now(),
-        )?;
-        let id = row.id.clone();
-        let storage = Storage::new_unwatched("abandon-policy")?;
-        storage.update(|rows, _| {
-            rows.push(row);
-            Ok(())
-        })?;
-        let loaded =
-            crate::server::reload::load_all_profiles(&crate::file_watch::FileWatchService::noop())?;
-        let state = crate::server::test_support::build_test_app_state_with_policy_configured(
-            loaded.instances,
-            vec!["localhost".into()],
-            Vec::new(),
-            None,
-            |state| {
-                state.read_only = read_only;
-                state.cityhall_mode = cityhall;
-            },
-        );
-        *state.canonical_metadata.write().await = loaded.metadata;
-        let snapshot = state.runtime.publish(&state).await?;
-        let app = crate::server::test_support::build_router_for_test(state.clone());
-        let response = app
-            .oneshot(
-                axum::http::Request::builder()
-                    .method("POST")
-                    .uri(format!("/api/sessions/{id}/purge/abandon"))
-                    .header("host", "localhost")
-                    .header("content-type", "application/json")
-                    .header(
-                        crate::daemon::RUNTIME_EPOCH_HEADER,
-                        snapshot.value.cursor.epoch.as_str(),
-                    )
-                    .extension(axum::extract::ConnectInfo(
-                        crate::server::peer::ConnectionPeer::UnixOwner {
-                            uid: nix::unistd::geteuid().as_raw(),
-                        },
-                    ))
-                    .body(axum::body::Body::from(
-                        serde_json::json!({"expected_generation": generation}).to_string(),
-                    ))?,
-            )
-            .await?;
-        assert_eq!(response.status(), expected);
-        assert_eq!(
-            storage.load()?.iter().any(|row| row.id == id),
-            expected == StatusCode::FORBIDDEN
-        );
-        if expected == StatusCode::FORBIDDEN {
-            assert!(storage
-                .load()?
-                .iter()
-                .find(|row| row.id == id)
-                .unwrap()
-                .lifecycle_reservation_is_owned(LifecycleOperation::Purge, generation));
-            assert!(!response
-                .headers()
-                .contains_key(crate::daemon::RUNTIME_REVISION_HEADER));
-        }
-        state.runtime.work.shutdown.cancel();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            state.runtime.work.drain(),
-        )
-        .await?;
-    }
     Ok(())
 }
 
@@ -4284,51 +3498,6 @@ async fn by_id_field_updates_persist_and_return_a_runtime_receipt() -> anyhow::R
     Ok(())
 }
 
-#[tokio::test]
-async fn abandon_purge_inherits_a_namespace_lease_published_after_it_started() -> anyhow::Result<()>
-{
-    let state = crate::server::test_support::build_test_app_state(Vec::new());
-    let held = state.profile_namespace.write().await;
-    let mut purge = Box::pin(
-        state
-            .runtime
-            .purge_namespace_lease(&state.profile_namespace),
-    );
-    assert!(futures_util::poll!(purge.as_mut()).is_pending());
-    let mut writer = Box::pin(state.profile_namespace.write());
-    assert!(futures_util::poll!(writer.as_mut()).is_pending());
-    let mut abandon = Box::pin(
-        state
-            .runtime
-            .abandon_namespace_lease(&state.profile_namespace),
-    );
-    assert!(futures_util::poll!(abandon.as_mut()).is_pending());
-    drop(held);
-    let purge = purge.await;
-    let abandon = tokio::time::timeout(std::time::Duration::from_secs(5), abandon).await?;
-    drop(purge);
-    assert!(
-        futures_util::poll!(writer.as_mut()).is_pending(),
-        "abandon cleanup must retain namespace exclusion after the original purge ends"
-    );
-    drop(abandon);
-    drop(tokio::time::timeout(std::time::Duration::from_secs(5), writer).await?);
-    Ok(())
-}
-
-#[test]
-fn notification_patch_distinguishes_omitted_from_null() {
-    let patch: UpdateNotificationsBody =
-        serde_json::from_str(r#"{"notify_on_idle":null,"notify_on_error":false}"#).unwrap();
-    assert!(matches!(patch.notify_on_waiting, Tristate::Unset));
-    assert!(matches!(patch.notify_on_idle, Tristate::Clear));
-    assert!(matches!(patch.notify_on_error, Tristate::Set(false)));
-    assert_eq!(
-        serde_json::to_value(patch).unwrap(),
-        serde_json::json!({"notify_on_idle": null, "notify_on_error": false}),
-    );
-}
-
 fn build_rename_test_state(
     persisted: Vec<Instance>,
     mut cached: Vec<Instance>,
@@ -4488,80 +3657,6 @@ async fn rename_session_rejects_duplicates_and_preserves_newer_cache() {
     }
 }
 
-#[tokio::test]
-#[serial_test::serial]
-async fn concurrent_renames_commit_only_one_same_identity_pair() {
-    let _guard = crate::session::test_support::isolate_app_dir();
-    let mut first = Instance::new("first", "/tmp/shared");
-    first.source_profile = "default".to_string();
-    let mut second = Instance::new("second", "/tmp/shared/");
-    second.source_profile = "default".to_string();
-    let first_id = first.id.clone();
-    let second_id = second.id.clone();
-    let storage = Storage::new_unwatched("default").unwrap();
-    storage
-        .update(|instances, _groups| {
-            *instances = vec![first.clone(), second.clone()];
-            Ok(())
-        })
-        .unwrap();
-    let state = crate::server::test_support::build_test_app_state(vec![first, second]);
-
-    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-    let first_rename = rename_session(
-        State(state.clone()),
-        Path(first_id),
-        Ok(Json(RenameSessionBody {
-            title: Some("shared title".to_string()),
-            group: None,
-            profile: None,
-            rename_branch: false,
-        })),
-    );
-    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-    let second_rename = rename_session(
-        State(state.clone()),
-        Path(second_id),
-        Ok(Json(RenameSessionBody {
-            title: Some("shared title".to_string()),
-            group: None,
-            profile: None,
-            rename_branch: false,
-        })),
-    );
-    let (first_response, second_response) = tokio::join!(first_rename, second_rename);
-    let statuses = [
-        first_response.into_response().status(),
-        second_response.into_response().status(),
-    ];
-    assert_eq!(
-        statuses
-            .iter()
-            .filter(|status| **status == StatusCode::OK)
-            .count(),
-        1
-    );
-    assert_eq!(
-        statuses
-            .iter()
-            .filter(|status| **status == StatusCode::CONFLICT)
-            .count(),
-        1
-    );
-    assert_eq!(
-        storage
-            .load()
-            .unwrap()
-            .iter()
-            .filter(|instance| {
-                instance.title == "shared title"
-                    && instance.project_path.trim_end_matches('/') == "/tmp/shared"
-            })
-            .count(),
-        1
-    );
-}
-
 // #2536: the workspace-delete order must tear down record-only siblings
 // first and the shared-worktree owner last, so a sibling failure can never
 // orphan a session against an already-removed worktree.
@@ -4628,67 +3723,6 @@ mod workspace_deletion {
             b.delete_worktree && b.delete_branch,
             "the deduped owner must still own the worktree cleanup"
         );
-    }
-}
-
-// CityHall create-time capability gate (#7): create_session rejects a
-// non-ACP agent up front instead of downgrading to a hidden terminal view.
-mod cityhall_capability {
-    use super::*;
-    use crate::session::test_support::isolate_app_dir;
-    use serial_test::serial;
-
-    /// `acp_enable` gates on this predicate, not `pick_agent_for_tool`: the
-    /// default-agent fallback always names a registry entry, so a post-fallback
-    /// lookup would report every tool capable (#3583).
-    #[test]
-    #[serial]
-    fn acp_capability_follows_agent_name_not_the_default_fallback() {
-        {
-            // An explicit `agent_name` can point at a different `agent_acp_cmd`
-            // entry than `tool`, so keying the lookup off `tool` reported
-            // not-capable for an agent that spawns fine.
-            let _tmp = isolate_app_dir();
-            crate::session::config::update_config(|c| {
-                c.session
-                    .agent_acp_cmd
-                    .insert("acp-helper".into(), "acp-helper --acp".into());
-            })
-            .unwrap();
-            let path = std::path::Path::new("/nonexistent");
-            assert!(agent_is_acp_capable(
-                "default",
-                path,
-                "plain-tool",
-                Some("acp-helper"),
-            ));
-            // Without the override there is nothing to resolve to, so the same
-            // tool stays not-capable.
-            assert!(!agent_is_acp_capable("default", path, "plain-tool", None));
-        }
-        {
-            let _tmp = isolate_app_dir();
-            let fallback = crate::session::config::DEFAULT_ACP_AGENT;
-            assert!(
-                crate::acp::AgentRegistry::with_defaults()
-                    .get(fallback)
-                    .is_some(),
-                "the fallback must be spawnable, which is what makes it useless as a gate"
-            );
-            assert!(!agent_is_acp_capable(
-                "default",
-                std::path::Path::new("/nonexistent"),
-                "plain-tool",
-                None,
-            ));
-            // Built-in agents resolve via the registry without reading config.
-            assert!(agent_is_acp_capable(
-                "default",
-                std::path::Path::new("/nonexistent"),
-                "claude",
-                None,
-            ));
-        }
     }
 }
 
@@ -4777,75 +3811,6 @@ mod artifact_route {
         assert!(body.is_empty(), "unexpected body: {body:?}");
     }
 
-    #[tokio::test]
-    #[serial]
-    async fn serves_javascript_as_attachment() {
-        // A `.js` artifact is a scriptable top-level document: the frontend
-        // opens artifacts through a same-origin blob URL, so it must download
-        // with an opaque type rather than render (or worse, execute) there.
-        let _tmp = isolate_app_dir();
-        let id = format!("art-{}", uuid::Uuid::new_v4());
-        let dir = crate::session::artifacts::session_artifact_dir(&id).unwrap();
-        std::fs::write(dir.join("app.js"), b"alert(1)").unwrap();
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let resp = serve_session_artifact(State(state), AxumPath((id, "app.js".to_string())))
-            .await
-            .into_response();
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(
-            resp.headers().get(header::CONTENT_TYPE).unwrap(),
-            "application/octet-stream"
-        );
-        assert_eq!(
-            resp.headers().get(header::CONTENT_DISPOSITION).unwrap(),
-            "attachment"
-        );
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn serves_a_non_inline_type_as_an_attachment() {
-        // Same rule the diff route's "Open file" applies: only a type a browser
-        // renders in a tab stays inline, so a blob URL can never become a
-        // document the dashboard origin interprets for us.
-        let _tmp = isolate_app_dir();
-        let id = format!("art-{}", uuid::Uuid::new_v4());
-        let dir = crate::session::artifacts::session_artifact_dir(&id).unwrap();
-        std::fs::write(dir.join("data.json"), b"{}").unwrap();
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let resp = serve_session_artifact(State(state), AxumPath((id, "data.json".to_string())))
-            .await
-            .into_response();
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(
-            resp.headers().get(header::CONTENT_TYPE).unwrap(),
-            "application/json"
-        );
-        assert_eq!(
-            resp.headers().get(header::CONTENT_DISPOSITION).unwrap(),
-            "attachment"
-        );
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn refuses_a_file_over_the_raw_byte_cap() {
-        // The read goes through the shared bounded confined reader, so an
-        // oversized artifact is a 413 rather than an unbounded allocation.
-        // `set_len` makes the file sparse, so the assertion costs no disk.
-        let _tmp = isolate_app_dir();
-        let id = format!("art-{}", uuid::Uuid::new_v4());
-        let dir = crate::session::artifacts::session_artifact_dir(&id).unwrap();
-        let file = std::fs::File::create(dir.join("huge.bin")).unwrap();
-        file.set_len(artifacts::MAX_RAW_FILE_BYTES + 1).unwrap();
-        drop(file);
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let resp = serve_session_artifact(State(state), AxumPath((id, "huge.bin".to_string())))
-            .await
-            .into_response();
-        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    }
-
     #[test]
     fn the_scriptable_set_covers_the_javascript_family() {
         for essence in [
@@ -4886,93 +3851,6 @@ fn worktree(
         managed_by_aoe: true,
         created_at: crate::time::Timestamp::now(),
         base_branch: base_branch.map(str::to_string),
-    }
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn force_smart_rename_preflight_skips_name_gate_and_sees_only_user_override() {
-    use axum::body::to_bytes;
-
-    async fn rejection_code(repo: &std::path::Path) -> String {
-        let mut inst = Instance::new("Vikings", repo.to_str().unwrap());
-        inst.tool = "claude".to_string();
-        inst.source_profile = "default".to_string();
-        inst.view = crate::session::View::Structured;
-        let id = inst.id.clone();
-        let state = crate::server::test_support::build_test_app_state(vec![inst]);
-        let resp = force_smart_rename(axum::extract::State(state), axum::extract::Path(id))
-            .await
-            .into_response();
-        assert_eq!(resp.status(), StatusCode::CONFLICT);
-        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        body["error"].as_str().unwrap().to_owned()
-    }
-
-    {
-        let tmp_home = tempfile::tempdir().expect("tempdir HOME");
-        let repo = tempfile::tempdir().expect("tempdir repo");
-        let _home = crate::session::test_support::isolate_app_dir_at(tmp_home.path());
-
-        // A repo declaring the override changes nothing: command-bearing
-        // session fields are not repo-overridable (#3154).
-        let cfg_dir = repo.path().join(".agent-of-empires");
-        std::fs::create_dir_all(&cfg_dir).unwrap();
-        std::fs::write(
-            cfg_dir.join("config.toml"),
-            "[session.agent_command_override]\nclaude = \"wrapper-3058\"\n",
-        )
-        .unwrap();
-        assert_eq!(
-            rejection_code(repo.path()).await,
-            "no_prompt",
-            "a repo must not be able to declare the agent command override"
-        );
-
-        // The user's own override is still seen through the repo-aware
-        // resolution the preflight routes through (#3058).
-        let app_dir = crate::session::get_app_dir().expect("isolated app dir");
-        std::fs::create_dir_all(&app_dir).unwrap();
-        std::fs::write(
-            app_dir.join("config.toml"),
-            "[session.agent_command_override]\nclaude = \"wrapper-3058\"\n",
-        )
-        .unwrap();
-        assert_eq!(
-            rejection_code(repo.path()).await,
-            "command_overridden",
-            "preflight must see the user's override via repo-aware resolution"
-        );
-    }
-    {
-        let tmp_home = tempfile::tempdir().expect("tempdir HOME");
-        let _home = crate::session::test_support::isolate_app_dir_at(tmp_home.path());
-
-        // "Auto-name now" regenerates over a custom title, so the preflight
-        // falls through to the next gate instead of `NameNotDefault`.
-        let mut inst = Instance::new("Vikings", "/tmp/custom-name-regen");
-        inst.title = "Fix login bug".to_string();
-        inst.tool = "claude".to_string();
-        inst.source_profile = "default".to_string();
-        inst.view = crate::session::View::Structured;
-        let id = inst.id.clone();
-
-        let state = crate::server::test_support::build_test_app_state(vec![inst]);
-        let resp = force_smart_rename(axum::extract::State(state), axum::extract::Path(id))
-            .await
-            .into_response();
-        assert_eq!(resp.status(), StatusCode::CONFLICT);
-        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
-        let msg = String::from_utf8_lossy(&body);
-        assert!(
-            !msg.contains("custom name"),
-            "manual regenerate must not refuse a custom-named session; got: {msg}"
-        );
-        assert!(
-            msg.contains("No prompt to name this session from yet"),
-            "must fall through to the next gate instead; got: {msg}"
-        );
     }
 }
 
@@ -5423,12 +4301,12 @@ async fn list_sessions_derives_keeps_context_from_the_cached_config() {
         .collect();
     // The row constructor reads no config; only the list overlay can know this wrapper's identity.
     let bare = super::model::session_response_from_instance_with_plan(
+        &crate::acp::AgentRegistry::with_defaults(),
         &sessions[0],
         &crate::json_probe::Memo::default(),
         None,
         crate::daemon::AcpWorkerState::Absent,
-        None,
-        None,
+        (None, None),
         None,
     );
     assert!(!bare.keeps_context);
@@ -5609,6 +4487,7 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
             axum::extract::Query(create::CreateSessionQuery { wait: None }),
             None,
             None,
+            None,
             axum::http::HeaderMap::new(),
             Ok(Json(create_body_from_json(serde_json::json!({
                 "path": project.path(), "tool": "claude", "agent_name": agent_name,
@@ -5714,159 +4593,6 @@ async fn list_sessions_judges_custom_agent_capability_by_the_agent_name() {
     );
 }
 
-/// The list advertises the solo commands of the agent that classifies the session's prompts:
-/// its worker's agent, else the one its next spawn picks.
-#[tokio::test]
-#[serial_test::serial]
-async fn list_sessions_advertises_the_running_agents_reset_command() {
-    let _home = crate::session::test_support::isolate_app_dir();
-    crate::session::config::update_config(|c| {
-        c.session
-            .agent_acp_cmd
-            .insert("bridge".into(), "bridge acp".into());
-        c.session
-            .agent_clear_alias
-            .insert("bridge".into(), "/new".into());
-        c.acp.default_agent = Some("bridge".into());
-        c.session
-            .agent_acp_cmd
-            .insert("cursor".into(), "cursor-bridge acp".into());
-        c.session
-            .agent_clear_alias
-            .insert("cursor".into(), "/clear".into());
-    })
-    .unwrap();
-    let mk = |id: &str, tool: &str, structured: bool| {
-        let mut inst = Instance::new(id, &format!("/tmp/{id}"));
-        inst.id = id.to_string();
-        inst.tool = tool.to_string();
-        if structured {
-            inst.view = crate::session::View::Structured;
-        }
-        inst
-    };
-    let state = crate::server::test_support::build_test_app_state(vec![
-        mk("next-bridge", "bridge", true),
-        mk("default-bridge", "unknown", true),
-        mk("runs-bridge", "claude", true),
-        mk("dead-bridge", "claude", true),
-        mk("claude", "claude", true),
-        mk("cursor", "cursor", true),
-        mk("terminal-bridge", "bridge", false),
-    ]);
-    let _live =
-        crate::acp::supervisor::test_support::save_agent_record("runs-bridge", "bridge", true);
-    crate::acp::supervisor::test_support::save_agent_record("dead-bridge", "bridge", false);
-
-    let advertised: Vec<_> = project_current(&state)
-        .await
-        .into_iter()
-        .map(|s| {
-            (
-                s.id,
-                s.agent_profile.clear_aliases,
-                s.agent_profile.compact_aliases,
-            )
-        })
-        .collect();
-    let row = |id: &str, clear: &[&str], compact: &[&str]| {
-        (
-            id.to_string(),
-            clear.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-            compact.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-        )
-    };
-    assert_eq!(
-        advertised,
-        [
-            row("next-bridge", &["/new"], &[]),
-            row("default-bridge", &["/new"], &[]),
-            row("runs-bridge", &["/new"], &[]),
-            row("dead-bridge", &["/clear"], &["/compact"]),
-            row("claude", &["/clear"], &["/compact"]),
-            row("cursor", &[], &[]),
-            row("terminal-bridge", &[], &[]),
-        ]
-    );
-    for id in ["runs-bridge", "dead-bridge"] {
-        crate::process::worker_registry::delete(id).ok();
-    }
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn list_sessions_state_filter() {
-    let _guard = crate::session::test_support::isolate_app_dir();
-    let mut live = Instance::new("live", "/tmp/scope-live");
-    live.id = "scope-live".to_string();
-    let mut trashed = Instance::new("trashed", "/tmp/scope-trashed");
-    trashed.id = "scope-trashed".to_string();
-    trashed.trash();
-    let mut archived = Instance::new("archived", "/tmp/scope-archived");
-    archived.id = "scope-archived".to_string();
-    archived.archived_at = Some(crate::time::Timestamp::now());
-
-    let state = crate::server::test_support::build_test_app_state(vec![
-        live.clone(),
-        trashed.clone(),
-        archived.clone(),
-    ]);
-
-    async fn ids(response: impl IntoResponse) -> Vec<String> {
-        let response = response.into_response();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let envelope: crate::daemon::SessionsEnvelope = serde_json::from_slice(&body).unwrap();
-        envelope.sessions.into_iter().map(|s| s.id).collect()
-    }
-
-    let all = list_sessions(
-        axum::extract::State(state.clone()),
-        axum::extract::Query(ListSessionsQuery { state: None }),
-        axum::http::HeaderMap::new(),
-    )
-    .await;
-    assert_eq!(
-        ids(all).await,
-        ["scope-live", "scope-trashed", "scope-archived"]
-    );
-
-    let live_only = list_sessions(
-        axum::extract::State(state.clone()),
-        axum::extract::Query(ListSessionsQuery {
-            state: Some(crate::session::SessionScope::Live),
-        }),
-        axum::http::HeaderMap::new(),
-    )
-    .await;
-    assert_eq!(ids(live_only).await, ["scope-live"]);
-
-    let trashed_only = list_sessions(
-        axum::extract::State(state.clone()),
-        axum::extract::Query(ListSessionsQuery {
-            state: Some(crate::session::SessionScope::Trashed),
-        }),
-        axum::http::HeaderMap::new(),
-    )
-    .await;
-    assert_eq!(ids(trashed_only).await, ["scope-trashed"]);
-
-    let explicit_all = list_sessions(
-        axum::extract::State(state),
-        axum::extract::Query(ListSessionsQuery {
-            state: Some(crate::session::SessionScope::All),
-        }),
-        axum::http::HeaderMap::new(),
-    )
-    .await;
-    assert_eq!(
-        ids(explicit_all).await,
-        ["scope-live", "scope-trashed", "scope-archived"]
-    );
-}
-
 #[tokio::test(start_paused = true)]
 async fn wait_until_left_starting_resolves_on_broadcast() {
     let mut inst = Instance::new("starting", "/tmp/wait-b");
@@ -5896,6 +4622,7 @@ async fn wait_until_left_starting_resolves_on_broadcast() {
             new: Status::Waiting,
             at: crate::time::Timestamp::now(),
             restores_prior: false,
+            boot_seed: false,
         })
         .expect("the waiter must be subscribed before the transition");
 
@@ -5903,44 +4630,6 @@ async fn wait_until_left_starting_resolves_on_broadcast() {
         .await
         .expect("the broadcast must resolve before the fallback timeout");
     assert_eq!(result.map(|i| i.status), Some(Status::Waiting));
-}
-
-#[tokio::test(start_paused = true)]
-async fn wait_until_left_starting_returns_now_or_with_current_status_at_timeout() {
-    let mut inst = Instance::new("already-running", "/tmp/wait-a");
-    inst.id = "wait-already-left".to_string();
-    inst.status = Status::Running;
-    let state = crate::server::test_support::build_test_app_state(vec![inst]);
-
-    let result = wait_until_left_starting(
-        &state,
-        "wait-already-left",
-        std::time::Duration::from_secs(5),
-    );
-    tokio::pin!(result);
-    let result = futures_util::poll!(&mut result).map(|value| value.map(|i| i.status));
-    assert_eq!(result, std::task::Poll::Ready(Some(Status::Running)));
-
-    let vanished =
-        wait_until_left_starting(&state, "never-existed", std::time::Duration::from_secs(5));
-    tokio::pin!(vanished);
-    assert!(matches!(
-        futures_util::poll!(&mut vanished),
-        std::task::Poll::Ready(None)
-    ));
-
-    let mut inst = Instance::new("stuck", "/tmp/wait-c");
-    inst.id = "wait-timeout".to_string();
-    inst.status = Status::Starting;
-    let state = crate::server::test_support::build_test_app_state(vec![inst]);
-    let timeout = std::time::Duration::from_millis(150);
-    let waiter = wait_until_left_starting(&state, "wait-timeout", timeout);
-    tokio::pin!(waiter);
-    assert!(futures_util::poll!(waiter.as_mut()).is_pending());
-    state.instances.write().await[0].status = Status::Waiting;
-    assert!(futures_util::poll!(waiter.as_mut()).is_pending());
-    tokio::time::advance(timeout).await;
-    assert_eq!(waiter.await.map(|i| i.status), Some(Status::Waiting));
 }
 
 #[test]
@@ -6016,116 +4705,227 @@ fn parent_row_with_id(
 }
 
 #[test]
-fn fork_seed_and_structured_fork_guard_agree_per_agent() {
-    {
-        let parent_binding = qualified_parent_binding();
-        let mut parent = crate::session::Instance::new("parent", "/tmp");
-        parent.agent_session_id = Some(parent_binding.session_id.clone());
-        parent.agent_session_binding = Some(parent_binding.clone());
+fn a_fork_takes_toggles_and_workspace_from_the_elected_parent() {
+    use crate::acp::mcp_rewrite::test_support::workspace_info;
+    let toggles = |key: &str| -> crate::session::mcp::mcp_toggle::McpToggles {
+        [(key.to_string(), false)].into()
+    };
+    let workspace = |dir: &str| {
+        workspace_info(
+            std::path::Path::new(dir),
+            &[("api", std::path::Path::new("/main/api"))],
+        )
+    };
+    let binding = qualified_parent_binding();
+    let mut terminal = crate::session::Instance::new("terminal parent", "/tmp");
+    terminal.agent_session_id = Some(binding.session_id.clone());
+    terminal.agent_session_binding = Some(binding);
+    terminal.mcp_toggles = toggles("docs");
+    terminal.workspace_info = Some(workspace("/ws/terminal"));
+    let mut structured = vec![
+        crate::session::Instance::new("other", "/tmp"),
+        crate::session::Instance::new("structured parent", "/tmp"),
+    ];
+    structured[0].acp_session_id = Some("other-acp".into());
+    structured[0].mcp_toggles = toggles("other");
+    structured[0].workspace_info = Some(workspace("/ws/other"));
+    structured[1].acp_session_id = Some("parent-acp".into());
+    structured[1].mcp_toggles = toggles("git");
+    structured[1].workspace_info = Some(workspace("/ws/structured"));
+    let terminal = [terminal];
 
-        let seed = resolve_create_fork_seed("parent-uuid", false, &[parent])
-            .expect("claude terminal fork allowed");
-        match seed {
-            crate::session::ForkSeed::Terminal {
-                parent,
-                child_session_id,
-                ..
-            } => {
-                assert_eq!(*parent, parent_binding);
-                assert!(crate::session::capture::is_valid_session_id(
-                    &child_session_id
-                ));
+    for (label, elected, expected) in [
+        (
+            "terminal",
+            create::fork_parent("parent-uuid", false, &terminal),
+            Some(("docs", "/ws/terminal")),
+        ),
+        (
+            "structured",
+            create::fork_parent("parent-acp", true, &structured),
+            Some(("git", "/ws/structured")),
+        ),
+        (
+            "missing",
+            create::fork_parent("missing", true, &structured),
+            None,
+        ),
+    ] {
+        match (elected, expected) {
+            (Some(row), Some((key, dir))) => {
+                assert_eq!(row.mcp_toggles, toggles(key), "{label}");
+                assert_eq!(
+                    row.workspace_info
+                        .as_ref()
+                        .map(|info| info.workspace_dir.as_str()),
+                    Some(dir),
+                    "{label}"
+                );
             }
-            _ => panic!("expected Terminal seed"),
-        }
-
-        let seed = resolve_create_fork_seed("parent-acp-id", true, &[])
-            .expect("structured fork seed is always allowed at create time");
-        assert_eq!(
-            seed,
-            crate::session::ForkSeed::Structured {
-                parent_acp_session_id: "parent-acp-id".into(),
-            }
-        );
-    }
-    {
-        // The create-time guard and the web `acp_can_fork` projection share
-        // `structured_fork_capable`, so they must agree per agent.
-        // claude is ACP-capable with a real fork strategy: forkable.
-        assert!(crate::session::fork::structured_fork_capable(
-            "claude", None
-        ));
-        // aoe-agent is ACP-capable but resume-only (no fork strategy), so the
-        // create guard must reject a structured fork for it just as the web
-        // suppresses the Fork affordance; gating on ACP-capability alone would
-        // accept a create that can only fail later at the `session/fork`
-        // handshake.
-        assert!(!crate::session::fork::structured_fork_capable(
-            "aoe-agent",
-            None
-        ));
-        // codex and opencode are ACP-registered AND declare a real terminal
-        // ForkStrategy (used by the CLI `--fork-from` path), but neither ACP
-        // adapter is verified to implement `session/fork`. Gating on
-        // "fork_strategy != Unsupported" alone would report them forkable and
-        // reproduce the same dead-end-handshake failure this function exists
-        // to prevent for aoe-agent.
-        assert!(!crate::session::fork::structured_fork_capable(
-            "codex", None
-        ));
-        assert!(!crate::session::fork::structured_fork_capable(
-            "opencode", None
-        ));
-        // A non-ACP tool is neither ACP-capable nor fork-capable.
-        assert!(!crate::session::fork::structured_fork_capable(
-            "definitely-not-an-acp-agent",
-            None
-        ));
-
-        // The two surfaces must report the same capability for each agent.
-        for tool in [
-            "claude",
-            "aoe-agent",
-            "codex",
-            "opencode",
-            "definitely-not-an-acp-agent",
-        ] {
-            let mut inst = make_test_instance();
-            inst.tool = tool.to_string();
-            // A terminal row never carries the flag, whatever the agent.
-            assert!(!session_response_from_instance(&inst).acp_can_fork);
-            inst.view = crate::session::View::Structured;
-            assert_eq!(
-                session_response_from_instance(&inst).acp_can_fork,
-                crate::session::fork::structured_fork_capable(tool, None),
-                "acp_can_fork and the create guard disagree for '{tool}'"
-            );
+            (None, None) => {}
+            (row, expected) => panic!(
+                "{label}: elected {:?}, expected {expected:?}",
+                row.map(|row| &row.title)
+            ),
         }
     }
 }
 
-#[test]
-fn session_response_carries_the_agents_solo_commands() {
-    let cases: [(&str, &[&str], &[&str]); 2] = [
-        ("claude", &["/clear"], &["/compact"]),
-        ("definitely-not-an-acp-agent", &[], &[]),
-    ];
-    for (tool, clear, compact) in cases {
-        let mut inst = make_test_instance();
-        inst.tool = tool.to_string();
-        let response = session_response_from_instance(&inst);
+#[tokio::test]
+#[serial_test::serial]
+async fn a_forked_session_copies_its_parents_mcp_toggles() -> anyhow::Result<()> {
+    if !crate::tmux::is_tmux_available() {
+        return Ok(());
+    }
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })?;
+    let _adapters = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    let project = tempfile::tempdir()?;
+    let mut parent = Instance::new("toggled parent", project.path().to_str().unwrap());
+    parent.source_profile = "fork-toggles".into();
+    parent.tool = "claude".into();
+    parent.view = crate::session::View::Structured;
+    parent.status = Status::Stopped;
+    parent.acp_session_id = Some("11111111-1111-4111-8111-111111111111".into());
+    parent.mcp_toggles = [("docs".to_string(), false)].into();
+    let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
+    let state = crate::server::test_support::build_test_app_state_with_launcher(
+        vec![parent.clone()],
+        launcher,
+    );
+    let storage = Storage::new("fork-toggles", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(parent.clone());
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    let mut panes = Vec::new();
+    let mut guarded = std::collections::HashSet::from([parent.id.clone()]);
+    for (title, fork) in [
+        ("forked child", Some(parent.id.clone())),
+        ("plain child", None),
+    ] {
+        let response = create_session(
+            State(state.clone()),
+            axum::extract::Query(create::CreateSessionQuery { wait: None }),
+            None,
+            None,
+            None,
+            axum::http::HeaderMap::new(),
+            Ok(Json(create_body_from_json(serde_json::json!({
+                "title": title, "path": project.path(), "profile": "fork-toggles",
+                "tool": "claude", "view": "structured", "fork_session_id": fork,
+            })))),
+        )
+        .await
+        .into_response();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        for instance in storage.load()? {
+            if guarded.insert(instance.id.clone()) {
+                panes.push(crate::tmux::test_helpers::TmuxTestSession::from_name(
+                    crate::tmux::Session::generate_name(&instance.id, &instance.title),
+                ));
+            }
+        }
         assert_eq!(
-            (
-                response.agent_profile.clear_aliases,
-                response.agent_profile.compact_aliases
-            ),
-            (
-                clear.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-                compact.iter().map(|s| s.to_string()).collect::<Vec<_>>()
-            ),
-            "{tool}"
+            status,
+            StatusCode::CREATED,
+            "{title}: {}",
+            String::from_utf8_lossy(&bytes)
         );
     }
+    let rows = storage.load()?;
+    let stored = |title: &str| {
+        rows.iter()
+            .find(|row| row.title == title)
+            .map(|row| row.mcp_toggles.clone())
+            .expect("created row is stored")
+    };
+    assert_eq!(stored("forked child"), parent.mcp_toggles);
+    assert!(stored("plain child").is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_failed_fork_at_its_parents_workspace_folder_leaves_the_workspace_in_place(
+) -> anyhow::Result<()> {
+    use crate::acp::mcp_rewrite::test_support::workspace_info;
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    let _home = crate::session::test_support::isolate_app_dir();
+    let app = crate::session::get_app_dir()?;
+    crate::session::purge_owners::initialize(&app)?;
+    crate::tmux::tool_retirement::initialize(&app)?;
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })?;
+    let _adapters = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    crate::session::config::update_config(|config| {
+        config.host_hooks.before_session = vec!["exit 7".into()];
+    })?;
+    let acp_id = "11111111-1111-4111-8111-111111111111";
+    let sandbox = tempfile::tempdir()?;
+    let workspace = std::fs::canonicalize(sandbox.path())?.join("workspace");
+    std::fs::create_dir(&workspace)?;
+    let mut members = Vec::new();
+    for name in ["api", "web"] {
+        let (main, _repo) = crate::git::test_support::init_repo();
+        crate::git::test_support::run_git(
+            main.path(),
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature",
+                workspace.join(name).to_str().unwrap(),
+            ],
+        );
+        members.push((name, main));
+    }
+    let member_refs: Vec<_> = members
+        .iter()
+        .map(|(name, main)| (*name, main.path()))
+        .collect();
+    let mut parent = Instance::new("workspace parent", workspace.to_str().unwrap());
+    parent.source_profile = "fork-rollback".into();
+    parent.tool = "claude".into();
+    parent.view = crate::session::View::Structured;
+    parent.status = Status::Stopped;
+    parent.acp_session_id = Some(acp_id.into());
+    parent.workspace_info = Some(workspace_info(&workspace, &member_refs));
+    let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
+    let state =
+        crate::server::test_support::build_test_app_state_with_launcher(vec![parent], launcher);
+    let _storage = Storage::new("fork-rollback", state.file_watch.clone())?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+
+    let (status, body) = post_create(
+        &state,
+        serde_json::json!({
+            "title": "failing fork", "path": workspace, "profile": "fork-rollback",
+            "tool": "claude", "view": "structured", "fork_from": acp_id,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "create_failed", "{body}");
+    assert_eq!(body["stage"], "starting", "{body}");
+    for (name, _) in &members {
+        assert!(
+            workspace.join(name).is_dir(),
+            "{name} worktree survives the rollback"
+        );
+    }
+    assert!(workspace.is_dir());
+    Ok(())
 }
 
 /// A binding migration left unattributed is enough to fork, because the row's
@@ -6178,62 +4978,6 @@ fn fork_from_resolves_the_conversation_the_parent_carries() {
         resolve_create_fork_seed("pre-pin-uuid", false, &[parent]),
         Err((crate::session::ForkDenied::NoParentSession, None))
     );
-}
-
-/// When every row carrying the id is one no fork can be dispatched from, the
-/// refusal names the same state whichever order the load returned them in, and
-/// the row it points at is the one holding the lowest `id`, not the one that
-/// arrived first.
-#[test]
-fn fork_from_bare_and_degraded_rows_is_refused_the_same_way_in_either_order() {
-    use crate::session::ConversationProvenance;
-    let bare = parent_row_with_id("a-bare", "bare", None);
-    let stale = parent_row_with_id(
-        "b-stale",
-        "stale",
-        Some(unqualified_parent_binding(
-            ConversationProvenance::Preallocated,
-        )),
-    );
-    for (parents, elected) in [
-        (vec![bare.clone(), stale.clone()], 0),
-        (vec![stale, bare], 1),
-    ] {
-        assert_eq!(
-            resolve_create_fork_seed("parent-uuid", false, &parents),
-            Err((
-                crate::session::ForkDenied::UnqualifiedParent {
-                    preallocated: false,
-                    recorded: "parent-uuid".into(),
-                },
-                Some(elected),
-            ))
-        );
-    }
-}
-
-/// A row a migration left unattributed is forkable on its own agent, so it
-/// outranks a bare id that carries no evidence: a bare row holding the lower
-/// `id` must not decide the fork and refuse a seed that would have worked,
-/// whichever order the two arrive in.
-#[test]
-fn fork_from_an_unattributed_row_wins_over_a_bare_row_in_either_order() {
-    use crate::session::ConversationProvenance;
-    let bare = parent_row_with_id("a-bare", "bare", None);
-    let unattributed = parent_row_with_id(
-        "z-unattributed",
-        "unattributed",
-        Some(unqualified_parent_binding(ConversationProvenance::Unknown)),
-    );
-    for parents in [
-        vec![bare.clone(), unattributed.clone()],
-        vec![unattributed, bare],
-    ] {
-        assert!(
-            resolve_create_fork_seed("parent-uuid", false, &parents).is_ok(),
-            "an unattributed row is a forkable parent whatever the bare row's id"
-        );
-    }
 }
 
 /// Resolution reads a qualified row first whatever the load order, so the one
@@ -6290,36 +5034,6 @@ fn fork_from_rows_carrying_one_id_resolves_the_qualified_row_in_either_order() {
     }
 }
 
-/// A row a migration left unattributed outranks one a degraded launch left
-/// unqualified, so the fork is decided on the row that can carry a
-/// conversation and cannot fall to whichever id is lower.
-#[test]
-fn fork_from_an_unattributed_row_outranks_a_preallocated_one() {
-    use crate::session::ConversationProvenance;
-    let preallocated = parent_row_with_id(
-        "a-pre",
-        "pre",
-        Some(unqualified_parent_binding(
-            ConversationProvenance::Preallocated,
-        )),
-    );
-    let unattributed = parent_row_with_id(
-        "b-unattributed",
-        "unattributed",
-        Some(unqualified_parent_binding(ConversationProvenance::Unknown)),
-    );
-    for parents in [
-        vec![preallocated.clone(), unattributed.clone()],
-        vec![unattributed, preallocated],
-    ] {
-        assert!(
-            resolve_create_fork_seed("parent-uuid", false, &parents).is_ok(),
-            "the preallocated row carries no conversation, so it cannot outrank an \
-             unattributed one however low its id"
-        );
-    }
-}
-
 /// The disagreement scan is a qualified-row question, and it reads the rows
 /// before the tie-break elects between them: two qualified rows naming
 /// different conversations refuse whichever row the tie-break elects, even
@@ -6335,117 +5049,6 @@ fn fork_from_contradictory_qualified_rows_refuses_whichever_row_wins_the_tie_bre
             resolve_create_fork_seed("parent-uuid", false, &parents),
             Err((crate::session::ForkDenied::NoParentSession, Some(elected))),
             "a row that only takes the seat by its id is still compared"
-        );
-    }
-}
-
-/// Two qualified rows naming the same conversation agree however they differ
-/// in provenance, and a row recording the same id with no binding to compare
-/// never makes them ambiguous.
-#[test]
-fn fork_from_qualified_rows_naming_one_conversation_is_allowed() {
-    use crate::session::ConversationProvenance;
-    let mut asserted = qualified_parent_binding();
-    asserted.provenance = ConversationProvenance::Asserted;
-    let observed = qualified_parent_binding();
-    for parents in [
-        vec![
-            parent_row("observed", Some(observed.clone())),
-            parent_row("asserted", Some(asserted.clone())),
-        ],
-        vec![
-            parent_row("asserted", Some(asserted)),
-            parent_row("observed", Some(observed.clone())),
-        ],
-    ] {
-        assert!(
-            resolve_create_fork_seed("parent-uuid", false, &parents).is_ok(),
-            "the same key under two provenances is one conversation"
-        );
-    }
-    assert!(
-        resolve_create_fork_seed(
-            "parent-uuid",
-            false,
-            &[
-                parent_row("first", Some(qualified_parent_binding())),
-                parent_row("second", Some(qualified_parent_binding())),
-                parent_row("bare", None),
-            ]
-        )
-        .is_ok(),
-        "a row with no binding records the same id and must not make the scan ambiguous"
-    );
-}
-
-#[test]
-fn create_body_flags_resolve_worktree_scratch_and_seed_conflicts() {
-    // (body extras, uses worktree, scratch+worktree conflict, import+fork conflict)
-    let cases = [
-        (
-            serde_json::json!({ "worktree_enabled": true }),
-            true,
-            false,
-            false,
-        ),
-        // A legacy branch field opts in, even when empty.
-        (
-            serde_json::json!({ "worktree_branch": "feat/api" }),
-            true,
-            false,
-            false,
-        ),
-        (
-            serde_json::json!({ "worktree_branch": "" }),
-            true,
-            false,
-            false,
-        ),
-        (serde_json::json!({}), false, false, false),
-        (
-            serde_json::json!({ "scratch": true, "worktree_enabled": true }),
-            true,
-            true,
-            false,
-        ),
-        (
-            serde_json::json!({ "import_acp_session_id": "i", "fork_from": "p" }),
-            false,
-            false,
-            true,
-        ),
-        (
-            serde_json::json!({ "import_acp_session_id": "i" }),
-            false,
-            false,
-            false,
-        ),
-        (serde_json::json!({ "fork_from": "p" }), false, false, false),
-        // Whitespace counts as unset.
-        (
-            serde_json::json!({ "import_acp_session_id": "i", "fork_from": "   " }),
-            false,
-            false,
-            false,
-        ),
-    ];
-    for (extra, worktree, scratch_conflict, seed_conflict) in cases {
-        let mut value = serde_json::json!({ "path": "/tmp/p", "tool": "claude" });
-        value
-            .as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        let body: CreateSessionBody = serde_json::from_value(value).expect("valid body");
-        assert_eq!(create_body_uses_worktree(&body), worktree, "{extra}");
-        assert_eq!(
-            create_body_combines_scratch_and_worktree(&body),
-            scratch_conflict,
-            "{extra}"
-        );
-        assert_eq!(
-            create_body_has_conflicting_sources(&body),
-            seed_conflict,
-            "{extra}"
         );
     }
 }
@@ -6468,6 +5071,60 @@ async fn create_rejects_a_workspace_without_a_worktree() {
     .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{json}");
     assert_eq!(json["message"], "Workspace mode requires worktree mode");
+    assert!(state.instances.read().await.is_empty());
+}
+
+/// The bundled agent is no `agents` entry but a Structured create names it; a Terminal one can't run it.
+#[tokio::test]
+#[serial_test::serial]
+async fn create_takes_the_bundled_agent_only_in_structured_view() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    // A default that would pick Terminal proves the bundled agent keeps Structured for an
+    // omitted view instead of taking the configured default.
+    crate::session::config::update_config(|config| {
+        config.acp.structured_view = crate::session::config::StructuredView::Terminal;
+        // Off, so a missing install refuses the create instead of being left to the start.
+        config.acp.auto_install_adapters = false;
+    })
+    .unwrap();
+    let project = tempfile::tempdir().unwrap();
+    // An installed `aoe-agent` would answer the adapter probe, so hide both PATH and the
+    // fixed directories the resolver scans past it.
+    let _path = crate::session::test_support::EnvGuard::set(&[("PATH", project.path())]);
+    let _fixed_dirs = crate::acp::acp_client::skip_fixed_search_dirs();
+    let state = crate::server::test_support::build_test_app_state(Vec::new());
+    let request = |extra: serde_json::Value| {
+        let mut body = serde_json::json!({
+            "path": project.path().to_string_lossy(),
+            "tool": "aoe-agent",
+            "title": "bundled",
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body
+    };
+    // No adapter is installed here, so a Structured create gets past the identity check and
+    // the view and stops at the adapter refusal; that code is what proves both.
+    for extra in [
+        serde_json::json!({ "view": "structured" }),
+        serde_json::json!({}),
+    ] {
+        let (status, json) = post_create(&state, request(extra.clone())).await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::BAD_REQUEST,
+            "{extra}: {json}"
+        );
+        assert_eq!(json["error"], "acp_adapter_missing", "{extra}: {json}");
+    }
+    let (status, json) =
+        post_create(&state, request(serde_json::json!({ "view": "terminal" }))).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(
+        json["message"], "aoe-agent runs only in Structured view",
+        "{json}"
+    );
     assert!(state.instances.read().await.is_empty());
 }
 
@@ -6517,6 +5174,64 @@ fn create_body_from_json(value: serde_json::Value) -> CreateSessionBody {
     serde_json::from_value(value).expect("valid CreateSessionBody")
 }
 
+/// A defaulted view is a preference, not a request: an Agent whose adapter is not installed
+/// still creates a terminal Session, while an explicit Structured choice is refused.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_defaulted_view_opens_terminal_without_an_adapter() {
+    use crate::server::test_support as support;
+    let _home = crate::session::test_support::isolate_app_dir();
+    let app = crate::session::get_app_dir().unwrap();
+    crate::session::purge_owners::initialize(&app).unwrap();
+    crate::tmux::tool_retirement::initialize(&app).unwrap();
+    crate::session::config::update_config(|config| {
+        config.session.default_tool = Some("fake".into());
+        config
+            .session
+            .custom_agents
+            .insert("fake".into(), "/bin/true".into());
+        config
+            .session
+            .agent_acp_cmd
+            .insert("fake".into(), "./adapter".into());
+        config.acp.structured_view_agents = vec!["fake".into()];
+    })
+    .unwrap();
+    support::seed_instances_on_disk_for_test("test", Vec::new());
+    let state = support::build_test_app_state(Vec::new());
+    state.acp_supervisor.test_insert_worker("occupant").await;
+    support::refresh_canonical_metadata_for_test(&state).await;
+    let (status, created) = post_create(
+        &state,
+        serde_json::json!({
+            "path": "", "scratch": true, "tool": "fake", "profile": "test", "cli": {},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    // The warning proves the default resolved Structured and fell back, not that the config
+    // never named this Agent.
+    let warnings = created["warnings"].as_array().expect("warnings");
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .unwrap_or_default()
+            .contains("using terminal view")),
+        "{created}"
+    );
+    let id = created["id"].as_str().unwrap();
+    let row = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|row| row.id == id)
+        .cloned()
+        .unwrap();
+    assert_eq!(row.view, crate::session::View::Terminal);
+    assert_eq!(row.status, crate::session::Status::Stopped);
+}
+
 #[test]
 fn create_sources_are_mutually_exclusive() {
     for (import, raw_fork, row_fork, conflicts) in [
@@ -6532,117 +5247,6 @@ fn create_sources_are_mutually_exclusive() {
         }));
         assert_eq!(create_body_has_conflicting_sources(&body), conflicts);
     }
-}
-
-#[test]
-fn trash_body_default_keeps_kill_pane_true() {
-    // #2523: a no-body trash request resolves through `unwrap_or_default()`,
-    // and the derived `Default` would leave the pane running, so the hand impl
-    // must match the serde field default.
-    assert!(TrashSessionBody::default().kill_pane);
-
-    // An empty JSON object goes through serde, which honors the field
-    // default helper.
-    let from_empty: TrashSessionBody = serde_json::from_str("{}").unwrap();
-    assert!(from_empty.kill_pane);
-
-    // An explicit `false` is still respected.
-    let explicit: TrashSessionBody = serde_json::from_str(r#"{"kill_pane": false}"#).unwrap();
-    assert!(!explicit.kill_pane);
-}
-
-// Regression for #2363: a multi-repo workspace session carries
-// `workspace_info` and no `worktree_info`, so the DTO must report
-// `has_cleanable_worktree: true` for the delete dialog's checkbox while keeping
-// `has_managed_worktree: false` so worktree-only actions stay hidden.
-#[test]
-fn session_response_from_instance_reports_managed_worktree_for_workspace_session() {
-    let mut inst = make_test_instance();
-    inst.workspace_info = Some(crate::session::WorkspaceInfo {
-        branch: "feature/abc".to_string(),
-        workspace_dir: "/tmp/ws".to_string(),
-        repos: vec![crate::session::WorkspaceRepo {
-            name: "repo-a".to_string(),
-            source_path: "/tmp/src/repo-a".to_string(),
-            branch: "feature/abc".to_string(),
-            worktree_path: "/tmp/ws/repo-a".to_string(),
-            main_repo_path: "/tmp/src/repo-a".to_string(),
-            managed_by_aoe: true,
-            branch_preexisting: false,
-            base_branch: None,
-            base_branch_override: None,
-            diff_base_generation: 0,
-        }],
-        created_at: crate::time::Timestamp::now(),
-        cleanup_on_delete: true,
-    });
-
-    let resp = session_response_from_instance(&inst);
-    assert!(
-        resp.has_cleanable_worktree,
-        "workspace session must report a cleanable worktree so the delete checkbox shows"
-    );
-    assert!(
-        !resp.has_managed_worktree,
-        "workspace session must NOT report a single-repo managed worktree (keeps Edit-workdir hidden)"
-    );
-}
-
-// The agent picker hides host-only agents wherever the Daemon refuses them:
-// any worktree or workspace, managed or not.
-#[test]
-fn session_response_from_instance_reports_has_worktree_for_unmanaged_worktree_and_workspace() {
-    let plain = make_test_instance();
-    assert!(!session_response_from_instance(&plain).has_worktree);
-
-    let mut unmanaged = make_test_instance();
-    unmanaged.worktree_info = Some(crate::session::WorktreeInfo {
-        branch: "feature/abc".to_string(),
-        main_repo_path: "/tmp/src/repo".to_string(),
-        managed_by_aoe: false,
-        created_at: crate::time::Timestamp::now(),
-        base_branch: None,
-    });
-    let resp = session_response_from_instance(&unmanaged);
-    assert!(resp.has_worktree);
-    assert!(!resp.has_managed_worktree);
-
-    let mut workspace = make_test_instance();
-    workspace.workspace_info = Some(crate::session::WorkspaceInfo {
-        branch: "feature/abc".to_string(),
-        workspace_dir: "/tmp/ws".to_string(),
-        repos: vec![],
-        created_at: crate::time::Timestamp::now(),
-        cleanup_on_delete: true,
-    });
-    assert!(session_response_from_instance(&workspace).has_worktree);
-}
-
-#[test]
-#[serial_test::serial(hook_base)]
-fn session_response_from_instance_surfaces_hook_urgent_flag() {
-    // #1640: the web needs-you count reads `Instance::is_urgent()` from the wire.
-    // Write the hook-side attention.json the agent would emit and confirm it
-    // round-trips, then that a session with no hook file reports urgent: false.
-    let (_g, _, _tmp_base) = crate::hooks::test_support::BaseGuard::ready();
-    let inst = make_test_instance();
-    let dir = crate::hooks::ensure_instance_dir_path(&inst.id)
-        .expect("guard must create instance subdir");
-    std::fs::write(
-        dir.join("attention.json"),
-        r#"{"urgent":true,"urgent_reason":"needs input"}"#,
-    )
-    .unwrap();
-
-    let urgent_resp = session_response_from_instance(&inst);
-    assert!(urgent_resp.urgent, "hook-flagged session must be urgent");
-
-    crate::hooks::cleanup_hook_status_dir(&inst.id);
-    let plain_resp = session_response_from_instance(&inst);
-    assert!(
-        !plain_resp.urgent,
-        "session with no hook file must not be urgent"
-    );
 }
 
 #[tokio::test]
@@ -6979,24 +5583,6 @@ fn public_create_session_error_forwards_typed_causes_as_fixed_templates() {
 
 #[test]
 
-fn session_response_dormant_reflects_shown_dormant() {
-    let mut inst = make_test_instance();
-
-    // Live idle: not dormant.
-    inst.status = Status::Idle;
-    assert!(!session_response_from_instance(&inst).dormant);
-
-    // Idle-reaped (marker set, status left Idle): dormant.
-    inst.mark_idle_dormant();
-    assert!(session_response_from_instance(&inst).dormant);
-
-    // A deliberate stop keeps the neutral Stopped dot rather than dormant (#2250).
-    inst.status = Status::Stopped;
-    assert!(!session_response_from_instance(&inst).dormant);
-}
-
-#[test]
-
 fn resolve_diff_base_prefers_override_then_worktree_then_config_then_auto() {
     let tmp = tempfile::tempdir().unwrap();
     // Override wins over everything.
@@ -7024,515 +5610,148 @@ fn resolve_diff_base_prefers_override_then_worktree_then_config_then_auto() {
     assert_eq!(resolve_diff_base(None, None, None, tmp.path()), "main");
 }
 
-/// Each workspace member carries its own override and recorded base, and
-/// the session-level `base_branch_override` does not leak into any of
-/// them. That leak is what made a multi-repo diff compare every repo
-/// against one ref. See #3329.
-#[test]
-fn diff_repos_of_scopes_bases_per_workspace_repo() {
-    fn repo(name: &str, base: Option<&str>, over: Option<&str>) -> crate::session::WorkspaceRepo {
-        crate::session::WorkspaceRepo {
-            name: name.to_string(),
-            source_path: format!("/src/{name}"),
-            branch: "feature/x".to_string(),
-            worktree_path: format!("/ws/{name}"),
-            main_repo_path: format!("/src/{name}"),
-            managed_by_aoe: true,
-            branch_preexisting: false,
-            base_branch: base.map(str::to_string),
-            base_branch_override: over.map(str::to_string),
-            diff_base_generation: 0,
-        }
-    }
-
-    let mut inst = make_test_instance();
-    inst.base_branch_override = Some("session-wide".to_string());
-    inst.workspace_info = Some(crate::session::WorkspaceInfo {
-        branch: "feature/x".to_string(),
-        workspace_dir: "/ws".to_string(),
-        repos: vec![
-            repo("api", Some("develop"), None),
-            repo("web", Some("develop"), Some("epic/checkout")),
-            repo("infra", None, None),
-        ],
-        created_at: crate::time::Timestamp::now(),
-        cleanup_on_delete: true,
-    });
-
-    let repos = diff_repos_of(&inst);
-    let seen: Vec<_> = repos
-        .iter()
-        .map(|r| {
-            (
-                r.name.as_deref(),
-                r.base_override.as_deref(),
-                r.recorded_base.as_deref(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        seen,
-        vec![
-            (Some("api"), None, Some("develop")),
-            (Some("web"), Some("epic/checkout"), Some("develop")),
-            (Some("infra"), None, None),
-        ],
-        "workspace members must not inherit the session-level override"
-    );
-
-    // A single-repo session is the other shape: one unnamed entry whose
-    // override IS the session-level field.
-    let mut single = make_test_instance();
-    single.base_branch_override = Some("upstream/main".to_string());
-    single.worktree_info = Some(crate::session::WorktreeInfo {
-        branch: "feature/x".to_string(),
-        main_repo_path: "/src/only".to_string(),
-        managed_by_aoe: true,
-        created_at: crate::time::Timestamp::now(),
-        base_branch: Some("develop".to_string()),
-    });
-    let repos = diff_repos_of(&single);
-    assert_eq!(repos.len(), 1);
-    assert_eq!(repos[0].name, None);
-    assert_eq!(repos[0].base_override.as_deref(), Some("upstream/main"));
-    assert_eq!(repos[0].recorded_base.as_deref(), Some("develop"));
-}
-
-/// #4574: a Working directory that is not itself a Repository gets a typed
-/// flag instead of a warning and a fake `main` base; every other path keeps
-/// today's response.
 #[tokio::test]
 #[serial_test::serial]
-async fn session_diff_files_flags_a_working_directory_outside_any_repository() {
-    use axum::body::to_bytes;
-    use axum::extract::Path as AxumPath;
-
-    let _guard = crate::session::test_support::isolate_app_dir();
-    let plain = tempfile::tempdir().unwrap();
-    let (repo, _repo) = crate::git::test_support::init_repo();
-    let subdir = repo.path().join("pkg");
-    std::fs::create_dir(&subdir).unwrap();
-    let broken_worktree = plain.path().join("broken-worktree");
-    std::fs::create_dir(&broken_worktree).unwrap();
-    std::fs::write(
-        broken_worktree.join(".git"),
-        "gitdir: /nonexistent/repo/.git/worktrees/w\n",
-    )
-    .unwrap();
-    let (unreadable, _unreadable_repo) = crate::git::test_support::init_repo();
-    let unreadable_git = unreadable.path().join(".git");
-    let set_mode = |mode| {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&unreadable_git, std::fs::Permissions::from_mode(mode)).unwrap();
-    };
-    set_mode(0o000);
-    let cases = [
-        // (label, Working directory, outside a Repository)
-        ("plain dir", plain.path().to_path_buf(), true),
-        // The diff never searches parents, so it cannot diff a subdirectory.
-        ("subdir of a repository", subdir, true),
-        ("repository root", repo.path().to_path_buf(), false),
-        ("missing dir", plain.path().join("gone"), false),
-        // Git metadata that exists but cannot be opened is not evidence of no Repository.
-        (
-            "linked worktree with a missing gitdir",
-            broken_worktree,
-            false,
-        ),
-        ("unreadable .git", unreadable.path().to_path_buf(), false),
-    ];
-    let instances: Vec<Instance> = cases
-        .iter()
-        .map(|(label, path, _)| Instance::new(label, path.to_str().unwrap()))
-        .collect();
-    let state = crate::server::test_support::build_test_app_state(instances.clone());
-
-    for ((label, path, outside), inst) in cases.iter().zip(&instances) {
-        let resp = session_diff_files(
-            State(state.clone()),
-            AxumPath(inst.id.clone()),
-            axum::extract::Query(DiffFilesQuery::default()),
+async fn set_worktree_name_refuses_busy_pane_despite_idle_cache() -> anyhow::Result<()> {
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    const PROFILE: &str = "worktree-edit-profile";
+    const AGENT: &str = "worktree-edit-agent";
+    let home = crate::session::test_support::isolate_app_dir();
+    let _socket = crate::session::test_support::EnvGuard::unset(&["TMUX", "TMUX_PANE"])
+        .and_set("AOE_TMUX_SOCKET", home.path().join("tmux.sock"));
+    let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
+    let config = crate::session::config::profile_config::get_profile_config_path(PROFILE)?;
+    let profile_config = |tied| {
+        format!(
+            "[session]\ntie_workdir_to_name = {tied}\n\
+             [[agents.{AGENT}.status_rules]]\nstatus = \"running\"\ncontains = \"agent-busy\"\n"
         )
-        .await
-        .into_response();
-        let body = to_bytes(resp.into_body(), 1 << 16).await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let base = &body["per_repo_bases"][0];
-        if *outside {
-            assert_eq!(base["outside_repository"], true, "{label}");
-            assert!(base.get("base_branch").is_none(), "{label}: no fake base");
-            assert!(body.get("warning").is_none(), "{label}");
-        } else {
-            assert!(base.get("outside_repository").is_none(), "{label}");
-            let base_branch = base["base_branch"].as_str().expect(label);
-            assert_eq!(
-                body["warning"].as_str().map(str::to_string),
-                crate::git::diff::check_merge_base_status(path, base_branch),
-                "{label}: warning unchanged"
-            );
-        }
-    }
-    set_mode(0o755);
-}
-
-/// #4574: the Web dashboard skips Diff auto-open for a Session outside any
-/// Repository. Worktree and workspace Sessions are Repositories by
-/// construction, and a path this host cannot see is never claimed as outside.
-#[test]
-fn session_response_flags_a_working_directory_outside_any_repository() {
-    let plain = tempfile::tempdir().unwrap();
-    let plain_path = plain.path().to_str().unwrap();
-    let (repo, _repo) = crate::git::test_support::init_repo();
-    let missing = plain.path().join("gone");
-
-    let mut in_worktree = Instance::new("t", plain_path);
-    in_worktree.worktree_info = Some(worktree("feature/x", "/src/only", None));
-    let mut in_workspace = Instance::new("t", plain_path);
-    in_workspace.workspace_info = Some(crate::session::WorkspaceInfo {
-        branch: "feature/x".to_string(),
-        workspace_dir: plain_path.to_string(),
-        repos: Vec::new(),
-        created_at: crate::time::Timestamp::now(),
-        cleanup_on_delete: true,
-    });
-
-    let cases = [
-        ("plain dir", Instance::new("t", plain_path), true),
-        (
-            "repository root",
-            Instance::new("t", repo.path().to_str().unwrap()),
-            false,
-        ),
-        (
-            "missing dir",
-            Instance::new("t", missing.to_str().unwrap()),
-            false,
-        ),
-        ("worktree session", in_worktree, false),
-        ("workspace session", in_workspace, false),
-    ];
-    for (label, inst, outside) in cases {
-        assert_eq!(
-            session_response_from_instance(&inst).outside_repository,
-            outside,
-            "{label}"
-        );
-    }
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn diff_base_patch_is_conditional_on_the_generation_shared_with_post() -> anyhow::Result<()> {
-    use crate::daemon::{ApiErrorCode, SetBaseRefusal, RUNTIME_EPOCH_HEADER};
-    use tower::ServiceExt;
-
-    let _guard = crate::session::test_support::isolate_app_dir();
-    crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
-    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
-    let mut row = Instance::new("diff base", "/tmp/diff-base");
-    row.source_profile = "receipt".into();
-    let id = row.id.clone();
-    let state = crate::server::test_support::build_test_app_state_with_policy(
-        vec![row.clone()],
-        vec!["localhost".into()],
-        Vec::new(),
+    };
+    std::fs::write(&config, profile_config(false))?;
+    let paths = tempfile::tempdir()?;
+    let source = paths.path().join("old-leaf");
+    std::fs::create_dir(&source)?;
+    let mut row = Instance::new("Busy", source.to_str().unwrap());
+    row.tool = AGENT.into();
+    row.source_profile = PROFILE.into();
+    row.status = Status::Idle;
+    row.worktree_info = Some(worktree(
+        "old-leaf",
+        paths.path().join("missing-repo").to_string_lossy(),
         None,
-    );
-    let storage = Storage::new("receipt", state.file_watch.clone())?;
+    ));
+    let storage = Storage::new_unwatched(PROFILE)?;
     storage.update(|rows, _| {
-        rows.push(row);
+        rows.push(row.clone());
         Ok(())
     })?;
-    let moved = Storage::new("moved-receipt", state.file_watch.clone())?;
-    *state.canonical_metadata.write().await =
-        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-
-    let snapshot = state.runtime.publish(&state).await?;
-    let epoch = &snapshot.value.cursor.epoch;
-    let app = crate::server::test_support::build_router_for_test(state);
-    let request = |method: &str, path: String, body: serde_json::Value| {
-        let request = axum::http::Request::builder()
-            .method(method)
-            .uri(path)
-            .header("host", "localhost")
-            .header("content-type", "application/json")
-            .header(RUNTIME_EPOCH_HEADER, epoch)
-            .extension(axum::extract::ConnectInfo(
-                crate::server::peer::ConnectionPeer::UnixOwner {
-                    uid: nix::unistd::geteuid().as_raw(),
-                },
-            ))
-            .body(axum::body::Body::from(body.to_string()))
-            .unwrap();
-        let app = app.clone();
-        async move { app.oneshot(request).await.unwrap() }
-    };
-    let patch = |id: String, base: Option<&str>, expected: Option<u64>| {
-        request(
-            "PATCH",
-            format!("/api/sessions/{id}/diff-base"),
-            serde_json::json!({"base_branch": base, "expected_generation": expected}),
-        )
-    };
-    let post = |base: Option<&str>, expected: u64| {
-        request(
-            "POST",
-            format!("/api/sessions/{id}/diff-base"),
-            serde_json::json!({
-                "profile": "receipt", "identifier": id, "selected_repo": null,
-                "base_branch": base, "expected_generation": expected,
-            }),
-        )
-    };
-    let stored = || -> anyhow::Result<(Option<String>, u64)> {
-        let rows = storage.load()?;
-        Ok((
-            rows[0].base_branch_override.clone(),
-            rows[0].diff_base_generation,
-        ))
-    };
-
-    let response = patch(id.clone(), Some("main"), None).await;
-    let response = assert_response_status(response, StatusCode::OK, "unconditional").await;
-    drop(response);
-    assert_eq!(stored()?, (Some("main".into()), 1));
-
-    let response = patch(id.clone(), Some("develop"), Some(1)).await;
-    let response = assert_response_status(response, StatusCode::OK, "matching token").await;
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
-    let body: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(body["diff_base_generation"], 2);
-    assert_eq!(stored()?, (Some("develop".into()), 2));
-
-    let before = std::fs::read(storage.sessions_path())?;
-    let stale_post = post(None, 1).await;
-    assert_eq!(stale_post.status(), StatusCode::CONFLICT);
-    assert_eq!(
-        stale_post.headers()[crate::daemon::ERROR_CODE_HEADER],
-        ApiErrorCode::DiffBaseSuperseded.as_str()
+    let id = row.id.clone();
+    let name = crate::tmux::Session::generate_name(&id, &row.title);
+    let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
+    let mut args = [
+        "new-session",
+        "-d",
+        "-s",
+        &name,
+        "printf 'agent-busy\\n'; sleep 300",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
+    let output = crate::tmux::tmux_command().args(args).output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
-    let refusal = axum::body::to_bytes(stale_post.into_body(), 8192).await?;
-    assert_eq!(
-        serde_json::from_slice::<SetBaseRefusal>(&refusal)?,
-        SetBaseRefusal::GenerationMismatch {
-            expected: 1,
-            actual: 2
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let captured = crate::tmux::tmux_command()
+            .args(["capture-pane", "-p", "-t", &format!("={name}:^.0")])
+            .output()?;
+        if String::from_utf8_lossy(&captured.stdout).contains("agent-busy") {
+            break;
         }
+        assert!(tokio::time::Instant::now() < deadline, "pane never painted");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // The busy check reads the bound agent pane only (CRA-2085).
+    crate::tmux::test_helpers::bind_agent_pane(
+        &name,
+        &crate::tmux::test_helpers::only_pane_id(&name),
     );
-    assert_eq!(std::fs::read(storage.sessions_path())?, before);
-    assert_eq!(post(None, 2).await.status(), StatusCode::OK);
+    let state = crate::server::test_support::build_test_app_state(vec![row]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let edit = |expected_profile: &str| {
+        set_worktree_name(
+            State(state.clone()),
+            Path(id.clone()),
+            Ok(Json(SetWorktreeNameBody {
+                name: "new-leaf".into(),
+                rename_branch: false,
+                expected_profile: Some(expected_profile.into()),
+            })),
+        )
+    };
     let before = std::fs::read(storage.sessions_path())?;
-    let response = patch(id.clone(), Some("release"), Some(2)).await;
-    let response = assert_response_status(response, StatusCode::CONFLICT, "stale token").await;
-    assert_eq!(
-        response.headers()[crate::daemon::ERROR_CODE_HEADER],
-        crate::daemon::ApiErrorCode::DiffBaseSuperseded.as_str()
-    );
-    assert_eq!(std::fs::read(storage.sessions_path())?, before);
-    assert_eq!(stored()?, (None, 3));
-
-    // Two writers holding the same token: exactly one wins.
-    let (a, b) = tokio::join!(
-        patch(id.clone(), Some("a"), Some(3)),
-        patch(id.clone(), Some("b"), Some(3))
-    );
-    let mut statuses = [a.status(), b.status()];
-    statuses.sort();
-    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
-    assert_eq!(stored()?.1, 4);
-
-    let response = patch("missing".into(), Some("x"), None).await;
-    assert_response_status(response, StatusCode::NOT_FOUND, "missing session").await;
-
-    let response = request(
-        "PATCH",
-        format!("/api/sessions/{id}"),
-        serde_json::json!({"profile": "moved-receipt"}),
-    )
-    .await;
-    assert_response_status(response, StatusCode::OK, "profile move").await;
-    assert!(storage.load()?.is_empty());
-    assert_eq!(moved.load()?[0].id, id);
-    let before = std::fs::read(moved.sessions_path())?;
-    for base in [None, Some("HEAD")] {
-        let response = post(base, 4).await;
-        assert_eq!(response.status(), StatusCode::CONFLICT);
+    for (profile, tied, missing, code) in [
+        (
+            "default",
+            false,
+            false,
+            crate::daemon::ApiErrorCode::ProfileMismatch,
+        ),
+        (
+            PROFILE,
+            false,
+            false,
+            crate::daemon::ApiErrorCode::SessionRunning,
+        ),
+        (
+            PROFILE,
+            true,
+            false,
+            crate::daemon::ApiErrorCode::WorktreeTied,
+        ),
+        (
+            PROFILE,
+            false,
+            true,
+            crate::daemon::ApiErrorCode::SessionRunning,
+        ),
+        (
+            PROFILE,
+            true,
+            true,
+            crate::daemon::ApiErrorCode::WorktreeTied,
+        ),
+    ] {
+        std::fs::write(&config, profile_config(tied))?;
+        if missing && source.is_dir() {
+            std::fs::remove_dir(&source)?;
+        }
+        let response = edit(profile).await.into_response();
+        let status = response.status();
+        let (parts, body) = response.into_parts();
+        let body = axum::body::to_bytes(body, 4096).await?;
         assert_eq!(
-            response.headers()[crate::daemon::ERROR_CODE_HEADER],
-            ApiErrorCode::DiffBaseSuperseded.as_str()
+            status,
+            StatusCode::CONFLICT,
+            "{}",
+            String::from_utf8_lossy(&body)
         );
-        let refusal = axum::body::to_bytes(response.into_body(), 8192).await?;
         assert_eq!(
-            serde_json::from_slice::<SetBaseRefusal>(&refusal)?,
-            SetBaseRefusal::TargetChanged
+            parts.headers[crate::daemon::ERROR_CODE_HEADER],
+            code.as_str()
         );
+        assert_eq!(std::fs::read(storage.sessions_path())?, before);
+        assert_eq!(source.is_dir(), !missing);
+        assert!(!paths.path().join("new-leaf").exists());
     }
-    assert_eq!(std::fs::read(moved.sessions_path())?, before);
-    moved.update(|rows, _| {
-        rows[0].trash();
-        Ok(())
-    })?;
-    let before = std::fs::read(moved.sessions_path())?;
-    let response = patch(id.clone(), Some("x"), None).await;
-    let response = assert_response_status(response, StatusCode::CONFLICT, "trashed").await;
-    assert_eq!(
-        response.headers()[crate::daemon::ERROR_CODE_HEADER],
-        crate::daemon::ApiErrorCode::SessionTrashed.as_str()
-    );
-    assert_eq!(std::fs::read(moved.sessions_path())?, before);
     Ok(())
-}
-
-/// An expired snooze stays on disk for the next mutation to rewrite, but the
-/// wire value is gated on `is_snoozed()` so the web never renders "snoozed 0m".
-#[test]
-fn session_response_gates_snoozed_until_on_active_snooze() {
-    let mut inst = make_test_instance();
-
-    // Not snoozed -> field omitted.
-    let resp = session_response_from_instance(&inst);
-    assert!(resp.snoozed_until.is_none());
-
-    // Active snooze -> field surfaced.
-    inst.snooze(30);
-    let resp = session_response_from_instance(&inst);
-    assert!(resp.snoozed_until.is_some());
-
-    // Expired snooze -> stays on disk for the next mutation to rewrite,
-    // but the API gates on `is_snoozed()` so the wire value is None.
-    // This prevents the web from rendering "snoozed 0m" on rows that
-    // have already woken on the server.
-    inst.snoozed_until = Some(crate::time::Timestamp::now() - crate::time::Duration::seconds(1));
-    let resp = session_response_from_instance(&inst);
-    assert!(
-        resp.snoozed_until.is_none(),
-        "expired snooze must be filtered out on the wire even though the persisted field stays set"
-    );
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn rename_session_distinguishes_cwd_stable_title_and_branch_changes() {
-    let _app_dir = crate::session::test_support::isolate_app_dir();
-    let paths = tempfile::tempdir().unwrap();
-    let title_path = paths.path().join("my-session");
-    let branch_path = paths.path().join("branch-only");
-    let title_id = "rename-title-only".to_string();
-    let branch_id = "rename-branch-only".to_string();
-
-    let mut title_only = Instance::new(
-        "Original title",
-        title_path.to_str().expect("UTF-8 temp path"),
-    );
-    title_only.id = title_id.clone();
-    title_only.status = Status::Running;
-    title_only.view = crate::session::View::Structured;
-    title_only.worktree_info = Some(crate::session::WorktreeInfo {
-        branch: "my-session".to_string(),
-        main_repo_path: paths
-            .path()
-            .join("missing-repo")
-            .to_string_lossy()
-            .into_owned(),
-        managed_by_aoe: true,
-        created_at: crate::time::Timestamp::now(),
-        base_branch: None,
-    });
-
-    let mut branch_only = Instance::new(
-        "Branch Only",
-        branch_path.to_str().expect("UTF-8 temp path"),
-    );
-    branch_only.id = branch_id.clone();
-    branch_only.status = Status::Running;
-    branch_only.worktree_info = Some(crate::session::WorktreeInfo {
-        branch: "existing-branch".to_string(),
-        main_repo_path: paths
-            .path()
-            .join("missing-repo")
-            .to_string_lossy()
-            .into_owned(),
-        managed_by_aoe: true,
-        created_at: crate::time::Timestamp::now(),
-        base_branch: None,
-    });
-
-    let (_storage, state) = build_rename_test_state(
-        vec![title_only.clone(), branch_only.clone()],
-        vec![title_only, branch_only],
-    );
-    state.acp_supervisor.test_insert_worker(&title_id).await;
-
-    // The title changes, but its slug already matches both the cwd leaf
-    // and branch. Even with the branch toggle armed, this is title-only.
-    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-    let title_response = rename_session(
-        State(state.clone()),
-        Path(title_id.clone()),
-        Ok(Json(RenameSessionBody {
-            title: Some("My Session!".to_string()),
-            group: None,
-            profile: None,
-            rename_branch: true,
-        })),
-    )
-    .await
-    .into_response();
-    assert_eq!(title_response.status(), StatusCode::OK);
-    let title_json: serde_json::Value = serde_json::from_slice(
-        &axum::body::to_bytes(title_response.into_body(), usize::MAX)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(title_json["tie_workdir_to_name"], true);
-    assert!(
-        state.acp_supervisor.is_running(&title_id).await,
-        "a cwd-stable title-only rename must not stop the structured worker"
-    );
-
-    {
-        let instances = state.instances.read().await;
-        let renamed = instances.iter().find(|inst| inst.id == title_id).unwrap();
-        assert_eq!(renamed.title, "My Session!");
-        assert_eq!(renamed.project_path, title_path.to_str().unwrap());
-        assert_eq!(
-            renamed.worktree_info.as_ref().map(|wt| wt.branch.as_str()),
-            Some("my-session")
-        );
-    }
-
-    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-    let branch_response = rename_session(
-        State(state.clone()),
-        Path(branch_id.clone()),
-        Ok(Json(RenameSessionBody {
-            title: Some("Branch Only".to_string()),
-            group: None,
-            profile: None,
-            rename_branch: true,
-        })),
-    )
-    .await
-    .into_response();
-    assert_eq!(branch_response.status(), StatusCode::CONFLICT);
-    let branch_json: serde_json::Value = serde_json::from_slice(
-        &axum::body::to_bytes(branch_response.into_body(), usize::MAX)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(branch_json["error"], "session_running");
-
-    let instances = state.instances.read().await;
-    let rejected = instances.iter().find(|inst| inst.id == branch_id).unwrap();
-    assert_eq!(rejected.title, "Branch Only");
-    assert_eq!(rejected.project_path, branch_path.to_str().unwrap());
-    assert_eq!(
-        rejected.worktree_info.as_ref().map(|wt| wt.branch.as_str()),
-        Some("existing-branch"),
-        "the active branch-only request must be rejected before git mutation"
-    );
 }
 
 #[tokio::test]
@@ -7710,6 +5929,7 @@ async fn worktree_edits_quiesce_structured_worker_only_when_its_cwd_moves() {
                 Ok(Json(SetWorktreeNameBody {
                     name: case.new_name.to_string(),
                     rename_branch: false,
+                    expected_profile: None,
                 })),
             )
             .await
@@ -7728,46 +5948,6 @@ async fn worktree_edits_quiesce_structured_worker_only_when_its_cwd_moves() {
                 case.moves_cwd
             );
         }
-    }
-}
-
-/// A tool name must resolve to a built-in agent, or to a custom agent whose
-/// configured command is non-empty.
-#[test]
-#[serial_test::serial]
-fn session_tool_identity_accepts_builtins_and_non_empty_custom_agents() {
-    // (custom_agents config body, agent, expected)
-    let cases = [
-        ("", "claude", true),
-        (
-            "remote-claude = \"ssh -t host claude\"",
-            "remote-claude",
-            true,
-        ),
-        ("", "surprise-agent", false),
-        ("remote-claude = \"\"", "remote-claude", false),
-        ("remote-claude = \"   \"", "remote-claude", false),
-    ];
-
-    for (custom_agents, agent, expected) in cases {
-        let temp_home = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(temp_home.path());
-        let app_dir = crate::session::get_app_dir().expect("isolated app dir");
-        std::fs::create_dir_all(&app_dir).unwrap();
-        if !custom_agents.is_empty() {
-            std::fs::write(
-                app_dir.join("config.toml"),
-                format!("[session.custom_agents]\n{custom_agents}\n"),
-            )
-            .unwrap();
-        }
-        let project = tempfile::tempdir().unwrap();
-
-        assert_eq!(
-            validate_session_tool_identity(agent, "default", project.path()),
-            expected,
-            "agent={agent} custom_agents={custom_agents:?}"
-        );
     }
 }
 
@@ -8066,7 +6246,9 @@ async fn worker_stopping_handlers_wait_for_an_in_flight_submission() {
         id: String,
     ) -> axum::response::Response {
         match which {
-            "stop" => stop_session(State(state), Path(id)).await.into_response(),
+            "stop" => stop_session(State(state), Path(id), axum::body::Bytes::new())
+                .await
+                .into_response(),
             "trash" => trash_session(State(state), Path(id), None)
                 .await
                 .into_response(),
@@ -8203,64 +6385,6 @@ impl PluginStatusFeed {
     }
 }
 
-/// `Instance::archive` settles a Running, Waiting or Starting row to Idle on the live row. With
-/// `kill_pane = false` no worker or pane teardown reports it, and the next poll tick snapshots the
-/// row already Idle, so unless the handler publishes the move no plugin ever hears of it.
-#[tokio::test]
-async fn archive_session_notifies_plugins_of_the_idle_it_settles_to() {
-    let _home = crate::session::test_support::isolate_app_dir();
-    let mut running = make_test_instance();
-    running.source_profile = "default".to_string();
-    let mut idle = make_test_instance();
-    idle.source_profile = "default".to_string();
-    idle.status = Status::Idle;
-    let (running_id, idle_id) = (running.id.clone(), idle.id.clone());
-    let state = crate::server::test_support::build_test_app_state(vec![idle, running]);
-    let mut feed = PluginStatusFeed::attach(&state, "default").await;
-    let archive = |id: String| {
-        let state = std::sync::Arc::clone(&state);
-        async move {
-            update_session_archive(
-                State(state),
-                Path(id),
-                Ok(Json(UpdateArchiveBody {
-                    archived: true,
-                    kill_pane: false,
-                })),
-            )
-            .await
-        }
-    };
-
-    // An already-Idle row moves nothing, so it must publish nothing. Events are handled in
-    // order, so the next event seen being the running session's proves that.
-    archive(idle_id).await;
-    archive(running_id.clone()).await;
-
-    assert_eq!(
-        feed.next_of_session().await,
-        (running_id, "Running".into(), "Idle".into())
-    );
-}
-
-/// `stop_session` writes `Stopped` straight onto the live row. The next poll tick snapshots
-/// the row already stopped and trailing ACP events are ignored for a stopped row, so unless
-/// the handler publishes the move itself no plugin ever hears of it.
-#[tokio::test]
-async fn stop_session_notifies_plugins() {
-    let _home = crate::session::test_support::isolate_app_dir();
-    let mut inst = make_test_instance();
-    inst.view = crate::session::View::Structured;
-    inst.source_profile = "default".to_string();
-    let id = inst.id.clone();
-    let state = crate::server::test_support::build_test_app_state(vec![inst]);
-    let mut feed = PluginStatusFeed::attach(&state, "default").await;
-
-    stop_session(State(std::sync::Arc::clone(&state)), Path(id)).await;
-
-    assert_eq!(feed.next().await, ("Running".into(), "Stopped".into()));
-}
-
 /// The same gap for the explicit structured start, which flips the live row to `Idle`.
 #[tokio::test]
 async fn start_session_notifies_plugins() {
@@ -8381,6 +6505,8 @@ async fn failed_delete_notifies_plugins_of_the_error() {
 #[serial_test::serial]
 async fn stop_session_clears_a_pending_plugin_revival() {
     let _home = crate::session::test_support::isolate_app_dir();
+    // Structured stops settle through migration admission, which needs a known lineage.
+    crate::session::test_support::mark_fork_lineage(&crate::session::get_app_dir().unwrap());
     let mut inst = make_test_instance();
     inst.view = crate::session::View::Structured;
     inst.source_profile = "revival".into();
@@ -8403,7 +6529,12 @@ async fn stop_session_clears_a_pending_plugin_revival() {
             .expect("load profiles")
             .metadata;
 
-    stop_session(State(std::sync::Arc::clone(&state)), Path(id.clone())).await;
+    stop_session(
+        State(std::sync::Arc::clone(&state)),
+        Path(id.clone()),
+        axum::body::Bytes::new(),
+    )
+    .await;
 
     let instances = state.instances.read().await;
     let stopped = instances.iter().find(|i| i.id == id).unwrap();
@@ -8448,6 +6579,7 @@ async fn session_mutations_allocate_no_prompt_lock_for_an_unknown_id() {
                 Ok(Json(SetWorktreeNameBody {
                     name: "new-dir".to_string(),
                     rename_branch: false,
+                    expected_profile: None,
                 })),
             )
             .await
@@ -8471,8 +6603,14 @@ async fn session_mutations_allocate_no_prompt_lock_for_an_unknown_id() {
                 .await,
             crate::server::session_service::EditQueuedOutcome::NotFound
         ));
-        assert!(!service.remove_queued_prompt(&id, "q1".to_string()).await);
-        service.clear_queued_prompts(&id).await;
+        assert!(!service
+            .remove_queued_prompt(&id, "q1".to_string())
+            .await
+            .unwrap());
+        service
+            .clear_queued_prompts(&id, vec!["q1".into()])
+            .await
+            .unwrap();
     }
 
     assert_eq!(
@@ -8651,7 +6789,6 @@ async fn diff_file_rejects_workspace_with_no_repos() {
 /// reader refuses.
 mod open_file {
     use super::*;
-    use axum::body::to_bytes;
     use axum::extract::Query;
     use axum::http::header;
 
@@ -8666,40 +6803,6 @@ mod open_file {
     fn single_repo(dir: &std::path::Path) -> Instance {
         let mut inst = Instance::new("raw", dir.to_str().unwrap());
         inst.id = "raw".to_string();
-        inst
-    }
-
-    /// A workspace rooted at `dir` whose members each hold a `same.txt` naming
-    /// their repo.
-    fn workspace(dir: &std::path::Path, names: &[&str]) -> Instance {
-        let repos = names
-            .iter()
-            .map(|name| {
-                let worktree = dir.join(name);
-                std::fs::create_dir(&worktree).unwrap();
-                std::fs::write(worktree.join("same.txt"), name).unwrap();
-                crate::session::WorkspaceRepo {
-                    name: name.to_string(),
-                    source_path: format!("/src/{name}"),
-                    branch: "feature/x".to_string(),
-                    worktree_path: worktree.to_string_lossy().into_owned(),
-                    main_repo_path: format!("/src/{name}"),
-                    managed_by_aoe: true,
-                    branch_preexisting: false,
-                    base_branch: None,
-                    base_branch_override: None,
-                    diff_base_generation: 0,
-                }
-            })
-            .collect();
-        let mut inst = single_repo(dir);
-        inst.workspace_info = Some(crate::session::WorkspaceInfo {
-            branch: "feature/x".to_string(),
-            workspace_dir: dir.to_string_lossy().into_owned(),
-            repos,
-            created_at: crate::time::Timestamp::now(),
-            cleanup_on_delete: true,
-        });
         inst
     }
 
@@ -8743,99 +6846,6 @@ mod open_file {
     }
 
     #[tokio::test]
-    async fn renders_passive_types_and_downloads_the_rest() {
-        let dir = tempfile::tempdir().unwrap();
-        // (file name, bytes, Content-Type, Content-Disposition)
-        let cases: [(&str, &[u8], &str, Option<&str>); 10] = [
-            (
-                "report.pdf",
-                b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n",
-                "application/pdf",
-                None,
-            ),
-            ("shot.png", b"\x89PNG\r\n\x1a\n\0\0", "image/png", None),
-            ("notes.txt", b"hello\n", "text/plain; charset=utf-8", None),
-            // mime_guess calls `.ts` a video type; the text shows as text.
-            (
-                "main.ts",
-                b"export const a = 1;\n",
-                "text/plain; charset=utf-8",
-                None,
-            ),
-            (
-                "page.html",
-                b"<script>alert(1)</script>",
-                "application/octet-stream",
-                Some("attachment"),
-            ),
-            (
-                "d.svg",
-                b"<svg xmlns='http://www.w3.org/2000/svg'/>",
-                "application/octet-stream",
-                Some("attachment"),
-            ),
-            (
-                "data.xml",
-                b"<a/>",
-                "application/octet-stream",
-                Some("attachment"),
-            ),
-            (
-                "feed.rss",
-                b"<rss/>",
-                "application/octet-stream",
-                Some("attachment"),
-            ),
-            (
-                "archive.zip",
-                b"PK\x03\x04\0\0",
-                "application/zip",
-                Some("attachment"),
-            ),
-            (
-                "blob.unknown",
-                b"\0\x01\x02",
-                "application/octet-stream",
-                Some("attachment"),
-            ),
-        ];
-        for (name, bytes, _, _) in cases {
-            std::fs::write(dir.path().join(name), bytes).unwrap();
-        }
-        let state = state_for(single_repo(dir.path()), false);
-
-        for (name, bytes, content_type, disposition) in cases {
-            let resp = get(&state, "raw", name, None).await;
-            assert_eq!(resp.status(), StatusCode::OK, "{name}");
-            let headers = resp.headers();
-            assert_eq!(
-                headers.get(header::CONTENT_TYPE).unwrap(),
-                content_type,
-                "{name}"
-            );
-            assert_eq!(
-                headers
-                    .get(header::CONTENT_DISPOSITION)
-                    .map(|v| v.to_str().unwrap()),
-                disposition,
-                "{name}"
-            );
-            assert_eq!(
-                headers.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
-                "nosniff",
-                "{name}"
-            );
-            assert_eq!(
-                headers.get(header::CACHE_CONTROL).unwrap(),
-                "no-store",
-                "{name}"
-            );
-            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-            assert_eq!(&body[..], bytes, "{name}");
-        }
-    }
-
-    #[tokio::test]
     async fn refuses_paths_the_confined_reader_refuses() {
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -8869,45 +6879,6 @@ mod open_file {
             get(&cityhall, "raw", "a.txt", None).await.status(),
             StatusCode::FORBIDDEN
         );
-    }
-
-    /// Workspace members can share a relative path, so `?repo=` must pick the
-    /// worktree, and an omitted one means the first member.
-    #[tokio::test]
-    async fn reads_from_the_named_workspace_repo() {
-        let ws = tempfile::tempdir().unwrap();
-        let state = state_for(workspace(ws.path(), &["api", "web"]), false);
-
-        for (repo, expected) in [(Some("web"), "web"), (Some("api"), "api"), (None, "api")] {
-            let resp = get(&state, "raw", "same.txt", repo).await;
-            assert_eq!(resp.status(), StatusCode::OK, "repo={repo:?}");
-            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-            assert_eq!(&body[..], expected.as_bytes(), "repo={repo:?}");
-        }
-    }
-
-    /// The Files pane lists paths relative to the session root, which in a
-    /// workspace holds the repos, so its reads must resolve there too.
-    #[tokio::test]
-    async fn files_pane_reads_resolve_against_the_session_root() {
-        let ws = tempfile::tempdir().unwrap();
-        std::fs::write(ws.path().join("NOTES.md"), "notes").unwrap();
-        let state = state_for(workspace(ws.path(), &["api", "web"]), false);
-
-        for raw in [false, true] {
-            for (path, expected) in [("NOTES.md", "notes"), ("web/same.txt", "web")] {
-                let resp = get_session_file(&state, "raw", path, raw).await;
-                assert_eq!(resp.status(), StatusCode::OK, "raw={raw} {path}");
-                let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-                let content = if raw {
-                    String::from_utf8(body.to_vec()).unwrap()
-                } else {
-                    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                    json["content"].as_str().unwrap().to_string()
-                };
-                assert_eq!(content, expected, "raw={raw} {path}");
-            }
-        }
     }
 
     /// Unlike the diff route, the Files pane's raw route takes what its viewer
@@ -9012,6 +6983,7 @@ async fn send_message_refreshes_instance_after_instance_lock() {
         StatusCode::NOT_FOUND
     );
 }
+
 /// #4116: a container terminal for an archived or trashed sandboxed session is refused before
 /// its container is started, and a purged row reads as gone.
 #[tokio::test]
@@ -9046,6 +7018,7 @@ async fn container_terminal_refuses_archived_trashed_and_purged_sessions() {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         let stored = match shelve {
             Some(shelve) => {
@@ -9176,6 +7149,7 @@ async fn sandbox_login_gate_tmux_start_ensure_and_send_are_409() {
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         let id = inst.id.clone();
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
@@ -9486,49 +7460,6 @@ async fn send_refuses_a_live_pane_a_peer_shelved() {
     }
 }
 
-/// #4116: an archive write holds the instance lifecycle lock `aoe send` holds while it types, so
-/// the archive cannot land mid-send; it waits for the send, then applies. This is the sequence
-/// `update_session_archive` runs: take the lock, then write.
-#[test]
-#[serial_test::serial]
-fn archive_persist_waits_for_an_in_flight_send() {
-    let _home = crate::session::test_support::isolate_app_dir();
-    let profile = "default";
-    let mut inst = make_test_instance();
-    inst.source_profile = profile.to_string();
-    let id = inst.id.clone();
-    let storage = Storage::new_unwatched(profile).unwrap();
-    storage
-        .update(|rows, _| {
-            *rows = vec![inst.clone()];
-            Ok(())
-        })
-        .unwrap();
-    let stored_archived = || storage.load().unwrap()[0].is_archived();
-
-    let sending = inst.lock_for_input().unwrap();
-    let (contended_tx, contended_rx) = std::sync::mpsc::channel();
-    let archive = std::thread::spawn(move || {
-        let _observer = crate::session::observe_lock_contention_for_test(contended_tx);
-        let storage = Storage::new_unwatched(profile).unwrap();
-        let _lifecycle = storage.acquire_instance_lifecycle_lock(&id).unwrap();
-        storage
-            .update(|rows, _| {
-                rows[0].archive();
-                Ok(())
-            })
-            .unwrap();
-    });
-    contended_rx
-        .recv_timeout(std::time::Duration::from_secs(10))
-        .expect("the archive must reach the lock the send holds");
-    assert!(!stored_archived(), "the archive must wait for the send");
-
-    drop(sending);
-    archive.join().unwrap();
-    assert!(stored_archived());
-}
-
 /// #4116: the daemon writes the archive while holding the instance lifecycle lock `aoe send`
 /// holds while it types, so no send lands between the teardown and the stamp. The lock is
 /// what gates the write: while a send holds it the archive cannot land at all, and it lands
@@ -9705,92 +7636,6 @@ async fn archive_refuses_trashed_row_and_keeps_preserved_flags() -> anyhow::Resu
     Ok(())
 }
 
-/// #4116: a group archive reaches the runtime as one archive per member, so the ordering
-/// invariant the TUI's sorted multi-lock test pinned has no multi-lock holder left to speak
-/// of. What replaced it: each member's stamp is gated by that member's own lifecycle lock,
-/// and a member is never gated on a sibling's, so a group archive cannot close a lock cycle
-/// in any order. One member a send holds waits alone while the rest of the group lands.
-#[tokio::test]
-#[serial_test::serial]
-async fn group_archive_gates_each_member_on_its_own_lifecycle_lock() -> anyhow::Result<()> {
-    use std::time::Duration;
-
-    let _home = crate::session::test_support::isolate_app_dir();
-    let profile = "group-archive-locks";
-    let members: Vec<Instance> = (0..3)
-        .map(|_| {
-            let mut row = make_test_instance();
-            row.source_profile = profile.to_string();
-            row.status = Status::Stopped;
-            row
-        })
-        .collect();
-    let ids: Vec<String> = members.iter().map(|row| row.id.clone()).collect();
-    let (sending, free) = ids.split_at(1);
-    let (sending, free) = (sending[0].clone(), free.to_vec());
-    let state = crate::server::test_support::build_test_app_state(members.clone());
-    let storage = Storage::new(profile, state.file_watch.clone())?;
-    storage.update(|rows, _| {
-        *rows = members;
-        Ok(())
-    })?;
-    *state.canonical_metadata.write().await =
-        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-    state.runtime.publish(&state).await?;
-    let archived = |id: &str| -> anyhow::Result<bool> {
-        Ok(storage
-            .load()?
-            .into_iter()
-            .find(|row| row.id == id)
-            .expect("the stored row")
-            .is_archived())
-    };
-    let archive_task = |id: &str| {
-        let state = state.clone();
-        let id = id.to_string();
-        tokio::spawn(async move {
-            update_session_archive(
-                State(state),
-                Path(id),
-                Ok(Json(UpdateArchiveBody {
-                    archived: true,
-                    kill_pane: false,
-                })),
-            )
-            .await
-            .into_response()
-        })
-    };
-
-    let send_lock = storage.acquire_instance_lifecycle_lock(&sending)?;
-    let mut waiting = archive_task(&sending);
-    let mut group: Vec<(String, tokio::task::JoinHandle<axum::response::Response>)> = free
-        .iter()
-        .map(|id| (id.clone(), archive_task(id)))
-        .collect();
-    for (id, member) in group.drain(..) {
-        let response = tokio::time::timeout(Duration::from_secs(10), member)
-            .await
-            .unwrap_or_else(|_| panic!("{id}: a member must not wait on a sibling's lock"))
-            .expect("archive request");
-        assert_eq!(response.status(), StatusCode::OK, "{id}");
-        assert!(archived(&id)?, "{id}");
-    }
-    assert!(
-        !archived(&sending)?,
-        "the member a send holds must wait for its own lock"
-    );
-
-    drop(send_lock);
-    let response = tokio::time::timeout(Duration::from_secs(10), &mut waiting)
-        .await
-        .expect("the held member lands once its lock is free")
-        .expect("archive request");
-    assert_eq!(response.status(), StatusCode::OK);
-    assert!(archived(&sending)?);
-    Ok(())
-}
-
 // ── validate_diff_path: security regression tests ──────────────────────────
 //
 // Regression for a path-traversal vulnerability in the first cut of the
@@ -9871,89 +7716,6 @@ fn validate_diff_path_rejects_unsafe_and_classifies_in_repo_files() {
     }
 }
 
-#[test]
-fn truncate_title_truncates_on_character_boundaries() {
-    // (input, limit, expected)
-    for (input, limit, expected) in [
-        ("hello", 10, "hello"),
-        ("hello", 5, "hello"),
-        ("abcdefghij", 5, "abcd\u{2026}"),
-        // Each snowman is 3 bytes and 1 char, so the split must be by character.
-        (
-            "\u{2603}\u{2603}\u{2603}\u{2603}\u{2603}",
-            3,
-            "\u{2603}\u{2603}\u{2026}",
-        ),
-    ] {
-        let out = truncate_title(input, limit);
-        assert_eq!(out, expected, "input={input} limit={limit}");
-        assert!(out.chars().count() <= limit);
-    }
-}
-
-fn step(
-    id: &str,
-    title: &str,
-    status: crate::acp::state::PlanStepStatus,
-) -> crate::acp::state::PlanStep {
-    crate::acp::state::PlanStep {
-        id: id.into(),
-        title: title.into(),
-        detail: None,
-        status,
-    }
-}
-
-#[test]
-fn plan_summary_counts_done_and_picks_the_first_non_done_step() {
-    use crate::acp::state::PlanStepStatus::*;
-
-    // (steps, expected total, completed, current step title)
-    let cases: Vec<(Vec<_>, u32, u32, Option<&str>)> = vec![
-        (
-            vec![
-                step("a", "alpha", Done),
-                step("b", "beta", Done),
-                step("c", "gamma", InProgress),
-                step("d", "delta", Pending),
-            ],
-            4,
-            2,
-            Some("gamma"),
-        ),
-        // The first non-Done wins even when a later step is InProgress,
-        // matching the helper's `find(..)`.
-        (
-            vec![
-                step("a", "alpha", Done),
-                step("b", "beta", Pending),
-                step("c", "gamma", InProgress),
-            ],
-            3,
-            1,
-            Some("beta"),
-        ),
-        (
-            vec![step("a", "alpha", Done), step("b", "beta", Done)],
-            2,
-            2,
-            None,
-        ),
-        (vec![], 0, 0, None),
-    ];
-
-    for (steps, total, completed, current) in cases {
-        let plan = crate::acp::state::Plan {
-            plan_id: "p1".into(),
-            version: 1,
-            steps,
-        };
-        let s = plan_summary_from_plan(plan);
-        assert_eq!(s.total, total);
-        assert_eq!(s.completed, completed);
-        assert_eq!(s.current_step_title.as_deref(), current);
-    }
-}
 /// #4919: a structured worker is bound to its launch profile, so a profile move
 /// stops it even though the cwd stays put; a title-only edit leaves it running.
 #[tokio::test]
@@ -10098,142 +7860,390 @@ async fn rename_session_refuses_profile_move_while_worker_retirement_is_unproven
     Ok(())
 }
 
+fn moved_worktree_fixture() -> anyhow::Result<(
+    tempfile::TempDir,
+    Instance,
+    std::path::PathBuf,
+    std::fs::Metadata,
+)> {
+    let root = tempfile::tempdir()?;
+    let base = root.path().canonicalize()?;
+    let main = base.join("repo");
+    let old_parent = base.join("old-parent");
+    std::fs::create_dir(&old_parent)?;
+    let recorded = old_parent.join("recorded");
+    let moved = base.join("moved");
+    let repo = git2::Repository::init(&main)?;
+    let signature = git2::Signature::now("Test", "test@example.com")?;
+    let tree = repo.find_tree(repo.index()?.write_tree()?)?;
+    repo.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])?;
+    let git = crate::git::GitWorktree::new(main.clone())?;
+    git.create_worktree("recorded", &recorded, true, None)?;
+    let original_mount = std::fs::File::open(&recorded)?.metadata()?;
+    git.move_worktree(&recorded, &moved)?;
+    std::fs::remove_dir(&old_parent)?;
+    std::fs::write(&old_parent, b"no longer a directory")?;
+    let mut row = Instance::new("Managed checkout", recorded.to_str().unwrap());
+    row.status = Status::Idle;
+    row.worktree_info = Some(worktree("recorded", main.to_string_lossy(), None));
+    Ok((root, row, moved, original_mount))
+}
+
 #[tokio::test]
 #[serial_test::serial]
-async fn composed_rename_receipt_contains_complete_source_and_target_profiles() -> anyhow::Result<()>
-{
+#[cfg(unix)]
+async fn set_worktree_name_quiesces_worker_on_recovered_branch_only_edit() -> anyhow::Result<()> {
     let _home = crate::session::test_support::isolate_app_dir();
-    let mut moving = Instance::new("Before", "/tmp/rename-moving");
-    moving.source_profile = "rename-source".into();
-    moving.group_path = "old".into();
-    moving.status = Status::Stopped;
-    let id = moving.id.clone();
-    let source_peer = Instance::new("source peer", "/tmp/rename-source-peer");
-    let source_peer_id = source_peer.id.clone();
-    let target_peer = Instance::new("target peer", "/tmp/rename-target-peer");
-    let target_peer_id = target_peer.id.clone();
-    let state = crate::server::test_support::build_test_app_state(vec![moving.clone()]);
-    let source = Storage::new("rename-source", state.file_watch.clone())?;
-    source.update(|rows, _| {
-        *rows = vec![moving, source_peer];
-        Ok(())
+    let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(false);
+    let (root, mut row, moved, original_mount) = moved_worktree_fixture()?;
+    let main = std::path::PathBuf::from(&row.worktree_info.as_ref().unwrap().main_repo_path);
+    let main_alias = root.path().join("repo-alias");
+    std::os::unix::fs::symlink(&main, &main_alias)?;
+    row.worktree_info.as_mut().unwrap().main_repo_path = main_alias.to_str().unwrap().into();
+    let decoy_path = root.path().join("decoy");
+    let decoy = git2::Repository::clone(main.to_str().unwrap(), &decoy_path)?;
+    decoy.branch("recorded", &decoy.head()?.peel_to_commit()?, false)?;
+    let ambient_id = root.path().join("ambient-id");
+    let _docker = crate::session::test_support::install_login_shell_path_command(
+        root.path(),
+        "docker",
+        &format!(
+            "#!/bin/sh\nif [ -f {path} ]; then cat {path}; else echo 'Error: No such container' >&2; exit 1; fi\n",
+            path = shell_words::quote(ambient_id.to_str().unwrap()),
+        ),
+    );
+    crate::session::config::update_config(|config| {
+        config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
     })?;
-    let target = Storage::new("rename-target", state.file_watch.clone())?;
-    target.update(|rows, _| {
-        *rows = vec![target_peer];
+    let (pin, calls) =
+        crate::session::test_support::fake_sandbox_pin(root.path(), "pinned-id", 0, "");
+    let runtime_state = root.path().join("runtime-state");
+    std::fs::write(&runtime_state, "true")?;
+    std::fs::write(
+        &pin.runtime.program,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> runtime-calls\ncase \"$4\" in '{{.Id}}') echo pinned-id;; '{{.State.Running}}') cat runtime-state;; esac\nif [ \"$1\" = rm ]; then\n  if [ -f late-target ]; then ln -s \"$(cat late-target)\" claimant; fi\n  if [ -f replace-checkout ]; then mv moved saved-checkout && mkdir moved; fi\nfi\n",
+    )?;
+    row.sandbox_pin = Some(pin);
+    let (dev, ino) = crate::process::metadata_identity(&original_mount);
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true,
+        "container_id": "pinned-id",
+        "image": "fixture",
+        "container_name": "fixture",
+        "workspace_root_identity": { "dev": dev, "ino": ino },
+    }))?);
+    row.view = crate::session::View::Structured;
+    let id = row.id.clone();
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+    let claimant = root.path().join("claimant");
+    storage.update(|rows, _| {
+        rows.push(Instance::new("Late claimant", claimant.to_str().unwrap()));
         Ok(())
     })?;
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-    let response = rename_session(
-        State(state.clone()),
-        Path(id.clone()),
-        Ok(Json(RenameSessionBody {
-            title: Some("After".into()),
-            group: Some("parent/destination".into()),
-            profile: Some("rename-target".into()),
-            rename_branch: false,
-        })),
-    )
-    .await
-    .into_response();
-    assert_eq!(response.status(), StatusCode::OK);
-    let epoch = response.headers()[crate::daemon::RUNTIME_EPOCH_HEADER]
-        .to_str()?
-        .to_owned();
-    let revision: u64 = response.headers()[crate::daemon::RUNTIME_REVISION_HEADER]
-        .to_str()?
-        .parse()?;
-    let body: serde_json::Value =
-        serde_json::from_slice(&axum::body::to_bytes(response.into_body(), usize::MAX).await?)?;
-    assert_eq!(body["title"], "After");
-    assert_eq!(body["profile"], "rename-target");
-    assert_eq!(body["outcome"]["warnings"], serde_json::json!([]));
-    assert!(!source.load()?.iter().any(|row| row.id == id));
-    let target_rows = target.load()?;
-    let moved = target_rows.iter().find(|row| row.id == id).unwrap();
-    assert_eq!(moved.title, "After");
-    assert_eq!(moved.group_path, "parent/destination");
-    let snapshot = state.runtime.snapshot(&state).await?;
-    assert_eq!(snapshot.value.cursor.epoch, epoch);
-    assert!(snapshot.value.cursor.revision >= revision);
-    for peer in [&source_peer_id, &target_peer_id] {
-        assert!(snapshot
-            .value
-            .contents
-            .sessions
-            .iter()
-            .any(|row| &row.id == peer));
+    let edit = |rename_branch| {
+        set_worktree_name(
+            State(state.clone()),
+            Path(id.clone()),
+            Ok(Json(SetWorktreeNameBody {
+                name: "moved".into(),
+                rename_branch,
+                expected_profile: Some("default".into()),
+            })),
+        )
+    };
+    let before = std::fs::read(storage.sessions_path())?;
+    state.acp_supervisor.test_insert_worker(&id).await;
+    assert!(state.acp_supervisor.is_running(&id).await);
+    let no_op = edit(false).await.into_response();
+    assert_eq!(
+        no_op.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::WorktreeNameUnchanged.as_str()
+    );
+    assert!(state.acp_supervisor.is_running(&id).await);
+    assert!(
+        !calls.exists(),
+        "no-op must not probe or discard the sandbox"
+    );
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    let held = edit(true).await.into_response();
+    assert_eq!(
+        held.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::SessionRunning.as_str()
+    );
+    assert!(std::fs::read_to_string(&calls)?
+        .ends_with("container inspect -f {{.State.Running}} pinned-id\n"));
+    assert!(state.acp_supervisor.is_running(&id).await);
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    assert_eq!(
+        git2::Repository::open(&moved)?.head()?.shorthand()?,
+        "recorded"
+    );
+
+    std::fs::write(&runtime_state, "false")?;
+    std::fs::write(&ambient_id, "replacement")?;
+    let replacement = edit(true).await.into_response();
+    assert_eq!(
+        replacement.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::WorktreeEditConflict.as_str()
+    );
+    std::fs::remove_file(ambient_id)?;
+    let repo = git2::Repository::open(&main)?;
+    repo.branch("moved", &repo.head()?.peel_to_commit()?, false)?;
+    let conflict = edit(true).await.into_response();
+    assert_eq!(
+        conflict.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::WorktreeEditConflict.as_str()
+    );
+    repo.find_branch("moved", git2::BranchType::Local)?
+        .delete()?;
+    {
+        let alias = main_alias.clone();
+        *super::rename::AFTER_WORKTREE_OBSERVATION.lock().unwrap() = Some((
+            id.clone(),
+            Box::new(move || {
+                std::fs::remove_file(&alias).unwrap();
+                std::os::unix::fs::symlink(decoy_path, alias).unwrap();
+            }),
+        ));
     }
-    let published = snapshot
-        .value
-        .contents
-        .sessions
-        .iter()
-        .find(|row| row.id == id)
-        .unwrap();
-    assert_eq!(published.title, "After");
-    assert_eq!(published.profile, "rename-target");
-    let target_profile = snapshot
-        .value
-        .contents
-        .profiles
-        .iter()
-        .find(|profile| profile.name == "rename-target")
-        .unwrap();
-    assert!(target_profile
-        .groups
-        .iter()
-        .any(|group| group.path == "parent"));
-    assert!(target_profile
-        .groups
-        .iter()
-        .any(|group| group.path == "parent/destination"));
+    let retargeted = edit(true).await.into_response();
+    let retargeted = assert_response_status(
+        retargeted,
+        StatusCode::CONFLICT,
+        "main repository retargeted",
+    )
+    .await;
+    let body = axum::body::to_bytes(retargeted.into_body(), usize::MAX).await?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body)?["error"],
+        "superseded"
+    );
+    assert!(decoy
+        .find_branch("recorded", git2::BranchType::Local)
+        .is_ok());
+    assert!(decoy.find_branch("moved", git2::BranchType::Local).is_err());
+    assert_eq!(
+        git2::Repository::open(&moved)?.head()?.shorthand()?,
+        "recorded"
+    );
+    std::fs::remove_file(&main_alias)?;
+    std::os::unix::fs::symlink(&main, &main_alias)?;
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    assert!(state.acp_supervisor.is_running(&id).await);
+    assert!(!std::fs::read_to_string(&calls)?
+        .lines()
+        .any(|line| line.starts_with("rm ")));
+    for (marker, code) in [
+        ("late-target", "worktree_edit_failed"),
+        ("replace-checkout", "superseded"),
+    ] {
+        let marker = root.path().join(marker);
+        std::fs::write(&marker, moved.to_str().unwrap())?;
+        let refused = edit(true).await.into_response();
+        let refused = assert_response_status(refused, StatusCode::CONFLICT, code).await;
+        let body = axum::body::to_bytes(refused.into_body(), usize::MAX).await?;
+        let body: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(body["error"], code);
+        assert!(body["message"]
+            .as_str()
+            .unwrap()
+            .contains("The stopped sandbox was removed"));
+        assert_eq!(std::fs::read(storage.sessions_path())?, before);
+        if code == "superseded" {
+            std::fs::remove_dir(&moved)?;
+            std::fs::rename(root.path().join("saved-checkout"), &moved)?;
+        } else {
+            std::fs::remove_file(&claimant)?;
+        }
+        std::fs::remove_file(marker)?;
+        assert_eq!(
+            git2::Repository::open(&moved)?.head()?.shorthand()?,
+            "recorded"
+        );
+        assert!(!state.acp_supervisor.is_running(&id).await);
+        state.acp_supervisor.test_insert_worker(&id).await;
+    }
+    let response = edit(true).await.into_response();
+    let response =
+        assert_response_status(response, StatusCode::OK, "recovered branch-only edit").await;
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    let body: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(body["outcome"]["new_path"], moved.to_str().unwrap());
+    assert_eq!(body["outcome"]["new_branch"], "moved");
+    assert_eq!(
+        git2::Repository::open(&moved)?.head()?.shorthand()?,
+        "moved"
+    );
+    assert_eq!(storage.load()?[0].project_path, moved.to_str().unwrap());
+    assert!(
+        !state.acp_supervisor.is_running(&id).await,
+        "worker still holds the old cwd"
+    );
+    let log = std::fs::read_to_string(calls)?;
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.starts_with("rm "))
+            .collect::<Vec<_>>(),
+        ["rm -v pinned-id"; 3]
+    );
     Ok(())
 }
 
 #[tokio::test]
 #[serial_test::serial]
-async fn composed_group_only_rename_preserves_authoritative_title_and_peer_fields(
+#[cfg(unix)]
+async fn set_worktree_name_refuses_recovered_checkout_claimed_in_another_profile(
 ) -> anyhow::Result<()> {
     let _home = crate::session::test_support::isolate_app_dir();
-    let mut stale = Instance::new("stale title", "/tmp/rename-authoritative");
-    stale.source_profile = "default".into();
-    let id = stale.id.clone();
-    let mut durable = stale.clone();
-    durable.title = "durable title".into();
-    durable.pin();
-    let (storage, state) = build_rename_test_state(vec![durable], vec![stale]);
+    let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(false);
+    let (root, mut row, moved, _) = moved_worktree_fixture()?;
+    row.status = Status::Stopped;
+    let id = row.id.clone();
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+    let alias = root.path().join("alias");
+    let nested = moved.join("nested");
+    std::fs::create_dir(&nested)?;
+    std::os::unix::fs::symlink(nested, &alias)?;
+    let other = Storage::new_unwatched("another-profile")?;
+    other.update(|rows, _| {
+        rows.push(Instance::new("Existing claimant", alias.to_str().unwrap()));
+        Ok(())
+    })?;
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-    let response = rename_session(
-        State(state.clone()),
-        Path(id.clone()),
-        Ok(Json(RenameSessionBody {
-            title: None,
-            group: Some("assigned".into()),
-            profile: None,
-            rename_branch: false,
+    let profile = other.sessions_path().parent().unwrap();
+    let external = root.path().join("external-registry");
+    std::fs::rename(profile, &external)?;
+    std::os::unix::fs::symlink(&external, profile)?;
+    let before = std::fs::read(storage.sessions_path())?;
+    let peer = std::fs::read(other.sessions_path())?;
+    let response = set_worktree_name(
+        State(state),
+        Path(id),
+        Ok(Json(SetWorktreeNameBody {
+            name: "new-name".into(),
+            rename_branch: true,
+            expected_profile: Some("default".into()),
         })),
     )
     .await
     .into_response();
-    assert_eq!(response.status(), StatusCode::OK);
-    let row = storage
-        .load()?
-        .into_iter()
-        .find(|row| row.id == id)
-        .unwrap();
-    assert_eq!(row.title, "durable title");
-    assert_eq!(row.group_path, "assigned");
-    assert!(row.is_pinned());
-    let snapshot = state.runtime.snapshot(&state).await?;
-    let published = snapshot
-        .value
-        .contents
-        .sessions
-        .iter()
-        .find(|row| row.id == id)
-        .unwrap();
-    assert_eq!(published.title, "durable title");
+    assert_response_status(response, StatusCode::CONFLICT, "cross-profile claim").await;
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    assert_eq!(std::fs::read(other.sessions_path())?, peer);
+    assert_eq!(
+        git2::Repository::open(&moved)?.head()?.shorthand()?,
+        "recorded"
+    );
+    assert!(!moved.with_file_name("new-name").exists());
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+#[cfg(unix)]
+async fn set_worktree_name_revalidates_claims_observed_without_global_exclusion(
+) -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(false);
+    for mode in ["new row", "late alias", "stalled registry"] {
+        let late_alias = mode == "late alias";
+        let (root, mut row, moved, _) = moved_worktree_fixture()?;
+        row.status = Status::Stopped;
+        if late_alias {
+            row.view = crate::session::View::Structured;
+        }
+        let id = row.id.clone();
+        let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+        let peer = Storage::new_unwatched("another-profile")?;
+        peer.update(|rows, _| {
+            rows.clear();
+            if late_alias {
+                rows.push(Instance::new(
+                    "Dangling claimant",
+                    root.path().join("alias").to_str().unwrap(),
+                ));
+            }
+            Ok(())
+        })?;
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let before = std::fs::read(storage.sessions_path())?;
+        let namespace = state.profile_namespace.clone();
+        let checkout = moved.clone();
+        let alias = root.path().join("alias");
+        let hold = if mode == "stalled registry" {
+            Some(crate::server::alias_io::held::Hold::install(
+                "default",
+                "set-worktree-name-claims",
+            ))
+        } else {
+            None
+        };
+        if late_alias {
+            state.acp_supervisor.test_insert_worker(&id).await;
+            *super::rename::BEFORE_RECOVERED_COMMIT.lock().unwrap() = Some((
+                id.clone(),
+                Box::new(move || std::os::unix::fs::symlink(checkout, alias).unwrap()),
+            ));
+        } else if hold.is_none() {
+            *super::rename::AFTER_WORKTREE_OBSERVATION.lock().unwrap() = Some((
+                id.clone(),
+                Box::new(move || {
+                    let _namespace = namespace
+                        .try_write()
+                        .expect("probe must not hold the namespace");
+                    let _identity = crate::session::try_acquire_session_identity_lock()
+                        .unwrap()
+                        .expect("probe must not hold identity exclusion");
+                    peer.update(|rows, _| {
+                        rows.push(Instance::new("New claimant", checkout.to_str().unwrap()));
+                        Ok(())
+                    })
+                    .unwrap();
+                }),
+            ));
+        }
+        let response = set_worktree_name(
+            State(state.clone()),
+            Path(id.clone()),
+            Ok(Json(SetWorktreeNameBody {
+                name: "new-name".into(),
+                rename_branch: true,
+                expected_profile: Some("default".into()),
+            })),
+        )
+        .await
+        .into_response();
+        if let Some(hold) = hold {
+            hold.wait_entered();
+            assert_response_status(
+                response,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "stalled registry",
+            )
+            .await;
+            let _namespace = state.profile_namespace.try_write()?;
+            assert!(crate::session::try_acquire_session_identity_lock()?.is_some());
+            hold.release();
+            crate::server::alias_io::wait_idle_for_test("default");
+        } else {
+            let response =
+                assert_response_status(response, StatusCode::CONFLICT, "late claim").await;
+            assert_eq!(
+                response.headers()[crate::daemon::ERROR_CODE_HEADER],
+                crate::daemon::ApiErrorCode::WorktreeEditConflict.as_str()
+            );
+        }
+        if late_alias {
+            assert!(!state.acp_supervisor.is_running(&id).await);
+        }
+        assert_eq!(std::fs::read(storage.sessions_path())?, before);
+        assert_eq!(
+            git2::Repository::open(&moved)?.head()?.shorthand()?,
+            "recorded"
+        );
+        assert!(!moved.with_file_name("new-name").exists());
+    }
     Ok(())
 }
 
@@ -10514,91 +8524,72 @@ async fn rename_rejects_missing_authoritative_row_without_synthesizing_it() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn persist_session_update_surfaces_storage_error() {
-    let temp_home = tempfile::tempdir().unwrap();
-    let _home = crate::session::test_support::isolate_app_dir_at(temp_home.path());
-    let _ = crate::session::get_app_dir().expect("isolated app dir");
+async fn group_move_rechecks_the_choice_against_the_stored_rows() -> anyhow::Result<()> {
+    use crate::daemon::{ApiErrorCode, GroupLocation, RUNTIME_EPOCH_HEADER};
+    use crate::server::test_support::{build_test_app_state, refresh_canonical_metadata_for_test};
 
-    let profile = "persist-failure";
-    // Make `sessions.json` a directory so the store's `read_to_string`
-    // during `update` fails, forcing the write path to error.
-    let dir = crate::session::get_profile_dir(profile).unwrap();
-    std::fs::create_dir_all(dir.join("sessions.json")).unwrap();
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut row = Instance::new("Selected", "/tmp/group-move");
+    row.source_profile = "default".into();
+    let mut peer = Instance::new("Other", "/tmp/group-peer");
+    peer.source_profile = "default".into();
+    let id = row.id.clone();
+    let storage = Storage::new_unwatched("default")?;
+    storage.update(|rows, groups| {
+        rows.extend([row.clone(), peer.clone()]);
+        groups.push(crate::session::Group::new("existing", "existing"));
+        Ok(())
+    })?;
+    let state = build_test_app_state(vec![row, peer]);
+    refresh_canonical_metadata_for_test(&state).await;
+    let snapshot = state.runtime.publish(&state).await?;
+    assert!(snapshot
+        .value
+        .contents
+        .sessions
+        .iter()
+        .any(|row| row.id == id && row.title == "Selected"));
+    storage.update(|rows, _| {
+        rows[0].title = "Renamed on disk".into();
+        rows[1].title = "Selected".into();
+        Ok(())
+    })?;
+    let groups = storage.sessions_path().with_file_name("groups.json");
+    let before = (
+        std::fs::read(storage.sessions_path())?,
+        std::fs::read(&groups)?,
+    );
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(RUNTIME_EPOCH_HEADER, snapshot.value.cursor.epoch.parse()?);
 
-    let result = persist_session_update(
-        profile.to_string(),
-        "test",
-        crate::file_watch::FileWatchService::noop(),
-        |_instances| {},
-    )
-    .await;
-    assert!(result.is_err(), "a storage failure must surface as Err");
-}
-
-// Group edit (#1726): only the persisted instance's group_path changes; the
-// groups Vec is left alone, since the group list is derived from instance
-// group_path exactly as in create_session.
-#[tokio::test]
-#[serial_test::serial]
-async fn group_edit_set_and_clear_round_trip_to_disk() {
-    let temp_home = tempfile::tempdir().unwrap();
-    let _home = crate::session::test_support::isolate_app_dir_at(temp_home.path());
-    let _ = crate::session::get_app_dir().expect("isolated app dir");
-
-    let profile = "group-edit";
-    let storage = Storage::new_unwatched(profile).unwrap();
-    let seed = make_test_instance(); // seeded in "work/projects"
-    let id = seed.id.clone();
-    storage
-        .update(|instances, _groups| {
-            instances.push(seed.clone());
-            Ok(())
-        })
-        .unwrap();
-
-    // Move to a brand-new group.
-    let set_id = id.clone();
-    persist_session_update(
-        profile.to_string(),
-        "group update",
-        crate::file_watch::FileWatchService::noop(),
-        move |instances| {
-            if let Some(inst) = instances.iter_mut().find(|i| i.id == set_id) {
-                apply_session_group(inst, "team/alpha".to_string());
-            }
-        },
+    let refusal = update_session_group(
+        State(state),
+        Path(id),
+        headers,
+        Ok(Json(UpdateGroupBody::Move {
+            destination: GroupLocation {
+                profile: "default".into(),
+                path: "team/new".into(),
+            },
+            identifier: "Selected".into(),
+        })),
     )
     .await
-    .expect("set should succeed");
+    .into_response();
 
-    let reloaded = Storage::new_unwatched(profile).unwrap().load().unwrap();
+    assert_eq!(refusal.status(), StatusCode::CONFLICT);
     assert_eq!(
-        reloaded.iter().find(|i| i.id == id).unwrap().group_path,
-        "team/alpha",
-        "group must move to the new path on disk"
+        refusal.headers()["aoe-error-code"],
+        ApiErrorCode::StaleTarget.as_str()
     );
-
-    // Clear to ungrouped via the empty-string sentinel.
-    let clear_id = id.clone();
-    persist_session_update(
-        profile.to_string(),
-        "group update",
-        crate::file_watch::FileWatchService::noop(),
-        move |instances| {
-            if let Some(inst) = instances.iter_mut().find(|i| i.id == clear_id) {
-                apply_session_group(inst, String::new());
-            }
-        },
-    )
-    .await
-    .expect("clear should succeed");
-
-    let reloaded = Storage::new_unwatched(profile).unwrap().load().unwrap();
     assert_eq!(
-        reloaded.iter().find(|i| i.id == id).unwrap().group_path,
-        "",
-        "empty string must clear the group on disk"
+        (
+            std::fs::read(storage.sessions_path())?,
+            std::fs::read(&groups)?
+        ),
+        before
     );
+    Ok(())
 }
 
 // --- #2066: web-API on_create hook trust + execution ---
@@ -10684,36 +8675,6 @@ fn resolve_hook_plan_refuses_untrusted_repo_hooks_until_trusted() {
 
 #[test]
 #[serial_test::serial]
-fn skipping_on_create_reports_only_commands_it_skipped() {
-    let temp_home = tempfile::tempdir().unwrap();
-    let _home = crate::session::test_support::isolate_app_dir_at(temp_home.path());
-    let project = tempfile::tempdir().unwrap();
-    let with_create = crate::session::HooksConfig {
-        on_create: vec!["echo setup".into()],
-        ..Default::default()
-    };
-    let launch_only = crate::session::HooksConfig {
-        on_launch: vec!["echo launch".into()],
-        ..Default::default()
-    };
-    for (base, skip, skipped, runs) in [
-        (&with_create, true, true, vec![]),
-        (&with_create, false, false, vec!["echo setup"]),
-        (&launch_only, true, false, vec![]),
-    ] {
-        let mut plan =
-            resolve_create_hook_plan("default", base, project.path(), false, None, None).unwrap();
-        assert_eq!(
-            plan.apply_skip_on_create(skip),
-            skipped,
-            "{base:?} skip={skip}"
-        );
-        assert_eq!(plan.on_create(), runs, "{base:?} skip={skip}");
-    }
-}
-
-#[test]
-#[serial_test::serial]
 fn resolve_hook_plan_distinguishes_approval_from_skip() {
     let temp_home = tempfile::tempdir().unwrap();
     let _home = crate::session::test_support::isolate_app_dir_at(temp_home.path());
@@ -10777,186 +8738,90 @@ fn resolve_hook_plan_distinguishes_approval_from_skip() {
     assert!(changed.trust_write.is_none());
 }
 
-#[test]
+#[tokio::test]
 #[serial_test::serial]
-fn run_create_hooks_forwards_the_running_hook_and_its_output_to_progress() {
-    let temp_home = tempfile::tempdir().unwrap();
-    let _home = crate::session::test_support::isolate_app_dir_at(temp_home.path());
-    let project = project_with_on_create_hooks(&["echo from-the-hook"]);
-    let base = crate::session::HooksConfig::default();
-    let trust = crate::session::config::repo_config::check_repo_trust(project.path()).unwrap();
-    let review = crate::session::config::repo_config::creation_trust_fingerprint(&base, &trust);
-    let plan = resolve_create_hook_plan(
-        "default",
-        &base,
-        project.path(),
-        false,
-        Some(true),
-        Some(&review),
-    )
-    .expect("a matching reviewed fingerprint approves trust");
-    let registry = crate::server::create_progress::CreateProgressRegistry::default();
-    let registration = registry.register(
-        "key",
-        crate::server::create_progress::CreateProgressVisibility::WebReadable,
-    );
-    let mut instance = Instance::new("hooked", project.path().to_str().unwrap());
-
-    let storage = crate::session::Storage::new_unwatched("default").unwrap();
-    let record = |event| registration.progress.record(event);
-    run_create_hooks(
-        &mut instance,
-        &plan,
-        &storage,
-        &tokio_util::sync::CancellationToken::new(),
-        Some(&record),
-    )
-    .unwrap();
-
-    let snapshot = registry.snapshot("key", None).unwrap();
-    assert_eq!(snapshot.hook.as_deref(), Some("echo from-the-hook"));
-    assert!(
-        snapshot.output.iter().any(|l| l.contains("from-the-hook")),
-        "{:?}",
-        snapshot.output
-    );
-}
-
-/// Container setup in the on_create hooks pulls a missing image under the create's own
-/// cancel. A create cancelled while that pull is shared reads as cancelled, even when the pull
-/// is cancelled for everyone too; a pull cancelled only for everyone fails the create.
-#[test]
-#[serial_test::serial]
-fn a_create_cancelled_during_its_container_setup_pull_reads_as_cancelled() {
-    use crate::containers::error::DockerError;
-    use crate::containers::image_pull::{self, PullKey};
-    use std::os::unix::fs::PermissionsExt;
-    use std::time::{Duration, Instant};
-    const IMAGE: &str = "aoe-test/setup-pull:1";
-    let temp_home = tempfile::tempdir().unwrap();
-    let _home = crate::session::test_support::isolate_app_dir_at(temp_home.path());
-    // The runtime is up, but the image and the container are missing, so setup pulls.
-    let bin = tempfile::tempdir().unwrap();
-    for binary in ["docker", "podman", "container"] {
-        let script = bin.path().join(binary);
-        std::fs::write(
-            &script,
-            "#!/bin/sh\ncase \"$*\" in --version|info|'system status') exit 0;; \
-             *inspect*) echo 'Error: No such container (container not found)' >&2; exit 1;; esac\n\
-             exit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let _path = crate::session::test_support::path_prepended(bin.path());
-    let project = project_with_on_create_hooks(&["true"]);
-    let base = crate::session::HooksConfig::default();
-    let trust = crate::session::config::repo_config::check_repo_trust(project.path()).unwrap();
-    let review = crate::session::config::repo_config::creation_trust_fingerprint(&base, &trust);
-    let plan = resolve_create_hook_plan(
-        "default",
-        &base,
-        project.path(),
-        false,
-        Some(true),
-        Some(&review),
-    )
-    .unwrap();
-    let storage = crate::session::Storage::new_unwatched("default").unwrap();
-    let runtime = crate::containers::get_container_runtime();
-    let key = PullKey {
-        runtime: runtime.display_name(),
-        image: IMAGE.to_string(),
-    };
-    let until = |what: &str, done: &dyn Fn() -> bool| {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !done() {
-            assert!(Instant::now() < deadline, "{what}");
-            std::thread::yield_now();
+async fn a_keyless_creating_row_left_by_a_restart_reports_an_unknown_outcome_and_clears(
+) -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
+    crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
+    let project = tempfile::tempdir()?;
+    // A plugin create sends no idempotency key; the restart ended it under its Launch reservation.
+    let mut orphan = Instance::new("orphan", project.path().to_str().unwrap());
+    orphan.source_profile = "receipt".into();
+    orphan.status = Status::Creating;
+    orphan.try_acquire_lifecycle_reservation(
+        crate::session::LifecycleOperation::Launch,
+        Instance::LIFECYCLE_RESERVATION_TTL,
+        crate::time::Timestamp::now(),
+    )?;
+    let mut done = Instance::new("done", project.path().to_str().unwrap());
+    done.source_profile = "receipt".into();
+    let mut running = orphan.clone();
+    running.id = "still-creating".into();
+    let mut to_trash = orphan.clone();
+    to_trash.id = "orphan-to-trash".into();
+    let id = orphan.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![
+        orphan.clone(),
+        done.clone(),
+        running.clone(),
+        to_trash.clone(),
+    ]);
+    let storage = Storage::new("receipt", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.extend([
+            orphan.clone(),
+            done.clone(),
+            running.clone(),
+            to_trash.clone(),
+        ]);
+        Ok(())
+    })?;
+    let _live = state
+        .session_service
+        .register_creation(&running.id, "running", "receipt", None)?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    for (session, status, code) in [
+        (
+            id.as_str(),
+            StatusCode::CONFLICT,
+            Some("create_outcome_unknown"),
+        ),
+        (done.id.as_str(), StatusCode::NO_CONTENT, None),
+        (running.id.as_str(), StatusCode::NO_CONTENT, None),
+        ("no-such-session", StatusCode::NOT_FOUND, None),
+    ] {
+        let response = super::create::creation_outcome(State(state.clone()), Path(session.into()))
+            .await
+            .into_response();
+        assert_eq!(response.status(), status, "{session}");
+        if let Some(code) = code {
+            assert_eq!(response.headers()[crate::daemon::ERROR_CODE_HEADER], code);
         }
-    };
-
-    // (create cancelled, pull cancelled for everyone)
-    for (own, shared) in [(true, true), (false, true), (true, false)] {
-        // Another create's pull of the same image, which this create's setup joins.
-        // It outlasts the test's own waits, so setup ending first shows the cancel ended it.
-        let other = image_pull::join_with(key.clone(), |pull| {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while !pull.kill.is_cancelled() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(DockerError::Cancelled(format!("pull of {IMAGE}")))
-        });
-        let mut instance = Instance::new("setup-pull", project.path().to_str().unwrap());
-        instance.sandbox_info = Some(crate::session::SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: IMAGE.to_string(),
-            container_name: "aoe-setup-pull-test".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-        });
-        instance.source_profile = "default".into();
-        storage
-            .update(|rows, _| {
-                *rows = vec![instance.clone()];
-                Ok(())
-            })
-            .unwrap();
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let error = std::thread::scope(|scope| {
-            let create =
-                scope.spawn(|| run_create_hooks(&mut instance, &plan, &storage, &cancel, None));
-            until("setup never joined the shared pull", &|| {
-                create.is_finished() || image_pull::waiters_for_test(&key) == 2
-            });
-            if create.is_finished() {
-                panic!("setup ended before its pull: {:?}", create.join().unwrap());
-            }
-            if own {
-                cancel.cancel();
-            }
-            if shared {
-                runtime.cancel_pull(IMAGE, Duration::from_secs(5));
-            } else {
-                until("the create's cancel didn't end its setup", &|| {
-                    create.is_finished()
-                });
-                assert_eq!(
-                    image_pull::waiters_for_test(&key),
-                    1,
-                    "the other create's pull goes on"
-                );
-            }
-            create
-                .join()
-                .unwrap()
-                .expect_err("a cancelled pull fails setup")
-        });
-        let case = format!("own={own} shared={shared}: {error:#}");
-        assert_eq!(
-            error.is::<crate::server::session_service::CreationCancelled>(),
-            own,
-            "{case}"
-        );
-        if !own {
-            assert!(
-                error.chain().any(|cause| matches!(
-                    cause.downcast_ref::<DockerError>(),
-                    Some(DockerError::PullCancelled(_))
-                )),
-                "{case}"
-            );
-        }
-        drop(other);
-        until("the stand-in pull never ended", &|| {
-            image_pull::waiters_for_test(&key) == 0
-        });
     }
+    // A create still running keeps its reservation, so its delete is refused.
+    let response = delete_session(State(state.clone()), Path(running.id.clone()), None)
+        .await
+        .into_response();
+    assert_ne!(response.status(), StatusCode::OK);
+    assert!(storage.load()?.iter().any(|row| row.id == running.id));
+    let response = delete_session(State(state.clone()), Path(id.clone()), None)
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!storage.load()?.iter().any(|row| row.id == id));
+    // Trash, a Profile's default for Delete, frees the dead create's reservation too.
+    let response = trash_session(State(state), Path(to_trash.id.clone()), None)
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(storage
+        .load()?
+        .iter()
+        .any(|row| row.id == to_trash.id && row.is_trashed()));
+    Ok(())
 }
 
 #[tokio::test]
@@ -11033,116 +8898,6 @@ async fn creation_progress_http_preserves_web_access_and_hides_unix_owner_entrie
             .is_none());
     }
     Ok(())
-}
-
-/// None of these refuse a create. A scratch session has no repo config anchor,
-/// so it skips the repo trust check entirely (matching the CLI scratch branch),
-/// and an untrusted `.mcp.json` is gated by the supervisor at spawn rather than
-/// here, so blocking creation on it would be stricter than the CLI.
-#[test]
-#[serial_test::serial]
-fn resolve_hook_plan_refuses_nothing_without_untrusted_repo_hooks() {
-    // (label, repo has untrusted on_create hooks, repo has .mcp.json, scratch)
-    for (label, hooks, mcp, scratch) in [
-        ("no hooks at all", false, false, false),
-        ("scratch pointed at untrusted hooks", true, false, true),
-        // The supervisor gates MCP at spawn, so an untrusted `.mcp.json`
-        // without hooks must not refuse creation: the session is created with
-        // MCP left untrusted.
-        ("untrusted mcp without hooks", false, true, false),
-    ] {
-        let temp_home = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(temp_home.path());
-        let _app_dir = crate::session::get_app_dir().expect("isolated app dir");
-        let base = crate::session::resolve_config("default").unwrap().hooks;
-
-        let hooked;
-        let plain;
-        let project = if hooks {
-            hooked = project_with_on_create_hooks(&["echo nope"]);
-            hooked.path()
-        } else {
-            plain = tempfile::tempdir().unwrap();
-            plain.path()
-        };
-        if mcp {
-            std::fs::write(
-                project.join(".mcp.json"),
-                r#"{"mcpServers": {"foo": {"command": "echo"}}}"#,
-            )
-            .unwrap();
-        }
-
-        let plan = resolve_create_hook_plan("default", &base, project, scratch, Some(false), None)
-            .unwrap_or_else(|e| panic!("{label} must not refuse: {e:#}"));
-        assert!(plan.on_create().is_empty(), "{label}");
-        assert!(plan.trust_write.is_none(), "{label}");
-    }
-}
-
-#[test]
-#[serial_test::serial]
-fn resolve_hook_plan_inherits_trust_across_worktrees() {
-    // Secondary half of #2066: hook trust is keyed on the main repo, so a
-    // worktree created from an already-trusted repo inherits that trust without
-    // a fresh prompt, even with trust_hooks: false.
-    let temp_home = tempfile::tempdir().unwrap();
-    let _home = crate::session::test_support::isolate_app_dir_at(temp_home.path());
-    let _app_dir = crate::session::get_app_dir().expect("isolated app dir");
-
-    let parent = tempfile::Builder::new()
-        .prefix("aoe-test-")
-        .tempdir()
-        .unwrap();
-    let root = parent.path().join("proj");
-    std::fs::create_dir(&root).unwrap();
-    let repo = git2::Repository::init(&root).unwrap();
-    let sig = git2::Signature::now("Test", "test@example.com").unwrap();
-    std::fs::create_dir_all(root.join(".agent-of-empires")).unwrap();
-    std::fs::write(
-        root.join(".agent-of-empires/config.toml"),
-        "[hooks]\non_create = [\"echo wt\"]\n",
-    )
-    .unwrap();
-    std::fs::write(root.join("README.md"), "proj\n").unwrap();
-    let tree_id = {
-        let mut index = repo.index().unwrap();
-        index.add_path(std::path::Path::new("README.md")).unwrap();
-        index.write_tree().unwrap()
-    };
-    let tree = repo.find_tree(tree_id).unwrap();
-    repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
-        .unwrap();
-
-    // Trust the main repo at its current hooks hash.
-    let hooks = crate::session::config::repo_config::load_repo_config(&root)
-        .unwrap()
-        .and_then(|rc| rc.hooks())
-        .unwrap();
-    let hash = crate::session::config::repo_config::compute_hooks_hash(&hooks);
-    crate::session::config::repo_config::trust_repo(&root, Some(&hash), None).unwrap();
-
-    // A worktree of that repo inherits the trust.
-    let main_wt = crate::git::GitWorktree::new(root.clone()).unwrap();
-    let wt_path = parent.path().join("proj-wt");
-    main_wt
-        .create_worktree("wt-branch", &wt_path, true, None)
-        .unwrap();
-
-    let plan = resolve_create_hook_plan(
-        "default",
-        &crate::session::resolve_config("default").unwrap().hooks,
-        &wt_path,
-        false,
-        None,
-        None,
-    )
-    .expect("worktree must inherit the main repo's hook trust");
-    assert_eq!(plan.on_create(), vec!["echo wt".to_string()]);
-    assert!(
-        plan.trust_write.is_none(),
-        "inherited trust needs no new record"
-    );
 }
 
 #[tokio::test]
@@ -11262,143 +9017,6 @@ async fn list_sessions_applies_project_smart_rename_override_to_worktree_session
         .map(|s| s["smart_rename"].as_str().unwrap())
         .collect();
     assert_eq!(states, ["inactive", "inactive", "pending"]);
-}
-
-// A session path that reaches a registered project through a symlink still finds its override.
-#[test]
-#[serial_test::serial]
-fn project_override_matches_a_verbatim_or_symlinked_path_and_not_a_stranger() {
-    let tmp_home = tempfile::tempdir().expect("tempdir HOME");
-    let _home = crate::session::test_support::isolate_app_dir_at(tmp_home.path());
-    let repo = tempfile::tempdir().expect("repo");
-    let stranger = tempfile::tempdir().expect("stranger");
-    let link = tmp_home.path().join("repo-link");
-    std::os::unix::fs::symlink(repo.path(), &link).unwrap();
-    crate::session::projects::add(
-        "default",
-        crate::session::ProjectScope::Global,
-        crate::session::Project::new(
-            "demo",
-            repo.path().to_string_lossy(),
-            crate::session::ProjectScope::Global,
-        )
-        .with_overrides(crate::session::ProjectOverrides {
-            smart_rename: Some(false),
-            ..Default::default()
-        }),
-        false,
-    )
-    .unwrap();
-    let cfg = crate::session::config::SessionConfig::default();
-    let mut cache = ProjectRegistryCache::new();
-    for (case, path, want) in [
-        ("verbatim", repo.path(), Some(false)),
-        ("symlinked", link.as_path(), Some(false)),
-        ("symlinked again", link.as_path(), Some(false)),
-        ("stranger", stranger.path(), None),
-    ] {
-        assert_eq!(
-            cache.smart_rename_override("default", false, path.to_str().unwrap(), &cfg),
-            want,
-            "{case}"
-        );
-    }
-}
-
-#[test]
-fn native_runtime_frame_stays_readable_with_a_valid_full_text_queue() {
-    use crate::daemon::{
-        QueuedPromptEntry, RuntimeCapabilities, RuntimeContents, RuntimeCursor, RuntimeFrame,
-        RuntimeHealth, RuntimeSnapshot,
-    };
-
-    let mut instance = Instance::new("queued", "/tmp/queued");
-    instance.queued_prompts = (0..64)
-        .map(|seq| QueuedPromptEntry {
-            id: format!("prompt-{seq}"),
-            seq,
-            text: "a".repeat(256 * 1024),
-            attachments: Vec::new(),
-            created_at: "2026-01-01T00:00:00Z".into(),
-            origin_device: None,
-            origin_plugin: None,
-            origin_session: None,
-            origin: crate::daemon::PromptOrigin::Unknown,
-        })
-        .collect();
-    let snapshot = RuntimeSnapshot {
-        cursor: RuntimeCursor {
-            epoch: "epoch".into(),
-            revision: 1,
-        },
-        contents: RuntimeContents {
-            health: RuntimeHealth::Healthy,
-            capabilities: RuntimeCapabilities {
-                mutations: true,
-                native_interaction: true,
-            },
-            default_profile: "default".into(),
-            sessions: vec![session_response_from_instance(&instance)],
-            profiles: Vec::new(),
-            workspace_ordering: Vec::new(),
-            placed_workspaces: Vec::new(),
-            repository_order: Vec::new(),
-            global_projects: Vec::new(),
-            sidebar_view: Default::default(),
-        },
-    };
-    let frame = serde_json::to_vec(&RuntimeFrame::Snapshot(&snapshot)).unwrap();
-    assert!(
-        frame.len() < 16 * 1024 * 1024,
-        "native WS frame is {} bytes",
-        frame.len()
-    );
-}
-
-// A scratch session has no stable path to key a project-registry override on, so its
-// smart-rename override lives on `session.scratch_smart_rename` in Config instead (#4138 review).
-#[tokio::test]
-#[serial_test::serial]
-async fn list_sessions_applies_scratch_smart_rename_setting_from_config() {
-    let tmp_home = tempfile::tempdir().expect("tempdir HOME");
-    let _home = crate::session::test_support::isolate_app_dir_at(tmp_home.path());
-
-    crate::session::config::update_config(|cfg| {
-        cfg.session.scratch_smart_rename = crate::session::config::ScratchSmartRenameMode::Off;
-    })
-    .unwrap();
-
-    let scratch_dir = tempfile::tempdir().expect("scratch dir");
-    let mut scratch_inst = Instance::new("Vikings", scratch_dir.path().to_str().unwrap());
-    scratch_inst.tool = "claude".to_string();
-    scratch_inst.source_profile = "default".to_string();
-    scratch_inst.view = crate::session::View::Structured;
-    scratch_inst.scratch = true;
-
-    let state = crate::server::test_support::build_test_app_state(vec![scratch_inst]);
-    let resp = list_sessions(
-        axum::extract::State(state),
-        axum::extract::Query(ListSessionsQuery { state: None }),
-        axum::http::HeaderMap::new(),
-    )
-    .await
-    .into_response();
-    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    let envelope: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let states: Vec<&str> = envelope["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| s["smart_rename"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        states,
-        ["inactive"],
-        "scratch_smart_rename=Off forces the override even though the global smart_rename \
-         toggle defaults on; a path-based project override would never match a scratch session"
-    );
 }
 
 /// #4084 review: deleting one session of a shared managed worktree, through
@@ -11712,6 +9330,93 @@ async fn purges_finish_when_request_is_cancelled() {
     }
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn a_create_on_the_failover_pool_starts_on_its_first_free_account() {
+    let _app = crate::session::test_support::isolate_app_dir();
+    let _adapters = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    crate::session::create_profile("default").unwrap();
+    crate::session::create_profile("test").unwrap();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })
+    .unwrap();
+    crate::session::update_config(|config| {
+        for name in ["a", "b"] {
+            config
+                .session
+                .custom_agents
+                .insert(name.into(), "claude".into());
+            config
+                .session
+                .agent_detect_as
+                .insert(name.into(), "claude".into());
+            config
+                .session
+                .agent_config_dir
+                .insert(name.into(), format!("~/{name}"));
+        }
+        config.acp.rate_limit_failover = true;
+        config.acp.rate_limit_prefer_first_account = true;
+        config.acp.rate_limit_failover_accounts = vec!["claude".into(), "a".into(), "b".into()];
+        config
+            .session
+            .agent_config_dir
+            .insert("claude".into(), "~/.claude".into());
+    })
+    .unwrap();
+    let launcher: crate::acp::supervisor::Launcher = Arc::new(move |_config, _id| {
+        Box::pin(async {
+            Err::<crate::acp::acp_client::AcpClient, _>(crate::acp::acp_client::AcpError::Spawn(
+                "test launcher".into(),
+            ))
+        })
+    });
+    let state =
+        crate::server::test_support::build_test_app_state_with_launcher(Vec::new(), launcher);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let (project, _repo) = crate::git::test_support::init_repo();
+    for dir in [".claude", "a", "b"] {
+        std::fs::create_dir_all(dirs::home_dir().unwrap().join(dir)).unwrap();
+    }
+
+    let home = std::fs::canonicalize(dirs::home_dir().unwrap()).unwrap();
+    let now = crate::time::Timestamp::now().as_millis();
+    state.acp_event_store.record_account_limit(
+        &home.join(".claude").to_string_lossy(),
+        now + 3_600_000,
+        "five_hour",
+        now,
+        false,
+    );
+    // (requested tool, account it starts on, pinned)
+    let mut panes = Vec::new();
+    for (requested, tool, pinned) in [("claude", "a", false), ("b", "b", true)] {
+        let (status, json) = post_create(
+            &state,
+            serde_json::json!({ "title": requested, "path": project.path(), "tool": requested, "view": "structured" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{json}");
+        let created = state
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|row| row.title == requested)
+            .cloned()
+            .expect("created row");
+        panes.push(crate::tmux::test_helpers::TmuxTestSession::from_name(
+            crate::tmux::Session::generate_name(&created.id, &created.title),
+        ));
+        assert_eq!(
+            (created.tool.as_str(), created.account_pinned),
+            (tool, pinned),
+            "{requested}"
+        );
+    }
+}
+
 async fn post_create(
     state: &std::sync::Arc<AppState>,
     body: serde_json::Value,
@@ -11739,6 +9444,7 @@ async fn post_create_bytes_with(
         axum::extract::Query(CreateSessionQuery { wait: None }),
         None,
         None,
+        None,
         headers,
         Ok(axum::Json(serde_json::from_value(body).unwrap())),
     )
@@ -11762,6 +9468,7 @@ async fn post_create_raw(
     let response = create_session(
         axum::extract::State(state.clone()),
         axum::extract::Query(CreateSessionQuery { wait: None }),
+        None,
         None,
         None,
         axum::http::HeaderMap::new(),
@@ -11971,6 +9678,48 @@ async fn create_rejects_hook_env_without_sandbox() {
     assert!(state.instances.read().await.is_empty());
 }
 
+/// A dev plugin's agent that remote exposure holds is refused with that cause, not as unknown.
+#[tokio::test]
+#[serial_test::serial]
+async fn create_names_the_remote_hold_on_a_dev_plugin_agent() {
+    let _reload = crate::plugin::ReloadRegistryOnDrop;
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::test_support::install_overlapping_agent_plugins();
+    let state = crate::server::test_support::build_test_app_state_impl(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        None,
+        false,
+        |_| {},
+        |supervisor| supervisor,
+    );
+    let _remote = crate::plugin::RemoteExposureGuard::new();
+    // (tool, message prefix): the command alone does not name the held agent.
+    for (tool, prefix) in [
+        (
+            "zzgrok-cli",
+            "zzgrok-cli comes from dev plugin agent-of-empires.zzgrok",
+        ),
+        ("zzgrok", "Unknown agent 'zzgrok'"),
+        ("zzshared", "Unknown agent 'zzshared'"),
+    ] {
+        let (status, body) = post_create(
+            &state,
+            serde_json::json!({
+                "title": "held", "path": "", "tool": tool, "scratch": true, "view": "terminal",
+            }),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["message"].as_str().unwrap().starts_with(prefix),
+            "{tool}: {body}"
+        );
+    }
+    assert!(state.instances.read().await.is_empty());
+}
+
 #[tokio::test]
 async fn create_rejects_blank_or_oversized_initial_prompt() {
     let _home = crate::session::test_support::isolate_app_dir();
@@ -12112,8 +9861,9 @@ async fn create_persists_initial_prompt_as_pending_turn() {
 }
 
 /// App state with a plugin host holding suggestion "42" of `acme.gh`, and the
-/// guards that keep its isolated app dir and provider registered.
-async fn suggestion_state() -> (
+/// guards that keep its isolated app dir and provider registered. Its creates
+/// succeed, so a start that reaches one ends in 201.
+pub(crate) async fn suggestion_state() -> (
     (
         crate::session::test_support::AppDirGuard,
         tempfile::TempDir,
@@ -12183,74 +9933,6 @@ fn linked_body(title: &str, key: Option<&str>) -> serde_json::Value {
         body["idempotency_key"] = key.into();
     }
     body
-}
-
-/// A link records which path made its Session, so a client can tell a preset
-/// start (safe to redo) from a wizard one (custom choices).
-#[tokio::test]
-#[serial_test::serial]
-async fn a_link_records_whether_start_or_the_wizard_made_it() {
-    use crate::plugin::suggestions::StartedVia;
-    let (_guards, state) = suggestion_state().await;
-    let host = state.plugin_host.clone().unwrap();
-    crate::server::api::suggestions_tests::seed_item_on(&host, "43", None, "43");
-    let (status, body) = post_create(&state, linked_body("wizard", None)).await;
-    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
-    let mut start = linked_body("start", None);
-    start["suggestion"]["id"] = "43".into();
-    let response = create::create_session_with(
-        state.clone(),
-        false,
-        "test",
-        false,
-        serde_json::from_value(start).unwrap(),
-        create::CreateOrigin {
-            initial_turn: None,
-            prompt_origin: crate::daemon::PromptOrigin::Unknown,
-            via: StartedVia::Start(Some("the preset prompt".to_string())),
-        },
-    )
-    .await;
-    assert_eq!(response.status(), axum::http::StatusCode::CREATED);
-
-    let links = host
-        .with_suggestions_db(crate::plugin::suggestions::links)
-        .unwrap();
-    let instances = state.instances.read().await;
-    let started = crate::plugin::suggestions::started_sessions(&links, instances.iter());
-    let field =
-        |id: &str, name: &str| started[&("acme.gh".to_string(), id.to_string())][name].clone();
-    assert_eq!(field("42", "started_via"), "wizard");
-    assert_eq!(field("43", "started_via"), "start");
-    assert_eq!(field("42", "initial_prompt"), serde_json::Value::Null);
-    assert_eq!(field("43", "initial_prompt"), "the preset prompt");
-
-    // A preset edited after Start cannot change what the link recorded.
-    host.with_suggestions_db(|conn, profile| {
-        crate::plugin::suggestions::set_preset(
-            conn,
-            profile,
-            "acme.gh",
-            "assigned",
-            &crate::plugin::suggestions::Preset {
-                agent: "claude".to_string(),
-                view: crate::plugin::suggestions::PresetView::Structured,
-                worktree: false,
-                sandbox: false,
-                yolo: false,
-                prompt: Some("a different prompt".to_string()),
-            },
-        )
-        .unwrap();
-    });
-    let links = host
-        .with_suggestions_db(crate::plugin::suggestions::links)
-        .unwrap();
-    let started = crate::plugin::suggestions::started_sessions(&links, instances.iter());
-    assert_eq!(
-        started[&("acme.gh".to_string(), "43".to_string())]["initial_prompt"],
-        "the preset prompt"
-    );
 }
 
 /// Starts racing on one suggestion leave exactly one primary Session.
@@ -12334,160 +10016,6 @@ async fn a_dropped_suggestion_create_frees_its_link() {
     wait_for("the failed create to free its link", || linked() == 0).await;
     let (status, retry) = post_create(&state, linked_body("retry", None)).await;
     assert_eq!(status, axum::http::StatusCode::CREATED, "{retry}");
-}
-
-/// A 409 names the Session holding the link only to a caller that can see it:
-/// CityHall does not see terminal Sessions, nor one still being created.
-#[tokio::test]
-#[serial_test::serial]
-async fn a_conflict_names_the_holder_only_where_the_caller_can_see_it() {
-    for cityhall in [false, true] {
-        let (_guards, state) = suggestion_state_in(cityhall).await;
-        let mut holder = crate::session::Instance::new("terminal holder", "/tmp/x");
-        holder.source_profile = "default".into();
-        let holder_id = holder.id.clone();
-        state.instances.write().await.push(holder);
-        let host = state.plugin_host.clone().unwrap();
-        let link = |holder: &str, pending: bool| {
-            host.with_suggestions_db(|conn, _| {
-                conn.execute("DELETE FROM suggestion_links", []).unwrap();
-                conn.execute(
-                    "INSERT INTO suggestion_links (profile, provider_id, item_id, holder, pending)
-                     VALUES ('default', 'acme.gh', '42', ?1, ?2)",
-                    rusqlite::params![holder, pending],
-                )
-                .unwrap();
-            })
-        };
-        let origin = crate::session::SuggestionOrigin {
-            provider_id: "acme.gh".into(),
-            id: "42".into(),
-            profile: Some("default".into()),
-        };
-        let refused = || async {
-            let response = create::claim_suggestion_link(
-                &state,
-                Some(&origin),
-                "new",
-                crate::plugin::suggestions::StartedVia::Wizard,
-            )
-            .await
-            .err()
-            .expect("the link is held");
-            assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
-            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
-        };
-        link(&holder_id, false);
-        let settled = refused().await;
-        assert_eq!(settled["error"], "already_started");
-        assert_eq!(settled.get("session_id").is_some(), !cityhall, "{settled}");
-
-        let _starting = crate::plugin::suggestions::mark_starting("provisioning");
-        link("provisioning", true);
-        let starting = refused().await;
-        assert_eq!(starting["error"], "already_started");
-        assert_eq!(
-            starting.get("session_id").is_some(),
-            !cityhall,
-            "{starting}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn a_suggestion_has_one_primary_session() {
-    let _home = crate::session::test_support::isolate_app_dir();
-    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
-    crate::session::purge_owners::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-    crate::session::config::update_app_state(|state| {
-        state.has_acknowledged_agent_hooks = true;
-    })
-    .expect("acknowledge the agent hook paths");
-    crate::session::config::update_config(|config| {
-        config.default_profile = "chosen-default".to_string();
-    })
-    .unwrap();
-    crate::session::Storage::new_unwatched("chosen-default").unwrap();
-    let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
-    let _registry = crate::server::api::suggestions_tests::register_provider();
-    let host = crate::plugin::host::PluginHost::new(
-        &crate::session::get_app_dir().unwrap().join("host"),
-        "default",
-        None,
-        Arc::new(crate::server::runtime::RuntimeWork::default()),
-    )
-    .unwrap();
-    crate::server::api::suggestions_tests::seed_item_on(&host, "42", None, "42");
-    let state = crate::server::test_support::build_test_app_state_impl(
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        None,
-        false,
-        |state| {
-            state.profile = std::sync::RwLock::new(crate::session::config::effective_profile(""));
-            state.plugin_host = Some(host);
-        },
-        |supervisor| supervisor.with_launcher(launcher),
-    );
-    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-    let create = |title: &str, linked: bool, extra: serde_json::Value| {
-        let mut body = serde_json::json!({
-            "title": title, "path": "", "tool": "claude",
-            "scratch": true, "view": "structured",
-        });
-        if linked {
-            body["suggestion"] = serde_json::json!({ "provider_id": "acme.gh", "id": "42" });
-        }
-        if let serde_json::Value::Object(extra) = extra {
-            body.as_object_mut().unwrap().extend(extra);
-        }
-        post_create(&state, body)
-    };
-    let null = serde_json::Value::Null;
-
-    // A failed start frees the link: this one is refused after it claimed.
-    let (status, _) = create("fails", true, serde_json::json!({ "trust_hooks": true })).await;
-    assert!(status.is_client_error(), "{status}");
-    let (status, first) = create("first", true, null.clone()).await;
-    assert_eq!(status, axum::http::StatusCode::CREATED, "{first}");
-
-    // A second start loses, and learns who won.
-    let (status, lost) = create("second", true, null.clone()).await;
-    assert_eq!(status, axum::http::StatusCode::CONFLICT, "{lost}");
-    assert_eq!(lost["error"], "already_started");
-    assert_eq!(lost["session_id"], first["id"]);
-
-    // "Start another" carries no origin, so it takes no link.
-    let (status, another) = create("another", false, null.clone()).await;
-    assert_eq!(status, axum::http::StatusCode::CREATED, "{another}");
-
-    // Trash frees the link; archive keeps it. Both go through the handlers, so the
-    // durable row changes too: an in-memory edit is replaced by the next publish.
-    let first_id = first["id"].as_str().unwrap().to_string();
-    let response = update_session_archive(
-        State(state.clone()),
-        Path(first_id.clone()),
-        Ok(Json(UpdateArchiveBody {
-            archived: true,
-            kill_pane: false,
-        })),
-    )
-    .await
-    .into_response();
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
-    let (status, _) = create("while archived", true, null.clone()).await;
-    assert_eq!(status, axum::http::StatusCode::CONFLICT);
-    let response = trash_session(State(state.clone()), Path(first_id), None)
-        .await
-        .into_response();
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
-    let (status, second) = create("after trash", true, null).await;
-    assert_eq!(status, axum::http::StatusCode::CREATED, "{second}");
 }
 
 #[tokio::test]
@@ -12947,6 +10475,7 @@ async fn a_dropped_create_finishes_and_its_retry_returns_the_same_session() {
                 create_session(
                     State(state),
                     axum::extract::Query(CreateSessionQuery { wait: None }),
+                    None,
                     native_origin.then_some(axum::Extension(
                         crate::server::principal::Principal::LocalPeer {
                             uid: nix::unistd::geteuid().as_raw(),
@@ -12989,6 +10518,7 @@ async fn a_dropped_create_finishes_and_its_retry_returns_the_same_session() {
             let response = super::create::create_session_progress(
                 State(state.clone()),
                 Path(public_key.clone()),
+                axum::extract::Query(super::create::CreateSessionQuery { wait: None }),
                 owner.then_some(axum::Extension(
                     crate::server::principal::Principal::LocalPeer {
                         uid: nix::unistd::geteuid().as_raw(),
@@ -13090,176 +10620,6 @@ fn failure_log_lines(log: &std::sync::Mutex<Vec<u8>>, reference: &str) -> usize 
         .skip(1)
         .filter(|event| event.contains(&format!("reference={reference}")))
         .count()
-}
-
-/// A create whose request is dropped still logs its failure under the reference its
-/// retry replays.
-#[tokio::test]
-#[serial_test::serial]
-async fn a_dropped_failing_create_logs_the_reference_its_retry_replays() {
-    use crate::server::test_support as support;
-    let _home = crate::session::test_support::isolate_app_dir();
-    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
-    crate::session::config::update_app_state(|state| {
-        state.has_acknowledged_agent_hooks = true;
-    })
-    .expect("acknowledge the agent hook paths");
-    crate::session::purge_owners::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-    let gate = tempfile::tempdir().unwrap();
-    let (ready, release) = (gate.path().join("ready"), gate.path().join("release"));
-    let runs = gate.path().join("runs");
-    let hook = format!(
-        "echo run >> '{}'; : > '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; exit 1",
-        runs.display(),
-        ready.display(),
-        release.display()
-    );
-    let project = project_with_on_create_hooks(&[hook.as_str()]);
-    support::seed_instances_on_disk_for_test("test", Vec::new());
-    let (launcher, _launches) = support::counting_failing_launcher();
-    let state = support::build_test_app_state_with_launcher(Vec::new(), launcher);
-    support::refresh_canonical_metadata_for_test(&state).await;
-    let review = reviewed_creation_trust("test", project.path());
-    let body = serde_json::json!({
-        "title": "dropped-failure", "path": project.path(), "tool": "claude",
-        "view": "structured", "profile": "test", "trust_hooks": true,
-        "trust_review": review, "idempotency_key": "drop-fail",
-    });
-
-    let (_logs, log) = crate::server::test_helpers::capture_logs();
-    let first = tokio::spawn({
-        let (state, body) = (state.clone(), body.clone());
-        async move { post_create(&state, body).await }
-    });
-    wait_for("the on_create hook to start", || ready.exists()).await;
-    first.abort();
-    assert!(first.await.unwrap_err().is_cancelled());
-    std::fs::write(&release, "").unwrap();
-
-    let (status, failed) = post_create(&state, body).await;
-    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{failed}");
-    assert_eq!(failed["stage"], "running_hooks", "{failed}");
-    assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 1);
-    let reference = failed["reference"].as_str().unwrap();
-    assert_eq!(failure_log_lines(&log, reference), 1);
-}
-
-/// The log line behind a reference carries the whole cause chain, not just the
-/// outermost context.
-#[test]
-fn the_failure_log_names_a_context_wrapped_cause() {
-    let (_logs, log) = crate::server::test_helpers::capture_logs();
-    let error = anyhow::Error::new(GitError::NotAGitRepo).context("Worktree mode needs a repo");
-    log_create_failure(
-        &error,
-        crate::server::create_progress::CreateStage::Preparing,
-        "ref-chain",
-    );
-    let logged = String::from_utf8(log.lock().unwrap().clone()).unwrap();
-    assert!(logged.contains("Worktree mode needs a repo"), "{logged}");
-    assert!(
-        logged.contains(&GitError::NotAGitRepo.to_string()),
-        "{logged}"
-    );
-}
-
-/// A create that lost its image pull to a shared cancel is not replayed, so a same-key retry
-/// runs again once the image can be pulled. Any other failure is replayed.
-#[tokio::test]
-async fn a_create_whose_shared_pull_was_cancelled_is_not_replayed() {
-    use crate::containers::error::DockerError;
-    use crate::server::session_spawn::{ImageUpdateFailed, UpdateFailure};
-    let failed = |cancelled| ImageUpdateFailed {
-        image: "img".into(),
-        detail: String::new(),
-        failure: if cancelled {
-            UpdateFailure::Cancelled
-        } else {
-            UpdateFailure::Pull(crate::containers::image_pull::PullFailureReason::Other)
-        },
-    };
-    let cases: Vec<(&str, anyhow::Error, bool)> = vec![
-        ("latest pull cancelled", failed(true).into(), false),
-        (
-            "missing image pull cancelled",
-            anyhow::Error::from(DockerError::PullCancelled("img".into())).context("ensure image"),
-            false,
-        ),
-        (
-            "missing image pull cancelled during container setup",
-            CreateHookFailed::new(DockerError::PullCancelled("img".into()).into(), None, false)
-                .into(),
-            false,
-        ),
-        ("latest pull failed", failed(false).into(), true),
-        (
-            "a hook failure wrapping another error",
-            CreateHookFailed::new(anyhow::anyhow!("exit 7"), None, false).into(),
-            true,
-        ),
-        (
-            "the create cancelled during container setup",
-            CreateHookFailed::wrap(
-                crate::server::session_service::CreationCancelled.into(),
-                None,
-                false,
-            ),
-            false,
-        ),
-    ];
-    // Not recorded means a same-key retry runs the create again instead of replaying.
-    for (case, error, replayed) in cases {
-        let failures = crate::server::create_progress::CreateProgressRegistry::default();
-        let progress = crate::server::create_progress::CreateProgress::default();
-        let result = run_create_task(
-            async { Err::<(), _>(error) },
-            &failures,
-            &progress,
-            Some(case),
-            "ref",
-        )
-        .await;
-        assert!(result.is_err(), "{case}");
-        assert_eq!(failures.recent_failure(case).is_some(), replayed, "{case}");
-    }
-}
-
-/// A create that panics after its request is gone is still logged under its reference
-/// and recorded, so a same-key retry replays it instead of running the create again.
-#[tokio::test]
-async fn a_panicking_create_nobody_awaits_is_logged_and_replayed() {
-    let (_logs, log) = crate::server::test_helpers::capture_logs();
-    let failures = Arc::new(crate::server::create_progress::CreateProgressRegistry::default());
-    let progress = Arc::new(crate::server::create_progress::CreateProgress::default());
-    drop(tokio::spawn({
-        let (failures, progress) = (Arc::clone(&failures), Arc::clone(&progress));
-        async move {
-            run_create_task(
-                async { panic!("create blew up") as anyhow::Result<()> },
-                &failures,
-                &progress,
-                Some("dropped-panic"),
-                "ref-panic",
-            )
-            .await
-        }
-    }));
-
-    wait_for("the panic to be recorded", || {
-        failures.recent_failure("dropped-panic").is_some()
-    })
-    .await;
-    let failure = failures.recent_failure("dropped-panic").unwrap();
-    assert_eq!(
-        failure.status,
-        axum::http::StatusCode::INTERNAL_SERVER_ERROR
-    );
-    assert_eq!(failure.code, "internal");
-    assert_eq!(failure.reference, "ref-panic");
-    let logged = String::from_utf8(log.lock().unwrap().clone()).unwrap();
-    assert_eq!(logged.matches("reference=ref-panic").count(), 1, "{logged}");
-    assert!(logged.contains("create blew up"), "{logged}");
 }
 
 /// A create that panics after its request was dropped is replayed to a same-key retry
@@ -13514,65 +10874,6 @@ async fn a_retry_across_a_daemon_restart_never_reruns_a_failed_create() {
     assert_eq!(effects(), 2);
 }
 
-/// Validation that reads mutable state must not answer a retry the restart fence owns:
-/// with the first attempt's profile deleted after the restart, the retry is still an
-/// unknown outcome, not a definitive `profile_not_found`, and no hook runs again.
-#[tokio::test]
-#[serial_test::serial]
-async fn a_retry_across_a_restart_is_fenced_before_profile_validation() {
-    use crate::server::test_support as support;
-    let _home = crate::session::test_support::isolate_app_dir();
-    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
-    crate::session::purge_owners::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-    crate::session::config::update_app_state(|state| {
-        state.has_acknowledged_agent_hooks = true;
-    })
-    .expect("acknowledge the agent hook paths");
-    let marker = tempfile::tempdir().unwrap();
-    let side_effects = marker.path().join("side-effects");
-    let effect = format!("echo effect >> '{}'", side_effects.display());
-    let project = project_with_on_create_hooks(&[effect.as_str(), "exit 1"]);
-    // A second profile, since the last one cannot be deleted.
-    crate::session::create_profile("keep").unwrap();
-    crate::session::create_profile("work").unwrap();
-    support::seed_instances_on_disk_for_test("work", Vec::new());
-    let effects = || {
-        std::fs::read_to_string(&side_effects)
-            .unwrap_or_default()
-            .lines()
-            .count()
-    };
-    // Reviewed while `work` still exists: the daemon recomputes the fingerprint
-    // itself, so the client's copy stays valid across the later profile delete.
-    let review = reviewed_creation_trust("work", project.path());
-    let body = |origin: Option<&str>| {
-        serde_json::json!({
-            "title": "gone-profile", "path": project.path(), "tool": "claude",
-            "view": "structured", "profile": "work", "trust_hooks": true,
-            "trust_review": review,
-            "idempotency_key": "profile-then-restart", "retry_origin": origin,
-        })
-    };
-
-    let (launcher, _) = support::counting_failing_launcher();
-    let before = support::build_test_app_state_with_launcher(Vec::new(), launcher);
-    support::refresh_canonical_metadata_for_test(&before).await;
-    let first_run = before.create_progress.boot_id().to_string();
-    let (status, _) = post_create(&before, body(None)).await;
-    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
-    assert_eq!(effects(), 1);
-
-    // The response was lost, the daemon restarted, and the profile was deleted.
-    crate::session::delete_profile("work").unwrap();
-    let (launcher, _) = support::counting_failing_launcher();
-    let after = support::build_test_app_state_with_launcher(Vec::new(), launcher);
-    let (status, refused) = post_create(&after, body(Some(&first_run))).await;
-    assert_eq!(status, axum::http::StatusCode::CONFLICT, "{refused}");
-    assert_eq!(refused["error"], "create_outcome_unknown");
-    assert_eq!(effects(), 1);
-}
-
 /// A refusal the caller corrects and resends **under the same idempotency key**
 /// must never reach the replay map. `create_failure` returning `None` is what
 /// keeps such a key live; a recorded failure instead short-circuits every later
@@ -13810,12 +11111,14 @@ done
     .unwrap();
     crate::session::test_support::write_stub_adapter(&bin, "claude-agent-acp");
     let path = std::env::join_paths(
-        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        std::iter::once(bin.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
     let _env = isolate_home(tmp.path())
         .and_set("CLAUDE_CONFIG_DIR", &claude)
-        .and_set("PATH", path);
+        .and_set("PATH", path)
+        .and_set("AOE_ACP_ADAPTERS_DIR", &bin);
     let store = claude.join("projects").join("-proj");
     std::fs::create_dir_all(&store).unwrap();
     std::fs::write(
@@ -13883,199 +11186,6 @@ done
                 .contains(message),
             "{extra}: {json}"
         );
-    }
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn failed_forced_trash_drop_requires_selected_identity_and_returns_receipt() {
-    let _home = crate::session::test_support::isolate_app_dir();
-    crate::session::purge_owners::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-    let profile = "failed-trash-drop";
-    let mut row = Instance::new("failed forced purge", "");
-    let root = crate::session::scratch::provision_scratch_dir(&row.id).unwrap();
-    row.project_path = root.to_string_lossy().into_owned();
-    row.scratch = true;
-    let payload = root.join("retained-files");
-    std::fs::write(&payload, b"must survive metadata drop").unwrap();
-    row.source_profile = profile.into();
-    row.view = crate::session::View::Structured;
-    row.trash();
-    row.lifecycle_generation = 4;
-    row.record_failed_purge(true);
-    crate::server::test_support::seed_instances_on_disk_for_test(profile, vec![row.clone()]);
-    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-    *state.canonical_metadata.write().await =
-        crate::server::reload::load_all_profiles(&state.file_watch)
-            .unwrap()
-            .metadata;
-    for (marker, generation, trashed_at, identity, status) in [
-        (
-            None,
-            Some(4),
-            row.trashed_at,
-            row.trash_lifecycle_id.clone(),
-            StatusCode::CONFLICT,
-        ),
-        (
-            Some(false),
-            Some(4),
-            row.trashed_at,
-            row.trash_lifecycle_id.clone(),
-            StatusCode::CONFLICT,
-        ),
-        (
-            Some(true),
-            None,
-            row.trashed_at,
-            row.trash_lifecycle_id.clone(),
-            StatusCode::BAD_REQUEST,
-        ),
-        (
-            Some(true),
-            Some(4),
-            None,
-            row.trash_lifecycle_id.clone(),
-            StatusCode::BAD_REQUEST,
-        ),
-        (
-            Some(true),
-            Some(4),
-            row.trashed_at,
-            None,
-            StatusCode::BAD_REQUEST,
-        ),
-        (
-            Some(true),
-            Some(4),
-            row.trashed_at,
-            Some(uuid::Uuid::new_v4().to_string()),
-            StatusCode::CONFLICT,
-        ),
-    ] {
-        let worker_state = state.clone();
-        let id = row.id.clone();
-        tokio::task::spawn_blocking(move || {
-            let native = crate::server::session_store::NativeSessionStore::open(
-                worker_state,
-                profile,
-                Some(id.clone()),
-            )
-            .unwrap();
-            (&native as &dyn crate::session::SessionStore)
-                .update(|rows, _| {
-                    let row = rows.iter_mut().find(|row| row.id == id).unwrap();
-                    row.failed_purge = None;
-                    if let Some(forced) = marker {
-                        row.record_failed_purge(forced);
-                    }
-                    Ok(())
-                })
-                .unwrap();
-        })
-        .await
-        .unwrap();
-        state.runtime.publish(&state).await.unwrap();
-        let storage = Storage::open_unwatched(profile).unwrap();
-        let before = std::fs::read(storage.sessions_path()).unwrap();
-        let mut status_rx = state.status_tx.subscribe();
-        let response = delete_session(
-            State(state.clone()),
-            Path(row.id.clone()),
-            Some(Json(DeleteSessionBody {
-                expected_trash: true,
-                expected_trashed_at: trashed_at,
-                expected_trash_lifecycle_id: identity.clone(),
-                expected_generation: generation,
-                drop_failed: true,
-                ..Default::default()
-            })),
-        )
-        .await
-        .into_response();
-        assert_eq!(
-            response.status(),
-            status,
-            "marker={marker:?}, generation={generation:?}, trashed_at={trashed_at:?}"
-        );
-        assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), before);
-        assert!(
-            status_rx.try_recv().is_err(),
-            "refusals never reserve a purge"
-        );
-        assert_eq!(
-            std::fs::read(&payload).unwrap(),
-            b"must survive metadata drop"
-        );
-        let stored = Storage::open_unwatched(profile).unwrap().load().unwrap();
-        assert_eq!(stored[0].id, row.id);
-        assert_eq!(stored[0].lifecycle_generation, 4);
-        assert_eq!(stored[0].failed_purge_forced(), marker);
-        assert_eq!(
-            state
-                .runtime
-                .snapshot(&state)
-                .await
-                .unwrap()
-                .value
-                .contents
-                .sessions[0]
-                .failed_purge_forced,
-            marker
-        );
-    }
-    for (generation, status) in [(3, StatusCode::CONFLICT), (4, StatusCode::OK)] {
-        let response = delete_session(
-            State(state.clone()),
-            Path(row.id.clone()),
-            Some(Json(DeleteSessionBody {
-                expected_trash: true,
-                expected_trashed_at: row.trashed_at,
-                expected_trash_lifecycle_id: row.trash_lifecycle_id.clone(),
-                expected_generation: Some(generation),
-                drop_failed: true,
-                ..Default::default()
-            })),
-        )
-        .await
-        .into_response();
-        assert_eq!(response.status(), status);
-        assert_eq!(
-            std::fs::read(&payload).unwrap(),
-            b"must survive metadata drop"
-        );
-        let stored = Storage::open_unwatched(profile).unwrap().load().unwrap();
-        let snapshot = state.runtime.snapshot(&state).await.unwrap();
-        if generation == 3 {
-            assert_eq!(stored.len(), 1);
-            assert_eq!(stored[0].failed_purge_forced(), Some(true));
-            assert_eq!(
-                snapshot.value.contents.sessions[0].failed_purge_forced,
-                Some(true)
-            );
-        } else {
-            assert!(stored.is_empty());
-            assert!(snapshot.value.contents.sessions.is_empty());
-            assert_eq!(
-                response
-                    .headers()
-                    .get(crate::daemon::RUNTIME_EPOCH_HEADER)
-                    .unwrap()
-                    .to_str()
-                    .unwrap(),
-                snapshot.value.cursor.epoch
-            );
-            assert_eq!(
-                response
-                    .headers()
-                    .get(crate::daemon::RUNTIME_REVISION_HEADER)
-                    .unwrap()
-                    .to_str()
-                    .unwrap(),
-                snapshot.value.cursor.revision.to_string()
-            );
-        }
     }
 }
 
@@ -14251,184 +11361,6 @@ async fn workspace_purge_retains_changed_trash_lifecycles_and_requires_complete_
                 b"selected lifecycle owns this content",
                 "{case}"
             );
-        }
-    }
-    Ok(())
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn committed_setting_reports_unconfirmed_until_canonical_recovery() -> anyhow::Result<()> {
-    let _home = crate::session::test_support::isolate_app_dir();
-    let mut row = Instance::new("setting adoption", "/tmp");
-    row.source_profile = "default".into();
-    row.view = crate::session::View::Structured;
-    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
-    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-    let storage = Storage::open_unwatched("default")?;
-    let failing_state = state.clone();
-    let response = super::update::commit_profile_update(
-        &state,
-        "default".into(),
-        "pin adoption",
-        move |rows| {
-            rows[0].pinned_at = Some(crate::time::Timestamp::now());
-            failing_state
-                .canonical_metadata
-                .blocking_write()
-                .profiles
-                .clear();
-        },
-        None,
-    )
-    .await
-    .expect_err("a persisted edit without canonical adoption cannot return success");
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert!(!response.headers().contains_key("aoe-runtime-epoch"));
-    assert!(!response.headers().contains_key("aoe-runtime-revision"));
-    let bytes = axum::body::to_bytes(response.into_body(), 8192).await?;
-    let body: serde_json::Value = serde_json::from_slice(&bytes)?;
-    assert_eq!(body["error"], "outcome_unconfirmed");
-    assert!(storage.load()?[0].pinned_at.is_some());
-    assert!(state.instances.read().await[0].pinned_at.is_none());
-    assert!(matches!(
-        *state.canonical_health.read().await,
-        crate::daemon::RuntimeHealth::Degraded { .. }
-    ));
-
-    let loaded = crate::server::reload::load_all_profiles(&state.file_watch)?;
-    crate::server::reload::reload_state_instances_from_disk(
-        &state,
-        loaded.instances.into(),
-        Vec::new(),
-        crate::server::state::StatusSource::DiskOnly,
-        0,
-        Ok(loaded.metadata),
-        Default::default(),
-    )
-    .await;
-    assert_eq!(
-        *state.canonical_health.read().await,
-        crate::daemon::RuntimeHealth::Healthy
-    );
-    let snapshot = state.runtime.snapshot(&state).await?;
-    assert!(snapshot.value.contents.sessions[0].pinned_at.is_some());
-    Ok(())
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn workspace_trash_consent_follows_siblings_and_protects_the_shared_owner(
-) -> anyhow::Result<()> {
-    fn git(dir: &std::path::Path, args: &[&str]) {
-        let output = std::process::Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "git {args:?}: {output:?}");
-    }
-    for changed_sibling in [false, true] {
-        let tmp = tempfile::tempdir()?;
-        let _home = crate::session::test_support::isolate_app_dir_at(&tmp.path().join("home"));
-        let app = crate::session::get_app_dir()?;
-        crate::session::purge_owners::initialize(&app)?;
-        crate::tmux::tool_retirement::initialize(&app)?;
-        let repo = tmp.path().join("repo");
-        let checkout = tmp.path().join("checkout");
-        std::fs::create_dir(&repo)?;
-        git(&repo, &["init", "-b", "main"]);
-        git(&repo, &["commit", "--allow-empty", "-m", "init"]);
-        git(
-            &repo,
-            &[
-                "worktree",
-                "add",
-                "-b",
-                "selected",
-                checkout.to_str().unwrap(),
-            ],
-        );
-        let payload = checkout.join("owned-content");
-        std::fs::write(&payload, b"shared selected worktree")?;
-        let profile = "workspace-owner-consent";
-        let mut selected = Vec::new();
-        for (title, managed, generation) in [
-            ("owner", true, 11),
-            ("first", false, 22),
-            ("second", false, 33),
-        ] {
-            let mut row = Instance::new(title, checkout.to_str().unwrap());
-            row.source_profile = profile.into();
-            row.view = crate::session::View::Structured;
-            row.worktree_info = Some(crate::session::WorktreeInfo {
-                branch: "selected".into(),
-                main_repo_path: repo.to_string_lossy().into_owned(),
-                managed_by_aoe: managed,
-                created_at: crate::time::Timestamp::now(),
-                base_branch: None,
-            });
-            row.trash();
-            row.lifecycle_generation = generation;
-            selected.push(row);
-        }
-        let mut current = selected.clone();
-        if changed_sibling {
-            current[1].untrash();
-            current[1].trash();
-            current[1].trashed_at = selected[1].trashed_at;
-            current[1].lifecycle_generation = selected[1].lifecycle_generation;
-            assert_ne!(
-                current[1].trash_lifecycle_id,
-                selected[1].trash_lifecycle_id
-            );
-        }
-        crate::server::test_support::seed_instances_on_disk_for_test(profile, current.clone());
-        let state = crate::server::test_support::build_test_app_state(current);
-        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        let response = delete_workspace(
-            State(state),
-            Some(Json(DeleteWorkspaceBody {
-                session_ids: selected.iter().map(|row| row.id.clone()).collect(),
-                expected_trash: true,
-                trash_consents: selected
-                    .iter()
-                    .map(|row| {
-                        (
-                            row.id.clone(),
-                            super::delete::TrashPurgeConsent {
-                                expected_trashed_at: row.trashed_at.unwrap(),
-                                expected_trash_lifecycle_id: row
-                                    .trash_lifecycle_id
-                                    .clone()
-                                    .unwrap(),
-                                expected_generation: row.lifecycle_generation,
-                            },
-                        )
-                    })
-                    .collect(),
-                force_delete: true,
-                delete_worktree: true,
-                delete_branch: true,
-                ..Default::default()
-            })),
-        )
-        .await
-        .into_response();
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), 8192).await?;
-        let outcome: serde_json::Value = serde_json::from_slice(&bytes)?;
-        let stored = Storage::open_unwatched(profile)?.load()?;
-        if changed_sibling {
-            assert_eq!(outcome["deleted"], serde_json::json!([]));
-            assert_eq!(stored.len(), 3);
-            assert_eq!(std::fs::read(&payload)?, b"shared selected worktree");
-            assert!(checkout.join(".git").exists());
-        } else {
-            assert!(stored.is_empty(), "{outcome}");
-            assert!(!checkout.exists(), "{outcome}");
         }
     }
     Ok(())
@@ -14627,6 +11559,7 @@ async fn recreate_container_removes_the_container_before_the_agent_restarts() ->
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
         }
         if busy {
@@ -14857,54 +11790,6 @@ async fn empty_trash_skips_a_row_moved_to_another_profile_mid_purge() -> anyhow:
     Ok(())
 }
 
-/// A client that disconnects mid-purge must not abort the owned batch.
-#[tokio::test]
-async fn empty_trash_batch_survives_the_client_disconnecting() -> anyhow::Result<()> {
-    let _home = crate::session::test_support::isolate_app_dir();
-    let root = crate::session::get_app_dir()?;
-    crate::session::purge_owners::initialize(&root)?;
-    crate::tmux::tool_retirement::initialize(&root)?;
-    let profile = "empty-trash-disconnect";
-    let project = tempfile::tempdir()?;
-    let mut row = Instance::new("only", project.path().to_str().unwrap());
-    row.source_profile = profile.into();
-    row.trash();
-    crate::server::test_support::seed_instances_on_disk_for_test(profile, vec![row.clone()]);
-    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-    *state.canonical_metadata.write().await =
-        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-
-    let submission = state.session_service.prompt_submission(&row.id).await;
-    let mut claims = state.session_service.watch_submission_claims();
-    let mut request = Box::pin(empty_trash(
-        State(state.clone()),
-        Ok(Json(crate::daemon::EmptyTrashBody {
-            profile: profile.into(),
-        })),
-    ));
-    assert!(futures_util::poll!(request.as_mut()).is_pending());
-    let claimed = tokio::time::timeout(std::time::Duration::from_secs(10), claims.recv())
-        .await?
-        .expect("claim channel open");
-    assert_eq!(claimed, row.id, "the batch is parked on the row");
-    drop(request);
-    drop(submission);
-
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while state
-            .instances
-            .read()
-            .await
-            .iter()
-            .any(|existing| existing.id == row.id)
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
-    Ok(())
-}
-
 /// A row restored, edited and retrashed while an earlier row purges is kept with its edits.
 #[tokio::test]
 async fn empty_trash_keeps_a_row_retrashed_after_selection() -> anyhow::Result<()> {
@@ -15035,104 +11920,6 @@ async fn cli_deferred_creation_runs_create_hooks_once_without_launching() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn cli_parent_selection_preserves_prefixes_and_refuses_grandchildren() {
-    use crate::server::test_support as support;
-    let _home = crate::session::test_support::isolate_app_dir();
-    let project = tempfile::tempdir().unwrap();
-    support::seed_instances_on_disk_for_test("test", Vec::new());
-    let state = support::build_test_app_state(Vec::new());
-    support::refresh_canonical_metadata_for_test(&state).await;
-    let body = |title: &str, parent: Option<&str>| {
-        serde_json::json!({
-            "title": title, "path": project.path(), "tool": "", "profile": "test",
-            "group": "aoe", "cli": {"parent": parent},
-        })
-    };
-    let (status, parent) = post_create(&state, body("parent", None)).await;
-    assert_eq!(status, axum::http::StatusCode::CREATED, "{parent}");
-    let id = parent["id"].as_str().unwrap();
-    let (status, child) = post_create(&state, body("child", Some(&id[..8]))).await;
-    assert_eq!(status, axum::http::StatusCode::CREATED, "{child}");
-    assert_eq!(child["parent_session_id"], parent["id"]);
-    assert_eq!(child["group_path"], "aoe");
-    let (status, rejected) = post_create(&state, body("grandchild", child["id"].as_str())).await;
-    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{rejected}");
-    assert!(!state
-        .instances
-        .read()
-        .await
-        .iter()
-        .any(|row| row.title == "grandchild"));
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn cli_generated_worktree_avoids_existing_directories_without_renaming_branch() {
-    use crate::server::test_support as support;
-    let _home = crate::session::test_support::isolate_app_dir();
-    let (project, repo) = crate::git::test_support::init_repo();
-    let root = tempfile::tempdir().unwrap();
-    crate::session::config::update_config(|config| {
-        config.worktree.path_template = root.path().join("{branch}").to_string_lossy().into_owned();
-    })
-    .unwrap();
-    for title in crate::session::civilizations::CIVILIZATIONS {
-        let path = root.path().join(title.to_lowercase());
-        std::fs::create_dir(&path).unwrap();
-        std::fs::write(path.join("owned-by-user"), b"preserve").unwrap();
-    }
-    support::seed_instances_on_disk_for_test("test", Vec::new());
-    let state = support::build_test_app_state(Vec::new());
-    support::refresh_canonical_metadata_for_test(&state).await;
-    let response = review_creation_trust(
-        State(state.clone()),
-        Ok(Json(
-            serde_json::from_value(serde_json::json!({
-                "path": project.path(), "profile": "test",
-                "generated_worktree_branch": "feature/4466", "create_new_branch": true,
-            }))
-            .unwrap(),
-        )),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let preview: crate::daemon::CreationTrustReview = serde_json::from_slice(&bytes).unwrap();
-    assert!(repo.find_reference("refs/heads/feature/4466").is_err());
-    let (status, row) = post_create(&state, serde_json::json!({
-        "path": project.path(), "tool": "", "profile": "test",
-        "title": preview.suggested_title, "title_typed": true,
-        "worktree_branch": "feature/4466", "create_new_branch": true,
-        "base_branch": repo.head().unwrap().shorthand().unwrap(),
-        "cli": {"generated_name": true, "no_submodules": true, "worktree_path_id": preview.worktree_path_id},
-    })).await;
-    assert_eq!(status, axum::http::StatusCode::CREATED, "{row}");
-    let title = row["title"].as_str().unwrap();
-    assert!(!crate::session::civilizations::CIVILIZATIONS.contains(&title));
-    let path = std::path::Path::new(row["project_path"].as_str().unwrap());
-    assert!(path.join(".git").is_file());
-    assert_eq!(
-        crate::git::test_support::run_git(path, &["branch", "--show-current"]).trim(),
-        "feature/4466"
-    );
-    assert_eq!(
-        repo.find_reference("refs/heads/feature/4466")
-            .unwrap()
-            .target(),
-        repo.head().unwrap().target()
-    );
-    for title in crate::session::civilizations::CIVILIZATIONS {
-        assert_eq!(
-            std::fs::read(root.path().join(title.to_lowercase()).join("owned-by-user")).unwrap(),
-            b"preserve"
-        );
-    }
-}
-
-#[tokio::test]
-#[serial_test::serial]
 async fn cli_concurrent_duplicate_creation_runs_hooks_only_for_the_winner() {
     use crate::server::test_support as support;
     let _home = crate::session::test_support::isolate_app_dir();
@@ -15166,141 +11953,6 @@ async fn cli_concurrent_duplicate_creation_runs_hooks_only_for_the_winner() {
         rows.iter().filter(|row| row.title == "one owner").count(),
         1
     );
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn creation_boundary_cli_fork_reads_the_pinned_binding_across_agent_accounts() {
-    let _home = crate::session::test_support::isolate_app_dir();
-    let binding = qualified_parent_binding();
-    let mut source = Instance::new("source", "/tmp");
-    source.source_profile = "test".into();
-    source.tool = "claude".into();
-    source.agent_session_id = Some("superseded-conversation".into());
-    source.resume_intent = crate::session::ResumeIntent::Cleared;
-    source.status = Status::Stopped;
-    crate::server::test_support::seed_instances_on_disk_for_test("test", vec![source.clone()]);
-    let state = crate::server::test_support::build_test_app_state(vec![source.clone()]);
-    crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
-    Storage::open_unwatched("test")
-        .unwrap()
-        .update(|rows, _| {
-            rows[0].resume_intent = crate::session::ResumeIntent::Use(binding.session_id.clone());
-            rows[0].resume_binding = Some(binding.clone());
-            Ok(())
-        })
-        .unwrap();
-    state.instances.write().await[0].status = Status::Running;
-    for tool in ["claude", "claude-b"] {
-        let body = create_body_from_json(serde_json::json!({
-            "path": "/tmp", "profile": "test", "tool": tool, "cli": {},
-        }));
-        let seed = create::resolve_canonical_fork_seed(&state, &body, &source.id)
-            .await
-            .unwrap();
-        let crate::session::ForkSeed::Terminal { parent, .. } = seed else {
-            panic!("terminal creation must fork the native conversation");
-        };
-        assert_eq!(*parent, binding);
-    }
-    let other_project = tempfile::tempdir().unwrap();
-    let body = create_body_from_json(serde_json::json!({
-        "path": other_project.path(), "profile": "test", "tool": "claude", "cli": {},
-    }));
-    let refusal = create::resolve_canonical_fork_seed(&state, &body, &source.id)
-        .await
-        .unwrap_err();
-    assert_eq!(refusal.status(), StatusCode::CONFLICT);
-    {
-        let canonical = state.instances.read().await;
-        assert_eq!(canonical[0].status, Status::Running);
-        assert_eq!(
-            canonical[0].resume_intent,
-            crate::session::ResumeIntent::Cleared
-        );
-    }
-    {
-        let mut canonical = state.instances.write().await;
-        canonical[0].resume_intent = crate::session::ResumeIntent::Use(binding.session_id.clone());
-        canonical[0].resume_binding = Some(binding.clone());
-    }
-    Storage::open_unwatched("test")
-        .unwrap()
-        .update(|rows, _| {
-            rows[0].resume_intent = crate::session::ResumeIntent::Cleared;
-            rows[0].resume_binding = None;
-            Ok(())
-        })
-        .unwrap();
-    let body = create_body_from_json(serde_json::json!({
-        "path": "/tmp", "profile": "test", "tool": "claude", "cli": {},
-    }));
-    let refusal = create::resolve_canonical_fork_seed(&state, &body, &source.id)
-        .await
-        .unwrap_err();
-    assert_eq!(refusal.status(), StatusCode::BAD_REQUEST);
-    // The message is the denial's own reason, not a fixed sentence.
-    let message = assert_refusal_body(refusal, "fork_unsupported").await;
-    assert!(message.starts_with("Nothing to fork:"), "{message}");
-
-    let refusal = create::resolve_canonical_fork_seed(&state, &body, "missing-source")
-        .await
-        .unwrap_err();
-    assert_eq!(refusal.status(), StatusCode::NOT_FOUND);
-    assert_refusal_body(refusal, "not_found").await;
-
-    let profile = "fork-after-profile-create";
-    let created = crate::server::api::system::create_profile(
-        State(state.clone()),
-        Ok(Json(crate::daemon::CreateProfileBody {
-            name: profile.into(),
-        })),
-    )
-    .await
-    .into_response();
-    assert_eq!(created.status(), StatusCode::CREATED);
-    let mut new_source = Instance::new("new profile parent", "/tmp");
-    new_source.source_profile = profile.into();
-    new_source.tool = "claude".into();
-    new_source.resume_intent = crate::session::ResumeIntent::Use(binding.session_id.clone());
-    new_source.resume_binding = Some(binding.clone());
-    Storage::open_unwatched(profile)
-        .unwrap()
-        .update(|rows, _| {
-            rows.push(new_source.clone());
-            Ok(())
-        })
-        .unwrap();
-    state.instances.write().await.push(new_source.clone());
-    let body = create_body_from_json(serde_json::json!({
-        "path": "/tmp", "profile": profile, "tool": "claude", "cli": {},
-    }));
-    let seed = create::resolve_canonical_fork_seed(&state, &body, &new_source.id)
-        .await
-        .unwrap();
-    let crate::session::ForkSeed::Terminal { parent, .. } = seed else {
-        panic!("a freshly acknowledged profile must support native forks");
-    };
-    assert_eq!(*parent, binding);
-
-    let retired = tempfile::tempdir().unwrap();
-    std::fs::rename(
-        crate::session::get_profile_dir_path(profile).unwrap(),
-        retired.path().join("retired"),
-    )
-    .unwrap();
-    Storage::new_unwatched(profile)
-        .unwrap()
-        .update(|rows, _| {
-            rows.push(new_source.clone());
-            Ok(())
-        })
-        .unwrap();
-    let refusal = create::resolve_canonical_fork_seed(&state, &body, &new_source.id)
-        .await
-        .unwrap_err();
-    assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_refusal_body(refusal, "fork_source_unavailable").await;
 }
 
 async fn assert_refusal_body(response: axum::response::Response, code: &str) -> String {
@@ -15717,7 +12369,7 @@ async fn cli_fork_inherits_a_custom_identity_instead_of_its_builtin_token() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn cli_structured_hook_refusal_replays_without_repeating_create_hooks() {
+async fn cli_structured_hook_refusal_comes_before_create_hooks_and_replays() {
     use crate::server::test_support as support;
     let _home = crate::session::test_support::isolate_app_dir();
     let app = crate::session::get_app_dir().unwrap();
@@ -15761,7 +12413,7 @@ async fn cli_structured_hook_refusal_replays_without_repeating_create_hooks() {
         .as_str()
         .unwrap()
         .contains("aoe hooks approve"));
-    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "x\n");
+    assert!(!marker.exists(), "setup ran before the refusal");
     assert!(state.instances.read().await.is_empty());
 
     crate::session::config::update_app_state(|app| {
@@ -15771,114 +12423,19 @@ async fn cli_structured_hook_refusal_replays_without_repeating_create_hooks() {
     let (status, code, _) = post_create_raw(&state, body.clone()).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(code.as_deref(), Some("agent_hooks_not_approved"));
-    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "x\n");
+    assert!(!marker.exists());
     assert!(state.instances.read().await.is_empty());
 
     body["idempotency_key"] = serde_json::json!("consent-new-intention");
     let (status, created) = post_create(&state, body).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
-    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "x\nx\n");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "x\n");
 }
 
+/// A sub-session defaults to its parent's group, an explicit group wins, and any live session
+/// in the profile can be a parent, at any depth.
 #[tokio::test]
-#[serial_test::serial]
-async fn cli_relative_adapter_uses_the_provisioned_directory_and_effective_hooks() {
-    use crate::server::test_support as support;
-    let _home = crate::session::test_support::isolate_app_dir();
-    let app = crate::session::get_app_dir().unwrap();
-    crate::session::purge_owners::initialize(&app).unwrap();
-    crate::tmux::tool_retirement::initialize(&app).unwrap();
-    crate::session::config::update_config(|config| {
-        config.session.default_tool = Some("fake".into());
-        config
-            .session
-            .custom_agents
-            .insert("fake".into(), "/bin/true".into());
-        config
-            .session
-            .agent_acp_cmd
-            .insert("fake".into(), "./adapter".into());
-        config.acp.acp_defaults.insert(
-            "fake".into(),
-            crate::session::config::AcpAgentDefaults {
-                model: Some("derived-model".into()),
-                ..Default::default()
-            },
-        );
-    })
-    .unwrap();
-    support::seed_instances_on_disk_for_test("test", Vec::new());
-    let state = support::build_test_app_state(Vec::new());
-    state.acp_supervisor.test_insert_worker("occupant").await;
-    support::refresh_canonical_metadata_for_test(&state).await;
-    let base = serde_json::json!({
-        "path": "", "scratch": true, "tool": "", "profile": "test",
-        "view": "structured", "cli": {},
-    });
-    let mut explicit = base.clone();
-    explicit["agent_name"] = serde_json::json!("fake");
-    let (status, failure) = post_create(&state, explicit).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{failure}");
-    assert_eq!(failure["error"], "acp_adapter_missing");
-    assert!(state.instances.read().await.is_empty());
-    assert!(support::load_instances_from_disk_for_test("test").is_empty());
-    assert_eq!(std::fs::read_dir(app.join("scratch")).unwrap().count(), 0);
-
-    for model in [None, Some("explicit-model")] {
-        let mut implicit = base.clone();
-        implicit["title"] = serde_json::json!(format!("terminal fallback {model:?}"));
-        implicit["agent_model"] = serde_json::json!(model);
-        let (status, created) = post_create(&state, implicit).await;
-        assert_eq!(status, StatusCode::CREATED, "{created}");
-        let fallback = state
-            .instances
-            .read()
-            .await
-            .iter()
-            .find(|row| row.id == created["id"].as_str().unwrap())
-            .unwrap()
-            .clone();
-        assert_eq!(fallback.view, crate::session::View::Terminal);
-        assert_eq!(fallback.status, crate::session::Status::Stopped);
-        assert_eq!(fallback.agent_model.as_deref(), model);
-        assert!(fallback.acp_effort.is_none());
-    }
-
-    crate::session::config::update_config(|config| {
-        config.hooks.on_create =
-            vec!["printf '%s\\n' '#!/bin/sh' 'exit 0' > ./adapter && chmod +x ./adapter".into()];
-    })
-    .unwrap();
-    support::refresh_canonical_metadata_for_test(&state).await;
-    let mut installed = base;
-    installed["title"] = serde_json::json!("installed adapter");
-    installed["agent_name"] = serde_json::json!("fake");
-    let (status, created) = post_create(&state, installed).await;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
-    let row = state
-        .instances
-        .read()
-        .await
-        .iter()
-        .find(|row| row.id == created["id"].as_str().unwrap())
-        .unwrap()
-        .clone();
-    assert_eq!(row.view, crate::session::View::Structured);
-    use std::os::unix::fs::PermissionsExt;
-    assert_ne!(
-        std::fs::metadata(std::path::Path::new(&row.project_path).join("adapter"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o111,
-        0
-    );
-}
-
-/// A sub-session is created in its parent's group, and only a top-level session can be a
-/// parent, as `aoe add --parent` decides.
-#[tokio::test]
-async fn create_with_a_parent_joins_its_group_one_level_deep() {
+async fn create_with_a_parent_defaults_to_its_group_at_any_depth() {
     let _home = crate::session::test_support::isolate_app_dir();
     let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
     crate::session::purge_owners::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
@@ -15896,6 +12453,7 @@ async fn create_with_a_parent_joins_its_group_one_level_deep() {
     child.id = "child".into();
     child.source_profile = "test".into();
     child.parent_session_id = Some("parent".into());
+    child.group_path = "team".into();
     let mut trashed = Instance::new("trashed", "/tmp/aoe-trashed");
     trashed.id = "trashed".into();
     trashed.source_profile = "test".into();
@@ -15921,24 +12479,27 @@ async fn create_with_a_parent_joins_its_group_one_level_deep() {
     );
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
 
-    // (parent, refusal code, or None when created in the parent's group)
+    // (parent, group sent, refusal code or the group the created session lands in)
     let cases = [
-        ("missing", Some("parent_not_found")),
+        ("missing", "elsewhere", Err("parent_not_found")),
         // Another profile's session can't parent one created in this profile.
-        ("other-parent", Some("parent_not_found")),
-        ("trashed", Some("parent_not_found")),
-        ("child", Some("parent_is_sub_session")),
-        ("parent", None),
+        ("other-parent", "elsewhere", Err("parent_not_found")),
+        ("trashed", "elsewhere", Err("parent_not_found")),
+        ("parent", "elsewhere", Ok("elsewhere")),
+        ("parent", "", Ok("team")),
+        ("child", "", Ok("team")),
     ];
-    for (parent_id, refusal) in cases {
+    for (parent_id, group, outcome) in cases {
         let (status, session) = post_create(
             &state,
             serde_json::json!({
                 "title": "sub", "path": "", "tool": "claude", "scratch": true,
-                "view": "structured", "group": "elsewhere", "parent_session_id": parent_id,
+                "view": "structured", "group": group, "parent_session_id": parent_id,
             }),
         )
         .await;
+        let refusal = outcome.err();
+        let expected_group = outcome.unwrap_or_default();
         if let Some(code) = refusal {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{parent_id}: {session}");
             assert_eq!(session["error"], code, "{parent_id}");
@@ -15955,100 +12516,12 @@ async fn create_with_a_parent_joins_its_group_one_level_deep() {
             .find(|row| row.id == id)
             .cloned()
             .unwrap();
-        assert_eq!(row.parent_session_id.as_deref(), Some("parent"));
-        assert_eq!(row.group_path, "team");
+        assert_eq!(row.parent_session_id.as_deref(), Some(parent_id));
+        assert_eq!(row.group_path, expected_group);
         wait_for("launcher-rejected startup", || {
             state
                 .acp_event_store
                 .replay_from(id, 0)
-                .iter()
-                .any(|(_, event)| matches!(event, crate::acp::Event::AgentStartupError { .. }))
-        })
-        .await;
-    }
-}
-
-/// A structured spawn starts on the default its Session route reports, so a detect-as Session
-/// starts on its base's default and never on an entry saved under its own name.
-#[tokio::test]
-#[serial_test::serial]
-async fn a_structured_spawn_starts_on_the_default_its_session_route_reports() {
-    let _home = crate::session::test_support::isolate_app_dir();
-    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
-    crate::session::purge_owners::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-    crate::session::config::update_app_state(|state| {
-        state.has_acknowledged_agent_hooks = true;
-    })
-    .expect("acknowledge the agent hook paths");
-    crate::session::config::update_config(|config| {
-        config
-            .session
-            .custom_agents
-            .insert("corp-claude".into(), "claude".into());
-        config
-            .session
-            .agent_detect_as
-            .insert("corp-claude".into(), "claude".into());
-        config.acp.acp_defaults = serde_json::from_value(serde_json::json!({
-            "claude": {"model": "base"},
-            "corp-claude": {"model": "never-read"},
-        }))
-        .unwrap();
-    })
-    .unwrap();
-    crate::session::Storage::new_unwatched("test").unwrap();
-    let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
-    let state = crate::server::test_support::build_test_app_state_impl(
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        None,
-        false,
-        |_| {},
-        |supervisor| supervisor.with_launcher(launcher),
-    );
-    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-
-    for tool in ["claude", "corp-claude"] {
-        let (status, session) = post_create(
-            &state,
-            serde_json::json!({
-                "title": tool, "path": "", "tool": tool, "scratch": true,
-                "view": "structured", "profile": "test",
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{tool}: {session}");
-        let id = session["id"].as_str().unwrap().to_string();
-        let row = state
-            .instances
-            .read()
-            .await
-            .iter()
-            .find(|row| row.id == id)
-            .cloned()
-            .unwrap();
-        assert_eq!(row.view, crate::session::View::Structured, "{tool}");
-        let resp = crate::server::api::get_session_agent_default_model(
-            axum::extract::State(state.clone()),
-            axum::extract::Path(id.clone()),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK, "{tool}");
-        let body: serde_json::Value = serde_json::from_slice(
-            &axum::body::to_bytes(resp.into_body(), usize::MAX)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(body["agent_key"], "claude", "{tool}");
-        assert_eq!(body["model"], "base", "{tool}");
-        assert_eq!(row.agent_model.as_deref(), Some("base"), "{tool}");
-        wait_for("launcher-rejected startup", || {
-            state
-                .acp_event_store
-                .replay_from(&id, 0)
                 .iter()
                 .any(|(_, event)| matches!(event, crate::acp::Event::AgentStartupError { .. }))
         })
@@ -16149,39 +12622,43 @@ async fn cityhall_create_hides_terminal_parents_like_missing_ones() {
     .await;
 }
 
-/// `aoe add --parent` refuses a trashed parent as HTTP's create does, with
-/// `parent_not_found`, and says why.
+/// A fresh create that sets a level asks its caller's check once it holds the key lock, and is
+/// refused with `out_of_scope` when the caller no longer covers that level.
 #[tokio::test]
 #[serial_test::serial]
-async fn cli_create_refuses_a_trashed_parent() {
+async fn a_fresh_create_is_refused_when_the_callers_level_check_fails() {
     use crate::server::test_support as support;
     let _home = crate::session::test_support::isolate_app_dir();
     let project = tempfile::tempdir().unwrap();
-    let mut trashed = Instance::new("old", project.path().to_str().unwrap());
-    trashed.id = "trashed-id".into();
-    trashed.source_profile = "test".into();
-    trashed.trashed_at = Some(crate::time::Timestamp::now());
-    support::seed_instances_on_disk_for_test("test", vec![trashed.clone()]);
-    let state = support::build_test_app_state(vec![trashed]);
+    support::seed_instances_on_disk_for_test("test", Vec::new());
+    let state = support::build_test_app_state(Vec::new());
     support::refresh_canonical_metadata_for_test(&state).await;
-    let (status, refused) = post_create(
-        &state,
-        serde_json::json!({
-            "title": "child", "path": project.path(), "tool": "", "profile": "test",
-            "cli": {"parent": "trashed-id"},
-        }),
+    let body: crate::daemon::CreateSessionBody = serde_json::from_value(serde_json::json!({
+        "title": "child", "path": project.path(), "tool": "claude", "profile": "test",
+        "mcp_access": "full", "idempotency_key": "level-check-key",
+    }))
+    .unwrap();
+    let check: create::LevelCheck =
+        Box::new(|level, _| Box::pin(async move { level != aoe_daemon_client::McpAccess::Full }));
+    let response = create::create_session_with(
+        state.clone(),
+        false,
+        "test",
+        false,
+        body,
+        create::CreateOrigin {
+            level_check: Some(check),
+            ..create::CreateOrigin::wizard(crate::daemon::PromptOrigin::Unknown)
+        },
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
-    assert_eq!(refused["error"], "parent_not_found", "{refused}");
-    assert!(
-        refused["message"]
-            .as_str()
-            .unwrap()
-            .contains("in the trash"),
-        "{refused}"
-    );
-    assert_eq!(state.instances.read().await.len(), 1);
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let refused: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(refused["error"], "out_of_scope", "{refused}");
+    assert!(state.instances.read().await.is_empty());
 }
 
 /// A refused `--parent` is decided before anything is provisioned, so `-b` with a fresh
@@ -16205,10 +12682,16 @@ async fn cli_refused_parent_leaves_no_worktree_branch_or_session() {
     };
     let mut trashed = seeded("trashed-id");
     trashed.trashed_at = Some(crate::time::Timestamp::now());
-    let mut child = seeded("child-id");
-    child.parent_session_id = Some("top-id".into());
-    support::seed_instances_on_disk_for_test("test", vec![trashed.clone(), child.clone()]);
-    let state = support::build_test_app_state(vec![trashed, child]);
+    let mut boxed = seeded("boxed-id");
+    boxed.sandbox_info = Some(
+        serde_json::from_value(
+            serde_json::json!({"enabled": true, "image": "img", "container_name": "boxed"}),
+        )
+        .unwrap(),
+    );
+
+    support::seed_instances_on_disk_for_test("test", vec![trashed.clone(), boxed.clone()]);
+    let state = support::build_test_app_state(vec![trashed, boxed]);
     support::refresh_canonical_metadata_for_test(&state).await;
     let base = repo.head().unwrap().shorthand().unwrap().to_string();
 
@@ -16221,16 +12704,16 @@ async fn cli_refused_parent_leaves_no_worktree_branch_or_session() {
             "in the trash",
         ),
         (
-            "child-id",
-            "feat/under-child",
-            "parent_is_sub_session",
-            "sub-session of a sub-session",
-        ),
-        (
             "missing-id",
             "feat/under-missing",
             "parent_not_found",
             "missing-id",
+        ),
+        (
+            "boxed-id",
+            "feat/under-boxed",
+            "parent_sandboxed",
+            "--sandbox",
         ),
     ];
     for (parent, branch, code, message) in cases {
@@ -16355,6 +12838,7 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
             crate::server::test_support::seed_instances_on_disk_for_test(
                 "default",
@@ -16397,55 +12881,6 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
             }
         }
     }
-    Ok(())
-}
-
-/// The cheaper refusals of a restart answer first: an archived session gets its own code and
-/// the `before_start` hook is never run for it.
-#[tokio::test]
-#[serial_test::serial]
-async fn restart_of_a_shelved_sandbox_session_runs_no_before_start_hook() -> anyhow::Result<()> {
-    let home = crate::session::test_support::isolate_app_dir();
-    crate::session::config::update_config(|c| {
-        c.sandbox.shared_credential = crate::session::config::SharedCredentialMode::SeparateLogin;
-    })?;
-    let root = home.path().join(".claude").join("sandbox-v2");
-    std::fs::create_dir_all(&root)?;
-    std::fs::write(root.join(".credentials.json"), "{}")?;
-    let counter = home.path().join("hook-runs");
-    let hook = format!(
-        "echo run >> {}",
-        crate::session::environment::shell_escape(&counter.to_string_lossy())
-    );
-    crate::session::config::update_config(|c| c.host_hooks.before_start = vec![hook])?;
-    let project = tempfile::tempdir()?;
-    let mut row = Instance::new("shelved", project.path().to_str().unwrap());
-    row.source_profile = "default".into();
-    row.tool = "claude".into();
-    row.status = Status::Stopped;
-    row.sandbox_info = Some(crate::session::SandboxInfo {
-        provider: None,
-        enabled: true,
-        container_id: None,
-        image: "ubuntu:latest".to_string(),
-        container_name: "shelved-test".to_string(),
-        extra_env: None,
-        custom_instruction: None,
-        before_start_env: Vec::new(),
-        before_start_hook_env: Vec::new(),
-        container_workdir: None,
-    });
-    row.archive();
-    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
-    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-
-    let response = recreate_container(State(state.clone()), Path(row.id.clone())).await;
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    let body: serde_json::Value =
-        serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 8192).await?)?;
-    assert_eq!(body["error"], "session_archived");
-    assert!(!counter.exists(), "the hook ran for a shelved session");
     Ok(())
 }
 
@@ -16508,6 +12943,7 @@ async fn restart_admission_decides_on_the_incoming_tool() -> anyhow::Result<()> 
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
             crate::server::test_support::seed_instances_on_disk_for_test(
                 "default",
@@ -16635,6 +13071,7 @@ async fn restart_admission_decides_an_account_swap_on_the_incoming_account() -> 
                 before_start_env: Vec::new(),
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
+                workspace_root_identity: None,
             });
             crate::server::test_support::seed_instances_on_disk_for_test(
                 "default",
@@ -16713,6 +13150,39 @@ fn a_required_account_swap_refuses_what_would_start_a_fresh_conversation() {
             .contains("require_account_carry"),
         "an older daemon rejects the field, so a plain restart must not send it"
     );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_start_refused_for_unapproved_hooks_names_the_command_not_the_create_button() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_app_state(|app| app.has_acknowledged_agent_hooks = false)
+        .unwrap();
+    let mut inst = Instance::new("hooks-start", "/tmp/hooks-start");
+    inst.id = "hooks-start".to_string();
+    inst.source_profile = "default".into();
+    inst.tool = "claude".into();
+    inst.status = Status::Stopped;
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![inst]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let response = lifecycle::prepare_agent_session(
+        state,
+        "hooks-start".to_string(),
+        Ok(None),
+        lifecycle::AgentPreparation::Start,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"], "agent_hooks_not_approved");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("aoe hooks approve"), "{message}");
+    assert!(!message.contains("Allow and launch"), "{message}");
 }
 
 #[tokio::test]
@@ -16826,6 +13296,7 @@ async fn an_account_swap_out_of_a_rate_limit_park_continues_the_interrupted_prom
     };
     let stopped = || Event::Stopped {
         reason: "rate_limited".into(),
+        initiator: None,
     };
     for id in ["parked", "explicit", "superseded"] {
         for (seq, event) in [prompt(), limit(), stopped()].iter().enumerate() {
@@ -16998,6 +13469,7 @@ async fn the_selected_work_verdict_survives_a_concurrent_pending_turn_drain() {
         },
         Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         },
     ]
     .iter()
@@ -17144,25 +13616,6 @@ fn a_required_carry_is_refused_where_the_launch_cannot_attest_it() {
                 .expect("a retained command naming another agent is refused up front")
                 .contains("cannot carry the conversation"),
             "{label}"
-        );
-    }
-}
-
-#[test]
-fn a_terminal_swap_needs_the_target_profile_to_resume() {
-    let required = account_swap_body(Some("b"));
-    let mut plain = account_swap_body(Some("b"));
-    plain.require_account_carry = false;
-    for (body, structured, resumes, refused) in [
-        (&required, false, false, true),
-        (&required, false, true, false),
-        (&required, true, false, false),
-        (&plain, false, false, false),
-    ] {
-        assert_eq!(
-            lifecycle::terminal_resume_refusal(body, structured, resumes).is_some(),
-            refused,
-            "structured={structured} resumes={resumes}"
         );
     }
 }
@@ -17465,6 +13918,7 @@ async fn a_failover_swap_refuses_once_the_park_moved_on() {
         },
         Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         },
     ]
     .iter()
@@ -17516,8 +13970,9 @@ async fn a_failover_swap_refuses_once_the_park_moved_on() {
 async fn a_failed_failover_swap_leaves_the_row_on_its_account() {
     use crate::acp::Event;
 
-    let (row, _a, _b, _c) =
+    let (mut row, _a, _b, _c) =
         carry_ready_row("claude", crate::session::View::Structured, false, true);
+    row.agent_name = Some("a".into());
     crate::server::test_support::seed_instances_on_disk_for_test(
         &row.source_profile,
         vec![row.clone()],
@@ -17534,6 +13989,7 @@ async fn a_failed_failover_swap_leaves_the_row_on_its_account() {
         },
         Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         },
     ]
     .iter()
@@ -17574,6 +14030,10 @@ async fn a_failed_failover_swap_leaves_the_row_on_its_account() {
             "{place}"
         );
     }
+    assert_eq!(
+        (on_disk.agent_name.as_deref(), live.agent_name.as_deref()),
+        (Some("a"), Some("a"))
+    );
     assert!(
         !on_disk.is_idle_dormant() && !live.is_idle_dormant(),
         "the reaper skips dormant rows, so a failed swap must not leave the restart's marker"
@@ -17636,6 +14096,7 @@ async fn failing_failover_swap_fixture(
         },
         Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         },
     ]
     .iter()
@@ -17716,86 +14177,6 @@ async fn a_failed_failover_rollback_leaves_a_newer_stop_alone() {
         live.is_idle_dormant(),
         "the newer stop's marker must survive the rollback"
     );
-}
-
-/// A newer restart that completes in the same window keeps the account it chose.
-#[tokio::test]
-#[serial_test::serial]
-async fn a_failed_failover_rollback_leaves_a_newer_restart_alone() {
-    let (state, row, head, _a, _b, _c) = failing_failover_swap_fixture(None).await;
-    let newer = {
-        let state = state.clone();
-        let row = row.clone();
-        async move {
-            another_operation_completes(&state, &row, |row| {
-                row.tool = "b".into();
-                row.detect_as = "claude".into();
-                row.status = Status::Idle;
-                row.idle_dormant_since = None;
-            })
-            .await;
-        }
-    };
-
-    lifecycle::failover_account_swap_with(
-        &state,
-        &row.id,
-        "b",
-        head,
-        row.lifecycle_generation,
-        newer,
-    )
-    .await
-    .expect_err("the carry has nothing to copy");
-
-    let live = state.instances.read().await[0].clone();
-    assert_eq!(live.tool, "b", "the newer restart's account stands");
-}
-
-/// A restart to another account that completes after the failover was decided but before the
-/// failover takes its locks moved the row on: when the failover then fails, the rollback returns
-/// the row to the account it found under its locks, not the one the decision saw.
-#[tokio::test]
-#[serial_test::serial]
-async fn a_failed_failover_rolls_back_to_the_account_it_found_under_its_locks() {
-    let (state, row, head, _a, _b, _c) = failing_failover_swap_fixture(None).await;
-    let generation = row.lifecycle_generation;
-    let (entered, release) =
-        lifecycle::launch_hook_gate::arm(&row.id, lifecycle::launch_hook_gate::Stage::BeforeLocks);
-    let swap = tokio::spawn({
-        let state = state.clone();
-        let id = row.id.clone();
-        async move { lifecycle::failover_account_swap(&state, &id, "b", head, generation).await }
-    });
-    entered.await.expect("the failover waits for its locks");
-
-    // A manual restart to `c` ran meanwhile and failed without appending an event.
-    another_operation_completes(&state, &row, |row| {
-        row.tool = "c".into();
-        row.detect_as = "claude".into();
-    })
-    .await;
-    {
-        let mut rows = state.instances.write().await;
-        rows[0].tool = "c".into();
-        rows[0].detect_as = "claude".into();
-    }
-
-    release.send(()).unwrap();
-    swap.await
-        .unwrap()
-        .expect_err("the carry from `c` has nothing to copy");
-
-    let live = state.instances.read().await[0].clone();
-    assert_eq!(live.tool, "c", "the rollback must not write `a` back");
-    let on_disk = crate::session::Storage::open_unwatched(&row.source_profile)
-        .unwrap()
-        .load()
-        .unwrap()
-        .into_iter()
-        .find(|stored| stored.id == row.id)
-        .unwrap();
-    assert_eq!(on_disk.tool, "c");
 }
 
 /// An agent that rejects `initialize` for want of a login fails the launch on the ready
@@ -17922,6 +14303,7 @@ async fn failover_pool_fixture(
         },
         Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         },
     ]
     .iter()
@@ -17992,87 +14374,6 @@ async fn a_target_limited_at_initialize_is_skipped_by_the_next_pass() {
     );
 }
 
-/// A failover held before its pre-launch hooks has released its locks, so a user stop and a
-/// newer restart can launch meanwhile. A limit rejecting that newer launch is the session's own:
-/// it parks the session and wakes the reaper, and the obsolete failover, which never launched,
-/// leaves the newer row alone.
-#[tokio::test]
-#[serial_test::serial]
-async fn a_newer_launch_limited_during_an_old_failover_hook_still_parks() {
-    let (launcher, launches) = rate_limited_then_working_launcher(1);
-    let (state, row, _home, _a, _b, _c) = failover_pool_fixture(launcher).await;
-    let head = state.acp_event_store.highest_seq(&row.id);
-    let generation = row.lifecycle_generation;
-    let (entered, release) =
-        lifecycle::launch_hook_gate::arm(&row.id, lifecycle::launch_hook_gate::Stage::BeforeHooks);
-
-    let old = tokio::spawn({
-        let state = state.clone();
-        let id = row.id.clone();
-        async move { lifecycle::failover_account_swap(&state, &id, "b", head, generation).await }
-    });
-    entered.await.expect("the failover reached its hook");
-
-    let stopped = super::stop_session(
-        axum::extract::State(state.clone()),
-        axum::extract::Path(row.id.clone()),
-    )
-    .await
-    .into_response();
-    assert!(
-        stopped.status().is_success(),
-        "the user stops the pending launch: {}",
-        stopped.status()
-    );
-    let response = lifecycle::prepare_agent_session(
-        state.clone(),
-        row.id.clone(),
-        Ok(None),
-        lifecycle::AgentPreparation::Restart,
-        Some(Arc::new(crate::daemon::RestartSessionBody {
-            tool: Some("c".into()),
-            skip_on_launch: true,
-            ..Default::default()
-        })),
-    )
-    .await;
-    let status = response.status();
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    assert_eq!(
-        launches.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "the newer restart launched, and the limit rejected it: {status} {}",
-        String::from_utf8_lossy(&body)
-    );
-    assert!(
-        state.acp_event_store.highest_seq(&row.id) > head,
-        "the newer launch's limit is published as the session's park"
-    );
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        state.acp_supervisor.rate_limit_parked(),
-    )
-    .await
-    .expect("the reaper is woken for the newer park");
-
-    release.send(()).unwrap();
-    old.await
-        .unwrap()
-        .expect_err("the obsolete failover was superseded");
-    assert_eq!(
-        launches.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "the obsolete failover never launched"
-    );
-    assert_eq!(
-        state.instances.read().await[0].tool,
-        "c",
-        "the obsolete failover must not restore its row over the newer restart"
-    );
-}
-
 /// An owner stop of the workerless parked row that completes before the failover takes its
 /// locks leaves a newer stopped, dormant row. The failover decided on the row before it, so it
 /// neither launches nor consumes that stop.
@@ -18095,6 +14396,7 @@ async fn a_failover_leaves_an_owner_stop_that_landed_before_its_locks() {
     let stopped = super::stop_session(
         axum::extract::State(state.clone()),
         axum::extract::Path(row.id.clone()),
+        axum::body::Bytes::new(),
     )
     .await
     .into_response();
@@ -18131,13 +14433,284 @@ async fn a_failover_with_no_stop_in_between_launches() {
     let (launcher, launches) = rate_limited_then_working_launcher(0);
     let (state, row, _home, _a, _b, _c) = failover_pool_fixture(launcher).await;
     let head = state.acp_event_store.highest_seq(&row.id);
+    another_operation_completes(&state, &row, |row| row.agent_name = Some("a".into())).await;
+    state.instances.write().await[0].agent_name = Some("a".into());
+    let generation = state.instances.read().await[0].lifecycle_generation;
 
-    lifecycle::failover_account_swap(&state, &row.id, "b", head, row.lifecycle_generation)
+    lifecycle::failover_account_swap(&state, &row.id, "b", head, generation)
         .await
         .expect("nothing moved the row");
 
     assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(state.instances.read().await[0].tool, "b");
+    let on_disk = crate::session::Storage::open_unwatched(&row.source_profile)
+        .unwrap()
+        .load()
+        .unwrap()
+        .remove(0);
+    assert_eq!(on_disk.agent_name, None);
+}
+
+/// The pool fixture with `acp.rate_limit_prefer_first_account` on and `limited` accounts
+/// limited for a day.
+async fn preferring_pool_fixture(
+    limited: &[&str],
+) -> (Arc<AppState>, Instance, impl Sized, impl Sized, impl Sized) {
+    let (launcher, _launches) = rate_limited_then_working_launcher(0);
+    preferring_pool_fixture_with(launcher, limited).await
+}
+
+async fn preferring_pool_fixture_with(
+    launcher: crate::acp::supervisor::Launcher,
+    limited: &[&str],
+) -> (Arc<AppState>, Instance, impl Sized, impl Sized, impl Sized) {
+    let (state, row, home, guard_a, guard_b, guard_c) = failover_pool_fixture(launcher).await;
+    crate::session::config::update_config(|c| c.acp.rate_limit_prefer_first_account = true)
+        .unwrap();
+    let now = crate::time::Timestamp::now().as_millis();
+    for account in limited {
+        state.acp_event_store.record_account_limit(
+            &home.join(account).to_string_lossy(),
+            now + 24 * 3_600_000,
+            "weekly",
+            now,
+            false,
+        );
+    }
+    (state, row, guard_a, guard_b, guard_c)
+}
+
+async fn restart_with(
+    state: &Arc<AppState>,
+    id: &str,
+    body: crate::daemon::RestartSessionBody,
+) -> (StatusCode, serde_json::Value) {
+    let response = restart_session(
+        State(state.clone()),
+        Path(id.to_owned()),
+        None,
+        Ok(Some(Json(body))),
+    )
+    .await;
+    let status = response.status();
+    let body = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap_or_default();
+    (status, body)
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_restart_moves_a_pooled_session_to_the_first_free_account_if_any() {
+    for (limited, requested, expected) in [
+        (&["a"][..], None, "b"),
+        (&["a"][..], Some("a"), "b"),
+        (&["a", "b", "c"][..], None, "a"),
+    ] {
+        let (state, row, _a, _b, _c) = preferring_pool_fixture(limited).await;
+        let body = crate::daemon::RestartSessionBody {
+            tool: requested.map(str::to_owned),
+            ..Default::default()
+        };
+
+        let (status, response) = restart_with(&state, &row.id, body).await;
+
+        let case = format!("{limited:?}, {requested:?}");
+        assert!(status.is_success(), "{case}: {status}: {response}");
+        assert_eq!(state.instances.read().await[0].tool, expected, "{case}");
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_start_or_prompt_wake_of_a_sleeping_pooled_session_moves_it() {
+    // (user stop rather than the idle stop, start rather than a prompt wake)
+    for (stopped, start) in [(true, true), (false, false), (true, false)] {
+        let (state, row, _a, _b, _c) = preferring_pool_fixture(&["a"]).await;
+        if stopped {
+            let response = stop_session(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::body::Bytes::new(),
+            )
+            .await
+            .into_response();
+            assert!(response.status().is_success(), "{}", response.status());
+            assert_eq!(state.instances.read().await[0].status, Status::Stopped);
+        } else {
+            crate::session::Storage::new_unwatched(&row.source_profile)
+                .unwrap()
+                .update(|rows, _| {
+                    rows.iter_mut().for_each(Instance::mark_idle_dormant);
+                    Ok(())
+                })
+                .unwrap();
+            state.instances.write().await[0].mark_idle_dormant();
+        }
+
+        if start {
+            let response = start_session(State(state.clone()), Path(row.id.clone()), Ok(None))
+                .await
+                .into_response();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            assert!(status.is_success(), "{status}: {body:?}");
+        } else {
+            let touch = state
+                .session_service
+                .touch_and_wake_on_prompt(&row.id, false)
+                .await;
+            assert!(
+                matches!(
+                    touch,
+                    crate::server::session_service::PromptTouch::Touched { .. }
+                ),
+                "stopped: {stopped}: the prompt did not wake the session"
+            );
+        }
+
+        let case = format!("stopped: {stopped}, start: {start}");
+        assert_eq!(state.instances.read().await[0].tool, "b", "{case}");
+    }
+}
+
+/// A plain restart's move to the first free account, refused by that account for a rate limit,
+/// restarts the session on its own account instead, and the limit is recorded against the
+/// account that refused, never the one the session went back to.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_restart_whose_preferred_account_is_limited_stays_on_its_account() {
+    let (launcher, launches) = rate_limited_then_working_launcher(1);
+    let (state, row, _a, _b, _c) = preferring_pool_fixture_with(launcher, &["a"]).await;
+    let key = |account: &str| {
+        std::fs::canonicalize(dirs::home_dir().unwrap())
+            .unwrap()
+            .join(account)
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    let (status, response) = restart_with(&state, &row.id, Default::default()).await;
+
+    assert!(status.is_success(), "{status}: {response}");
+    assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(state.instances.read().await[0].tool, "a");
+    let on_b = state.acp_event_store.account_state(&key("b")).unwrap();
+    assert!(
+        on_b.window("usage")
+            .is_some_and(|w| w.until_ms > crate::time::Timestamp::now().as_millis()),
+        "the account that refused keeps its limit"
+    );
+    let on_a = state.acp_event_store.account_state(&key("a")).unwrap();
+    assert!(on_a.window("usage").is_none(), "a never saw b's window");
+}
+
+/// Naming one pool account pins the session there; naming the pool's agent frees it again.
+#[tokio::test]
+#[serial_test::serial]
+async fn naming_a_pool_account_pins_the_session_and_naming_its_agent_frees_it() {
+    let (state, row, _a, _b, _c) = preferring_pool_fixture(&[]).await;
+    let row_now = || async { state.instances.read().await[0].clone() };
+
+    for (body, tool, pinned) in [
+        (
+            crate::daemon::RestartSessionBody {
+                tool: Some("c".into()),
+                ..Default::default()
+            },
+            "c",
+            true,
+        ),
+        (Default::default(), "c", true),
+        (account_swap_body(Some("b")), "b", true),
+        (
+            crate::daemon::RestartSessionBody {
+                tool: Some("a".into()),
+                ..Default::default()
+            },
+            "a",
+            false,
+        ),
+    ] {
+        let (status, response) = restart_with(&state, &row.id, body).await;
+        assert!(status.is_success(), "{status}: {response}");
+        let now = row_now().await;
+        assert_eq!((now.tool.as_str(), now.account_pinned), (tool, pinned));
+    }
+    assert!(!lifecycle::account_targets(&row_now().await).is_empty());
+}
+
+/// Freeing a pinned session onto a free account whose conversation copy fails refuses the
+/// restart and leaves the session on its account, still pinned.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_pool_move_that_cannot_carry_the_conversation_leaves_the_session_where_it_was() {
+    let (state, row, _a, _b, _c) = preferring_pool_fixture(&[]).await;
+    let restart_on = |tool: &str| crate::daemon::RestartSessionBody {
+        tool: Some(tool.into()),
+        ..Default::default()
+    };
+    let (status, response) = restart_with(&state, &row.id, restart_on("c")).await;
+    assert!(status.is_success(), "{status}: {response}");
+    let home = dirs::home_dir().unwrap();
+    for account in ["a", "c"] {
+        let _ = std::fs::remove_dir_all(home.join(account).join("projects"));
+    }
+
+    let (status, response) = restart_with(&state, &row.id, restart_on("a")).await;
+
+    assert!(!status.is_success(), "the transcript is gone: {response}");
+    let now = state.instances.read().await[0].clone();
+    assert_eq!((now.tool.as_str(), now.account_pinned), ("c", true));
+}
+
+/// Freeing a pinned session while every account is limited unpins it where it is.
+#[tokio::test]
+#[serial_test::serial]
+async fn freeing_a_pinned_session_with_no_free_account_keeps_its_account() {
+    let (state, row, _a, _b, _c) = preferring_pool_fixture(&["a", "b", "c"]).await;
+    for (tool, pinned) in [("c", true), ("a", false)] {
+        let (status, response) = restart_with(
+            &state,
+            &row.id,
+            crate::daemon::RestartSessionBody {
+                tool: Some(tool.into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(status.is_success(), "{status}: {response}");
+        let now = state.instances.read().await[0].clone();
+        assert_eq!((now.tool.as_str(), now.account_pinned), ("c", pinned));
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_restart_onto_the_pool_from_another_account_starts_on_its_first_free_account() {
+    let (state, row, _a, _b, _c) = preferring_pool_fixture(&["b"]).await;
+    crate::session::config::update_config(|c| {
+        c.acp.rate_limit_failover_accounts = vec!["b".into(), "c".into()];
+    })
+    .unwrap();
+
+    let (status, body) = restart_with(
+        &state,
+        &row.id,
+        crate::daemon::RestartSessionBody {
+            tool: Some("b".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(state.instances.read().await[0].tool, "c");
 }
 
 /// A rate-limit park drops its worker handle but leaves the runner alive. Retiring that runner
@@ -18170,6 +14743,7 @@ async fn a_failover_over_a_leftover_runner_continues_the_interrupted_prompt() {
         },
         Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         },
     ];
     let mut head = state.acp_event_store.highest_seq(&row.id);
@@ -18219,115 +14793,9 @@ async fn a_failover_over_a_leftover_runner_continues_the_interrupted_prompt() {
     );
 }
 
-/// Every other account limited at `initialize`: attempts stop, and the session stays on A's park.
-#[tokio::test]
-#[serial_test::serial]
-async fn an_entirely_limited_pool_is_attempted_once_per_account() {
-    let (launcher, launches) = rate_limited_then_working_launcher(usize::MAX);
-    let (state, row, _home, _a, _b, _c) = failover_pool_fixture(launcher).await;
-    let head = state.acp_event_store.highest_seq(&row.id);
-
-    for _ in 0..4 {
-        reaper_pass(&state, &row.id).await;
-    }
-
-    assert_eq!(
-        launches.load(std::sync::atomic::Ordering::SeqCst),
-        2,
-        "B and C were each tried once, then nothing is left"
-    );
-    assert_eq!(state.acp_event_store.highest_seq(&row.id), head);
-    let live = state.instances.read().await[0].clone();
-    assert_eq!(live.tool, "a");
-    assert!(!live.is_idle_dormant());
-}
-
 async fn project_current(state: &Arc<AppState>) -> Vec<SessionResponse> {
     let workers = state.acp_supervisor.worker_states_snapshot().await;
     project_sessions(state, &workers).await
-}
-
-// The projection reports the caller's worker snapshot, not a fresh read, so a
-// recorded snapshot always matches what was published.
-#[tokio::test]
-#[serial_test::serial]
-async fn project_sessions_reports_the_supplied_worker_snapshot() {
-    let _home = crate::session::test_support::isolate_app_dir();
-    let state = crate::server::test_support::build_test_app_state(vec![Instance::new(
-        "w",
-        "/tmp/projection-worker",
-    )]);
-    let id = state.instances.read().await[0].id.clone();
-    assert!(state
-        .acp_supervisor
-        .worker_states_snapshot()
-        .await
-        .is_empty());
-    let resuming =
-        std::collections::HashMap::from([(id, (crate::daemon::AcpWorkerState::Resuming, None))]);
-    let response = project_sessions(&state, &resuming).await;
-    assert_eq!(
-        response[0].acp_worker_state,
-        crate::daemon::AcpWorkerState::Resuming
-    );
-}
-
-// A projection must resolve each profile's config once, not once per row (#5665).
-#[tokio::test]
-#[serial_test::serial]
-async fn project_sessions_resolves_profile_config_once_per_profile() {
-    let _home = crate::session::test_support::isolate_app_dir();
-    let terminal_rows = |count: usize| -> Vec<Instance> {
-        (0..count)
-            .map(|i| {
-                let mut inst = Instance::new(&format!("row-{i}"), "/tmp/projection-resolves");
-                inst.id = format!("row-{i}");
-                inst.tool = "claude".to_string();
-                inst.source_profile = "projection-resolves".to_string();
-                inst
-            })
-            .collect()
-    };
-    let resolves_for = |rows: Vec<Instance>| async move {
-        let state = crate::server::test_support::build_test_app_state(rows);
-        crate::session::config::profile_config::RESOLVES.with(|n| n.set(0));
-        project_current(&state).await;
-        crate::session::config::profile_config::RESOLVES.with(|n| n.get())
-    };
-    let one = resolves_for(terminal_rows(1)).await;
-    let five = resolves_for(terminal_rows(5)).await;
-    assert!(one >= 1, "the projection must resolve the row's profile");
-    assert_eq!(one, five, "config resolves grew with row count");
-}
-
-// Archived and trashed rows render stopped, so they skip resume availability (#5665).
-#[tokio::test]
-#[serial_test::serial]
-async fn project_sessions_omits_context_resume_for_archived_and_trashed_rows() {
-    let _home = crate::session::test_support::isolate_app_dir();
-    let row = |id: &str| {
-        let mut inst = Instance::new(id, "/tmp/projection-sunk");
-        inst.id = id.to_string();
-        inst.tool = "claude".to_string();
-        inst
-    };
-    let live = row("live");
-    let mut archived = row("archived");
-    archived.archived_at = Some(crate::time::Timestamp::now());
-    let mut trashed = row("trashed");
-    trashed.trashed_at = Some(crate::time::Timestamp::now());
-    let state = crate::server::test_support::build_test_app_state(vec![live, archived, trashed]);
-    let response = project_current(&state).await;
-    let resume = |id: &str| {
-        response
-            .iter()
-            .find(|s| s.id == id)
-            .expect("projected row")
-            .context_resume
-    };
-    assert!(resume("live").is_some());
-    assert_eq!(resume("archived"), None);
-    assert_eq!(resume("trashed"), None);
 }
 
 /// The list says how many messages each daemon queue holds and what it waits on, as a prompt
@@ -18446,6 +14914,7 @@ async fn the_list_projects_each_queues_count_and_what_it_waits_on() {
             };
             let stopped = Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             };
             state.acp_event_store.record(id, 2, &limit).unwrap();
             state.acp_event_store.record(id, 3, &stopped).unwrap();
@@ -18579,6 +15048,7 @@ async fn missing_path_and_branch_refusals_carry_their_code() {
         create_session(
             State(state),
             axum::extract::Query(CreateSessionQuery { wait: None }),
+            None,
             None,
             None,
             axum::http::HeaderMap::new(),
@@ -18782,53 +15252,6 @@ async fn snooze_use_default_refuses_an_unreadable_profile_config() -> anyhow::Re
 }
 
 #[tokio::test]
-async fn snooze_rechecks_the_reservation_on_the_persisted_row() -> anyhow::Result<()> {
-    let _guard = crate::session::test_support::isolate_app_dir();
-    let mut row = Instance::new("snooze-stored-busy", "/tmp/snooze-stored-busy");
-    row.source_profile = "receipt".into();
-    let id = row.id.clone();
-    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-    let storage = Storage::new("receipt", state.file_watch.clone())?;
-    let mut stored = row;
-    stored.try_acquire_lifecycle_reservation(
-        crate::session::LifecycleOperation::Purge,
-        Instance::LIFECYCLE_RESERVATION_TTL,
-        crate::time::Timestamp::now(),
-    )?;
-    storage.update(|rows, _| {
-        rows.push(stored);
-        Ok(())
-    })?;
-    *state.canonical_metadata.write().await =
-        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-    state.runtime.publish(&state).await?;
-    assert!(state.instances.read().await[0]
-        .lifecycle_reservation
-        .is_none());
-
-    let response = update_session_snooze(
-        State(state),
-        Path(id),
-        Ok(Json(UpdateSnoozeBody {
-            minutes: Some(5),
-            use_default: false,
-        })),
-    )
-    .await
-    .into_response();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    assert_eq!(
-        crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
-        Some(crate::daemon::ApiErrorCode::LifecycleLocked)
-    );
-    assert!(storage
-        .load()?
-        .iter()
-        .all(|row| row.snoozed_until.is_none()));
-    Ok(())
-}
-
-#[tokio::test]
 async fn snooze_refuses_while_a_lifecycle_reservation_is_held() -> anyhow::Result<()> {
     let _guard = crate::session::test_support::isolate_app_dir();
     let mut row = Instance::new("snooze-busy", "/tmp/snooze-busy");
@@ -18888,6 +15311,8 @@ async fn snooze_refuses_while_a_lifecycle_reservation_is_held() -> anyhow::Resul
 async fn a_sandboxed_restart_onto_a_host_only_agent_is_refused_before_anything_changes() {
     use std::os::unix::fs::PermissionsExt;
     let home = crate::session::test_support::isolate_app_dir();
+    let _reload = crate::plugin::ReloadRegistryOnDrop;
+    crate::session::test_support::install_host_only_agent_plugin();
     let _unset = crate::session::test_support::EnvGuard::unset(&[
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
@@ -18903,11 +15328,8 @@ async fn a_sandboxed_restart_onto_a_host_only_agent_is_refused_before_anything_c
         c.sandbox.shared_credential = crate::session::config::SharedCredentialMode::SeparateLogin;
         // A login-bound target makes the sandbox admission resolve the hook for it.
         c.session
-            .agent_command_override
-            .insert("settl".into(), "claude".into());
-        c.session
             .agent_detect_as
-            .insert("settl".into(), "claude".into());
+            .insert("hostplug".into(), "claude".into());
     })
     .unwrap();
     let bin = tempfile::tempdir().unwrap();
@@ -18937,6 +15359,7 @@ async fn a_sandboxed_restart_onto_a_host_only_agent_is_refused_before_anything_c
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
         container_workdir: None,
+        workspace_root_identity: None,
     });
     crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
     let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
@@ -18948,7 +15371,7 @@ async fn a_sandboxed_restart_onto_a_host_only_agent_is_refused_before_anything_c
         Ok(None),
         lifecycle::AgentPreparation::Restart,
         Some(Arc::new(crate::daemon::RestartSessionBody {
-            tool: Some("settl".into()),
+            tool: Some("hostplug".into()),
             ..Default::default()
         })),
     )
@@ -18959,7 +15382,7 @@ async fn a_sandboxed_restart_onto_a_host_only_agent_is_refused_before_anything_c
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["error"], "host_only_agent_in_sandbox");
-    assert!(body["message"].as_str().unwrap().contains("settl"));
+    assert!(body["message"].as_str().unwrap().contains("hostplug"));
     assert!(
         !marker.exists(),
         "the before_start hook ran before the refusal"
@@ -18975,7 +15398,7 @@ async fn a_sandboxed_restart_onto_a_host_only_agent_is_refused_before_anything_c
     let mut unsandboxed = row.clone();
     unsandboxed.sandbox_info = None;
     let body = crate::daemon::RestartSessionBody {
-        tool: Some("settl".into()),
+        tool: Some("hostplug".into()),
         ..Default::default()
     };
     assert!(lifecycle::host_only_refusal(&row, &body).is_some());
@@ -18986,6 +15409,8 @@ async fn a_sandboxed_restart_onto_a_host_only_agent_is_refused_before_anything_c
 #[serial_test::serial]
 async fn a_worktree_restart_onto_a_host_only_agent_is_refused_before_anything_changes() {
     let _home = crate::session::test_support::isolate_app_dir();
+    let _reload = crate::plugin::ReloadRegistryOnDrop;
+    crate::session::test_support::install_host_only_agent_plugin();
     let project = tempfile::tempdir().unwrap();
     let marker = project.path().join("hook-ran");
     crate::session::config::update_config(|c| {
@@ -19013,7 +15438,7 @@ async fn a_worktree_restart_onto_a_host_only_agent_is_refused_before_anything_ch
         Ok(None),
         lifecycle::AgentPreparation::Restart,
         Some(Arc::new(crate::daemon::RestartSessionBody {
-            tool: Some("settl".into()),
+            tool: Some("hostplug".into()),
             ..Default::default()
         })),
     )
@@ -19032,71 +15457,6 @@ async fn a_worktree_restart_onto_a_host_only_agent_is_refused_before_anything_ch
     assert_eq!(state.instances.read().await[0].tool, "claude");
 }
 
-#[cfg(unix)]
-#[tokio::test]
-#[serial_test::serial]
-async fn a_shelved_row_restarted_onto_a_host_only_agent_gets_the_shelved_refusal() {
-    let _home = crate::session::test_support::isolate_app_dir();
-    let project = tempfile::tempdir().unwrap();
-    for (shelve, sandboxed, code) in [
-        (
-            Instance::archive as fn(&mut Instance),
-            true,
-            "session_archived",
-        ),
-        (Instance::trash, false, "session_trashed"),
-    ] {
-        let mut row = Instance::new("shelved-host-only", project.path().to_str().unwrap());
-        row.source_profile = "default".into();
-        row.tool = "claude".into();
-        row.status = Status::Stopped;
-        if sandboxed {
-            row.sandbox_info = Some(crate::session::SandboxInfo {
-                provider: None,
-                enabled: true,
-                container_id: None,
-                image: "ubuntu:latest".to_string(),
-                container_name: "shelved-host-only-test".to_string(),
-                extra_env: None,
-                custom_instruction: None,
-                before_start_env: Vec::new(),
-                before_start_hook_env: Vec::new(),
-                container_workdir: None,
-            });
-        } else {
-            row.worktree_info = Some(crate::session::WorktreeInfo {
-                branch: "feature".into(),
-                main_repo_path: project.path().to_string_lossy().into_owned(),
-                managed_by_aoe: true,
-                created_at: crate::time::Timestamp::now(),
-                base_branch: None,
-            });
-        }
-        shelve(&mut row);
-        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
-        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-
-        let response = lifecycle::prepare_agent_session(
-            state.clone(),
-            row.id.clone(),
-            Ok(None),
-            lifecycle::AgentPreparation::Restart,
-            Some(Arc::new(crate::daemon::RestartSessionBody {
-                tool: Some("settl".into()),
-                ..Default::default()
-            })),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::CONFLICT, "{code}");
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["error"], code, "{body}");
-    }
-}
-
 #[tokio::test]
 #[serial_test::serial]
 async fn a_host_only_agent_declared_after_the_early_check_is_refused_under_the_locks() {
@@ -19104,21 +15464,7 @@ async fn a_host_only_agent_declared_after_the_early_check_is_refused_under_the_l
     let home = crate::session::test_support::isolate_app_dir();
     let _reload = crate::plugin::ReloadRegistryOnDrop;
     let project = tempfile::tempdir().unwrap();
-    crate::session::test_support::install_agent_plugin(
-        "acme.host-only",
-        r#"id = "acme.host-only"
-name = "Host only"
-version = "1.0.0"
-api_version = 21
-
-[[agent_integrations]]
-tool = "hostplug"
-command = "hostplug"
-
-[agent_integrations.launch]
-host_only = true
-"#,
-    );
+    crate::session::test_support::install_host_only_agent_plugin();
     // The early check sees an override, so `hostplug` is not host-only yet.
     crate::session::config::update_config(|c| {
         c.session
@@ -19153,6 +15499,7 @@ host_only = true
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
         container_workdir: None,
+        workspace_root_identity: None,
     });
     crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
     let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
@@ -19218,21 +15565,7 @@ async fn a_host_only_agent_declared_after_the_early_check_leaves_a_structured_wo
     let home = crate::session::test_support::isolate_app_dir();
     let _reload = crate::plugin::ReloadRegistryOnDrop;
     let project = tempfile::tempdir().unwrap();
-    crate::session::test_support::install_agent_plugin(
-        "acme.host-only",
-        r#"id = "acme.host-only"
-name = "Host only"
-version = "1.0.0"
-api_version = 21
-
-[[agent_integrations]]
-tool = "hostplug"
-command = "hostplug"
-
-[agent_integrations.launch]
-host_only = true
-"#,
-    );
+    crate::session::test_support::install_host_only_agent_plugin();
     // The early check sees an override, so `hostplug` is not host-only yet.
     crate::session::config::update_config(|c| {
         c.session
@@ -19268,6 +15601,7 @@ host_only = true
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
         container_workdir: None,
+        workspace_root_identity: None,
     });
     crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
     let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
@@ -19331,405 +15665,6 @@ host_only = true
     drop(home);
 }
 
-#[cfg(unix)]
-#[tokio::test]
-#[serial_test::serial]
-async fn a_host_only_agent_declared_after_a_structured_teardown_reports_the_stopped_worker() {
-    use std::os::unix::fs::PermissionsExt;
-    let home = crate::session::test_support::isolate_app_dir();
-    let _reload = crate::plugin::ReloadRegistryOnDrop;
-    let project = tempfile::tempdir().unwrap();
-    crate::session::test_support::install_agent_plugin(
-        "acme.host-only",
-        r#"id = "acme.host-only"
-name = "Host only"
-version = "1.0.0"
-api_version = 21
-
-[[agent_integrations]]
-tool = "hostplug"
-command = "hostplug"
-
-[agent_integrations.launch]
-host_only = true
-"#,
-    );
-    // The early check sees an override, so `hostplug` is not host-only yet.
-    crate::session::config::update_config(|c| {
-        c.session
-            .agent_command_override
-            .insert("hostplug".into(), "true".into());
-    })
-    .unwrap();
-    let bin = tempfile::tempdir().unwrap();
-    for binary in ["docker", "podman", "container"] {
-        let script = bin.path().join(binary);
-        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let _path = crate::session::test_support::path_prepended(bin.path());
-    let marker = project.path().join("hook-ran");
-    crate::session::config::update_config(|c| {
-        c.host_hooks.before_start = vec![format!("touch '{}'", marker.display())];
-    })
-    .unwrap();
-    let mut row = Instance::new("host-only-structured", project.path().to_str().unwrap());
-    row.source_profile = "default".into();
-    row.tool = "claude".into();
-    row.view = crate::session::View::Structured;
-    row.status = Status::Idle;
-    row.sandbox_info = Some(crate::session::SandboxInfo {
-        provider: None,
-        enabled: true,
-        container_id: Some("host-only-structured-container".into()),
-        image: "ubuntu:latest".to_string(),
-        container_name: "host-only-structured-test".to_string(),
-        extra_env: None,
-        custom_instruction: None,
-        before_start_env: Vec::new(),
-        before_start_hook_env: Vec::new(),
-        container_workdir: None,
-    });
-    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
-    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-
-    state.acp_supervisor.test_insert_worker(&row.id).await;
-    let (entered, release) = lifecycle::launch_hook_gate::arm(
-        &row.id,
-        lifecycle::launch_hook_gate::Stage::AfterTeardown,
-    );
-    let restart = tokio::spawn({
-        let state = state.clone();
-        let id = row.id.clone();
-        async move {
-            lifecycle::prepare_agent_session(
-                state,
-                id,
-                Ok(None),
-                lifecycle::AgentPreparation::Restart,
-                Some(Arc::new(crate::daemon::RestartSessionBody {
-                    tool: Some("hostplug".into()),
-                    ..Default::default()
-                })),
-            )
-            .await
-        }
-    });
-    entered
-        .await
-        .expect("the restart waits after stopping its worker");
-    crate::session::config::update_config(|c| {
-        c.session.agent_command_override.remove("hostplug");
-    })
-    .unwrap();
-    release.send(()).unwrap();
-
-    let response = restart.await.unwrap();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(body["error"], "host_only_agent_worker_stopped");
-    let message = body["message"].as_str().unwrap();
-    assert!(!message.contains("Nothing changed"), "{message}");
-    assert_ne!(
-        state.acp_supervisor.worker_state(&row.id).await,
-        crate::daemon::AcpWorkerState::Running,
-        "the worker should have been stopped"
-    );
-    assert!(!marker.exists(), "the before_start hook ran");
-    assert_eq!(state.instances.read().await[0].tool, "claude");
-    drop(home);
-}
-
-#[cfg(unix)]
-#[tokio::test]
-#[serial_test::serial]
-async fn a_host_only_agent_declared_after_the_early_check_keeps_a_structured_stop() {
-    use std::os::unix::fs::PermissionsExt;
-    for (label, status, dormant) in [
-        ("stopped", Status::Stopped, false),
-        ("dormant", Status::Idle, true),
-    ] {
-        let home = crate::session::test_support::isolate_app_dir();
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let project = tempfile::tempdir().unwrap();
-        crate::session::test_support::install_agent_plugin(
-            "acme.host-only",
-            r#"id = "acme.host-only"
-name = "Host only"
-version = "1.0.0"
-api_version = 21
-
-[[agent_integrations]]
-tool = "hostplug"
-command = "hostplug"
-
-[agent_integrations.launch]
-host_only = true
-"#,
-        );
-        // The early check sees an override, so `hostplug` is not host-only yet.
-        crate::session::config::update_config(|c| {
-            c.session
-                .agent_command_override
-                .insert("hostplug".into(), "true".into());
-        })
-        .unwrap();
-        let bin = tempfile::tempdir().unwrap();
-        for binary in ["docker", "podman", "container"] {
-            let script = bin.path().join(binary);
-            std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let _path = crate::session::test_support::path_prepended(bin.path());
-        let mut row = Instance::new("host-only-stop", project.path().to_str().unwrap());
-        row.source_profile = "default".into();
-        row.tool = "claude".into();
-        row.view = crate::session::View::Structured;
-        row.status = status;
-        row.idle_dormant_since = dormant.then(crate::time::Timestamp::now);
-        row.sandbox_info = Some(crate::session::SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: Some("host-only-stop-container".into()),
-            image: "ubuntu:latest".to_string(),
-            container_name: "host-only-stop-test".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-        });
-        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
-        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        std::fs::write(
-            crate::process::worker_registry::workers_dir()
-                .unwrap()
-                .join(format!("{}.stop", row.id)),
-            br#"{"pid":1,"generation":1,"token":"stop-token"}"#,
-        )
-        .unwrap();
-        let intent_before = crate::process::worker_registry::stop_intent(&row.id)
-            .unwrap()
-            .expect("the seeded stop intent");
-
-        let (entered, release) = lifecycle::launch_hook_gate::arm(
-            &row.id,
-            lifecycle::launch_hook_gate::Stage::BeforeLocks,
-        );
-        let restart = tokio::spawn({
-            let state = state.clone();
-            let id = row.id.clone();
-            async move {
-                lifecycle::prepare_agent_session(
-                    state,
-                    id,
-                    Ok(None),
-                    lifecycle::AgentPreparation::Restart,
-                    Some(Arc::new(crate::daemon::RestartSessionBody {
-                        tool: Some("hostplug".into()),
-                        ..Default::default()
-                    })),
-                )
-                .await
-            }
-        });
-        entered.await.expect("the restart waits for its locks");
-        crate::session::config::update_config(|c| {
-            c.session.agent_command_override.remove("hostplug");
-        })
-        .unwrap();
-        release.send(()).unwrap();
-
-        let response = restart.await.unwrap();
-        assert_eq!(response.status(), StatusCode::CONFLICT, "{label}");
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["error"], "host_only_agent_in_sandbox", "{label}");
-        assert!(
-            body["message"]
-                .as_str()
-                .unwrap()
-                .contains("Nothing changed"),
-            "{label}: {body}"
-        );
-        assert_eq!(
-            crate::process::worker_registry::stop_intent(&row.id)
-                .unwrap()
-                .as_ref(),
-            Some(&intent_before),
-            "{label}: the stop was consumed"
-        );
-        let stored = crate::session::Storage::open_unwatched("default")
-            .unwrap()
-            .load()
-            .unwrap();
-        assert_eq!(stored[0].status, status, "{label}");
-        assert_eq!(stored[0].idle_dormant_since.is_some(), dormant, "{label}");
-        assert_eq!(stored[0].tool, "claude", "{label}");
-        drop(home);
-    }
-}
-
-#[cfg(unix)]
-#[tokio::test]
-#[serial_test::serial]
-async fn a_host_only_agent_declared_after_the_early_check_keeps_a_stop_after_retirement() {
-    use lifecycle::launch_hook_gate::Stage;
-    use std::os::unix::fs::PermissionsExt;
-    for (label, stage, status, dormant) in [
-        (
-            "stopped after retirement",
-            Stage::AfterResumeRetirement,
-            Status::Stopped,
-            false,
-        ),
-        (
-            "dormant after retirement",
-            Stage::AfterResumeRetirement,
-            Status::Idle,
-            true,
-        ),
-        (
-            "stopped before reservation",
-            Stage::BeforeReservation,
-            Status::Stopped,
-            false,
-        ),
-        (
-            "dormant before reservation",
-            Stage::BeforeReservation,
-            Status::Idle,
-            true,
-        ),
-    ] {
-        let home = crate::session::test_support::isolate_app_dir();
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let project = tempfile::tempdir().unwrap();
-        crate::session::test_support::install_agent_plugin(
-            "acme.host-only",
-            r#"id = "acme.host-only"
-name = "Host only"
-version = "1.0.0"
-api_version = 21
-
-[[agent_integrations]]
-tool = "hostplug"
-command = "hostplug"
-
-[agent_integrations.launch]
-host_only = true
-"#,
-        );
-        // The early check sees an override, so `hostplug` is not host-only yet.
-        crate::session::config::update_config(|c| {
-            c.session
-                .agent_command_override
-                .insert("hostplug".into(), "true".into());
-        })
-        .unwrap();
-        let bin = tempfile::tempdir().unwrap();
-        for binary in ["docker", "podman", "container"] {
-            let script = bin.path().join(binary);
-            std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let _path = crate::session::test_support::path_prepended(bin.path());
-        let mut row = Instance::new("host-only-wait", project.path().to_str().unwrap());
-        row.source_profile = "default".into();
-        row.tool = "claude".into();
-        row.view = crate::session::View::Structured;
-        row.status = status;
-        row.idle_dormant_since = dormant.then(crate::time::Timestamp::now);
-        row.sandbox_info = Some(crate::session::SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: Some("host-only-wait-container".into()),
-            image: "ubuntu:latest".to_string(),
-            container_name: "host-only-wait-test".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-        });
-        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
-        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        std::fs::write(
-            crate::process::worker_registry::workers_dir()
-                .unwrap()
-                .join(format!("{}.stop", row.id)),
-            br#"{"pid":1,"generation":1,"token":"stop-token"}"#,
-        )
-        .unwrap();
-        let intent_before = crate::process::worker_registry::stop_intent(&row.id)
-            .unwrap()
-            .expect("the seeded stop intent");
-
-        let (entered, release) = lifecycle::launch_hook_gate::arm(&row.id, stage);
-        let restart = tokio::spawn({
-            let state = state.clone();
-            let id = row.id.clone();
-            async move {
-                lifecycle::prepare_agent_session(
-                    state,
-                    id,
-                    Ok(None),
-                    lifecycle::AgentPreparation::Restart,
-                    Some(Arc::new(crate::daemon::RestartSessionBody {
-                        tool: Some("hostplug".into()),
-                        ..Default::default()
-                    })),
-                )
-                .await
-            }
-        });
-        entered.await.expect("the restart waits at the stage");
-        crate::session::config::update_config(|c| {
-            c.session.agent_command_override.remove("hostplug");
-        })
-        .unwrap();
-        release.send(()).unwrap();
-
-        let response = restart.await.unwrap();
-        assert_eq!(response.status(), StatusCode::CONFLICT, "{label}");
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["error"], "host_only_agent_in_sandbox", "{label}");
-        assert!(
-            body["message"]
-                .as_str()
-                .unwrap()
-                .contains("Nothing changed"),
-            "{label}: {body}"
-        );
-        assert_eq!(
-            crate::process::worker_registry::stop_intent(&row.id)
-                .unwrap()
-                .as_ref(),
-            Some(&intent_before),
-            "{label}: the stop was consumed"
-        );
-        let stored = crate::session::Storage::open_unwatched("default")
-            .unwrap()
-            .load()
-            .unwrap();
-        assert_eq!(stored[0].status, status, "{label}");
-        assert_eq!(stored[0].idle_dormant_since.is_some(), dormant, "{label}");
-        assert_eq!(stored[0].tool, "claude", "{label}");
-        drop(home);
-    }
-}
-
 /// A peer shelves the stored row after the early check, while the restart waits for its locks.
 #[cfg(unix)]
 async fn shelved_after_the_early_check_gets_the_shelved_refusal(structured: bool) {
@@ -19741,21 +15676,7 @@ async fn shelved_after_the_early_check_gets_the_shelved_refusal(structured: bool
         let home = crate::session::test_support::isolate_app_dir();
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let project = tempfile::tempdir().unwrap();
-        crate::session::test_support::install_agent_plugin(
-            "acme.host-only",
-            r#"id = "acme.host-only"
-name = "Host only"
-version = "1.0.0"
-api_version = 21
-
-[[agent_integrations]]
-tool = "hostplug"
-command = "hostplug"
-
-[agent_integrations.launch]
-host_only = true
-"#,
-        );
+        crate::session::test_support::install_host_only_agent_plugin();
         // The early check sees an override, so `hostplug` is not host-only yet.
         crate::session::config::update_config(|c| {
             c.session
@@ -19790,6 +15711,7 @@ host_only = true
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
             container_workdir: None,
+            workspace_root_identity: None,
         });
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
@@ -19849,4 +15771,543 @@ async fn a_structured_row_shelved_after_the_early_check_gets_the_shelved_refusal
 #[serial_test::serial]
 async fn a_terminal_row_shelved_after_the_early_check_gets_the_shelved_refusal() {
     shelved_after_the_early_check_gets_the_shelved_refusal(false).await;
+}
+
+/// A restart that replaces the arguments supplies a startup prompt only its launch can
+/// deliver. When the pre-launch hook fails the launch never starts, so the replacement is
+/// not recorded as delivered: the row keeps the arguments its conversation last ran with and
+/// retrying the same body still owes the prompt.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_restart_that_fails_before_its_launch_keeps_a_replaced_command_owed() -> anyhow::Result<()>
+{
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _shell = crate::session::test_support::EnvGuard::set(&[("SHELL", which::which("sh")?)]);
+    crate::session::config::update_config(|c| {
+        c.host_hooks.before_session = vec!["exit 7".into()];
+    })?;
+    let project = tempfile::tempdir()?;
+    let profile = crate::session::config::effective_profile("");
+    let bin = tempfile::tempdir()?;
+    let _path = crate::session::test_support::install_login_shell_path_command(
+        bin.path(),
+        "omp",
+        "#!/bin/sh\nexit 0\n",
+    );
+    let mut row = Instance::new("owed command", project.path().to_str().unwrap());
+    row.id = "owed-command".into();
+    row.source_profile = profile.clone();
+    row.tool = "omp".into();
+    row.command = "omp --model haiku".into();
+    row.status = Status::Stopped;
+    crate::server::test_support::seed_instances_on_disk_for_test(&profile, vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    for attempt in 1..=2 {
+        let body = crate::daemon::RestartSessionBody {
+            command_override: Some("omp --model haiku fix-the-parser".into()),
+            ..Default::default()
+        };
+        let response = restart_session(
+            State(state.clone()),
+            Path(row.id.clone()),
+            None,
+            Ok(Some(Json(body))),
+        )
+        .await
+        .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "attempt {attempt}: the failing pre-launch hook fails the launch: {body}"
+        );
+        assert_eq!(body["error"], "start_failed", "attempt {attempt}: {body}");
+        let stored = crate::session::Storage::open_unwatched(&profile)?.load()?;
+        let stored = stored.iter().find(|row| row.id == "owed-command").unwrap();
+        assert_eq!(
+            stored.command, "omp --model haiku",
+            "attempt {attempt} recorded a prompt no launch delivered"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_restart_that_fails_before_its_launch_keeps_the_prompt_owed() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _shell = crate::session::test_support::EnvGuard::set(&[("SHELL", which::which("sh")?)]);
+    crate::session::config::update_config(|c| {
+        c.host_hooks.before_session = vec!["exit 7".into()];
+    })?;
+    let project = tempfile::tempdir()?;
+    let profile = crate::session::config::effective_profile("");
+    let bin = tempfile::tempdir()?;
+    let _path = crate::session::test_support::install_login_shell_path_command(
+        bin.path(),
+        "omp",
+        "#!/bin/sh\nexit 0\n",
+    );
+    let mut row = Instance::new("owed prompt", project.path().to_str().unwrap());
+    row.id = "owed-prompt".into();
+    row.source_profile = profile.clone();
+    row.tool = "omp".into();
+    row.extra_args = "--model haiku".into();
+    row.status = Status::Stopped;
+    crate::server::test_support::seed_instances_on_disk_for_test(&profile, vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    for attempt in 1..=2 {
+        let body = crate::daemon::RestartSessionBody {
+            extra_args: Some("--model haiku fix-the-parser".into()),
+            ..Default::default()
+        };
+        let response = restart_session(
+            State(state.clone()),
+            Path(row.id.clone()),
+            None,
+            Ok(Some(Json(body))),
+        )
+        .await
+        .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "attempt {attempt}: the failing pre-launch hook fails the launch: {body}"
+        );
+        assert_eq!(body["error"], "start_failed", "attempt {attempt}: {body}");
+        let stored = crate::session::Storage::open_unwatched(&profile)?.load()?;
+        let stored = stored.iter().find(|row| row.id == "owed-prompt").unwrap();
+        assert_eq!(
+            stored.extra_args, "--model haiku",
+            "attempt {attempt} recorded a prompt no launch delivered"
+        );
+    }
+    Ok(())
+}
+
+/// Only an OMP launch reads a positional word as a turn, so a restart of another agent keeps
+/// the arguments it admitted: its option values are not startup prompts, and a launch that
+/// never starts must not put the previous setting back.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_failed_restart_of_another_agent_keeps_its_admitted_arguments() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _shell = crate::session::test_support::EnvGuard::set(&[("SHELL", which::which("sh")?)]);
+    crate::session::config::update_config(|c| {
+        c.host_hooks.before_session = vec!["exit 7".into()];
+    })?;
+    let project = tempfile::tempdir()?;
+    let profile = crate::session::config::effective_profile("");
+    let bin = tempfile::tempdir()?;
+    let _path = crate::session::test_support::install_login_shell_path_command(
+        bin.path(),
+        "codex",
+        "#!/bin/sh\nexit 0\n",
+    );
+    let mut row = Instance::new("codex sandbox", project.path().to_str().unwrap());
+    row.id = "codex-sandbox".into();
+    row.source_profile = profile.clone();
+    row.tool = "codex".into();
+    row.extra_args = "-s read-only".into();
+    row.status = Status::Stopped;
+    crate::server::test_support::seed_instances_on_disk_for_test(&profile, vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    let body = crate::daemon::RestartSessionBody {
+        extra_args: Some("-s workspace-write".into()),
+        ..Default::default()
+    };
+    let response = restart_session(
+        State(state.clone()),
+        Path(row.id.clone()),
+        None,
+        Ok(Some(Json(body))),
+    )
+    .await
+    .into_response();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "the failing pre-launch hook fails the launch: {body}"
+    );
+    assert_eq!(body["error"], "start_failed", "{body}");
+    let stored = crate::session::Storage::open_unwatched(&profile)?.load()?;
+    let stored = stored.iter().find(|row| row.id == "codex-sandbox").unwrap();
+    assert_eq!(
+        stored.extra_args, "-s workspace-write",
+        "a failed launch put back an option value as if it were an undelivered turn"
+    );
+    Ok(())
+}
+
+/// A restart that replaces the arguments records them before discarding the old sandbox
+/// container, so a failed discard also never ran the OMP prompt: the replacement must be put
+/// back and a retry of the same body must still owe it.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_restart_whose_container_discard_fails_keeps_the_prompt_owed() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })?;
+    let bin = tempfile::tempdir()?;
+    let calls = bin.path().join("runtime-calls");
+    // Removal fails for a reason other than the container being absent, so the restart stops
+    // before it launches anything.
+    for binary in ["docker", "podman", "container"] {
+        let script = bin.path().join(binary);
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$1\" = rm ]; then echo 'permission denied' >&2; exit 1; fi\n\
+                 case \"$*\" in \"image inspect\"*) exit 0;; *inspect*) echo 'Error: No such container (container not found)' >&2; exit 1;; esac\n\
+                 exit 0\n",
+                calls.display()
+            ),
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let _path = crate::session::test_support::path_prepended(bin.path());
+    let _omp = crate::session::test_support::install_login_shell_path_command(
+        bin.path(),
+        "omp",
+        "#!/bin/sh\nexit 0\n",
+    );
+    let project = tempfile::tempdir()?;
+    let profile = crate::session::config::effective_profile("");
+    let mut row = Instance::new("owed discard", project.path().to_str().unwrap());
+    row.id = "owed-discard".into();
+    row.source_profile = profile.clone();
+    row.tool = "omp".into();
+    row.extra_args = "--model haiku".into();
+    row.status = Status::Stopped;
+    row.sandbox_info = Some(crate::session::SandboxInfo {
+        provider: None,
+        enabled: true,
+        container_id: None,
+        image: "ubuntu:latest".to_string(),
+        container_name: "owed-discard".to_string(),
+        extra_env: None,
+        custom_instruction: None,
+        before_start_env: Vec::new(),
+        before_start_hook_env: Vec::new(),
+        container_workdir: None,
+        workspace_root_identity: None,
+    });
+    crate::server::test_support::seed_instances_on_disk_for_test(&profile, vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    let container = crate::containers::DockerContainer::from_session_id(&row.id).name;
+    for attempt in 1..=2 {
+        let _ = std::fs::remove_file(&calls);
+        let body = crate::daemon::RestartSessionBody {
+            extra_args: Some("--model haiku fix-the-parser".into()),
+            discard_sandbox_container: true,
+            ..Default::default()
+        };
+        let response = restart_session(
+            State(state.clone()),
+            Path(row.id.clone()),
+            None,
+            Ok(Some(Json(body))),
+        )
+        .await
+        .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "attempt {attempt}: the failed discard fails the restart: {body}"
+        );
+        assert_eq!(body["error"], "start_failed", "attempt {attempt}: {body}");
+        let log = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            log.lines()
+                .any(|line| line.starts_with("rm ") && line.ends_with(&container)),
+            "attempt {attempt}: the restart reached the failing container discard: {log}"
+        );
+        let stored = crate::session::Storage::open_unwatched(&profile)?.load()?;
+        let stored = stored.iter().find(|row| row.id == "owed-discard").unwrap();
+        assert_eq!(
+            stored.extra_args, "--model haiku",
+            "attempt {attempt} recorded a prompt no launch delivered"
+        );
+    }
+    Ok(())
+}
+
+/// A cross-profile restart records the replacement as it moves the row, before it takes the
+/// destination's lifecycle lock. A launch that stops there delivered no turn, so the
+/// destination row must keep the arguments its conversation last ran with.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_restart_whose_destination_lock_fails_keeps_the_prompt_owed() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _shell = crate::session::test_support::EnvGuard::set(&[("SHELL", which::which("sh")?)]);
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })?;
+    // Before the second profile exists: creating one makes it the default profile.
+    let profile = crate::session::config::effective_profile("");
+    crate::session::create_profile("destination")?;
+    crate::server::test_support::seed_instances_on_disk_for_test("destination", Vec::new());
+    let project = tempfile::tempdir()?;
+    let bin = tempfile::tempdir()?;
+    let _path = crate::session::test_support::install_login_shell_path_command(
+        bin.path(),
+        "omp",
+        "#!/bin/sh\nexit 0\n",
+    );
+    let mut row = Instance::new("owed move", project.path().to_str().unwrap());
+    row.id = "owed-move".into();
+    row.source_profile = profile.clone();
+    row.tool = "omp".into();
+    row.extra_args = "--model haiku".into();
+    row.status = Status::Stopped;
+    crate::server::test_support::seed_instances_on_disk_for_test(&profile, vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    // A directory where the destination's lifecycle lock belongs makes opening it fail, so
+    // the restart stops after the move and before anything could deliver the turn.
+    let blocked = crate::session::get_profile_dir_path("destination")?
+        .join(".instance-lifecycle-owed-move.lock");
+    std::fs::create_dir(&blocked)?;
+
+    let body = crate::daemon::RestartSessionBody {
+        profile: Some("destination".into()),
+        extra_args: Some("--model haiku fix-the-parser".into()),
+        ..Default::default()
+    };
+    let response = restart_session(
+        State(state.clone()),
+        Path(row.id.clone()),
+        None,
+        Ok(Some(Json(body))),
+    )
+    .await
+    .into_response();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "the blocked destination lock fails the restart: {body}"
+    );
+    let stored = crate::session::Storage::open_unwatched("destination")?.load()?;
+    let stored = stored
+        .iter()
+        .find(|row| row.id == "owed-move")
+        .expect("the restart moved the row");
+    assert_eq!(
+        stored.extra_args, "--model haiku",
+        "the restart recorded a prompt no launch delivered"
+    );
+    Ok(())
+}
+
+async fn surfaces_body(
+    state: &std::sync::Arc<AppState>,
+    id: String,
+) -> (StatusCode, serde_json::Value) {
+    let response = session_surfaces(State(state.clone()), Path(id))
+        .await
+        .into_response();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let value = if body.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&body).unwrap()
+    };
+    (status, value)
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn surfaces_follow_the_runtime_and_refuse_an_unknown_id() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut pane = Instance::new("surfaces pane", "/tmp");
+    pane.source_profile = "default".into();
+    let mut worker = Instance::new("surfaces worker", "/tmp");
+    worker.view = crate::session::View::Structured;
+    worker.source_profile = "default".into();
+    let state =
+        crate::server::test_support::build_test_app_state(vec![pane.clone(), worker.clone()]);
+
+    let (status, body) = surfaces_body(&state, pane.id.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["runtime"], "pane", "{body}");
+    assert_eq!(body["terminal"]["keys"], true, "{body}");
+    // No integration in this fixture owns replies, so the pane offers none.
+    assert_eq!(body["structured"]["approvals"], "none", "{body}");
+    assert_eq!(body["structured"]["transcript"], "none", "{body}");
+
+    let (status, body) = surfaces_body(&state, worker.id.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["runtime"], "worker", "{body}");
+    assert_eq!(body["terminal"], serde_json::Value::Null, "{body}");
+    assert_eq!(body["structured"]["approvals"], "control", "{body}");
+
+    let (status, _) = surfaces_body(&state, "missing".into()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn stop_session_if_highest_seq_and_initiator() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    // Structured stops settle through migration admission, which needs a known lineage.
+    crate::session::test_support::mark_fork_lineage(&crate::session::get_app_dir().unwrap());
+    let mut inst = Instance::new("stop-if-6765", "/tmp/stop-if-6765");
+    inst.view = crate::session::View::Structured;
+    inst.status = Status::Idle;
+    inst.source_profile = "stop-if-6765".into();
+    let id = inst.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
+    let storage = Storage::new("stop-if-6765", state.file_watch.clone()).expect("storage");
+    storage
+        .update(|rows, _| {
+            rows.push(inst);
+            Ok(())
+        })
+        .expect("seed committed row");
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)
+            .expect("load profiles")
+            .metadata;
+    state
+        .runtime
+        .publish(&state)
+        .await
+        .expect("publish runtime");
+    // Seed two events so highest_seq == 2.
+    state
+        .acp_event_store
+        .record(&id, 1, &crate::acp::state::test_support::prompt("hello"))
+        .expect("record 1");
+    state
+        .acp_event_store
+        .record(
+            &id,
+            2,
+            &crate::acp::Event::Stopped {
+                reason: "prompt_complete".into(),
+                initiator: None,
+            },
+        )
+        .expect("record 2");
+    state
+        .acp_supervisor
+        .hydrate_seqs(state.acp_event_store.all_session_seqs());
+
+    // 1. Both if_turn_seq and if_highest_seq -> 400 invalid_body.
+    let resp = stop_session(
+        State(std::sync::Arc::clone(&state)),
+        Path(id.clone()),
+        axum::body::Bytes::from_static(br#"{"if_turn_seq":1,"if_highest_seq":2}"#),
+    )
+    .await
+    .into_response();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Empty initiator -> 400 invalid_body.
+    let resp = stop_session(
+        State(std::sync::Arc::clone(&state)),
+        Path(id.clone()),
+        axum::body::Bytes::from_static(br#"{"initiator":"   "}"#),
+    )
+    .await
+    .into_response();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Stale if_highest_seq -> 409 stale_target, session unchanged.
+    let resp = stop_session(
+        State(std::sync::Arc::clone(&state)),
+        Path(id.clone()),
+        axum::body::Bytes::from_static(br#"{"if_highest_seq":1}"#),
+    )
+    .await
+    .into_response();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("read stale body");
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("parse stale json");
+    assert_eq!(json["error"], "stale_target");
+    assert_eq!(json["highest_seq"], 2);
+
+    // A seq allocated but not persisted must also refuse the stop.
+    state.acp_supervisor.hydrate_seqs([(id.clone(), 3)]);
+    let resp = stop_session(
+        State(std::sync::Arc::clone(&state)),
+        Path(id.clone()),
+        axum::body::Bytes::from_static(br#"{"if_highest_seq":2}"#),
+    )
+    .await
+    .into_response();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(storage.load().unwrap()[0].status, Status::Idle);
+    state.acp_supervisor.hydrate_seqs([(id.clone(), 2)]);
+    state
+        .acp_supervisor
+        .test_install_attached_without_runner(&id)
+        .await;
+
+    // Matching if_highest_seq + initiator -> 200 with outcome.stopped_at_seq == 2.
+    let resp = stop_session(
+        State(std::sync::Arc::clone(&state)),
+        Path(id.clone()),
+        axum::body::Bytes::from_static(br#"{"if_highest_seq":2,"initiator":"cos-reaper"}"#),
+    )
+    .await
+    .into_response();
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("read ok body");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "unexpected status {status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("parse ok json");
+    assert_eq!(json["outcome"]["stopped_at_seq"], 2);
+
+    let events = state.acp_event_store.replay_from(&id, 2);
+    assert!(
+        events.iter().any(|(_, event)| {
+            matches!(event, crate::acp::Event::Stopped { reason, initiator }
+            if reason == "user_stopped" && initiator.as_deref() == Some("cos-reaper"))
+        }),
+        "{events:?}"
+    );
 }

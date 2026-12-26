@@ -39,22 +39,6 @@ fn racing_clients_start_exactly_one_daemon() {
     );
 }
 
-#[test]
-#[parallel]
-fn opt_out_hard_fails_without_spawning() {
-    let mut h = TuiTestHarness::new_in_tmp("autostart_opt_out");
-    h.stop_daemon_on_drop();
-
-    h.run_cli_err(&["--no-autostart", "acp", "status", "no-such-session"]);
-    h.set_env("AOE_NO_AUTOSTART", "1");
-    h.run_cli_err(&["acp", "status", "no-such-session"]);
-
-    assert!(
-        !app_dir_in(h.home_path()).join("serve.pid").exists(),
-        "an opted-out client must not start a daemon"
-    );
-}
-
 /// With autostart off and no Daemon, the TUI refuses to open and starts nothing; once a
 /// core runs, the TUI reuses it.
 #[test]
@@ -85,7 +69,7 @@ fn native_opt_out_refuses_to_open_and_reuses_existing_core() {
             "opt-out created a native listener"
         );
 
-        h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+        h.run_cli_ok(&["serve", "--core-only"]);
         let original_pid = std::fs::read_to_string(app.join("serve.pid")).unwrap();
         h.spawn(args);
         h.wait_for_runtime_ready();

@@ -1,4 +1,14 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+} from "react";
 import { MoreHorizontal, Pin } from "lucide-react";
 import type { Workspace } from "../../lib/types";
 import { renameSession, type SessionMutation } from "../../lib/api";
@@ -16,6 +26,7 @@ import { StatusGlyph } from "../StatusGlyph";
 import { Tooltip } from "../Tooltip";
 import { useContextMenu } from "../useContextMenu";
 import { GroupExpandToggle, RowSubRows, RowTrailingBadges } from "./RowBadges";
+import { subagentSummaryId } from "./format";
 import { NAV_ITEM, onSidebarArrowKey } from "./keyboardNav";
 import { SessionActionsMenu, type SessionActionHandlers, type SessionMenuState } from "./SessionActions";
 import { sessionColorStyle } from "./rowModel";
@@ -110,15 +121,23 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
     closeMenu();
     return true;
   };
+  // Shift+F10 or the Menu key on the row or its ⋯; handled on keydown so no contextmenu event follows.
+  const openOnMenuKey = (e: KeyboardEvent<HTMLElement>) => {
+    if (!sessionId || isDeleting || !(e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) return false;
+    e.preventDefault();
+    const rect = e.currentTarget.getBoundingClientRect();
+    openMenuFrom(e.currentTarget, rect.left + 12, rect.bottom + 4, true);
+    return true;
+  };
   const onRowKeyDown = (e: KeyboardEvent<HTMLAnchorElement>) => {
-    if (sessionId && !isDeleting && (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) {
-      e.preventDefault();
-      const rect = e.currentTarget.getBoundingClientRect();
-      openMenuFrom(e.currentTarget, rect.left + 12, rect.bottom + 4, true);
-      return;
-    }
-    if (closeOnEscape(e)) return;
+    if (openOnMenuKey(e) || closeOnEscape(e)) return;
     onSidebarArrowKey(e);
+  };
+  // The ⋯ sits beside the row link, not in it, so it takes the row's right-click too.
+  const onRowContextMenu = (e: MouseEvent) => {
+    if (isDeleting) return;
+    e.preventDefault();
+    openMenuAt(e.clientX, e.clientY);
   };
   const longPress = useLongPress(!!sessionId && !isDeleting, (x, y) => {
     openedAtRef.current = Date.now();
@@ -162,7 +181,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
             if (e.key === "Escape") setRenaming(false);
           }}
           data-testid="sidebar-rename-input"
-          className="w-full bg-surface-900 border border-brand-600 rounded px-2 py-1 text-[17px] md:text-[14px] font-mono text-text-primary focus:outline-none"
+          className="w-full bg-surface-900 border border-brand-600 rounded px-2 py-1 text-[17px] md:text-body font-mono text-text-primary focus:outline-none"
         />
       </div>
     );
@@ -221,7 +240,14 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
           data-testid="sidebar-session-row"
           data-highlight-color={sessionColorsEnabled && model.sessionColorDot ? model.sessionColor : undefined}
           style={sessionHighlightStyle}
-          aria-describedby={glyphTip ? glyphTipId : undefined}
+          aria-describedby={
+            [
+              glyphTip ? glyphTipId : null,
+              !compact && model.firstSession?.subagents?.length ? subagentSummaryId(model.firstSession.id) : null,
+            ]
+              .filter(Boolean)
+              .join(" ") || undefined
+          }
           draggable={false}
           {...{ [NAV_ITEM]: "" }}
           onKeyDown={onRowKeyDown}
@@ -238,11 +264,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
             if (isDeleting || longPress.fired.current) return;
             onActivate(rowKey, e, navigationSessionId);
           }}
-          onContextMenu={(e) => {
-            if (isDeleting) return;
-            e.preventDefault();
-            openMenuAt(e.clientX, e.clientY);
-          }}
+          onContextMenu={onRowContextMenu}
           {...longPress.handlers}
           data-selected={isSelected || undefined}
           className={`block w-full max-md:w-auto max-md:mx-2 text-left py-1.5 max-md:py-2.5 rounded-md max-md:rounded-2xl cursor-pointer select-none [-webkit-touch-callout:none] transition-colors duration-75 ${
@@ -308,7 +330,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
             )}
             <div className="min-w-0 flex-1">
               <span
-                className={`flex items-center gap-1.5 text-[17px] md:text-[14px] ${labelTone} ${model.effectivePinned || waiting ? "font-semibold" : ""} ${model.effectiveArchived || model.effectiveSnoozed ? "italic" : ""}`}
+                className={`flex items-center gap-1.5 text-[17px] md:text-body ${labelTone} ${model.effectivePinned || waiting ? "font-semibold" : ""} ${model.effectiveArchived || model.effectiveSnoozed ? "italic" : ""}`}
               >
                 {sessionColorsEnabled && model.sessionColorDot && (
                   <span
@@ -346,7 +368,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
               {!compact && phoneStatusLine && (
                 <span
                   data-testid="sidebar-row-status-line"
-                  className="md:hidden mt-0.5 block truncate text-[15px] text-text-dim"
+                  className="md:hidden mt-0.5 block truncate text-[15px] text-text-secondary"
                 >
                   {phoneStatusLine}
                 </span>
@@ -362,7 +384,9 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
             aria-label={`Actions for ${label}`}
             aria-expanded={!!menu}
             data-owns-escape
-            onKeyDown={closeOnEscape}
+            aria-keyshortcuts="Shift+F10"
+            onKeyDown={(e) => openOnMenuKey(e) || closeOnEscape(e)}
+            onContextMenu={onRowContextMenu}
             onClick={(e) => {
               const rect = e.currentTarget.getBoundingClientRect();
               // A keyboard press clicks with detail 0.

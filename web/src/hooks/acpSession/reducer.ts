@@ -8,6 +8,7 @@ import {
   emptyAcpState,
   mergePrependedActivity,
   mergeServerRows,
+  mergeSnapshotRows,
   patchServerRow,
   reduceFrames,
   summarizeAnswers,
@@ -43,7 +44,7 @@ export type Action =
     }
   | { kind: "prepend"; rows: ActivityRow[]; oldestSeq: number }
   | { kind: "handshake"; frames: AcpFrame[] }
-  | { kind: "transcript_snapshot"; rows: ActivityRow[] }
+  | { kind: "transcript_snapshot"; rows: ActivityRow[]; keepExisting?: boolean }
   | { kind: "transcript_append"; row: ActivityRow }
   | { kind: "transcript_patch"; row: ActivityRow }
   | { kind: "transcript_remove"; id: string }
@@ -53,11 +54,25 @@ export type Action =
       text: string;
       attachments?: AcpAttachment[];
       id?: string;
+      /** Sent after an earlier prompt was answered, so an error on screen may be that prompt's. */
+      keepErrors?: boolean;
     }
   | { kind: "prompt_send_rejected"; id: string }
   | { kind: "settle_inflight_prompt"; id: string }
   | { kind: "rollback_optimistic_prompt"; id: string }
-  | { kind: "error"; message: string }
+  /** Carries the send and why it failed, so a row its view's cache lost meanwhile comes back labelled. */
+  | {
+      kind: "mark_prompt_not_sent" | "mark_prompt_unconfirmed";
+      id: string;
+      text: string;
+      attachments?: AcpAttachment[];
+      reason?: string;
+    }
+  /** A send refused before it had a row (a failed wake, an archived Session): kept as a Not sent row, never sent. */
+  | { kind: "keep_not_sent_prompt"; id: string; text: string; attachments?: AcpAttachment[]; reason?: string }
+  /** Removes a Not sent or Not confirmed row. A Not confirmed prompt's server row still shows if it lands. */
+  | { kind: "dismiss_labelled_prompt"; id: string }
+  | { kind: "error"; message: string; target?: NonNullable<AcpState["interactionError"]>["target"] }
   // A launch the daemon refused and kept the prompt for: shown through the startup banner.
   | { kind: "blocked_launch"; message: string; cause: StartupCause | null; promptId: string }
   /** The prompt's POST ended: a refused launch can no longer arrive for it. */
@@ -71,26 +86,29 @@ export type Action =
     }
   | { kind: "lagged_resolved" }
   | { kind: "reset" }
+  // The rows held are stale; control state is kept.
+  | { kind: "drop_rows" }
   | { kind: "hydrate"; state: AcpState }
   | {
       kind: "enqueue_prompt";
       id: string;
       text: string;
       attachments?: PromptAttachmentInput[];
+      submissionId?: string;
     }
   | { kind: "dequeue_prompt"; id: string }
   | { kind: "edit_queued_prompt"; id: string; text: string }
-  | { kind: "clear_queue" }
+  | { kind: "clear_queue"; ids: ReadonlySet<string>; keepPending?: boolean }
+  | { kind: "defer_queue_posts"; ids: ReadonlySet<string>; defer: boolean }
   | { kind: "hydrate_server_queue"; rows: ServerQueuedPrompt[] }
-  | { kind: "confirm_queued_prompt"; id: string }
+  | { kind: "confirm_queued_prompt"; id: string; text?: string }
   | { kind: "dismiss_primer" }
   /** `retriedError` marks a Retry from the startup error banner, which replaces the banner with the startup line. */
-  | { kind: "restart_started"; epoch: number; stoppedSent: boolean; retriedError?: string }
+  | { kind: "restart_started"; epoch: number; retriedError?: string }
   | {
       kind: "restart_failed";
       epoch: number;
       message: string;
-      stoppedSent: boolean;
     }
   | { kind: "dismiss_compaction_reminder" }
   | { kind: "dismiss_rejected_prompt"; id: string }
@@ -199,6 +217,7 @@ function hydrateServerQueue(state: AcpState, serverRows: ServerQueuedPrompt[]): 
   const localById = new Map(state.queuedPrompts.map((q) => [q.id, q]));
   const merged: QueuedPrompt[] = rows.map((r) => {
     const local = localById.get(r.id);
+    const pendingEdit = !r.held && local?.pendingEdit && local.text !== r.text ? local.text : undefined;
     const attachments: PromptAttachmentInput[] | undefined = local?.attachments?.length
       ? local.attachments
       : r.attachments && r.attachments.length > 0
@@ -211,13 +230,38 @@ function hydrateServerQueue(state: AcpState, serverRows: ServerQueuedPrompt[]): 
         : undefined;
     return {
       id: r.id,
-      text: r.text,
+      text: pendingEdit ?? r.text,
       queuedAt: r.created_at || local?.queuedAt || new Date().toISOString(),
+      ...(r.held ? { held: true } : {}),
       ...(attachments ? { attachments } : {}),
+      ...(pendingEdit !== undefined ? { pending: true, pendingEdit: true } : {}),
     };
   });
   const stillPending = state.queuedPrompts.filter((q) => q.pending && !serverIds.has(q.id));
   return retireQueuedOptimistics({ ...state, queuedPrompts: merged.concat(stillPending) }, serverIds);
+}
+
+/** The row a prompt sent now follows: the transcript's last, null for an empty one, unset before any history loaded. */
+function sentAfter(state: AcpState): string | null | undefined {
+  return state.activity.at(-1)?.id ?? (state.lastSeq > 0 ? null : undefined);
+}
+
+/** A labelled prompt row placed after the transcript's last row. */
+function labelledPrompt(
+  state: AcpState,
+  send: { id: string; text: string; attachments?: AcpAttachment[]; reason?: string },
+  mark: { notSent: true } | { unconfirmed: true },
+): ActivityRow {
+  return {
+    id: send.id,
+    kind: "user_prompt",
+    text: send.text,
+    attachments: send.attachments && send.attachments.length > 0 ? send.attachments : undefined,
+    at: new Date().toISOString(),
+    afterId: sentAfter(state),
+    ...mark,
+    ...(send.reason ? { sendFailure: send.reason } : {}),
+  };
 }
 
 export function reducer(state: AcpState, action: Action): AcpState {
@@ -241,9 +285,14 @@ export function reducer(state: AcpState, action: Action): AcpState {
       next.activity = mergePrependedActivity(action.rows, state.activity);
       return settleServerPrompts(next, action.rows);
     }
+    case "reset":
+      // A new history: a Not sent or Not confirmed row may be the only copy of its prompt, so it stays.
+      return { ...emptyAcpState(), optimisticRows: state.optimisticRows.filter((r) => r.notSent || r.unconfirmed) };
+    case "drop_rows":
+      return { ...state, activity: [], oldestSeq: 0 };
     case "transcript_snapshot":
       if (action.rows.length === 0) return state;
-      return withServerRows(state, mergeServerRows(state.activity, action.rows));
+      return withServerRows(state, mergeSnapshotRows(state.activity, action.rows, action.keepExisting));
     case "transcript_append":
       return withServerRows(state, mergeServerRows(state.activity, [action.row]));
     case "transcript_patch":
@@ -273,8 +322,16 @@ export function reducer(state: AcpState, action: Action): AcpState {
       return { ...state, lagged: true };
     case "lagged_resolved":
       return { ...state, lagged: false };
-    case "error":
-      return { ...state, lastError: action.message };
+    case "error": {
+      const target = action.target;
+      if (
+        (target?.kind === "approval" && !state.pendingApprovals.some(({ nonce }) => nonce === target.nonce)) ||
+        (target?.kind === "elicitation" && !state.pendingElicitations.some(({ nonce }) => nonce === target.nonce))
+      ) {
+        return state;
+      }
+      return { ...state, interactionError: { message: action.message, target } };
+    }
     case "blocked_launch": {
       // A recovery event that landed while the refused response was in flight outranks it.
       const { [action.promptId]: sentAt, ...promptRecoveries } = state.promptRecoveries;
@@ -292,14 +349,18 @@ export function reducer(state: AcpState, action: Action): AcpState {
       return { ...state, promptRecoveries };
     }
     case "clear_error":
-      return { ...state, lastError: null };
+      return state.interactionError
+        ? { ...state, interactionError: null }
+        : { ...state, lastError: null, lastErrorEvidence: null };
     case "approval_resolved_locally": {
       // Don't wait for the broadcast, which the seq dedupe can swallow (#1821).
       const pendingApprovals = state.pendingApprovals.filter((a) => a.nonce !== action.nonce);
-      const removed = pendingApprovals.length !== state.pendingApprovals.length;
       return {
         ...state,
-        lastError: removed ? null : state.lastError,
+        interactionError:
+          state.interactionError?.target?.kind === "approval" && state.interactionError.target.nonce === action.nonce
+            ? null
+            : state.interactionError,
         pendingApprovals,
         locallyResolved: [...state.locallyResolved, action.nonce],
       };
@@ -307,12 +368,14 @@ export function reducer(state: AcpState, action: Action): AcpState {
     case "elicitation_resolved_locally": {
       const card = state.pendingElicitations.find((e) => e.nonce === action.nonce);
       const pendingElicitations = state.pendingElicitations.filter((e) => e.nonce !== action.nonce);
-      const removed = pendingElicitations.length !== state.pendingElicitations.length;
       const answers =
         card && action.resolution.action === "accept" ? summarizeAnswers(card, action.resolution.answers) : [];
       return {
         ...state,
-        lastError: removed ? null : state.lastError,
+        interactionError:
+          state.interactionError?.target?.kind === "elicitation" && state.interactionError.target.nonce === action.nonce
+            ? null
+            : state.interactionError,
         pendingElicitations,
         locallyResolved: [...state.locallyResolved, action.nonce],
         optimisticRows: appendElicitationAnswerRow(state.optimisticRows, action.nonce, answers),
@@ -329,17 +392,20 @@ export function reducer(state: AcpState, action: Action): AcpState {
         text: action.text,
         attachments: action.attachments && action.attachments.length > 0 ? action.attachments : undefined,
         at: new Date().toISOString(),
+        afterId: sentAfter(state),
       };
       return {
         ...state,
         optimisticRows: state.optimisticRows.concat(row),
         promptRecoveries: { ...state.promptRecoveries, [id]: state.startupRecoveries },
-        startupError: null,
-        startupCause: null,
-        // A Retry still running keeps its line.
-        retriedError: state.restartInFlight ? state.retriedError : null,
-        lastError: null,
-        restartFailure: null,
+        ...(!action.keepErrors && {
+          startupError: null,
+          startupCause: null,
+          // A Retry still running keeps its line.
+          retriedError: state.restartInFlight ? state.retriedError : null,
+          restartFailure: null,
+          interactionError: state.interactionError?.target ? state.interactionError : null,
+        }),
         inflightPromptIds: state.inflightPromptIds.includes(id)
           ? state.inflightPromptIds
           : state.inflightPromptIds.concat(id),
@@ -354,10 +420,44 @@ export function reducer(state: AcpState, action: Action): AcpState {
       return settleInflightPrompt(state, action.id);
     case "rollback_optimistic_prompt":
       return rollbackOptimisticPrompt(state, action.id);
+    case "keep_not_sent_prompt":
+      return {
+        ...state,
+        optimisticRows: state.optimisticRows.concat(labelledPrompt(state, action, { notSent: true })),
+      };
+    case "dismiss_labelled_prompt":
+      return {
+        ...state,
+        optimisticRows: state.optimisticRows.filter((r) => r.id !== action.id || (!r.notSent && !r.unconfirmed)),
+      };
+    case "mark_prompt_not_sent":
+    case "mark_prompt_unconfirmed": {
+      const mark = action.kind === "mark_prompt_not_sent" ? { notSent: true as const } : { unconfirmed: true as const };
+      let optimisticRows = state.optimisticRows;
+      if (optimisticRows.some((r) => r.id === action.id))
+        optimisticRows = optimisticRows.map((r) =>
+          r.id === action.id ? { ...r, ...mark, ...(action.reason ? { sendFailure: action.reason } : {}) } : r,
+        );
+      // Gone from the view's cache meanwhile, unless its server row has landed.
+      else if (
+        !state.activity.some(
+          (r) => r.kind === "user_prompt" && (r.id === action.id || r.mergedPromptIds?.includes(action.id)),
+        )
+      )
+        optimisticRows = optimisticRows.concat(labelledPrompt(state, action, mark));
+      return settleInflightPrompt({ ...state, optimisticRows }, action.id);
+    }
     case "enqueue_prompt": {
+      const alreadyQueued = state.queuedPrompts.some((q) => q.id === action.id);
+      if (action.submissionId !== undefined) {
+        const stillOptimistic = state.optimisticRows.some((row) => row.id === action.submissionId);
+        state = rollbackOptimisticPrompt(state, action.submissionId);
+        // A list may have confirmed the submission before Clear removed its row.
+        if (!stillOptimistic && !alreadyQueued) return state;
+      }
       // A late POST response can land after hydration already added the row: keep its server text and
       // order, but restore the local bytes hydration could only see as metadata.
-      if (state.queuedPrompts.some((q) => q.id === action.id)) {
+      if (alreadyQueued) {
         const attachments = action.attachments;
         return attachments && attachments.length > 0
           ? mapQueued(state, action.id, (q) => ({ ...q, attachments }))
@@ -378,30 +478,45 @@ export function reducer(state: AcpState, action: Action): AcpState {
         queuedPrompts: state.queuedPrompts.filter((q) => q.id !== action.id),
       };
     case "edit_queued_prompt":
-      return mapQueued(state, action.id, (q) => ({ ...q, text: action.text }));
+      return mapQueued(state, action.id, (q) => ({
+        ...q,
+        text: action.text,
+        ...(q.pending && q.text !== action.text ? { pendingEdit: true } : {}),
+      }));
     case "clear_queue":
-      return { ...state, queuedPrompts: [] };
+      return {
+        ...state,
+        queuedPrompts: state.queuedPrompts.filter((q) => !action.ids.has(q.id) || (action.keepPending && q.pending)),
+      };
+    case "defer_queue_posts":
+      return {
+        ...state,
+        queuedPrompts: state.queuedPrompts.map((q) =>
+          q.pending && action.ids.has(q.id) ? { ...q, clearPending: action.defer || undefined } : q,
+        ),
+      };
     case "hydrate_server_queue":
       return hydrateServerQueue(state, action.rows);
     case "confirm_queued_prompt":
-      return mapQueued(state, action.id, (q) => ({ ...q, pending: false }));
+      return mapQueued(state, action.id, (q) => {
+        if (action.text !== undefined && (!q.pending || q.text !== action.text)) return q;
+        const confirmed = { ...q, pending: false };
+        delete confirmed.pendingEdit;
+        return confirmed;
+      });
     case "dismiss_primer":
       return { ...state, contextPrimerAvailable: null };
     case "restart_started":
-      // The restart already ended when `epoch` moved on; its replacement's stops are real, but its stop still stopped the sent prompt.
-      if (action.epoch !== state.restartEpoch)
-        return {
-          ...state,
-          restartStoppedSent: state.restartStoppedSent || action.stoppedSent,
-        };
+      // The restart already ended when `epoch` moved on; its replacement's stops are real.
+      if (action.epoch !== state.restartEpoch) return state;
       // The stop this restart caused may already be applied; it isn't the Worker stopping.
       return {
         ...state,
         workerStopped: false,
         workerRestarting: false,
         restartInFlight: true,
-        restartStoppedSent: state.restartStoppedSent || action.stoppedSent,
         restartFailure: null,
+        restartFailedStart: false,
         ...(action.retriedError !== undefined && {
           startupError: null,
           startupCause: null,
@@ -409,11 +524,11 @@ export function reducer(state: AcpState, action: Action): AcpState {
         }),
       };
     case "restart_failed":
+      // A failure answered after the replacement's own startup error still failed the restart.
       if (action.epoch !== state.restartEpoch)
-        return {
-          ...state,
-          restartStoppedSent: state.restartStoppedSent || action.stoppedSent,
-        };
+        return state.startupError !== null && state.retriedError === null
+          ? { ...state, restartFailedStart: true }
+          : state;
       // A refused Retry fails like the start it retried.
       if (state.retriedError !== null)
         return {
@@ -421,13 +536,8 @@ export function reducer(state: AcpState, action: Action): AcpState {
           restartInFlight: false,
           restartEpoch: state.restartEpoch + 1,
           startupError: action.message,
-          restartStoppedSent: state.restartStoppedSent || action.stoppedSent,
         };
-      return {
-        ...state,
-        restartFailure: action.message,
-        restartStoppedSent: state.restartStoppedSent || action.stoppedSent,
-      };
+      return { ...state, restartFailure: action.message };
     case "dismiss_compaction_reminder":
       return { ...state, compactionReminderDismissed: state.sessionUsage };
     case "dismiss_rejected_prompt":

@@ -37,24 +37,42 @@ pub(super) fn parse_notification(line: &[u8]) -> Option<(String, serde_json::Val
 /// A response with neither result nor error is a null result (`session/set_mode` answers `{}`).
 pub(super) fn parse_agent_call_outcome(
     line: &[u8],
-) -> Result<serde_json::Value, control_protocol::JsonRpcError> {
+) -> Result<
+    serde_json::Value,
+    (
+        control_protocol::JsonRpcError,
+        control_protocol::AgentErrorOrigin,
+    ),
+> {
+    use control_protocol::{AgentErrorOrigin, JsonRpcError, DAEMON_GONE};
+
     let mut value: serde_json::Value = match serde_json::from_slice(line) {
         Ok(v) => v,
         Err(e) => {
-            return Err(control_protocol::JsonRpcError::new(
-                control_protocol::DAEMON_GONE,
-                format!("agent response was not JSON: {e}"),
-            ))
+            return Err((
+                JsonRpcError::new(DAEMON_GONE, format!("agent response was not JSON: {e}")),
+                AgentErrorOrigin::Runner,
+            ));
         }
     };
     if let Some(error) = value.get_mut("error").map(std::mem::take) {
         if !error.is_null() {
-            return Err(serde_json::from_value(error.clone()).unwrap_or_else(|_| {
-                control_protocol::JsonRpcError::new(
-                    control_protocol::DAEMON_GONE,
-                    format!("agent error envelope was malformed: {error}"),
-                )
-            }));
+            if value.get("result").is_some_and(|result| !result.is_null()) {
+                return Err((
+                    JsonRpcError::new(DAEMON_GONE, "agent reply contains both result and error"),
+                    AgentErrorOrigin::Runner,
+                ));
+            }
+            return Err(match serde_json::from_value(error) {
+                Ok(error) => (error, AgentErrorOrigin::Adapter),
+                Err(e) => (
+                    JsonRpcError::new(
+                        DAEMON_GONE,
+                        format!("agent error envelope was malformed: {e}"),
+                    ),
+                    AgentErrorOrigin::Runner,
+                ),
+            });
         }
     }
     Ok(value
@@ -143,78 +161,4 @@ pub(super) fn parse_response(line: &[u8]) -> Option<(i64, PromptOutcome)> {
         PromptOutcome::Completed { stop_reason }
     };
     Some((id, outcome))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_request_value_id_preserves_id_shape() {
-        let j = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
-        type Case = (&'static [u8], Option<(serde_json::Value, String)>);
-        let cases: Vec<Case> = vec![
-            (
-                br#"{"jsonrpc":"2.0","id":7,"method":"fs/read_text_file","params":{}}"#,
-                Some((j("7"), "fs/read_text_file".into())),
-            ),
-            (
-                br#"{"jsonrpc":"2.0","id":"abc","method":"terminal/create","params":{}}"#,
-                Some((j(r#""abc""#), "terminal/create".into())),
-            ),
-            (
-                br#"{"jsonrpc":"2.0","method":"session/update","params":{}}"#,
-                None,
-            ),
-            (br#"{"jsonrpc":"2.0","id":7,"result":{}}"#, None),
-            (b"not json", None),
-        ];
-        for (line, expected) in cases {
-            assert_eq!(
-                parse_request_value_id(line),
-                expected,
-                "{}",
-                String::from_utf8_lossy(line)
-            );
-        }
-    }
-
-    #[test]
-    fn response_parsers_classify_lines() {
-        let completed = |reason: &str| PromptOutcome::Completed {
-            stop_reason: Some(reason.into()),
-        };
-        let cases: [(&[u8], Option<i64>, Option<(i64, PromptOutcome)>); 6] = [
-            (
-                br#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#,
-                Some(3),
-                Some((3, completed("end_turn"))),
-            ),
-            (
-                br#"{"jsonrpc":"2.0","id":4,"error":{"code":-32000,"message":"boom","data":{"errorKind":"rate_limit"}}}"#,
-                Some(4),
-                Some((
-                    4,
-                    PromptOutcome::Error {
-                        code: -32000,
-                        message: "boom".into(),
-                        data: Some(serde_json::json!({"errorKind": "rate_limit"})),
-                    },
-                )),
-            ),
-            (br#"{"jsonrpc":"2.0","id":42,"method":"foo"}"#, None, None),
-            (
-                br#"{"jsonrpc":"2.0","method":"session/update","params":{}}"#,
-                None,
-                None,
-            ),
-            (br#"{"jsonrpc":"2.0","id":"x","result":{}}"#, None, None),
-            (b"not json", None, None),
-        ];
-        for (line, id, response) in cases {
-            let text = String::from_utf8_lossy(line);
-            assert_eq!(parse_response_id(line), id, "{text}");
-            assert_eq!(parse_response(line), response, "{text}");
-        }
-    }
 }

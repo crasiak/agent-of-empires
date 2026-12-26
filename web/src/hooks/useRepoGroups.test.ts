@@ -35,6 +35,7 @@ function groupsOf(
 ) {
   return renderHook(() => useRepoGroups(workspaces, { sort, workspaceOrdering, repositoryOrder }));
 }
+
 const ids = (workspaces: Workspace[], sort?: SidebarSort, repositoryOrder: string[] = []) =>
   groupsOf(workspaces, sort, undefined, repositoryOrder).result.current.groups.map((g) => g.id);
 

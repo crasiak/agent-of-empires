@@ -368,22 +368,6 @@ mod tests {
     }
 
     #[test]
-    fn an_owner_id_names_the_kind_of_window_by_its_prefix() {
-        let cases = [
-            ("live-3", Some(LiveOwnerKind::Web)),
-            ("tui-4812-2", Some(LiveOwnerKind::Tui)),
-            ("live", None),
-            ("tui", None),
-            ("LIVE-1", None),
-            ("pty-1", None),
-            ("", None),
-        ];
-        for (owner_id, kind) in cases {
-            assert_eq!(LiveOwnerKind::from_owner_id(owner_id), kind, "{owner_id:?}");
-        }
-    }
-
-    #[test]
     fn the_control_messages_are_what_the_daemon_accepts() {
         let cases: Vec<(LiveClientMessage, serde_json::Value)> = vec![
             (

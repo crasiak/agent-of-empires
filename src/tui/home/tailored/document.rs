@@ -258,6 +258,7 @@ impl DocumentWindow {
                     fork_seed: None,
                     structured: false,
                     intake: false,
+                    mcp_access: aoe_daemon_client::McpAccess::Inherit,
                 });
                 let built = crate::session::tailored::document::build(
                     params,

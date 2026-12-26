@@ -154,6 +154,54 @@ pub(crate) fn only_pane_id(session_name: &str) -> String {
     id
 }
 
+/// Wait for the real agent beneath the protected-environment pane shell.
+/// A pane's command can remain `sh` while its launched child has already exec'd.
+pub(crate) fn wait_for_pane_agent_command(
+    pane_id: &str,
+    agent_pid_file: &std::path::Path,
+    expected: &str,
+) -> u32 {
+    let pane_pid = pane_field(pane_id, "#{pane_pid}")
+        .parse::<u32>()
+        .expect("pane PID");
+    let pane_birth = crate::process::process_birth_identity(pane_pid)
+        .unwrap()
+        .expect("live pane birth before agent readiness");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(pid) = std::fs::read_to_string(agent_pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+        {
+            if let Some((_, argv0)) = crate::process::parent_and_argv0(pid) {
+                if std::path::Path::new(&argv0).file_name() == Some(std::ffi::OsStr::new(expected))
+                {
+                    let agent_birth = crate::process::process_birth_identity(pid)
+                        .unwrap()
+                        .expect("agent command has a real process birth");
+                    let mut ancestor = pid;
+                    while ancestor != pane_pid && ancestor > 1 {
+                        ancestor = crate::process::parent_and_argv0(ancestor)
+                            .expect("read actual agent ancestry")
+                            .0;
+                    }
+                    assert_eq!(ancestor, pane_pid, "agent must belong to this exact pane");
+                    assert!(crate::process::process_birth_is_live(pid, &agent_birth).unwrap());
+                    assert!(crate::process::process_birth_is_live(pane_pid, &pane_birth).unwrap());
+                    assert_eq!(pane_field(pane_id, "#{pane_pid}"), pane_pid.to_string());
+                    assert_eq!(pane_field(pane_id, "#{pane_dead}"), "0");
+                    return pid;
+                }
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pane {pane_id} never launched a real {expected:?} agent from {}",
+            agent_pid_file.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
 /// Whether this tmux exposes `#{pane_pipe_pid}`; probes by piping the pane
 /// briefly, then closing the pipe.
 pub(crate) fn pane_pipe_pid_supported(pane: &str) -> bool {
@@ -169,6 +217,27 @@ pub(crate) fn pane_pipe_pid_supported(pane: &str) -> bool {
     supported
 }
 
+pub(crate) fn test_agent_identity(pane_id: &str) -> crate::daemon::AgentPaneIdentity {
+    crate::daemon::AgentPaneIdentity {
+        pane_id: pane_id.to_owned(),
+        pane_pid: 42,
+        foreground_pid: 42,
+        foreground_birth: crate::daemon::ProcessBirthIdentity {
+            boot_id: "fixture".into(),
+            start_id: "fixture".into(),
+        },
+        foreground_command: "cat".into(),
+        foreground_image: None,
+    }
+}
+
+pub(crate) fn observe_test_agent(session: &str, pane: &str) -> crate::daemon::AgentPaneIdentity {
+    crate::tmux::Session::from_name(session)
+        .agent_pane_identity(pane, &crate::tmux::TmuxCommandDeadline::new())
+        .expect("probe agent pane")
+        .expect("agent identity")
+}
+
 pub(crate) fn wait_for_pane_command(pane_id: &str, expected: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
@@ -179,6 +248,33 @@ pub(crate) fn wait_for_pane_command(pane_id: &str, expected: &str) {
         assert!(
             std::time::Instant::now() < deadline,
             "pane {pane_id} still reports {current:?}, expected {expected:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Waits for a live, unprotected shell and returns its foreground command.
+pub(crate) fn wait_for_pane_shell(pane_id: &str) -> String {
+    use super::utils::{is_pane_running_shell_command, PANE_ENV_FILE_PREFIX};
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let state = pane_field(
+            pane_id,
+            "#{pane_dead}|#{pane_current_command}|#{pane_start_command}",
+        );
+        if let Some((current, _)) = state
+            .strip_prefix("0|")
+            .and_then(|s| s.split_once('|'))
+            .filter(|(current, start)| {
+                is_pane_running_shell_command(current, start.contains(PANE_ENV_FILE_PREFIX))
+            })
+        {
+            return current.to_owned();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected a live unprotected shell in pane {pane_id}, got dead|current|start={state:?}"
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -398,6 +494,27 @@ pub(crate) fn on_text_typed(pane: &str, hook: impl FnOnce() + Send + 'static) {
 pub(crate) fn after_text_typed(pane: &str) {
     for hook in take_hooks(&TEXT_TYPED_HOOKS, pane) {
         hook();
+    }
+}
+
+static FOREGROUND_CHECK_STEPS: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Runs the shell command `step` once, at the end of the next guarded write's foreground check
+/// of `pane`.
+pub(crate) fn on_foreground_checked(pane: &str, step: &str) {
+    FOREGROUND_CHECK_STEPS
+        .lock()
+        .unwrap()
+        .push((pane.to_string(), step.to_string()));
+}
+
+/// The registered step as a suffix for the check, empty when there is none.
+pub(crate) fn foreground_check_step(pane: &str) -> String {
+    let mut steps = FOREGROUND_CHECK_STEPS.lock().unwrap();
+    match steps.iter().position(|(watched, _)| watched == pane) {
+        Some(index) => format!(" && {}", steps.remove(index).1),
+        None => String::new(),
     }
 }
 

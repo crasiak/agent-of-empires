@@ -3,6 +3,7 @@
 import type { Page, Route } from "@playwright/test";
 import { sessionResponse } from "./sessions";
 import { mockRepoAppearances } from "./apiMocks";
+import type { SidebarView as ApiSidebarView } from "../../src/lib/api";
 
 export interface MockSessionInput {
   id: string;
@@ -50,7 +51,7 @@ export function workspaceId(s: { project_path: string; branch: string | null; id
 
 export interface SidebarView {
   group_by: "project" | "group";
-  sort: "custom" | "newest" | "name";
+  sort: ApiSidebarView["sort"];
   changed_by?: "tui" | "web" | "cli";
   web_plugin_sort?: string;
 }
@@ -66,8 +67,6 @@ export interface SidebarMockHandle {
   }>;
   /** `PATCH /api/sidebar-view` bodies without their `client`, in arrival order. */
   viewPatches: Array<Partial<SidebarView> & { web_plugin_sort?: string | null }>;
-  /** The `client` each of those patches named. */
-  viewClients: unknown[];
   /** `POST /api/groups` bodies, in arrival order. */
   groupCreates: Array<{ profile: string; path: string; sessions?: string[] }>;
   /** One-shot override for the next PUT's response. */
@@ -100,7 +99,6 @@ export async function installSidebarMocks(page: Page, opts: SidebarMockOptions):
     puts: [],
     reorders: [],
     viewPatches: [],
-    viewClients: [],
     groupCreates: [],
     nextPutResponse: null,
     readOnly: !!opts.readOnly,
@@ -165,7 +163,6 @@ export async function installSidebarMocks(page: Page, opts: SidebarMockOptions):
       client?: unknown;
     };
     handle.viewPatches.push(body);
-    handle.viewClients.push(client);
     const { web_plugin_sort, ...shared } = body;
     const view: SidebarView = { ...handle.view, ...shared };
     if (body.sort || body.group_by) view.changed_by = client as SidebarView["changed_by"];

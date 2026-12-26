@@ -12,6 +12,7 @@ pub(crate) fn config() -> Value {
             "status_rules": [{"status": "waiting", "contains": "approve?", "regex": "y/n"}],
         }},
         "environment": ["KEY=value"],
+        "mcp": {"toggles": {"docs": false}},
         "tools": {"lazygit": {"command": "lazygit", "hotkey": "g", "background": true}},
         "keybinds": {"quit": ["q"]},
         "plugins": {"aoe.web": {
@@ -28,6 +29,7 @@ pub(crate) fn config() -> Value {
         }},
         "logging": {"targets": {"aoe": "debug"}},
         "acp": {
+            "default_agent": "claude",
             "allowed_agents": ["claude"],
             "rate_limit_failover_accounts": ["work"],
             "acp_defaults": {"claude": {
@@ -40,6 +42,7 @@ pub(crate) fn config() -> Value {
         },
         "session": {
             "default_tool": "claude",
+            "default_instructions": "be terse",
             "agent_extra_args": {"claude": "--verbose"},
             "agent_command_override": {"claude": "claude-dev"},
             "smart_rename_model": {"claude": "haiku"},
@@ -71,6 +74,7 @@ pub(crate) fn config() -> Value {
         },
         "tmux": {"socket_name": "aoe", "status_profile": "lean", "status_profile_rules": ["group:background=lean"]},
         "systemd": {"memory_max": "1G"},
+        "web": {"notify_muted_plugins": ["acme.desks"]},
         "hooks": {"on_create": ["make"], "on_launch": ["make"], "on_destroy": ["make"]},
         "host_hooks": {"before_start": ["a"], "before_session": ["b"], "before_destroy": ["c"]},
         "sound": {"server_volume": 0.5, "browser_volume": 0.5, "browser_scope": "hidden_tab"},
@@ -99,8 +103,12 @@ pub(crate) fn app_state() -> Value {
         "archived_section_collapsed": true,
         "project_group_collapsed": ["p"],
         "tips_seen": ["t"],
-        "setup_skipped_steps": ["s"],
-        "setup_confirmed_steps": ["c"],
+        "new_session_more_options": true,
+        "projects_more_options": true,
+        "new_session_last_tool": "t",
+        "new_session_last_path": "/tmp/p",
+        "setup_project_path": "/p",
         "web_ui_state": {"k": "v"},
+        "setting_notices": [{"key": "session.default_attach_mode", "from": "tmux", "to": "live_send", "version": "1.28.0"}],
     }))
 }

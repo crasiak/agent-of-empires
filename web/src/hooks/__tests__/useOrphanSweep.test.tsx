@@ -8,12 +8,16 @@ vi.mock("../../lib/acpDrafts", () => ({ sweepOrphanDrafts: vi.fn() }));
 vi.mock("../../components/diff/comments/storage", () => ({ sweepOrphanComments: vi.fn() }));
 vi.mock("../../lib/paneLayout", () => ({ sweepOrphanPaneLayouts: vi.fn() }));
 vi.mock("../../lib/diffScope", () => ({ sweepOrphanDiffScopes: vi.fn() }));
+vi.mock("../../lib/terminalComposeDrafts", () => ({ sweepOrphanComposeDrafts: vi.fn() }));
+vi.mock("../acpSession/stateCache", () => ({ sweepOrphanLabelledRows: vi.fn() }));
 
 import { fetchAllSessions, type SessionsEnvelope } from "../../lib/api";
 import { sweepOrphanDrafts } from "../../lib/acpDrafts";
 import { sweepOrphanComments } from "../../components/diff/comments/storage";
 import { sweepOrphanPaneLayouts } from "../../lib/paneLayout";
 import { sweepOrphanDiffScopes } from "../../lib/diffScope";
+import { sweepOrphanComposeDrafts } from "../../lib/terminalComposeDrafts";
+import { sweepOrphanLabelledRows } from "../acpSession/stateCache";
 import type { SessionResponse } from "../../lib/types";
 import { useOrphanSweep } from "../useOrphanSweep";
 
@@ -31,7 +35,13 @@ describe("useOrphanSweep", () => {
   it("sweeps with the live ids alone when the trash is empty", () => {
     renderHook(() => useOrphanSweep(rows("a", "b"), true, false, 0));
     expect(swept()).toEqual(["a", "b"]);
-    for (const sweep of [sweepOrphanComments, sweepOrphanPaneLayouts, sweepOrphanDiffScopes]) {
+    for (const sweep of [
+      sweepOrphanComments,
+      sweepOrphanPaneLayouts,
+      sweepOrphanDiffScopes,
+      sweepOrphanComposeDrafts,
+      sweepOrphanLabelledRows,
+    ]) {
       expect(sweep).toHaveBeenCalledWith(new Set(["a", "b"]));
     }
     expect(fetchAllSessions).not.toHaveBeenCalled();
@@ -47,14 +57,27 @@ describe("useOrphanSweep", () => {
     const { rerender } = renderHook(({ error, sessions }) => useOrphanSweep(sessions, true, error, 0), {
       initialProps: { error: true, sessions: [] as SessionResponse[] },
     });
-    for (const sweep of [sweepOrphanDrafts, sweepOrphanComments, sweepOrphanPaneLayouts, sweepOrphanDiffScopes]) {
+    for (const sweep of [
+      sweepOrphanDrafts,
+      sweepOrphanComments,
+      sweepOrphanPaneLayouts,
+      sweepOrphanDiffScopes,
+      sweepOrphanComposeDrafts,
+      sweepOrphanLabelledRows,
+    ]) {
       expect(sweep).not.toHaveBeenCalled();
     }
 
     rerender({ error: false, sessions: rows("a", "b") });
     expect(sweepOrphanDrafts).toHaveBeenCalledTimes(1);
     expect(swept()).toEqual(["a", "b"]);
-    for (const sweep of [sweepOrphanComments, sweepOrphanPaneLayouts, sweepOrphanDiffScopes]) {
+    for (const sweep of [
+      sweepOrphanComments,
+      sweepOrphanPaneLayouts,
+      sweepOrphanDiffScopes,
+      sweepOrphanComposeDrafts,
+      sweepOrphanLabelledRows,
+    ]) {
       expect(sweep).toHaveBeenCalledTimes(1);
     }
   });
@@ -77,6 +100,8 @@ describe("useOrphanSweep", () => {
     );
     expect(sweepOrphanPaneLayouts).toHaveBeenCalledWith(new Set(["a", "created-meanwhile", "restored", "t"]));
     expect(sweepOrphanDiffScopes).toHaveBeenCalledWith(new Set(["a", "created-meanwhile", "restored", "t"]));
+    expect(sweepOrphanComposeDrafts).toHaveBeenCalledWith(new Set(["a", "created-meanwhile", "restored", "t"]));
+    expect(sweepOrphanLabelledRows).toHaveBeenCalledWith(new Set(["a", "created-meanwhile", "restored", "t"]));
     expect(fetchAllSessions).toHaveBeenCalledTimes(1);
   });
 
@@ -88,7 +113,14 @@ describe("useOrphanSweep", () => {
     await act(async () => {});
     rerender({ sessions: rows("a", "b") });
     await act(async () => {});
-    for (const sweep of [sweepOrphanDrafts, sweepOrphanComments, sweepOrphanPaneLayouts, sweepOrphanDiffScopes]) {
+    for (const sweep of [
+      sweepOrphanDrafts,
+      sweepOrphanComments,
+      sweepOrphanPaneLayouts,
+      sweepOrphanDiffScopes,
+      sweepOrphanComposeDrafts,
+      sweepOrphanLabelledRows,
+    ]) {
       expect(sweep).not.toHaveBeenCalled();
     }
     expect(fetchAllSessions).toHaveBeenCalledTimes(1);

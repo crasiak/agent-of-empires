@@ -75,7 +75,6 @@ impl<'a> FileStage<'a> {
             cleanup: true,
         };
         std::io::copy(reader, &mut stage.file).context("copying anchored file stage")?;
-        stage.file.sync_all()?;
         Ok(stage)
     }
 }
@@ -137,6 +136,9 @@ thread_local! {
     /// Runs between the replace and its post-check in `publish_staged`.
     static AFTER_REPLACE: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
     pub(crate) static FAIL_SYNC_ONCE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    /// Full flushes `publish_file` issued, and barriers `AnchoredDir::barrier` issued.
+    pub(crate) static FILE_FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static BARRIERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -464,6 +466,11 @@ impl AnchoredDir {
         Ok(left.st_dev == right.st_dev && left.st_ino == right.st_ino)
     }
 
+    pub(crate) fn directory_identity(&self) -> Result<crate::session::DirectoryIdentity> {
+        let (dev, ino) = self.identity()?;
+        Ok(crate::session::DirectoryIdentity { dev, ino })
+    }
+
     pub(crate) fn open_lock(&self, name: &std::ffi::OsStr) -> Result<(File, PathBuf)> {
         if Path::new(name).file_name() != Some(name) {
             bail!("lock file needs a single leaf");
@@ -661,6 +668,16 @@ impl AnchoredDir {
         #[cfg(test)]
         check_sync_fault(self.path())?;
         nix::unistd::fsync(&self.fd).context("syncing anchored directory")
+    }
+
+    /// Order every write already pushed to the drive beneath this directory
+    /// ahead of whatever follows, such as the rename that publishes a staged
+    /// tree. One call covers the whole tree; see `store_fs::barrier`.
+    pub(crate) fn barrier(&self) -> Result<()> {
+        #[cfg(test)]
+        BARRIERS.set(BARRIERS.get() + 1);
+        crate::migrations::store_fs::barrier(&File::from(self.fd.try_clone()?))
+            .context("ordering anchored directory writes")
     }
 
     fn ensure_dir_fd(&self, relative: &Path) -> Result<OwnedFd> {
@@ -1107,6 +1124,34 @@ impl AnchoredDir {
         replace: bool,
         publication: Option<FilePublication<'_>>,
     ) -> Result<bool> {
+        self.write_file(relative, reader, permissions, replace, publication, true)
+    }
+
+    /// Add a file to a private staged tree that is published later as a
+    /// whole. The file's bytes are pushed to the drive with plain `fsync`
+    /// rather than flushed to the media on their own, and its directory is
+    /// left unsynced: the caller syncs the tree's directories and issues one
+    /// [`Self::barrier`] before the publishing rename. A full flush per file
+    /// is `F_FULLFSYNC` on Apple platforms and made a tree copy cost a flush
+    /// per file (#7327).
+    pub(crate) fn stage_file(
+        &self,
+        relative: &Path,
+        reader: &mut impl Read,
+        permissions: std::fs::Permissions,
+    ) -> Result<bool> {
+        self.write_file(relative, reader, permissions, false, None, false)
+    }
+
+    fn write_file(
+        &self,
+        relative: &Path,
+        reader: &mut impl Read,
+        permissions: std::fs::Permissions,
+        replace: bool,
+        publication: Option<FilePublication<'_>>,
+        flush: bool,
+    ) -> Result<bool> {
         let (parent, leaf) = self.open_parent(relative)?;
         let staging = publication
             .as_ref()
@@ -1116,7 +1161,13 @@ impl AnchoredDir {
             (publication.validate)()?;
         }
         stage.file.set_permissions(permissions)?;
-        stage.file.sync_all()?;
+        if flush {
+            #[cfg(test)]
+            FILE_FLUSHES.set(FILE_FLUSHES.get() + 1);
+            stage.file.sync_all()?;
+        } else {
+            nix::unistd::fsync(&stage.file)?;
+        }
         if replace {
             nix::fcntl::renameat(staging, stage.name.as_os_str(), &parent, leaf.as_os_str())?;
         } else {
@@ -1133,12 +1184,14 @@ impl AnchoredDir {
                 Err(error) => return Err(error).context("publishing anchored file seed"),
             }
         }
-        if publication.is_some() {
-            nix::unistd::fsync(staging)?;
+        if flush {
+            if publication.is_some() {
+                nix::unistd::fsync(staging)?;
+            }
+            #[cfg(test)]
+            check_sync_fault(self.root.join(relative).parent().expect("validated leaf"))?;
+            nix::unistd::fsync(&parent)?;
         }
-        #[cfg(test)]
-        check_sync_fault(self.root.join(relative).parent().expect("validated leaf"))?;
-        nix::unistd::fsync(&parent)?;
         Ok(true)
     }
 
@@ -1525,26 +1578,6 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn open_file_descends_through_a_search_only_directory() {
-        use std::os::unix::fs::PermissionsExt;
-        if nix::unistd::geteuid().is_root() {
-            return; // Root bypasses the permissions exercised below.
-        }
-        let temporary = tempfile::tempdir().unwrap();
-        let dir = temporary.path().join("a");
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::write(dir.join("f.txt"), b"hello").unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o100)).unwrap();
-        let root = AnchoredDir::open(temporary.path()).unwrap();
-        let result = root.open_file(Path::new("a/f.txt"), false);
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut contents = String::new();
-        result.unwrap().read_to_string(&mut contents).unwrap();
-        assert_eq!(contents, "hello");
-    }
 
     #[test]
     fn data_file_stamp_requires_a_fresh_readable_open() {

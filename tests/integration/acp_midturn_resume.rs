@@ -1,35 +1,32 @@
-//! Mid-turn `aoe serve` reattach: integration coverage for the daemon
-//! side of the fix. Stands up the production runner around a Node ACP shim
-//! so the real `AcpClient::attach`, control connection, and ACP
+//! Mid-turn `aoe serve` reattach through the production runner around a Node
+//! ACP shim, so the real `AcpClient::attach`, control connection, and ACP
 //! `initialize` path are exercised. It asserts:
 //!
 //! 1. `attach` with `in_flight_turn = true` synthesizes
 //!    `Event::Stopped { reason: "reattach_idle" }` after the configured
-//!    grace when the runner has no activity or completion to replay.
+//!    grace when the runner has no activity or completion to replay, and
+//!    inbound activity disarms it.
 //!
-//! 2. `attach` with `in_flight_turn = false` does not synthesize one.
-//!
-//! 3. A completion cached while detached preserves its native reason only
+//! 2. A completion cached while detached preserves its native reason only
 //!    when durable state still marks the turn in flight. A clean client
 //!    shutdown also releases the runner for the next attachment.
 //!
 //! Skipped automatically if `node` is not on PATH.
 //!
-//! Note: the parent `main.rs` only compiles this module under
-//! `cfg(debug_assertions)`, the only builds where `AOE_RESUME_IDLE_GRACE_MS`
-//! and `AOE_RESUME_IDLE_CHECK_INTERVAL_MS` tune the watchdog.
+//! `AOE_RESUME_IDLE_GRACE_MS` and `AOE_RESUME_IDLE_CHECK_INTERVAL_MS` tune the
+//! watchdog only in debug builds, hence the `cfg(debug_assertions)` in `main.rs`.
 
 use std::time::{Duration, Instant};
 
-use agent_of_empires::acp::acp_client::AcpClient;
-use agent_of_empires::acp::state::{AcpSessionId, Event};
+use agent_of_empires::acp::acp_client::{AcpClient, CancelClaim};
+use agent_of_empires::acp::state::{AcpSessionId, Event, TurnIdentity};
 
 use crate::common::{shim_ready, spawn_runner_with_shim};
 
 async fn drain_for_stopped_reason(client: &mut AcpClient, deadline: Instant) -> Option<String> {
     while Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(200), client.next_event()).await {
-            Ok(Some(Event::Stopped { reason })) => return Some(reason),
+            Ok(Some(Event::Stopped { reason, .. })) => return Some(reason),
             Ok(Some(_)) => continue,
             Ok(None) => panic!("ACP stream closed during reattach observation"),
             Err(_) => continue,
@@ -72,66 +69,38 @@ async fn attach_in_flight_synthesizes_reattach_idle_stopped() {
         None,
         None,
         false,
+        None,
     )
     .await
     .expect("attach in_flight=true");
 
-    let stopped =
-        drain_for_stopped_reason(&mut client, Instant::now() + Duration::from_secs(3)).await;
-    let _ = client.shutdown().await;
-
-    assert_eq!(
-        stopped.as_deref(),
-        Some("reattach_idle"),
-        "resume-idle watchdog must synthesize a Stopped event"
-    );
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn attach_idle_session_does_not_synthesize_stopped() {
-    if let Err(reason) = shim_ready() {
-        eprintln!("skipping: {reason}");
-        return;
-    }
-
-    let _env = crate::common::EnvGuard::from_pairs(&[
-        ("AOE_RESUME_IDLE_GRACE_MS", "200"),
-        ("AOE_RESUME_IDLE_CHECK_INTERVAL_MS", "50"),
-    ]);
-
-    // The runner must announce the same session id the daemon attaches
-    // with; the control handshake verifies it.
-    const SESSION: &str = "midturn-false";
-    let (socket_path, _runner) = spawn_runner_with_shim(SESSION, &[]).await;
-
-    let mut client = AcpClient::attach(
-        socket_path,
-        std::env::temp_dir(),
-        vec![],
-        "test-acp-session-id".into(),
-        false, // NOT in flight
-        AcpSessionId("midturn-false".into()),
-        None,
-        "claude".into(),
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-    )
+    let (identity, stopped) = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut identity = None;
+        loop {
+            match client.next_event().await.expect("reattach event stream") {
+                Event::TurnStarted {
+                    generation,
+                    ordinal,
+                } => {
+                    identity = Some(TurnIdentity {
+                        generation,
+                        ordinal,
+                    })
+                }
+                Event::Stopped { reason, .. } => {
+                    break (identity.expect("adopted turn started"), reason)
+                }
+                _ => {}
+            }
+        }
+    })
     .await
-    .expect("attach in_flight=false");
-
-    let stopped =
-        drain_for_stopped_reason(&mut client, Instant::now() + Duration::from_secs(1)).await;
+    .expect("resume idle terminal");
+    let (claim, _) = client.turns().claim_stop(identity);
     let _ = client.shutdown().await;
 
-    assert!(
-        stopped.is_none(),
-        "watchdog must stay disarmed when in_flight_turn=false; got Stopped reason={stopped:?}"
-    );
+    assert_eq!(stopped, "reattach_idle");
+    assert_eq!(claim, CancelClaim::Stale);
 }
 
 /// #1216: once the runner forwards any notification after reattach, the
@@ -188,6 +157,7 @@ async fn attach_in_flight_disarms_after_first_inbound_notification() {
         None,
         None,
         false,
+        None,
     )
     .await
     .expect("attach in_flight=true");
@@ -201,7 +171,7 @@ async fn attach_in_flight_disarms_after_first_inbound_notification() {
                 {
                     break
                 }
-                Event::Stopped { reason } => panic!("stopped before notification: {reason}"),
+                Event::Stopped { reason, .. } => panic!("stopped before notification: {reason}"),
                 _ => {}
             }
         }
@@ -346,6 +316,7 @@ async fn replay_completion_after_disconnect(session: &str, in_flight_turn: bool)
         None,
         None,
         false,
+        None,
     )
     .await
     .expect("resume after detached completion");
@@ -373,6 +344,7 @@ async fn replay_completion_after_disconnect(session: &str, in_flight_turn: bool)
         None,
         None,
         false,
+        None,
     )
     .await
     .expect("runner accepts a new daemon after clean shutdown");

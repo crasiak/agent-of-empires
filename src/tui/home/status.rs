@@ -194,7 +194,7 @@ impl HomeView {
             }
         }
         self.system_health_open = true;
-        self.suggestions_focused = false;
+        self.unfocus_suggestions();
         self.system_health_scroll = 0;
         self.diff_view = None;
         self.live_send = None;
@@ -488,6 +488,7 @@ impl HomeView {
                 || instance.project_path != row.project_path
                 || instance.agent_session_id != row.agent_session_id
                 || instance.parent_session_id != row.parent_session_id
+                || instance.mcp_access != row.mcp_access
                 || instance.lifecycle_generation != row.lifecycle_generation
                 || instance.lifecycle_reservation != row.lifecycle_reservation
                 || instance.trash_lifecycle_id != row.trash_lifecycle_id
@@ -735,6 +736,7 @@ impl HomeView {
             instance
                 .parent_session_id
                 .clone_from(&row.parent_session_id);
+            instance.mcp_access = row.mcp_access;
             instance.lifecycle_generation = row.lifecycle_generation;
             instance
                 .lifecycle_reservation
@@ -755,6 +757,7 @@ impl HomeView {
                 Some(error) => instance.last_error.set(error),
                 None => instance.last_error.clear(),
             }
+            instance.last_error_evidence = row.last_error_evidence;
             instance.pane_dead_observed = row.pane_dead_observed;
             if let Some(status) = Status::from_api_str(&row.status) {
                 instance.status = status;
@@ -784,6 +787,12 @@ impl HomeView {
             ] {
                 *current = raw.map(crate::time::Timestamp::parse_rfc3339).transpose()?;
             }
+            let last_idle_at = row
+                .last_idle_at
+                .as_deref()
+                .map(crate::time::Timestamp::parse_rfc3339)
+                .transpose()?;
+            instance.last_idle_at = instance.last_idle_at.max(last_idle_at);
             next.insert(row.id.clone(), instance);
         }
         if let Some(stub) = self
@@ -815,6 +824,13 @@ impl HomeView {
         }
         // No displayed row, approval or selection changes before every read and parse succeeds.
         self.keep_steno_arcs(&mut next);
+        self.one_letter_profile_tags = super::render::distinct_profile_initials(
+            snapshot
+                .contents
+                .profiles
+                .iter()
+                .map(|profile| profile.name.as_str()),
+        );
         self.instances = next;
         // Before the next draw: settles each new or re-identified row's arc band height.
         self.prime_steno_arcs(super::work_arc::STENO_PRIME_CAP);
@@ -1007,6 +1023,8 @@ impl HomeView {
                                     .retain(|id, _| ids.contains(id.as_str()));
                                 self.badge_identities
                                     .retain(|id, _| ids.contains(id.as_str()));
+                                self.structured_subagents
+                                    .retain(|id, _| ids.contains(id.as_str()));
                                 // Every profile's rows, not just the shown ones: a draft
                                 // goes only with its row.
                                 let live: std::collections::HashSet<_> = snapshot
@@ -1144,12 +1162,14 @@ impl HomeView {
         };
         let mut changed = instance.status != status
             || instance.last_error.as_deref() != row.last_error.as_deref()
+            || instance.last_error_evidence != row.last_error_evidence
             || instance.pane_dead_observed != row.pane_dead_observed;
         instance.status = status;
         match row.last_error.as_deref() {
             Some(error) => instance.last_error.set(error),
             None => instance.last_error.clear(),
         }
+        instance.last_error_evidence = row.last_error_evidence;
         instance.pane_dead_observed = row.pane_dead_observed;
         // A live launch whose known identity vanishes at the same generation is a
         // publication gap, not a relaunch; count it so the owner can see it happen.
@@ -1210,6 +1230,19 @@ impl HomeView {
             self.structured_pending_approvals
                 .insert(row.id.clone(), row.pending_approvals.clone());
             changed = true;
+        }
+        if row.view != crate::session::View::Structured
+            || row.archived_at.is_some()
+            || row.trashed_at.is_some()
+            || row.subagents.is_empty()
+        {
+            changed |= self.structured_subagents.remove(&row.id).is_some();
+        } else {
+            let entry = (row.subagents.clone(), row.subagents_total);
+            if self.structured_subagents.get(&row.id) != Some(&entry) {
+                self.structured_subagents.insert(row.id.clone(), entry);
+                changed = true;
+            }
         }
         changed
     }

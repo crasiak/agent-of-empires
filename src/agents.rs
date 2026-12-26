@@ -334,9 +334,8 @@ pub struct ResolvedHookEvent {
     pub waiting_tools: Vec<String>,
     pub usage: bool,
     pub attention: bool,
-    /// Binary of the agent whose config declares this event. The identity publisher carries it
-    /// so a nested agent of another kind cannot publish into the pane's sidecar, and Claude's
-    /// status writers use it to bind to the pane's `session_id`.
+    /// Binary of the agent whose config declares this event. The hooks carry it so they write only
+    /// in that agent's pane, and Claude's status writers also bind to the pane's `session_id`.
     pub publisher: Option<String>,
 }
 
@@ -405,7 +404,6 @@ pub struct SiblingSettings {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidecarFormat {
-    SettlToml,
     HermesYaml,
     KiroJson,
     KimiToml,
@@ -419,6 +417,9 @@ pub struct AgentDef<'a> {
     /// Must not be combined with `ResumeStrategy::Subcommand`, which inserts after the binary.
     pub launch_subcommand: Option<&'a str>,
     pub aliases: &'a [&'a str],
+    /// Executable names an earlier release launched this agent as. They identify only a process
+    /// or pane that release started, never detection or a new launch.
+    pub retired_binaries: &'a [&'a str],
     pub detection: DetectionMethod<'a>,
     pub yolo: Option<YoloMode<'a>>,
     /// Set when this agent's `yolo` and `fork_strategy` each declare a legacy
@@ -428,13 +429,16 @@ pub struct AgentDef<'a> {
     pub instruction_flag: Option<&'a str>,
     /// One argv token placed before the prompt; never contains a `{}` placeholder.
     pub oneshot_flag: Option<&'a str>,
+    /// A plugin's declaration that `oneshot_flag` takes the prompt as its value.
+    pub oneshot_flag_takes_prompt: bool,
     pub model_flag: Option<&'a str>,
+    pub session_name_flag: Option<&'a str>,
+    pub oneshot_cheap_model: Option<&'a str>,
     pub set_default_command: bool,
     pub detect_status: fn(&str) -> Status,
     pub container_env: &'a [(&'a str, &'a str)],
     pub hook_config: Option<AgentHookConfig<'a>>,
-    /// Declared folder trust, written for plugin declarations only; native agents, the
-    /// bundled Claude fallback included, write theirs through `trust_host_project`.
+    /// Declared folder trust table, written by `ensure_host_folder_trust`.
     pub trust: Option<&'a aoe_plugin_api::agent_integration::AgentTrustDeclaration>,
     pub sidecar_hooks: Option<SidecarHooks>,
     pub session_support: Option<SessionSupport<'a>>,
@@ -553,12 +557,6 @@ const GEMINI_HOOK_EVENTS: &[HookEvent<'static>] = &[
     matched_hook("Notification", "ToolPermission", HookStatus::Waiting),
 ];
 
-pub(crate) const SETTL_SIDECAR_EVENTS: &[SidecarHookEvent] = &[
-    sidecar("TurnStarted", HookStatus::Running),
-    sidecar("WaitingForHuman", HookStatus::Waiting),
-    sidecar("GameWon", HookStatus::Idle),
-];
-
 pub(crate) const HERMES_SIDECAR_EVENTS: &[SidecarHookEvent] = &[
     // Fires every foreground turn, so the id follows `/new`, `/resume` and compression rotation.
     // Tool events carry no `platform` and cannot tell a subagent apart.
@@ -637,12 +635,16 @@ pub(crate) const fn agent(
         binary,
         launch_subcommand: None,
         aliases: &[],
+        retired_binaries: &[],
         detection: DetectionMethod::Which(binary),
         yolo: None,
         spans_agent_generations: false,
         instruction_flag: None,
         oneshot_flag: None,
+        oneshot_flag_takes_prompt: false,
         model_flag: None,
+        session_name_flag: None,
+        oneshot_cheap_model: None,
         set_default_command: false,
         detect_status: status_detection::detect_hook_only_status,
         container_env: &[],
@@ -796,7 +798,9 @@ pub static AGENTS: &[AgentDef<'static>] = &[
             SessionCaptureContext::PaneScoped,
         ),
         display_name: "Cursor",
-        ..agent("cursor", "agent", "see https://docs.cursor.com/cli")
+        // Not `agent`, which Grok Build's installer can take over.
+        retired_binaries: &["agent"],
+        ..agent("cursor", "cursor-agent", "see https://docs.cursor.com/cli")
     },
     AgentDef {
         oneshot_flag: Some("-p"),
@@ -840,29 +844,6 @@ pub static AGENTS: &[AgentDef<'static>] = &[
         detect_status: status_detection::detect_droid_status,
         display_name: "Factory Droid",
         ..agent("droid", "droid", "npm install -g droid")
-    },
-    AgentDef {
-        aliases: &["settlers", "catan"],
-        yolo: Some(YoloMode::AlwaysYolo),
-        sidecar_hooks: Some(SidecarHooks {
-            host_config_subpath: ".settl/config.toml",
-            sandbox_config_subpath: "",
-            install: crate::hooks::install_settl_hooks_with_events,
-            uninstall: crate::hooks::uninstall_settl_hooks,
-            post_install_host: None,
-            selected_agent_hooks: None,
-            format: SidecarFormat::SettlToml,
-            events: SETTL_SIDECAR_EVENTS,
-            sibling_settings: &[],
-            post_install_note: None,
-        }),
-        host_only: true,
-        display_name: "Settl",
-        ..agent(
-            "settl",
-            "settl",
-            "brew install --cask mozilla-ai/tap/settl",
-        )
     },
     AgentDef {
         yolo: Some(YoloMode::CliFlag("--yolo")),
@@ -1067,41 +1048,31 @@ impl AgentDef<'_> {
 
     pub fn oneshot_model_flag(&self) -> Option<&str> {
         self.model_flag.or(match self.name {
-            "claude" | "copilot" | "prime-agent" | "vibe" => Some("--model"),
+            "copilot" | "prime-agent" | "vibe" => Some("--model"),
             "codex" | "gemini" | "opencode" | "kimi" => Some("-m"),
             _ => None,
         })
     }
 
     /// Stable, non-dated aliases only: AoE pins no CLI version.
-    pub fn oneshot_cheap_model(&self) -> Option<&'static str> {
-        match self.name {
-            "claude" => Some("haiku"),
-            _ => None,
-        }
+    pub fn oneshot_cheap_model(&self) -> Option<&str> {
+        self.oneshot_cheap_model
     }
 
-    /// Value-binding `-p` (copilot, gemini, kimi, vibe) takes the prompt as its value, so model
-    /// args must trail the prompt.
+    /// Value-binding `-p` (copilot, gemini, kimi, vibe, or as a plugin declares) takes the prompt as its
+    /// value, so model args must trail the prompt.
     pub fn oneshot_flag_binds_prompt(&self) -> bool {
-        matches!(self.name, "copilot" | "gemini" | "kimi" | "vibe")
+        self.oneshot_flag_takes_prompt
+            || matches!(self.name, "copilot" | "gemini" | "kimi" | "vibe")
     }
 
-    /// Documented flag naming the agent's own session at launch. Gated by
-    /// [`Self::supported_session_name_flag`], since an older install rejects it and exits.
-    fn session_name_flag(&self) -> Option<&'static str> {
-        match self.name {
-            "claude" => Some("--name"),
-            _ => None,
-        }
-    }
-
-    /// The launch's help must advertise a session-name flag before injection.
+    /// The declared flag naming the agent's own session, injected only when the launch's help
+    /// advertises it: an older install rejects it and exits.
     pub(crate) fn supported_session_name_flag(
         &self,
         command: &std::process::Command,
-    ) -> Option<&'static str> {
-        let flag = self.session_name_flag()?;
+    ) -> Option<&str> {
+        let flag = self.session_name_flag?;
         with_agent_help(command, false, |help| help_advertises_flag(help, flag)).then_some(flag)
     }
 
@@ -1327,10 +1298,15 @@ impl AgentDef<'_> {
 
 fn help_advertises_flag(help: &str, flag: &str) -> bool {
     help.match_indices(flag).any(|(index, _)| {
-        help[index + flag.len()..]
+        let before_ok = help[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|prev| !prev.is_alphanumeric() && prev != '-');
+        let after_ok = help[index + flag.len()..]
             .chars()
             .next()
-            .is_none_or(|next| next.is_whitespace() || next == '=' || next == ',')
+            .is_none_or(|next| next.is_whitespace() || next == '=' || next == ',');
+        before_ok && after_ok
     })
 }
 
@@ -1424,7 +1400,6 @@ enum HelpAnswer {
 
 #[derive(Default)]
 struct ProgramHelpCache {
-    retry_timeout_escalated: bool,
     minimum_timeout: std::time::Duration,
     contexts: Vec<CachedHelp>,
 }
@@ -1463,12 +1438,7 @@ impl ProgramHelpCache {
                 HelpAnswer::Available(_) => {}
             }
         }
-        let timeout = if self.retry_timeout_escalated {
-            HELP_RETRY_TIMEOUT
-        } else {
-            HELP_PROBE_TIMEOUT
-        }
-        .max(self.minimum_timeout);
+        let timeout = HELP_PROBE_TIMEOUT.max(self.minimum_timeout);
         let help = probe(timeout).filter(|help| !help.trim().is_empty());
         if !cache_success {
             if let Some(help) = &help {
@@ -1481,7 +1451,6 @@ impl ProgramHelpCache {
         let answer = match help {
             Some(help) => HelpAnswer::Available(help),
             None => {
-                self.retry_timeout_escalated = true;
                 tracing::warn!(target: "session.create", timeout_secs = timeout.as_secs(),
                     "agent --help did not answer; this launch context cools down before retrying");
                 HelpAnswer::RetryAt(clock() + HELP_RETRY_COOLDOWN)
@@ -1600,8 +1569,7 @@ pub(crate) fn pi_wrapper_supports_extension_flag(program: &std::path::Path) -> O
     pi_wrapper_help(program, |help| help_advertises_flag(help, "--extension"))
 }
 
-const HELP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-const HELP_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const HELP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 pub(crate) const HELP_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Every native definition, whether or not a plugin has taken it over. Bundled
@@ -1615,14 +1583,6 @@ pub(crate) fn native_agents() -> impl Iterator<Item = &'static AgentDef<'static>
 /// Whether `agent` is a native definition, not one built from a plugin declaration.
 pub(crate) fn is_native(agent: &AgentDef<'_>) -> bool {
     native_agents().any(|native| std::ptr::eq(native, agent))
-}
-
-/// The trust table a plugin declaration writes. Native agents, the bundled Claude
-/// fallback included, write theirs by name through `trust_host_project`.
-pub(crate) fn declared_trust<'a>(
-    agent: &AgentDef<'a>,
-) -> Option<&'a aoe_plugin_api::agent_integration::AgentTrustDeclaration> {
-    agent.trust.filter(|_| !is_native(agent))
 }
 
 /// Names of the built-in tools. Bundled fallbacks are deliberately excluded: a
@@ -1661,6 +1621,28 @@ pub fn get_agent(name: &str) -> Option<&'static AgentDef<'static>> {
 /// stores and recovery do not depend on which plugin currently provides it.
 pub(crate) fn native_definition(name: &str) -> Option<&'static AgentDef<'static>> {
     native_agents().find(|agent| agent.name == name)
+}
+
+/// The names earlier releases launched the native agent whose binary is `binary` as.
+pub(crate) fn retired_binaries(binary: &str) -> &'static [&'static str] {
+    native_agents()
+        .find(|agent| agent.binary == binary)
+        .map_or(&[], |agent| agent.retired_binaries)
+}
+
+/// Every name the native agent launched as `binary` runs as: its binary and its retired names, whichever
+/// of them `binary` is. A name no agent retired stands alone.
+pub(crate) fn binary_family(binary: &str) -> Vec<&str> {
+    native_agents()
+        .find(|agent| agent.binary == binary || agent.retired_binaries.contains(&binary))
+        .map_or_else(
+            || vec![binary],
+            |agent| {
+                std::iter::once(agent.binary)
+                    .chain(agent.retired_binaries.iter().copied())
+                    .collect()
+            },
+        )
 }
 
 /// The native definition a stored command runs, even while a declaration hides it.
@@ -1773,7 +1755,10 @@ pub fn effective_status_map(
     }
 
     if map.is_empty() {
-        anyhow::bail!("agent '{}' does not declare status hooks", agent.name);
+        anyhow::bail!(
+            "agent '{}' does not declare status-reporting agent hooks",
+            agent.name
+        );
     }
     Ok(map)
 }
@@ -1803,8 +1788,8 @@ fn append_configured_status_events(
     }
 }
 
-pub(crate) fn hook_install_required(agent: &AgentDef, status_hooks_enabled: bool) -> bool {
-    (status_hooks_enabled && (agent.hook_config.is_some() || agent.sidecar_hooks.is_some()))
+pub(crate) fn hook_install_required(agent: &AgentDef, agent_hooks_enabled: bool) -> bool {
+    (agent_hooks_enabled && (agent.hook_config.is_some() || agent.sidecar_hooks.is_some()))
         || agent.hook_config.as_ref().is_some_and(|hooks| {
             hooks
                 .events
@@ -1952,7 +1937,34 @@ pub(crate) fn resolve_builtin_tool_name(cmd: &str) -> Option<&'static str> {
     best.map(|(_, name)| name)
 }
 
+pub(crate) fn canonical_agent_name(name: &str) -> Option<&'static str> {
+    let lower = name.to_lowercase();
+    native_agents()
+        .find(|agent| agent.name == lower || agent.aliases.contains(&lower.as_str()))
+        .map(|agent| agent.name)
+}
+
+/// The native agent whose name or alias is the file name of `cmd`'s first word after any
+/// variable assignments.
+fn launched_agent(cmd: &str) -> Option<&'static str> {
+    let is_assignment = |word: &str| {
+        word.split_once('=')
+            .is_some_and(|(key, _)| crate::session::environment::is_valid_env_key(key))
+    };
+    let words = shell_words::split(cmd).ok()?;
+    let program = words.iter().find(|word| !is_assignment(word))?;
+    canonical_agent_name(std::path::Path::new(program).file_name()?.to_str()?)
+}
+
+/// A program named like an agent decides, as an argument may name another (a model, a path).
+/// With any other program, such as `env` or `npx`, the longest agent name in `cmd` wins.
+/// `None` for an agent a plugin has taken over.
 pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
+    if let Some(launched) = launched_agent(cmd) {
+        return listed_agents()
+            .map(|agent| agent.name)
+            .find(|name| *name == launched);
+    }
     let lower = cmd.to_lowercase();
     if lower.is_empty() {
         return Some("claude");
@@ -1983,19 +1995,6 @@ pub fn oneshot_capable_names() -> Vec<&'static str> {
 mod tests {
     use super::*;
 
-    /// A real Claude Code 2.1.326 footer as `capture-pane -e` returns it: every
-    /// word carries its own color escape, so a raw substring match misses it.
-    #[test]
-    fn claude_ready_markers_match_a_colored_footer_once_escapes_are_stripped() {
-        let capture = "\x1b[39m  \x1b[38;5;211m\u{23f5}\u{23f5}\x1b[39m \x1b[38;5;211mbypass\x1b[39m \x1b[38;5;211mpermissions\x1b[39m \x1b[38;5;211mon\x1b[38;5;246m (shift+tab\x1b[39m \x1b[38;5;246mto\x1b[39m \x1b[38;5;246mcycle)\x1b[39m \x1b[38;5;246m\u{b7}\x1b[39m \x1b[38;5;246mPR\x1b[39m\n";
-        let shows = |screen: &str| {
-            let screen = screen.to_lowercase();
-            ready_markers("claude").iter().any(|m| screen.contains(m))
-        };
-        assert!(!shows(capture));
-        assert!(shows(&crate::tmux::utils::strip_ansi(capture)));
-    }
-
     /// A Terminal-view Claude session is only typed into once its input box is
     /// up, which shows a mode line that differs by permission mode, and never
     /// at the first-run trust dialog.
@@ -2021,116 +2020,23 @@ mod tests {
         ));
     }
 
-    /// A structured session on the host OMP adapter can return to its terminal
-    /// while a declaration holds the listing; unknown identities still cannot.
     #[test]
     #[serial_test::serial]
-    fn acp_terminal_tool_resolves_retained_identities_but_not_unknown_ones() {
+    fn canonical_agent_name_matches_whole_names_and_aliases_ignoring_case() {
         let dir = tempfile::tempdir().unwrap();
-        // Declared first so it reloads after the app directory is restored.
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
-        crate::session::test_support::install_omp_takeover("omp-next");
-
-        assert!(get_agent("omp").is_none());
-        assert_eq!(terminal_tool_for_acp_agent("omp"), Some("omp"));
-        assert_eq!(terminal_tool_for_acp_agent("not-a-tool"), None);
-    }
-
-    /// The native defaults and user overrides survive a plugin taking `claude` over.
-    #[test]
-    #[serial_test::serial]
-    fn effective_status_map_keeps_native_defaults_after_takeover() {
-        let dir = tempfile::tempdir().unwrap();
-        // Declared first so it reloads after the app directory is restored.
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
-        crate::session::test_support::install_agent_plugin(
-            "aoe.claude",
-            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
-             api_version = 28\n[[agent_integrations]]\ntool = \"claude\"\n\
-             command = \"claude-next\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
-        );
-        assert!(get_agent("claude").is_none());
-
-        let defaults = default_status_map_for_agent(native_definition("claude").unwrap());
-        let mut config = crate::session::config::Config::default();
-        assert_eq!(effective_status_map(&config, "claude").unwrap(), defaults);
-
-        let event = defaults.keys().next().unwrap().clone();
-        config
-            .agents
-            .entry("claude".to_string())
-            .or_default()
-            .status_map
-            .insert(event.clone(), HookStatus::Waiting);
-        let merged = effective_status_map(&config, "claude").unwrap();
-        assert_eq!(merged[&event], HookStatus::Waiting);
-        assert_eq!(merged.len(), defaults.len());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn naming_reprobes_success_without_losing_context_failure_cooldown() {
-        use std::os::unix::fs::PermissionsExt;
-        const CHILD: &str = "AOE_NAMING_PROBE_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let module = module_path!().split_once("::").unwrap().1;
-            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-            command
-                .args([
-                    "--exact",
-                    &format!(
-                        "{module}::naming_reprobes_success_without_losing_context_failure_cooldown"
-                    ),
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(CHILD, "1");
-            let output = crate::process::run_with_timeout_process_group(
-                &mut command,
-                std::time::Duration::from_secs(60),
-            )
-            .unwrap()
-            .expect("naming probe test child timed out");
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
+        for (input, expected) in [
+            ("claude", Some("claude")),
+            ("open-code", Some("opencode")),
+            ("Claude", Some("claude")),
+            ("claude-code", None),
+            ("", None),
+        ] {
+            assert_eq!(canonical_agent_name(input), expected, "{input:?}");
         }
-        let directory = tempfile::tempdir().unwrap();
-        let program = directory.path().join("claude");
-        let response = directory.path().join("help");
-        let probes = directory.path().join("probes");
-        std::fs::write(&program, "#!/bin/sh\nprintf '%s\\n' \"$AOE_SESSION_SOURCE\" >> \"$HELP_PROBES\"\ncat \"$HELP_RESPONSE\"\n").unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let agent = get_agent("claude").unwrap();
-        let mut command = std::process::Command::new(&program);
-        command
-            .current_dir(directory.path())
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HELP_RESPONSE", &response)
-            .env("HELP_PROBES", &probes)
-            .env("AOE_SESSION_SOURCE", "failed-launch");
-        std::fs::write(&response, "").unwrap();
-        assert_eq!(agent.supported_session_name_flag(&command), None);
-        std::fs::write(&response, "--name <name>\n").unwrap();
-        assert_eq!(agent.supported_session_name_flag(&command), None);
-        command.env("AOE_SESSION_SOURCE", "fresh-launch");
-        assert_eq!(agent.supported_session_name_flag(&command), Some("--name"));
-        std::fs::write(&response, "--other <value>\n").unwrap();
-        assert_eq!(agent.supported_session_name_flag(&command), None);
-        std::fs::write(&response, "--name <name>\n").unwrap();
-        assert_eq!(agent.supported_session_name_flag(&command), Some("--name"));
-        assert_eq!(
-            std::fs::read_to_string(probes).unwrap(),
-            "failed-launch\nfresh-launch\nfresh-launch\nfresh-launch\n"
-        );
     }
+
     #[test]
     fn terminal_tool_for_acp_agent_maps_only_built_in_terminal_tools() {
         for (agent, tool) in [
@@ -2161,7 +2067,7 @@ mod tests {
             let declared = agent.yolo.as_ref().is_some_and(YoloMode::always_on);
             assert_eq!(is_always_yolo(agent.name), declared, "{}", agent.name);
         }
-        for name in ["pi", "settl", "prime-agent"] {
+        for name in ["pi", "prime-agent"] {
             assert!(is_always_yolo(name), "{name}");
         }
         assert!(!is_always_yolo("not-an-agent"));
@@ -2219,7 +2125,10 @@ mod tests {
             if agent.oneshot_flag == Some("-p") && !matches!(name, "claude" | "prime-agent") {
                 assert!(agent.oneshot_flag_binds_prompt(), "{name}");
             }
-            assert_eq!(agent.oneshot_cheap_model().is_some(), name == "claude");
+            assert_eq!(
+                agent.oneshot_cheap_model(),
+                (name == "claude").then_some("haiku")
+            );
 
             let expected = match agent.name {
                 "claude" | "codex" => Some(HookIdentityField::SessionId),
@@ -2241,52 +2150,6 @@ mod tests {
                 assert!(fields.iter().all(|f| *f == expected), "{}", agent.name);
             }
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn a_slow_help_probe_holds_only_its_own_binary() {
-        let temp = tempfile::tempdir().unwrap();
-        let started = temp.path().join("claude-started");
-        let release = temp.path().join("claude-release");
-        let _path = crate::session::test_support::install_login_shell_path_command(
-            temp.path(),
-            "claude",
-            &format!(
-                "#!/bin/sh\n: > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\nprintf '  --name <name>\\n'\n",
-                started.display(),
-                release.display()
-            ),
-        );
-        let pi = temp.path().join("bin/pi");
-        std::fs::write(&pi, "#!/bin/sh\nprintf '  --session-id <id>\\n'\n").unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        forget_agent_help_for_test();
-
-        let claude_program = temp.path().join("bin/claude");
-        let claude = std::thread::spawn(move || {
-            agent_help_advertises(&ambient_help_command(&claude_program), "--name")
-        });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !started.exists() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "claude --help never ran"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(
-            pi_help_advertises("--session-id"),
-            "pi answered while claude's probe was still running"
-        );
-        assert!(!release.exists() && !claude.is_finished());
-        std::fs::write(&release, "").unwrap();
-        assert!(claude.join().unwrap());
-        forget_agent_help_for_test();
     }
 
     /// The probe runs the absolute executable it is asked about. Run by bare name from its
@@ -2425,119 +2288,6 @@ mod tests {
         }
         forget_agent_help_for_test();
     }
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn explicit_help_cwd_preserves_shim_dispatch_and_literal_path() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let root = tempfile::tempdir().unwrap();
-        let legacy = root.path().join("legacy");
-        let current = root.path().join("current");
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::create_dir_all(&current).unwrap();
-        std::fs::write(legacy.join(".use-legacy"), "").unwrap();
-        let log = root.path().join("probes");
-        let wrapper = root.path().join("opencode");
-        std::fs::write(&wrapper, r#"#!/bin/sh
-printf '%s|%s\n' "$PWD" "$PATH" >> "$PROBE_LOG"
-if [ -f .use-legacy ]; then printf '%s\n' '  --fork branch'; else printf '%s\n' '  --auto approvals'; fi
-"#).unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        forget_agent_help_for_test();
-        let agent = get_agent("opencode").unwrap();
-        let command = |cwd: &std::path::Path| {
-            let mut command = std::process::Command::new(&wrapper);
-            command
-                .env_clear()
-                .env("PATH", ".")
-                .env("PROBE_LOG", &log)
-                .current_dir(cwd);
-            command
-        };
-        for (cwd, expected) in [
-            (legacy.as_path(), AgentGeneration::Legacy),
-            (current.as_path(), AgentGeneration::Current),
-        ] {
-            assert_eq!(agent_generation_for(agent, &command(cwd)), expected);
-        }
-        let expected_log = format!(
-            "{}|.\n{}|.\n",
-            std::fs::canonicalize(&legacy).unwrap().display(),
-            std::fs::canonicalize(&current).unwrap().display()
-        );
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), expected_log);
-
-        std::fs::remove_file(legacy.join(".use-legacy")).unwrap();
-        assert_eq!(
-            agent_generation_for(agent, &command(&legacy)),
-            AgentGeneration::Current,
-            "a new launch must observe a changed selector in the same cwd"
-        );
-        std::fs::write(legacy.join(".use-legacy"), "").unwrap();
-        assert_eq!(
-            agent_generation_for(agent, &command(&legacy)),
-            AgentGeneration::Legacy
-        );
-        let before_missing = std::fs::read_to_string(&log).unwrap();
-        assert_eq!(
-            agent_generation_for(agent, &command(&root.path().join("missing"))),
-            AgentGeneration::Unknown
-        );
-        assert_eq!(
-            std::fs::read_to_string(&log).unwrap(),
-            before_missing,
-            "a missing explicit cwd must not fall back to a different directory"
-        );
-        forget_agent_help_for_test();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn failed_help_cools_down_only_the_exact_launch_context() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let temp = tempfile::tempdir().unwrap();
-        let program = temp.path().join("opencode");
-        let log = temp.path().join("probes");
-        std::fs::write(
-            &program,
-            r#"#!/bin/sh
-printf '%s:%s\n' "$AOE_SESSION_SOURCE" "$PROBE_MODE" >> "$PROBE_LOG"
-if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; else exit 1; fi
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let agent = get_agent("opencode").unwrap();
-        forget_agent_help_for_test();
-        for (source, mode, expected) in [
-            ("first", "fail", AgentGeneration::Unknown),
-            ("first", "fail", AgentGeneration::Unknown),
-            ("second", "legacy", AgentGeneration::Legacy),
-            ("first", "fail", AgentGeneration::Unknown),
-            ("first", "legacy", AgentGeneration::Legacy),
-            ("third", "fail", AgentGeneration::Unknown),
-            ("third", "fail", AgentGeneration::Unknown),
-        ] {
-            let mut command = std::process::Command::new(&program);
-            command
-                .env_clear()
-                .env("AOE_SESSION_SOURCE", source)
-                .env("PROBE_MODE", mode)
-                .env("PROBE_LOG", &log)
-                .current_dir(temp.path());
-            assert_eq!(
-                agent_generation_for(agent, &command),
-                expected,
-                "{source}:{mode}"
-            );
-        }
-        assert_eq!(
-            std::fs::read_to_string(log).unwrap(),
-            "first:fail\nsecond:legacy\nfirst:legacy\nthird:fail\n"
-        );
-        forget_agent_help_for_test();
-    }
 
     /// Replacing an executable or symlink invalidates its help.
     #[cfg(unix)]
@@ -2629,12 +2379,13 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
     }
 
     #[test]
-    fn help_cooldown_starts_after_the_answer_and_retries_with_the_longer_timeout() {
+    fn help_cooldown_starts_after_the_answer() {
         let help = "--fork fork session";
         let now = std::cell::Cell::new(std::time::Instant::now());
         let mut cache = ProgramHelpCache::default();
-        let mut timeouts = Vec::new();
         let cwd = std::env::temp_dir();
+        let mut slow = std::process::Command::new("opencode");
+        slow.env_clear().env("MODE", "slow").current_dir(&cwd);
         let mut failed = std::process::Command::new("opencode");
         failed.env_clear().env("MODE", "failed").current_dir(&cwd);
         let mut healthy = std::process::Command::new("opencode");
@@ -2654,9 +2405,15 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
                 )
             };
         }
+        let slow_answer_time = std::time::Duration::from_secs(6);
+        assert_eq!(
+            answer!(&slow, true, |timeout| (timeout >= slow_answer_time)
+                .then(|| help.to_owned())),
+            help,
+            "the first probe gave up before a slow binary answered"
+        );
         assert_eq!(
             answer!(&failed, true, |timeout| {
-                timeouts.push(timeout);
                 now.set(now.get() + timeout);
                 None
             }),
@@ -2664,25 +2421,28 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
         );
         let failed_at = now.get();
         now.set(failed_at + HELP_RETRY_COOLDOWN - std::time::Duration::from_millis(1));
-        assert_eq!(
-            answer!(&healthy, false, |timeout| {
-                timeouts.push(timeout);
-                Some(help.into())
-            }),
-            help
-        );
+        assert_eq!(answer!(&healthy, false, |_| Some(help.into())), help);
         assert_eq!(
             answer!(&failed, true, |_| unreachable!("same-context cooldown")),
             ""
         );
         now.set(failed_at + HELP_RETRY_COOLDOWN);
+        let reprobes = std::cell::Cell::new(0);
         assert_eq!(
-            answer!(&failed, true, |timeout| {
-                timeouts.push(timeout);
-                Some(help.into())
+            answer!(&failed, true, |_| {
+                reprobes.set(reprobes.get() + 1);
+                None
             }),
-            help
+            ""
         );
+        assert_eq!(reprobes.get(), 1, "the cooldown ended without a new probe");
+        now.set(failed_at + HELP_RETRY_COOLDOWN * 2 - std::time::Duration::from_millis(1));
+        assert_eq!(
+            answer!(&failed, true, |_| unreachable!("renewed cooldown")),
+            ""
+        );
+        now.set(failed_at + HELP_RETRY_COOLDOWN * 2);
+        assert_eq!(answer!(&failed, true, |_| Some(help.into())), help);
         assert_eq!(
             answer!(&failed, true, |_| unreachable!("positive flag cache")),
             help
@@ -2696,10 +2456,6 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
         assert_eq!(
             answer!(&failed, false, |_| Some("--auto approvals".into())),
             "--auto approvals"
-        );
-        assert_eq!(
-            timeouts,
-            [HELP_PROBE_TIMEOUT, HELP_RETRY_TIMEOUT, HELP_RETRY_TIMEOUT]
         );
     }
 
@@ -2725,50 +2481,13 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
                 "--extension",
                 true,
             ),
+            ("  --name <title>\n", "--name", true),
+            ("  --top-n <N>\n", "-n", false),
+            ("  -n, --name <title>\n", "-n", true),
         ];
         for (help, flag, expected) in cases {
             assert_eq!(help_advertises_flag(help, flag), expected, "{help:?}");
         }
-    }
-
-    #[test]
-    fn lifecycle_notice_label_and_wire_shape() {
-        assert!(native_agents().all(|a| a.lifecycle.is_active() == (a.name != "gemini")));
-        let claude = get_agent("claude").unwrap();
-        assert_eq!(claude.lifecycle_label(), None);
-        assert_eq!(claude.lifecycle_notice(), None);
-
-        let gemini = get_agent("gemini").unwrap();
-        assert_eq!(gemini.lifecycle_label(), Some("deprecated"));
-        assert_eq!(
-            gemini.lifecycle_notice().as_deref(),
-            Some(
-                "deprecated since 2026-06-18: consumer accounts cut off by Google; \
-                 enterprise/API-key remain valid; consider switching to antigravity"
-            )
-        );
-        let no_replacement = AgentLifecycle::Deprecated {
-            since: "2026-01-01",
-            note: "upstream shut down",
-            replacement: None,
-        };
-        assert_eq!(
-            no_replacement.notice().as_deref(),
-            Some("deprecated since 2026-01-01: upstream shut down")
-        );
-
-        assert_eq!(
-            serde_json::to_string(&AgentLifecycle::Active).unwrap(),
-            r#"{"state":"active"}"#
-        );
-        assert_eq!(
-            serde_json::to_string(&gemini.lifecycle).unwrap(),
-            concat!(
-                r#"{"state":"deprecated","since":"2026-06-18","#,
-                r#""note":"consumer accounts cut off by Google; enterprise/API-key remain valid","#,
-                r#""replacement":"antigravity"}"#
-            )
-        );
     }
 
     fn config_with_status(
@@ -2955,11 +2674,12 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
         );
 
         // Identity hooks are mandatory for a resume-capable agent, so turning
-        // status hooks off must not stop the install.
+        // agent hooks off must not stop the install.
         assert!(hook_install_required(codex, false));
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_resolve_tool_name() {
         let cases = [
             ("claude", Some("claude")),
@@ -2967,7 +2687,6 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
             ("mistral-vibe", Some("vibe")),
             ("github-copilot", Some("copilot")),
             ("factory-droid", Some("droid")),
-            ("catan", Some("settl")),
             ("kiro-cli", Some("kiro")),
             ("agy", Some("antigravity")),
             ("kimi-code", Some("kimi")),
@@ -2976,6 +2695,21 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
             // Longest token wins: prime-agent contains cursor's "agent" alias.
             ("prime-agent --mode acp", Some("prime-agent")),
             ("unknown-tool", None),
+            // The program wins over an agent named in its path or arguments.
+            ("omp --model anthropic/claude-sonnet-4-6", Some("omp")),
+            ("/opt/claude/bin/omp", Some("omp")),
+            ("HOME='/srv/my claude' omp", Some("omp")),
+            ("PROJECT_ROOT=/tmp/.. omp --model claude", Some("omp")),
+            ("/opt/a=b/omp --model claude", Some("omp")),
+            (
+                "claude --append-system-prompt 'use opencode'",
+                Some("claude"),
+            ),
+            // Any other program falls back to the whole command.
+            ("claude-wrapper --mode agent", Some("claude")),
+            ("env -u claude opencode", Some("opencode")),
+            ("npx -y @openai/codex", Some("codex")),
+            ("cd /tmp && claude", Some("claude")),
         ];
         for (cmd, expected) in cases {
             assert_eq!(resolve_tool_name(cmd), expected, "{cmd:?}");
@@ -2983,29 +2717,14 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
     }
 
     #[test]
-    fn fake_agent_exists_only_in_e2e_builds_and_is_last() {
-        assert_eq!(
-            get_agent("fake-agent").is_some(),
-            cfg!(feature = "e2e-tests")
-        );
-        if cfg!(feature = "e2e-tests") {
-            assert_eq!(AGENTS.last().map(|a| a.name), Some("fake-agent"));
-        }
-    }
-
-    #[test]
     #[serial_test::serial]
-    fn native_agents_keep_claude_first_and_the_bundled_fallbacks_around_the_table() {
-        let names: Vec<_> = native_agents().map(|agent| agent.name).collect();
-        assert_eq!(names.first(), Some(&"claude"));
-        assert_eq!(names.last(), Some(&"omp"));
-        assert_eq!(names.len(), AGENTS.len() + 2);
-        assert_eq!(names.iter().filter(|name| **name == "claude").count(), 1);
-        assert!(AGENTS.iter().all(|agent| agent.name != "claude"));
-        assert_eq!(
-            AGENTS.iter().map(|agent| agent.name).collect::<Vec<_>>(),
-            names[1..names.len() - 1]
-        );
+    fn an_agent_a_plugin_took_over_is_not_replaced_by_one_in_its_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        // Declared first so it reloads after the app directory is restored.
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        crate::session::test_support::install_omp_takeover("omp-next");
+        assert_eq!(resolve_tool_name("omp --model claude"), None);
     }
 
     #[test]

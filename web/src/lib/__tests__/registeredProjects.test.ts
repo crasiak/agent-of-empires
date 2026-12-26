@@ -7,7 +7,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { mergeRegisteredProjects, normalizeProjectPathKey, unpinnedSavedProjects } from "../registeredProjects";
+import { mergeRegisteredProjects, unpinnedSavedProjects } from "../registeredProjects";
 import { repoGroupToSidebarGroup, sidebarGroupShouldRender } from "../sidebarGroups";
 import { MULTI_REPO_GROUP_ID } from "../../hooks/useRepoGroups";
 import type { SidebarGroupBy } from "../sidebarView";
@@ -35,6 +35,7 @@ function repoGroup(repoPath: string, over: Partial<RepoGroup> = {}): RepoGroup {
     alias: null,
     color: null,
     remoteOwner: null,
+    remoteOwnerKey: null,
     workspaces: [workspace(repoPath)],
     status: "idle",
     collapsed: false,
@@ -46,14 +47,6 @@ function repoGroup(repoPath: string, over: Partial<RepoGroup> = {}): RepoGroup {
 function project(path: string, over: Partial<ProjectInfo> = {}): ProjectInfo {
   return { name: path.split("/").pop() ?? path, path, scope: "global", pinned: true, ...over };
 }
-
-it("normalizeProjectPathKey trims and strips trailing slashes without lowercasing", () => {
-  expect(["/work/foo/", "/work/foo", " /work/Foo "].map(normalizeProjectPathKey)).toEqual([
-    "/work/foo",
-    "/work/foo",
-    "/work/Foo",
-  ]);
-});
 
 const summary = (groups: RepoGroup[]) =>
   groups.map((g) => [g.repoPath, g.workspaces.length, g.registeredProjects.map((p) => p.scope)]);

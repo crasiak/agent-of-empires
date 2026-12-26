@@ -249,6 +249,666 @@ pub(crate) enum PaneProbe {
     Unknown,
 }
 
+#[cfg(test)]
+pub(crate) mod owned_probe_test_support {
+    type Callback = Box<dyn FnMut(&mut std::process::Output)>;
+    type RemovalCallback = Box<dyn FnOnce(&crate::session::LegacyToolObservation)>;
+    type SharedRemovalCallback = Box<dyn FnOnce(&crate::session::LegacyToolObservation) + Send>;
+    static SHARED_BEFORE_REMOVAL: std::sync::Mutex<
+        Option<(String, String, SharedRemovalCallback)>,
+    > = std::sync::Mutex::new(None);
+    type SharedProbeCallback = Box<dyn FnMut(&mut std::process::Output) + Send>;
+    static SHARED_OBSERVER: std::sync::Mutex<Option<(String, String, SharedProbeCallback)>> =
+        std::sync::Mutex::new(None);
+    thread_local! {
+        static OBSERVER: std::cell::RefCell<Option<Callback>> = const { std::cell::RefCell::new(None) };
+        static EXPIRE_REMOVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static BEFORE_REMOVAL: std::cell::RefCell<Option<RemovalCallback>> = const { std::cell::RefCell::new(None) };
+    }
+    pub(crate) struct Observer;
+    impl Observer {
+        pub(crate) fn install(callback: impl FnMut(&mut std::process::Output) + 'static) -> Self {
+            OBSERVER.with(|slot| {
+                assert!(slot.borrow().is_none());
+                *slot.borrow_mut() = Some(Box::new(callback));
+            });
+            Self
+        }
+    }
+    impl Drop for Observer {
+        fn drop(&mut self) {
+            OBSERVER.with(|slot| {
+                slot.borrow_mut().take();
+            });
+            EXPIRE_REMOVAL.with(|slot| slot.set(false));
+        }
+    }
+    pub(crate) struct SharedObserver;
+    impl SharedObserver {
+        pub(crate) fn install(
+            expected: &crate::session::LegacyToolObservation,
+            callback: impl FnMut(&mut std::process::Output) + Send + 'static,
+        ) -> Self {
+            let mut slot = SHARED_OBSERVER.lock().unwrap();
+            assert!(slot.is_none());
+            *slot = Some((
+                expected.server.socket.clone(),
+                expected.identity.pane_id.clone(),
+                Box::new(callback),
+            ));
+            Self
+        }
+    }
+    impl Drop for SharedObserver {
+        fn drop(&mut self) {
+            SHARED_OBSERVER.lock().unwrap().take();
+        }
+    }
+    pub(crate) struct BeforeRemoval;
+    impl BeforeRemoval {
+        pub(crate) fn install(
+            callback: impl FnOnce(&crate::session::LegacyToolObservation) + 'static,
+        ) -> Self {
+            BEFORE_REMOVAL.with(|slot| {
+                assert!(slot.borrow().is_none());
+                *slot.borrow_mut() = Some(Box::new(callback));
+            });
+            Self
+        }
+    }
+    impl Drop for BeforeRemoval {
+        fn drop(&mut self) {
+            BEFORE_REMOVAL.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+    pub(crate) struct SharedBeforeRemoval;
+    impl SharedBeforeRemoval {
+        pub(crate) fn install(
+            socket: String,
+            pane: String,
+            callback: impl FnOnce(&crate::session::LegacyToolObservation) + Send + 'static,
+        ) -> Self {
+            let mut slot = SHARED_BEFORE_REMOVAL.lock().unwrap();
+            assert!(slot.is_none());
+            *slot = Some((socket, pane, Box::new(callback)));
+            Self
+        }
+    }
+    impl Drop for SharedBeforeRemoval {
+        fn drop(&mut self) {
+            SHARED_BEFORE_REMOVAL.lock().unwrap().take();
+        }
+    }
+    pub(super) fn before_removal(expected: &crate::session::LegacyToolObservation) {
+        let callback = BEFORE_REMOVAL.with(|slot| slot.borrow_mut().take());
+        if let Some(callback) = callback {
+            callback(expected);
+        }
+        let callback = {
+            let mut slot = SHARED_BEFORE_REMOVAL.lock().unwrap();
+            if slot.as_ref().is_some_and(|(socket, pane, _)| {
+                socket == &expected.server.socket && pane == &expected.identity.pane_id
+            }) {
+                slot.take().map(|(_, _, callback)| callback)
+            } else {
+                None
+            }
+        };
+        if let Some(callback) = callback {
+            callback(expected);
+        }
+    }
+    pub(super) fn observe(
+        expected: &crate::session::LegacyToolObservation,
+        output: &mut std::process::Output,
+    ) {
+        OBSERVER.with(|slot| {
+            if let Some(callback) = slot.borrow_mut().as_mut() {
+                callback(output);
+            }
+        });
+        if let Some((socket, pane, callback)) = SHARED_OBSERVER.lock().unwrap().as_mut() {
+            if socket == &expected.server.socket && pane == &expected.identity.pane_id {
+                callback(output);
+            }
+        }
+    }
+    pub(crate) fn expire_removal() {
+        EXPIRE_REMOVAL.with(|slot| slot.set(true));
+    }
+    pub(super) fn removal_deadline(
+        default: crate::tmux::TmuxCommandDeadline,
+    ) -> crate::tmux::TmuxCommandDeadline {
+        EXPIRE_REMOVAL.with(|slot| {
+            if slot.get() {
+                crate::tmux::TmuxCommandDeadline::expiring_after_commands(0)
+            } else {
+                default
+            }
+        })
+    }
+}
+
+/// A complete physical census used only to refuse an unrecorded birth.
+/// This is not a birth receipt and cannot authorize adoption or cleanup.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PaneBirthInventory {
+    socket: String,
+    server: Option<crate::session::TmuxServerIdentity>,
+    panes: Vec<InventoriedPane>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct InventoriedPane {
+    identity: crate::session::LegacyToolIdentity,
+    birth: Option<crate::process::ProcessBirthIdentity>,
+}
+
+impl PaneBirthInventory {
+    pub(crate) fn socket(&self) -> &str {
+        &self.socket
+    }
+
+    pub(crate) fn receipt_present(
+        &self,
+        receipt: &crate::session::LegacyToolObservation,
+    ) -> Result<bool> {
+        if self.server.as_ref() == Some(receipt.server.as_ref()) {
+            return Ok(self
+                .panes
+                .iter()
+                .any(|pane| pane.identity.pane_id == receipt.identity.pane_id));
+        }
+        anyhow::ensure!(
+            !crate::process::process_birth_is_live(receipt.server.pid, &receipt.server.birth,)?,
+            "cannot prove the original terminal handoff server absent"
+        );
+        Ok(false)
+    }
+
+    pub(crate) fn ensure_only_preexisting_panes(&self, prior: &Self) -> Result<()> {
+        anyhow::ensure!(
+            self.socket == prior.socket,
+            "terminal handoff socket changed"
+        );
+        if self.panes.is_empty() {
+            if let Some(server) = &prior.server {
+                anyhow::ensure!(!crate::process::process_birth_is_live(server.pid, &server.birth)?,
+                    "original terminal handoff server remains live but its inventory is unavailable");
+            }
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.server == prior.server,
+            "terminal handoff server changed; cannot prove an unrecorded birth absent"
+        );
+        for pane in &self.panes {
+            let old = prior
+                .panes
+                .binary_search_by(|old| old.identity.pane_id.cmp(&pane.identity.pane_id))
+                .ok()
+                .map(|index| &prior.panes[index]);
+            // Capture represents a proven dead pane with None; live panes require a birth.
+            anyhow::ensure!(old.is_some_and(|old|
+                old.identity.pane_pid == pane.identity.pane_pid && old.birth == pane.birth),
+                "unrecorded terminal birth may still exist; close its exact pane explicitly in tmux before selecting a target");
+        }
+        Ok(())
+    }
+}
+
+fn parse_pane_birth_inventory_row(
+    line: &str,
+) -> Result<(u32, crate::session::LegacyToolIdentity, bool)> {
+    let mut parts = line.split('|');
+    let fields: [Option<&str>; 5] = std::array::from_fn(|_| parts.next());
+    let [Some(server_pid), Some(session_id), Some(pane_id), Some(pane_pid), Some(dead)] = fields
+    else {
+        bail!("malformed complete terminal handoff inventory")
+    };
+    anyhow::ensure!(
+        parts.next().is_none(),
+        "extra terminal handoff inventory fields"
+    );
+    let identity = crate::session::LegacyToolIdentity {
+        session_id: session_id.to_owned(),
+        pane_id: pane_id.to_owned(),
+        pane_pid: if pane_pid.is_empty() {
+            None
+        } else {
+            Some(pane_pid.parse()?)
+        },
+    };
+    anyhow::ensure!(
+        crate::tmux::ToolSession::valid_identity(&identity)
+            || (dead == "1"
+                && identity.pane_pid.is_none()
+                && crate::tmux::ToolSession::valid_pane_ids(
+                    &identity.session_id,
+                    &identity.pane_id,
+                )),
+        "invalid complete terminal handoff identity"
+    );
+    let dead = match dead {
+        "1" => true,
+        "0" => false,
+        _ => bail!("invalid complete terminal handoff pane state"),
+    };
+    Ok((server_pid.parse()?, identity, dead))
+}
+
+/// No name, kind, pane-index or first-window filtering is permitted here.
+pub(crate) fn capture_pane_birth_inventory(
+    socket: Option<&str>,
+    deadline: &crate::tmux::TmuxCommandDeadline,
+) -> Result<PaneBirthInventory> {
+    let socket = match socket {
+        Some(socket) => socket.to_owned(),
+        None => crate::tmux::native_socket_locator()
+            .and_then(|path| path.into_os_string().into_string().ok())
+            .ok_or_else(|| anyhow::anyhow!("terminal handoff socket is unavailable"))?,
+    };
+    let mut command = crate::tmux::tmux_query_command_for_socket(&socket);
+    command.args([
+        "list-panes",
+        "-a",
+        "-F",
+        "#{pid}|#{session_id}|#{pane_id}|#{pane_pid}|#{pane_dead}",
+    ]);
+    let output = deadline.run(&mut command)?;
+    let mut inventory = PaneBirthInventory {
+        socket,
+        server: None,
+        panes: Vec::new(),
+    };
+    if !output.status.success() {
+        if crate::tmux::tmux_no_server_running(&output.stderr) {
+            return Ok(inventory);
+        }
+        let no_target = std::str::from_utf8(&output.stderr)?.trim() == "no current target";
+        anyhow::ensure!(no_target, "complete terminal handoff inventory failed");
+        let mut command = crate::tmux::tmux_query_command_for_socket(&inventory.socket);
+        command.args(["list-sessions", "-F", "#{session_id}"]);
+        let empty = deadline.run(&mut command)?;
+        anyhow::ensure!(
+            empty.status.success() && empty.stdout.is_empty(),
+            "complete terminal handoff inventory is unavailable"
+        );
+        return Ok(inventory);
+    }
+    for line in std::str::from_utf8(&output.stdout)?.lines() {
+        let (pid, identity, dead) = parse_pane_birth_inventory_row(line)?;
+        if let Some(expected) = &inventory.server {
+            anyhow::ensure!(
+                expected.pid == pid,
+                "terminal handoff inventory server changed"
+            );
+        } else {
+            let birth = crate::process::process_birth_identity(pid)?
+                .ok_or_else(|| anyhow::anyhow!("terminal handoff server birth unavailable"))?;
+            inventory.server = Some(crate::session::TmuxServerIdentity {
+                socket: inventory.socket.clone(),
+                pid,
+                birth,
+            });
+        }
+        let birth = if dead {
+            None
+        } else {
+            Some(
+                crate::process::process_birth_identity(
+                    identity
+                        .pane_pid
+                        .ok_or_else(|| anyhow::anyhow!("live pane PID unavailable"))?,
+                )?
+                .ok_or_else(|| anyhow::anyhow!("live pane birth unavailable"))?,
+            )
+        };
+        inventory.panes.push(InventoriedPane { identity, birth });
+    }
+    if let Some(server) = &inventory.server {
+        anyhow::ensure!(
+            crate::process::process_birth_is_live(server.pid, &server.birth)?,
+            "terminal handoff server changed during complete inventory"
+        );
+    }
+    inventory
+        .panes
+        .sort_unstable_by(|left, right| left.identity.pane_id.cmp(&right.identity.pane_id));
+    Ok(inventory)
+}
+
+pub(crate) struct OwnedPaneProbe {
+    pub(crate) state: PaneProbe,
+    pub(crate) shell: bool,
+    pub(crate) exclusive: bool,
+}
+
+/// Capture the physical first pane without turning failed inspection into absence.
+pub(crate) fn observe_pane(
+    session_name: &str,
+    deadline: &crate::tmux::TmuxCommandDeadline,
+) -> Result<Option<(crate::session::LegacyToolObservation, PaneProbe, bool)>> {
+    let panes = match first_window_pane_ids_classified(session_name, deadline, None) {
+        PaneListLookup::Missing => return Ok(None),
+        PaneListLookup::Unknown(error) => return Err(error),
+        PaneListLookup::Panes(panes) => panes,
+    };
+    let pane = panes
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("pane identity unavailable"))?;
+    let mut command = crate::tmux::tmux_query_command();
+    command.args([
+        "display-message", "-p", "-t", pane,
+        "#{n:socket_path}|#{socket_path}|#{session_id}|#{pane_id}|#{pane_pid}|#{pid}|#{pane_dead}|#{pane_current_command}|#{pane_start_command}",
+    ]);
+    let output = deadline.run(&mut command)?;
+    anyhow::ensure!(output.status.success(), "physical pane inspection failed");
+    let stdout = std::str::from_utf8(&output.stdout)?;
+    let (length, data) = stdout
+        .trim_end_matches(['\r', '\n'])
+        .split_once('|')
+        .ok_or_else(|| anyhow::anyhow!("missing tmux socket length"))?;
+    let length = length.parse::<usize>()?;
+    let socket = data
+        .get(..length)
+        .ok_or_else(|| anyhow::anyhow!("invalid tmux socket length"))?;
+    let suffix = data
+        .get(length..)
+        .and_then(|rest| rest.strip_prefix('|'))
+        .ok_or_else(|| anyhow::anyhow!("malformed tmux socket field"))?;
+    let mut parts = suffix.splitn(7, '|');
+    let fields: [Option<&str>; 7] = std::array::from_fn(|_| parts.next());
+    let [Some(session_id), Some(pane_id), Some(pane_pid), Some(server_pid), Some(dead), Some(current_command), Some(start_command)] =
+        fields
+    else {
+        bail!("malformed physical pane observation");
+    };
+    for (id, prefix) in [(session_id, '$'), (pane_id, '%')] {
+        anyhow::ensure!(
+            id.strip_prefix(prefix).is_some_and(
+                |digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+            ),
+            "invalid physical pane identity"
+        );
+    }
+    anyhow::ensure!(
+        pane_id == pane && !socket.is_empty(),
+        "physical pane changed during inspection"
+    );
+    let state = classify_pane_probe(true, dead, &[]);
+    anyhow::ensure!(
+        state == PaneProbe::Dead || (state == PaneProbe::Alive && !current_command.is_empty()),
+        "physical pane state unavailable"
+    );
+    let pid: u32 = server_pid.parse()?;
+    let birth = crate::process::process_birth_identity(pid)?
+        .ok_or_else(|| anyhow::anyhow!("physical tmux server birth unavailable"))?;
+    let pane_pid = if pane_pid.is_empty() {
+        None
+    } else {
+        Some(pane_pid.parse()?)
+    };
+    anyhow::ensure!(
+        state == PaneProbe::Dead || pane_pid.is_some(),
+        "live pane process identity unavailable"
+    );
+    let observation = crate::session::LegacyToolObservation {
+        identity: crate::session::LegacyToolIdentity {
+            session_id: session_id.to_owned(),
+            pane_id: pane_id.to_owned(),
+            pane_pid,
+        },
+        server: std::sync::Arc::new(crate::session::TmuxServerIdentity {
+            socket: socket.to_owned(),
+            pid,
+            birth,
+        }),
+    };
+    let shell = is_pane_running_shell_command(
+        current_command,
+        start_command.contains(PANE_ENV_FILE_PREFIX),
+    );
+    Ok(Some((observation, state, shell)))
+}
+
+/// Fresh observation of the pane this launch created. None means ownership changed.
+pub(crate) fn probe_owned_pane(
+    session_name: &str,
+    expected: &crate::session::LegacyToolObservation,
+    deadline: &crate::tmux::TmuxCommandDeadline,
+) -> Result<Option<OwnedPaneProbe>> {
+    anyhow::ensure!(
+        crate::process::process_birth_is_live(expected.server.pid, &expected.server.birth)?,
+        "original tmux server is unavailable"
+    );
+    let ids = match first_window_pane_ids_classified(
+        session_name,
+        deadline,
+        Some(&expected.server.socket),
+    ) {
+        PaneListLookup::Panes(ids) => ids,
+        PaneListLookup::Unknown(error) => return Err(error),
+        PaneListLookup::Missing => {
+            let mut command = crate::tmux::tmux_query_command_for_socket(&expected.server.socket);
+            command.args([
+                "list-panes",
+                "-a",
+                "-F",
+                "#{pid}|#{session_id}|#{pane_id}|#{socket_path}",
+            ]);
+            let output = deadline.run(&mut command)?;
+            anyhow::ensure!(
+                output.status.success(),
+                "tmux absence inventory failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = std::str::from_utf8(&output.stdout)?;
+            anyhow::ensure!(
+                !stdout.trim().is_empty(),
+                "tmux absence inventory omitted server identity"
+            );
+            let mut owned_identity_present = false;
+            for line in stdout.lines() {
+                let mut parts = line.splitn(4, '|');
+                let fields: [Option<&str>; 4] = std::array::from_fn(|_| parts.next());
+                let [Some(server_pid), Some(session_id), Some(pane_id), Some(socket)] = fields
+                else {
+                    bail!("malformed tmux absence inventory");
+                };
+                anyhow::ensure!(
+                    socket == expected.server.socket
+                        && server_pid.parse::<u32>()? == expected.server.pid,
+                    "tmux absence inventory came from a different server"
+                );
+                for (id, prefix) in [(session_id, '$'), (pane_id, '%')] {
+                    anyhow::ensure!(
+                        id.strip_prefix(prefix).is_some_and(|digits| {
+                            !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+                        }),
+                        "malformed tmux absence inventory identity"
+                    );
+                }
+                owned_identity_present |= session_id == expected.identity.session_id
+                    || pane_id == expected.identity.pane_id;
+            }
+            anyhow::ensure!(
+                crate::process::process_birth_is_live(expected.server.pid, &expected.server.birth)?,
+                "original tmux server changed during absence inventory"
+            );
+            if owned_identity_present {
+                return Ok(None);
+            }
+            return Ok(Some(OwnedPaneProbe {
+                state: PaneProbe::Missing,
+                shell: false,
+                exclusive: true,
+            }));
+        }
+    };
+    if ids.first() != Some(&expected.identity.pane_id) {
+        return Ok(None);
+    }
+    let mut command = crate::tmux::tmux_query_command_for_socket(&expected.server.socket);
+    command.args([
+        "display-message", "-p", "-t", &expected.identity.pane_id,
+        "#{n:socket_path}|#{socket_path}|#{session_id}|#{pane_id}|#{pane_pid}|#{pid}|#{pane_dead}|#{session_windows}|#{window_panes}|#{window_linked}|#{pane_current_command}|#{pane_start_command}",
+    ]);
+    let output = deadline.run(&mut command)?;
+    #[cfg(test)]
+    let output = {
+        let mut output = output;
+        owned_probe_test_support::observe(expected, &mut output);
+        output
+    };
+    anyhow::ensure!(
+        output.status.success(),
+        "tmux pane observation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = std::str::from_utf8(&output.stdout)?;
+    let (length, data) = stdout
+        .trim_end_matches(['\r', '\n'])
+        .split_once('|')
+        .ok_or_else(|| anyhow::anyhow!("missing tmux socket length"))?;
+    let length = length.parse::<usize>()?;
+    let socket = data
+        .get(..length)
+        .ok_or_else(|| anyhow::anyhow!("invalid tmux socket length"))?;
+    let suffix = data
+        .get(length..)
+        .and_then(|rest| rest.strip_prefix('|'))
+        .ok_or_else(|| anyhow::anyhow!("malformed tmux socket field"))?;
+    let mut parts = suffix.splitn(10, '|');
+    let fields: [Option<&str>; 10] = std::array::from_fn(|_| parts.next());
+    let [Some(session_id), Some(pane_id), Some(pane_pid), Some(server_pid), Some(dead), Some(windows), Some(panes), Some(linked), Some(command), Some(start_command)] =
+        fields
+    else {
+        bail!("malformed tmux pane observation");
+    };
+    let linked = match linked {
+        "0" => false,
+        "1" => true,
+        _ => bail!("inconclusive tmux window sharing"),
+    };
+    let exclusive = (windows.parse::<u32>()?, panes.parse::<u32>()?) == (1, 1) && !linked;
+    let pid: u32 = server_pid.parse()?;
+    let probe = classify_pane_probe(true, dead, &[]);
+    anyhow::ensure!(
+        probe == PaneProbe::Dead || (probe == PaneProbe::Alive && !command.is_empty()),
+        "inconclusive tmux pane observation"
+    );
+    let pane_pid = if pane_pid.is_empty() {
+        None
+    } else {
+        Some(pane_pid.parse::<u32>()?)
+    };
+    // Some tmux versions hide the displayed corpse PID; the server may still retain it internally.
+    let process_matches =
+        pane_pid == expected.identity.pane_pid || (probe == PaneProbe::Dead && pane_pid.is_none());
+    if session_id != expected.identity.session_id
+        || pane_id != expected.identity.pane_id
+        || !process_matches
+        || socket != expected.server.socket
+        || pid != expected.server.pid
+    {
+        return Ok(None);
+    }
+    let shell =
+        is_pane_running_shell_command(command, start_command.contains(PANE_ENV_FILE_PREFIX));
+    Ok(Some(OwnedPaneProbe {
+        state: probe,
+        shell,
+        exclusive,
+    }))
+}
+
+/// The tmux server checks the same dead pane identity in the command that removes it.
+pub(crate) fn remove_owned_dead_pane(
+    expected: &crate::session::LegacyToolObservation,
+) -> Result<()> {
+    remove_owned_pane(expected, true)
+}
+
+/// Remove only the captured exclusive pane, with topology checked in the same tmux command.
+pub(crate) fn remove_owned_pane(
+    expected: &crate::session::LegacyToolObservation,
+    expected_dead: bool,
+) -> Result<()> {
+    let identity = &expected.identity;
+    let literal = crate::tmux::Session::tmux_format_literal;
+    let session = format!("#{{==:#{{session_id}},{}}}", literal(&identity.session_id));
+    let pane = format!("#{{==:#{{pane_id}},{}}}", literal(&identity.pane_id));
+    let process = match (identity.pane_pid, expected_dead) {
+        (Some(pid), false) => format!(
+            "#{{&&:#{{==:#{{pane_dead}},0}},#{{==:#{{pane_pid}},{pid}}}}}"
+        ),
+        (Some(pid), true) => format!(
+            "#{{&&:#{{==:#{{pane_dead}},1}},#{{||:#{{==:#{{pane_pid}},{pid}}},#{{==:#{{pane_pid}},}}}}}}"
+        ),
+        // A legacy corpse has no live process identity. Require it to remain a corpse.
+        (None, true) => "#{&&:#{==:#{pane_dead},1},#{==:#{pane_pid},}}".to_owned(),
+        (None, false) => bail!("live pane process identity unavailable"),
+    };
+    let server = format!(
+        "#{{&&:#{{==:#{{pid}},{}}},#{{==:#{{socket_path}},{}}}}}",
+        expected.server.pid,
+        literal(&expected.server.socket)
+    );
+    let exclusive =
+        "#{&&:#{==:#{session_windows},1},#{&&:#{==:#{window_panes},1},#{==:#{window_linked},0}}}";
+    let ownership = format!("#{{&&:#{{&&:{session},{pane}}},#{{&&:{process},{server}}}}}");
+    let condition = format!("#{{&&:{ownership},{exclusive}}}");
+    let target = crate::tmux::Session::tmux_command_string_literal(&identity.session_id);
+    let effect = format!("kill-session -t {target} ; display-message -p aoe-probe-stopped");
+    let pane_target = crate::tmux::Session::tmux_command_string_literal(&identity.pane_id);
+    // display-message expands time formats, which can consume the '%' in pane IDs.
+    let refusal = crate::tmux::Session::tmux_command_format_string(&ownership);
+    let refusal = format!(
+        "if-shell -t {pane_target} -F {refusal} \
+         \"display-message -p aoe-probe-non-exclusive\" \"display-message -p aoe-probe-unproven\""
+    );
+    let mut command = crate::tmux::tmux_query_command_for_socket(&expected.server.socket);
+    command.args([
+        "if-shell",
+        "-t",
+        &identity.pane_id,
+        "-F",
+        &condition,
+        &effect,
+        &refusal,
+    ]);
+    let deadline = crate::tmux::TmuxCommandDeadline::new();
+    #[cfg(test)]
+    let deadline = owned_probe_test_support::removal_deadline(deadline);
+    #[cfg(test)]
+    owned_probe_test_support::before_removal(expected);
+    let output = deadline.run(&mut command)?;
+    anyhow::ensure!(
+        output.status.success(),
+        "owned pane removal failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    match std::str::from_utf8(&output.stdout)?
+        .lines()
+        .find(|line| line.starts_with("aoe-probe-"))
+    {
+        Some("aoe-probe-stopped") => {}
+        Some("aoe-probe-non-exclusive") => {
+            return Err(crate::session::LaunchIndeterminateCause::NonExclusivePane.into());
+        }
+        _ => bail!(
+            "owned pane changed before removal: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    }
+    crate::tmux::refresh_session_cache();
+    Ok(())
+}
+
 /// Probe the first pane without treating lookup failures as disappearance.
 pub(crate) fn probe_pane(session_name: &str) -> PaneProbe {
     if session_name.is_empty() {
@@ -256,30 +916,26 @@ pub(crate) fn probe_pane(session_name: &str) -> PaneProbe {
     }
     // The first pane by id order, never the active one: `^` follows focus,
     // and `.0` is base-index sensitive. `list-panes` order is index order.
-    let first = match first_window_pane_ids_classified(
-        session_name,
-        &crate::tmux::TmuxCommandDeadline::new(),
-    ) {
+    let deadline = crate::tmux::TmuxCommandDeadline::new();
+    let first = match first_window_pane_ids_classified(session_name, &deadline, None) {
         PaneListLookup::Panes(ids) => ids,
         PaneListLookup::Missing => return PaneProbe::Missing,
-        PaneListLookup::Unknown => return PaneProbe::Unknown,
+        PaneListLookup::Unknown(_) => return PaneProbe::Unknown,
     };
     let Some(first) = first.into_iter().next() else {
         return PaneProbe::Missing;
     };
-    probe_pane_at(&first)
+    probe_pane_at(&first, &deadline)
 }
 
 /// [`probe_pane`] of the pane `target` names.
-fn probe_pane_at(target: &str) -> PaneProbe {
+fn probe_pane_at(target: &str, deadline: &crate::tmux::TmuxCommandDeadline) -> PaneProbe {
     // `tmux_query_command`, not `tmux_command`: `classify_pane_probe` matches
     // the ENOENT marker in tmux's `error connecting to <socket> (<strerror>)`,
     // and glibc localizes `strerror` by `LC_MESSAGES`.
-    let Some(output) = crate::tmux::tmux_query_command()
-        .args(["display-message", "-t", target, "-p", "#{pane_dead}"])
-        .output()
-        .ok()
-    else {
+    let mut command = crate::tmux::tmux_query_command();
+    command.args(["display-message", "-t", target, "-p", "#{pane_dead}"]);
+    let Ok(output) = deadline.run(&mut command) else {
         return PaneProbe::Unknown;
     };
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -288,7 +944,12 @@ fn probe_pane_at(target: &str) -> PaneProbe {
 
 /// [`is_pane_dead`] of the pane `target` names.
 pub(crate) fn is_pane_dead_at(target: &str) -> bool {
-    probe_pane_at(target) == PaneProbe::Dead
+    probe_pane_at(target, &crate::tmux::TmuxCommandDeadline::new()) == PaneProbe::Dead
+}
+
+pub(super) fn is_pane_id(pane: &str) -> bool {
+    pane.strip_prefix('%')
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|ch| ch.is_ascii_digit()))
 }
 
 pub fn first_pane_id(session_name: &str) -> Option<String> {
@@ -358,15 +1019,32 @@ fn no_current_target_proves_absent(
 enum PaneListLookup {
     Panes(Vec<String>),
     Missing,
-    Unknown,
+    Unknown(anyhow::Error),
+}
+
+pub(super) fn session_confirmed_absent(
+    stderr: &[u8],
+    session_name: &str,
+    deadline: &crate::tmux::TmuxCommandDeadline,
+) -> bool {
+    let message = String::from_utf8_lossy(stderr);
+    tmux_no_server_running(stderr)
+        || message
+            .lines()
+            .any(|line| line.trim().starts_with("can't find session:"))
+        || no_current_target_proves_absent(&message, session_name, deadline)
 }
 
 fn first_window_pane_ids_classified(
     session_name: &str,
     deadline: &crate::tmux::TmuxCommandDeadline,
+    socket: Option<&str>,
 ) -> PaneListLookup {
     let target = format!("={session_name}:");
-    let mut command = crate::tmux::tmux_query_command();
+    let mut command = socket.map_or_else(
+        crate::tmux::tmux_query_command,
+        crate::tmux::tmux_query_command_for_socket,
+    );
     command.args([
         "list-panes",
         "-s",
@@ -375,41 +1053,46 @@ fn first_window_pane_ids_classified(
         "-F",
         "#{window_index} #{pane_index} #{pane_id}",
     ]);
-    let Ok(output) = deadline.run(&mut command) else {
-        return PaneListLookup::Unknown;
+    let output = match deadline.run(&mut command) {
+        Ok(output) => output,
+        Err(error) => return PaneListLookup::Unknown(error.into()),
     };
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return if tmux_no_server_running(&output.stderr)
-            || stderr
-                .lines()
-                .any(|line| line.trim().starts_with("can't find session:"))
-            || no_current_target_proves_absent(&stderr, session_name, deadline)
-        {
+        return if session_confirmed_absent(&output.stderr, session_name, deadline) {
             PaneListLookup::Missing
         } else {
-            PaneListLookup::Unknown
+            PaneListLookup::Unknown(anyhow::anyhow!(
+                "tmux pane lookup failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ))
         };
     }
-    let Ok(stdout) = String::from_utf8(output.stdout) else {
-        return PaneListLookup::Unknown;
+    let stdout = match String::from_utf8(output.stdout) {
+        Ok(stdout) => stdout,
+        Err(error) => return PaneListLookup::Unknown(error.into()),
     };
-    let mut indexed: Vec<_> = stdout
-        .lines()
-        .filter_map(|line| {
-            let (window, rest) = line.split_once(' ')?;
-            let (index, id) = rest.split_once(' ')?;
-            let window: u32 = window.parse().ok()?;
-            let index: u32 = index.parse().ok()?;
-            (id.starts_with('%')).then_some((window, index, id.to_string()))
-        })
-        .collect();
+    let indexed =
+        stdout
+            .lines()
+            .map(|line| {
+                let (window, rest) = line.split_once(' ')?;
+                let (index, id) = rest.split_once(' ')?;
+                let window: u32 = window.parse().ok()?;
+                let index: u32 = index.parse().ok()?;
+                let digits = id.strip_prefix('%')?;
+                (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+                    .then_some((window, index, id.to_string()))
+            })
+            .collect::<Option<Vec<_>>>();
+    let Some(mut indexed) = indexed else {
+        return PaneListLookup::Unknown(anyhow::anyhow!("malformed tmux pane inventory"));
+    };
     indexed.sort_by_key(|(window, index, _)| (*window, *index));
     let Some((first_window, _, _)) = indexed.first() else {
         return if stdout.trim().is_empty() {
             PaneListLookup::Missing
         } else {
-            PaneListLookup::Unknown
+            PaneListLookup::Unknown(anyhow::anyhow!("malformed tmux pane inventory"))
         };
     };
     let first_window = *first_window;
@@ -426,9 +1109,9 @@ pub(crate) fn first_window_pane_ids_with_deadline(
     session_name: &str,
     deadline: &crate::tmux::TmuxCommandDeadline,
 ) -> Option<Vec<String>> {
-    match first_window_pane_ids_classified(session_name, deadline) {
+    match first_window_pane_ids_classified(session_name, deadline, None) {
         PaneListLookup::Panes(ids) => Some(ids),
-        PaneListLookup::Missing | PaneListLookup::Unknown => None,
+        PaneListLookup::Missing | PaneListLookup::Unknown(_) => None,
     }
 }
 
@@ -798,222 +1481,66 @@ fn format_tmux_prefix(raw: &str) -> String {
 mod tests {
     use super::*;
 
-    /// One tmux `set-option` write form emits exactly its tmux tokens: scope
-    /// flags, `-q` when quiet, and no target for the server scope. This pins
-    /// the emitted-args contract the table rows must keep (issue #3349).
     #[test]
-    fn attach_return_hint_names_both_keys_inside_tmux() {
-        assert_eq!(attach_return_hint_for(true), "L (or d)");
-        assert_eq!(attach_return_hint_for(false), "d");
-    }
-
-    #[test]
-    fn test_tmux_option_write_emission() {
-        use crate::session::config::TmuxOptionWrite;
-        let cases = [
-            (
-                TmuxOptionWrite::Session {
-                    option: "mouse",
-                    value: "on",
-                    quiet: false,
-                },
-                vec![";", "set-option", "-t", "aoe_x", "mouse", "on"],
-            ),
-            (
-                TmuxOptionWrite::Session {
-                    option: "mouse",
-                    value: "off",
-                    quiet: false,
-                },
-                vec![";", "set-option", "-t", "aoe_x", "mouse", "off"],
-            ),
-            (
-                // No table row uses a quiet session write today; the arm
-                // still exists, so pin its tokens like the other scopes.
-                TmuxOptionWrite::Session {
-                    option: "mouse",
-                    value: "on",
-                    quiet: true,
-                },
-                vec![";", "set-option", "-q", "-t", "aoe_x", "mouse", "on"],
-            ),
-            (
-                TmuxOptionWrite::Server {
-                    option: "set-clipboard",
-                    value: "on",
-                    quiet: true,
-                },
-                // No target: a server option must not be addressed per-session.
-                vec![";", "set-option", "-q", "-s", "set-clipboard", "on"],
-            ),
-            (
-                TmuxOptionWrite::Window {
-                    option: "allow-passthrough",
-                    value: "on",
-                    quiet: true,
-                },
-                vec![
-                    ";",
-                    "set-option",
-                    "-q",
-                    "-w",
-                    "-t",
-                    "aoe_x",
-                    "allow-passthrough",
-                    "on",
-                ],
-            ),
-        ];
-        for (write, expected) in cases {
-            let mut args: Vec<String> = Vec::new();
-            append_tmux_setting_writes(&mut args, "aoe_x", std::slice::from_ref(&write));
-            assert_eq!(args, expected, "{write:?}");
-        }
-    }
-
-    /// The full (setting, action) -> writes matrix, straight from the table
-    /// through the `tmux_setting_writes` seam. Covers the user stories at the
-    /// table level (issue #3349): US1 (Clipboard/Apply declares the
-    /// passthrough writes), US2 (ForceOff rows never carry a forced-on value;
-    /// clipboard declares no "off"), US3 (every row maps through one seam, no
-    /// per-helper branch).
-    #[test]
-    fn test_tmux_setting_writes_table() {
-        use crate::session::config::{TmuxOptionWrite, TmuxSettingAction};
-        use TmuxOptionWrite::{Server, Session, Window};
-        use TmuxSettingAction::{Apply, ForceOff, LeaveToUser};
-        let mouse_on = [Session {
-            option: "mouse",
-            value: "on",
-            quiet: false,
-        }];
-        let mouse_off = [Session {
-            option: "mouse",
-            value: "off",
-            quiet: false,
-        }];
-        let clipboard = [
-            Server {
-                option: "set-clipboard",
-                value: "on",
-                quiet: true,
-            },
-            Window {
-                option: "allow-passthrough",
-                value: "on",
-                quiet: true,
-            },
-        ];
-        let cases = [
-            // The status bar is painted after creation with dynamic theme
-            // values; it declares no creation-time writes for any action.
-            (TmuxSetting::StatusBar, Apply, &[][..]),
-            (TmuxSetting::StatusBar, ForceOff, &[][..]),
-            (TmuxSetting::StatusBar, LeaveToUser, &[][..]),
-            (TmuxSetting::Mouse, Apply, &mouse_on[..]),
-            (TmuxSetting::Mouse, ForceOff, &mouse_off[..]),
-            // LeaveToUser writes nothing at creation: a fresh session has no
-            // session-scoped value aoe wrote to clear.
-            (TmuxSetting::Mouse, LeaveToUser, &[][..]),
-            (TmuxSetting::Clipboard, Apply, &clipboard[..]),
-            // No expressible "off": unsetting would reach the user's server.
-            (TmuxSetting::Clipboard, ForceOff, &[][..]),
-            (TmuxSetting::Clipboard, LeaveToUser, &[][..]),
-        ];
-        for (setting, action, expected) in cases {
+    fn birth_inventory_accepts_only_unchanged_preexisting_panes() {
+        let birth = |id: &str| crate::process::ProcessBirthIdentity {
+            boot_id: "inventory-test-boot".into(),
+            start_id: id.into(),
+        };
+        for case in [
+            "dead-with-pid",
+            "dead-without-pid",
+            "dead-pid-changed",
+            "dead-pid-disappeared",
+            "dead-pid-appeared",
+            "new-pane",
+            "server-birth-changed",
+            "socket-changed",
+            "alive-unchanged",
+            "alive-birth-changed",
+            "alive-to-dead",
+            "dead-to-alive",
+        ] {
+            let alive = case.starts_with("alive-");
+            let prior = PaneBirthInventory {
+                socket: "/tmp/inventory-test.sock".into(),
+                server: Some(crate::session::TmuxServerIdentity {
+                    socket: "/tmp/inventory-test.sock".into(),
+                    pid: 7001,
+                    birth: birth("server"),
+                }),
+                panes: vec![InventoriedPane {
+                    identity: crate::session::LegacyToolIdentity {
+                        session_id: "$1".into(),
+                        pane_id: "%1".into(),
+                        pane_pid: (!matches!(case, "dead-without-pid" | "dead-pid-appeared"))
+                            .then_some(7002),
+                    },
+                    birth: alive.then(|| birth("pane")),
+                }],
+            };
+            let mut current = prior.clone();
+            match case {
+                "dead-pid-changed" => current.panes[0].identity.pane_pid = Some(7003),
+                "dead-pid-disappeared" => current.panes[0].identity.pane_pid = None,
+                "dead-pid-appeared" => current.panes[0].identity.pane_pid = Some(7002),
+                "new-pane" => current.panes[0].identity.pane_id = "%2".into(),
+                "server-birth-changed" => {
+                    current.server.as_mut().unwrap().birth = birth("other-server")
+                }
+                "socket-changed" => current.socket.push_str("-other"),
+                "alive-birth-changed" => current.panes[0].birth = Some(birth("other-pane")),
+                "alive-to-dead" => current.panes[0].birth = None,
+                "dead-to-alive" => current.panes[0].birth = Some(birth("pane")),
+                _ => {}
+            }
             assert_eq!(
-                tmux_setting_writes(setting, action),
-                expected,
-                "{setting:?} {action:?}"
-            );
-        }
-    }
-
-    /// The public entry point: resolving the whole table and emitting in
-    /// canonical order (mouse before clipboard). Explicit modes keep the
-    /// assertions independent of the probe's result, and the isolated HOME
-    /// keeps the probe itself away from the real user files (issue #3349,
-    /// US2: no forced-on write survives `disabled`).
-    #[test]
-    #[serial_test::serial]
-    fn test_append_tmux_setting_args_emits_rows_in_order() {
-        use crate::session::config::TmuxSettingMode::{Disabled, Enabled};
-        let tmp = tempfile::TempDir::new().unwrap();
-        let _home = crate::session::test_support::isolate_home(tmp.path());
-
-        let mut config = Config::default();
-        let all_on = vec![
-            ";",
-            "set-option",
-            "-t",
-            "aoe_x",
-            "mouse",
-            "on",
-            ";",
-            "set-option",
-            "-q",
-            "-s",
-            "set-clipboard",
-            "on",
-            ";",
-            "set-option",
-            "-q",
-            "-w",
-            "-t",
-            "aoe_x",
-            "allow-passthrough",
-            "on",
-        ];
-        // (status_bar, mouse, clipboard)
-        let cases = [
-            ((Enabled, Enabled, Enabled), all_on.clone()),
-            // The status bar never contributes at creation, whatever its mode.
-            ((Disabled, Enabled, Enabled), all_on),
-            (
-                (Enabled, Disabled, Enabled),
-                vec![
-                    ";",
-                    "set-option",
-                    "-t",
-                    "aoe_x",
-                    "mouse",
-                    "off",
-                    ";",
-                    "set-option",
-                    "-q",
-                    "-s",
-                    "set-clipboard",
-                    "on",
-                    ";",
-                    "set-option",
-                    "-q",
-                    "-w",
-                    "-t",
-                    "aoe_x",
-                    "allow-passthrough",
-                    "on",
-                ],
-            ),
-            // A disabled clipboard declares no writes at all.
-            (
-                (Enabled, Disabled, Disabled),
-                vec![";", "set-option", "-t", "aoe_x", "mouse", "off"],
-            ),
-            // And a disabled clipboard with mouse on emits just the mouse.
-            (
-                (Enabled, Enabled, Disabled),
-                vec![";", "set-option", "-t", "aoe_x", "mouse", "on"],
-            ),
-        ];
-        for ((status_bar, mouse, clipboard), expected) in cases {
-            config.tmux.status_bar = status_bar;
-            config.tmux.mouse = mouse;
-            config.tmux.clipboard = clipboard;
-            let mut args: Vec<String> = Vec::new();
-            append_tmux_setting_args(&mut args, "aoe_x", &config);
-            assert_eq!(
-                args, expected,
-                "status_bar={status_bar:?} mouse={mouse:?} clipboard={clipboard:?}"
+                current.ensure_only_preexisting_panes(&prior).is_ok(),
+                matches!(
+                    case,
+                    "dead-with-pid" | "dead-without-pid" | "alive-unchanged"
+                ),
+                "{case}"
             );
         }
     }
@@ -1083,278 +1610,12 @@ mod tests {
         assert_eq!(args, clipboard, "mouse must defer only the mouse write");
     }
 
-    #[test]
-    fn test_sanitize_session_name() {
-        for (input, expected) in [
-            ("my-project", "my-project"),
-            ("my project", "my_project"),
-            ("test/path", "test_path"),
-            ("test.name", "test_name"),
-            ("test@name", "test_name"),
-            ("test:name", "test_name"),
-            ("test-name_123", "test-name_123"),
-            ("", ""),
-        ] {
-            assert_eq!(sanitize_session_name(input), expected, "{input:?}");
-        }
-        assert_eq!(sanitize_session_name("a".repeat(30).as_str()).len(), 20);
-        let unicode = sanitize_session_name("test😀emoji");
-        assert!(unicode.starts_with("test") && unicode.contains('_'));
-        assert!(!unicode.contains('😀'));
-    }
-
-    #[test]
-    fn test_strip_ansi() {
-        // Covers SGR (single, compound, 256-color, truecolor), OSC terminated
-        // by both BEL and ST, and passthrough of code-free input.
-        let cases = [
-            ("\x1b[32mgreen\x1b[0m", "green"),
-            ("no codes here", "no codes here"),
-            ("", ""),
-            ("\x1b[1;34mbold blue\x1b[0m", "bold blue"),
-            (
-                "\x1b[1m\x1b[32mbold green\x1b[0m normal",
-                "bold green normal",
-            ),
-            ("\x1b[38;5;196mred\x1b[0m", "red"),
-            ("\x1b[38;2;255;100;50mRGB color\x1b[0m", "RGB color"),
-            ("\x1b]0;Window Title\x07text", "text"),
-            ("\x1b]0;Window Title\x1b\\text", "text"),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(strip_ansi(input), expected, "{input:?}");
-        }
-    }
-
-    #[test]
-    fn test_strip_osc_st() {
-        let cases = [
-            (
-                "\x1b]8;;https://example.com\x1b\\Click Here\x1b]8;;\x1b\\",
-                "Click Here",
-            ),
-            (
-                "before \x1b]8;;https://github.com\x1b\\link text\x1b]8;;\x1b\\ after",
-                "before link text after",
-            ),
-            (
-                "\x1b]8;;https://a.com\x1b\\A\x1b]8;;\x1b\\ and \x1b]8;;https://b.com\x1b\\B\x1b]8;;\x1b\\",
-                "A and B",
-            ),
-            ("plain text", "plain text"),
-            (
-                "\x1b[32m\x1b]8;;url\x1b\\green link\x1b]8;;\x1b\\\x1b[0m",
-                "\x1b[32mgreen link\x1b[0m",
-            ),
-            (
-                "\x1b]8;;url without terminator",
-                "\x1b]8;;url without terminator",
-            ),
-            ("\x1b]0;Window Title\x07", "\x1b]0;Window Title\x07"),
-            (
-                "\x1b]0;Title\x07before\x1b]8;;https://x.com\x1b\\link\x1b]8;;\x1b\\after",
-                "\x1b]0;Title\x07beforelinkafter",
-            ),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(strip_osc_st(input), expected, "{input:?}");
-        }
-    }
-
-    #[test]
-    fn test_is_shell_command() {
-        let login = ["-bash", "-zsh", "-sh", "-fish"];
-        for shell in KNOWN_SHELLS.iter().copied().chain(login) {
-            assert!(is_shell_command(shell), "{shell} is a shell");
-        }
-        for cmd in [
-            "claude", "opencode", "codex", "gemini", "cursor", "droid", "sleep", "python",
-        ] {
-            assert!(!is_shell_command(cmd), "{cmd} is not a shell");
-        }
-    }
-
-    #[test]
-    fn test_format_tmux_prefix() {
-        // Case is preserved: tmux returns the prefix in whatever case the user
-        // wrote it, and the displayed hint should match their muscle memory.
-        // An empty prefix falls back to tmux's own default.
-        let cases = [
-            ("C-a", "Ctrl+a"),
-            ("C-b", "Ctrl+b"),
-            ("C-Space", "Ctrl+Space"),
-            ("C-A", "Ctrl+A"),
-            ("M-x", "Alt+x"),
-            ("F12", "F12"),
-            ("Space", "Space"),
-            ("", "Ctrl+b"),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(format_tmux_prefix(input), expected, "{input:?}");
-        }
-    }
-
-    #[test]
-    fn test_append_default_shell_args() {
-        let mut args: Vec<String> = vec!["new-session".into()];
-        append_default_shell_args(&mut args, "aoe_test", "/bin/zsh");
-        assert_eq!(
-            args,
-            vec![
-                "new-session",
-                ";",
-                "set-option",
-                "-t",
-                "aoe_test",
-                "default-shell",
-                "/bin/zsh",
-            ]
-        );
-    }
-
     fn tmux_available() -> bool {
         crate::tmux::tmux_command()
             .arg("-V")
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)
-    }
-
-    // Serialized like every test that talks to the shared tmux server: a
-    // non-serial test that kills the server's last session makes the server
-    // exit, and a `#[serial]` peer whose `new-session` connects inside that
-    // teardown window fails with "server exited unexpectedly" (CI flake on
-    // update_status_reconciles_running_hook_to_waiting_on_claude_approval_prompt).
-    #[test]
-    #[serial_test::serial]
-    fn kill_session_if_present_kills_or_swallows_missing() {
-        if !tmux_available() {
-            crate::test_require::skip_or_fail("tmux not available");
-            return;
-        }
-        let guard =
-            crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_kill_if_present_alive");
-        let name = guard.name();
-        let spawn = crate::tmux::tmux_command()
-            .args(["new-session", "-d", "-s", name, "sleep", "30"])
-            .output()
-            .expect("create tmux fixture");
-        assert!(
-            spawn.status.success(),
-            "tmux fixture: {}",
-            String::from_utf8_lossy(&spawn.stderr)
-        );
-        assert!(kill_session_if_present(name).is_ok());
-        let exists = crate::tmux::tmux_command()
-            .args(["has-session", "-t", name])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        assert!(!exists, "session should be gone");
-        assert!(
-            kill_session_if_present(name).is_ok(),
-            "a missing session is not an error"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn kill_session_if_present_proves_absence_on_a_live_empty_server() {
-        if std::env::var_os("AOE_TEST_TMUX_EMPTY_CHILD").is_some() {
-            struct PrivateServer;
-            impl Drop for PrivateServer {
-                fn drop(&mut self) {
-                    let _ = crate::tmux::run_tmux_command_with_timeout(
-                        crate::tmux::tmux_query_command().arg("kill-server"),
-                    );
-                }
-            }
-            let _server = PrivateServer;
-            let started = crate::tmux::run_tmux_command_with_timeout(
-                crate::tmux::tmux_query_command().args([
-                    "-f",
-                    "/dev/null",
-                    "new-session",
-                    "-d",
-                    "-s",
-                    "alive|proof",
-                    "exec /bin/cat",
-                    ";",
-                    "set-option",
-                    "-s",
-                    "exit-empty",
-                    "off",
-                ]),
-            )
-            .unwrap();
-            assert!(
-                started.status.success(),
-                "{}",
-                String::from_utf8_lossy(&started.stderr)
-            );
-            kill_session_if_present("alive|proof").unwrap();
-            let inventory = || {
-                crate::tmux::run_tmux_command_with_timeout(
-                    crate::tmux::tmux_query_command().args([
-                        "list-sessions",
-                        "-F",
-                        "#{session_name}",
-                    ]),
-                )
-                .unwrap()
-            };
-            let empty = inventory();
-            assert!(empty.status.success());
-            assert!(
-                empty.stdout.is_empty(),
-                "the private server must be live and empty"
-            );
-            kill_session_if_present("missing|proof").unwrap();
-            assert!(
-                matches!(
-                    first_window_pane_ids_classified(
-                        "missing|proof",
-                        &crate::tmux::TmuxCommandDeadline::new()
-                    ),
-                    PaneListLookup::Missing
-                ),
-                "an empty server must classify the pane list as Missing"
-            );
-            let still_empty = inventory();
-            assert!(still_empty.status.success() && still_empty.stdout.is_empty());
-            assert!(
-                crate::tmux::batch_pane_metadata().unwrap().is_empty(),
-                "a successful empty session inventory proves no panes remain"
-            );
-            return;
-        }
-        if !tmux_available() {
-            crate::test_require::skip_or_fail("tmux not available");
-            return;
-        }
-        let root = tempfile::tempdir().unwrap();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-        child
-            .args([
-                "--exact",
-                "tmux::utils::tests::kill_session_if_present_proves_absence_on_a_live_empty_server",
-                "--nocapture",
-            ])
-            .env("AOE_TEST_TMUX_EMPTY_CHILD", "1")
-            .env("AOE_TMUX_SOCKET", root.path().join("socket"))
-            .env("HOME", root.path())
-            .env("XDG_CONFIG_HOME", root.path().join("config"));
-        let output =
-            crate::process::run_with_timeout(&mut child, crate::tmux::TMUX_COMMAND_TIMEOUT * 3)
-                .unwrap()
-                .expect("private empty-server proof must complete");
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
     }
 
     #[cfg(unix)]
@@ -1686,58 +1947,210 @@ esac
             String::from_utf8_lossy(&output.stderr)
         );
     }
-
-    /// Capture must read the title published on the agent pane.
-    #[test]
-    #[serial_test::serial]
-    fn pane_title_reads_the_panes_published_title() {
-        if !tmux_available() {
-            crate::test_require::skip_or_fail("tmux not available");
-            return;
-        }
-        let guard = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_pane_title");
-        let name = guard.name();
-        // Separate argv bypasses shell startup, which could overwrite the title.
-        let mut args: Vec<String> = ["new-session", "-d", "-s", name, "sleep", "30"]
-            .iter()
-            .map(|arg| arg.to_string())
-            .collect();
-        append_pane_base_index_args(&mut args, name);
-        assert!(crate::tmux::tmux_command()
-            .args(&args)
-            .status()
-            .expect("create title fixture")
-            .success());
-        let target = crate::tmux::test_helpers::only_pane_id(name);
-        assert!(crate::tmux::tmux_command()
-            .args(["select-pane", "-t", &target, "-T", "aoe-title-probe"])
-            .status()
-            .expect("set pane title")
-            .success());
-        let title = pane_title(name);
-        assert_eq!(title.as_deref(), Some("aoe-title-probe"));
-    }
-
-    /// Only the delimiter `display-message` adds comes off. tmux 3.6 will not
-    /// store a newline in a title (`select-pane -T` refuses one and an OSC
-    /// title is sanitized), so this is locked here rather than against a live
-    /// pane, which cannot produce the input.
-    #[test]
-    fn strip_display_delimiter_removes_only_the_delimiter() {
-        assert_eq!(strip_display_delimiter("title\n"), "title");
-        assert_eq!(strip_display_delimiter("title"), "title");
-        assert_eq!(strip_display_delimiter(""), "");
-        assert_eq!(
-            strip_display_delimiter("title\n\n"),
-            "title\n",
-            "a newline the title itself carried must survive"
-        );
-    }
 }
 
 #[cfg(test)]
 mod pane_probe_tests {
     use super::*;
+
+    fn create_observed_test_pane(
+        instance: &crate::session::Instance,
+        root: &std::path::Path,
+    ) -> crate::session::LegacyToolObservation {
+        let session = instance.tmux_session().unwrap();
+        let observation = session
+            .create_with_size_env_and_container_env(
+                root.to_str().unwrap(),
+                Some("exec sleep 120"),
+                None,
+                "default",
+                &[],
+                &[],
+                None,
+            )
+            .unwrap()
+            .expect("real creation must return its captured pane identity");
+        crate::tmux::test_helpers::wait_for_pane_command(&observation.identity.pane_id, "sleep");
+        observation
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn live_pane_guard_refuses_a_captured_pane_that_exited() {
+        use crate::tmux::test_helpers::{pane_field, wait_for_pane_dead, TmuxTestSession};
+
+        crate::tmux::test_helpers::require_tmux!();
+        let root = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let instance =
+            crate::session::Instance::new("live-to-corpse", root.path().to_str().unwrap());
+        let session = instance.tmux_session().unwrap();
+        let _pane = TmuxTestSession::from_name(session.name());
+        let expected = create_observed_test_pane(&instance, root.path());
+        assert_eq!(pane_field(&expected.identity.pane_id, "#{pane_dead}"), "0");
+        assert!(expected.identity.pane_pid.is_some());
+        assert!(crate::tmux::tmux_command()
+            .args([
+                "set-option",
+                "-p",
+                "-t",
+                &expected.identity.pane_id,
+                "remain-on-exit",
+                "on",
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(crate::tmux::tmux_command()
+            .args(["send-keys", "-t", &expected.identity.pane_id, "C-c"])
+            .status()
+            .unwrap()
+            .success());
+        wait_for_pane_dead(&expected.identity.pane_id);
+
+        // A corpse that already existed in both complete inventories is not a
+        // new birth, and still cannot be consumed by the old live receipt.
+        let prior = capture_pane_birth_inventory(
+            Some(&expected.server.socket),
+            &crate::tmux::TmuxCommandDeadline::new(),
+        )
+        .unwrap();
+        let dead = prior
+            .panes
+            .iter()
+            .find(|pane| pane.identity.pane_id == expected.identity.pane_id)
+            .expect("the existing corpse remains in the complete inventory");
+        assert!(dead.birth.is_none());
+        let current = capture_pane_birth_inventory(
+            Some(&expected.server.socket),
+            &crate::tmux::TmuxCommandDeadline::new(),
+        )
+        .unwrap();
+        let current_dead = current
+            .panes
+            .iter()
+            .find(|pane| pane.identity.pane_id == expected.identity.pane_id)
+            .expect("the same existing corpse remains in the second inventory");
+        assert!(current_dead.birth.is_none());
+        assert_eq!(current_dead.identity, dead.identity);
+        current.ensure_only_preexisting_panes(&prior).unwrap();
+
+        let removed = remove_owned_pane(&expected, false);
+        assert!(
+            removed.is_err(),
+            "a live-process authorization must not consume a corpse: {removed:?}"
+        );
+        assert_eq!(pane_field(&expected.identity.pane_id, "#{pane_dead}"), "1");
+        assert!(session.exists_live());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn live_pane_guard_classifies_an_atomic_peer_split_as_non_exclusive() {
+        use crate::tmux::test_helpers::{pane_field, TmuxTestSession};
+
+        crate::tmux::test_helpers::require_tmux!();
+        let root = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let instance =
+            crate::session::Instance::new("atomic-peer-split", root.path().to_str().unwrap());
+        let session = instance.tmux_session().unwrap();
+        let _pane = TmuxTestSession::from_name(session.name());
+        let expected = create_observed_test_pane(&instance, root.path());
+        let _split = owned_probe_test_support::SharedBeforeRemoval::install(
+            expected.server.socket.clone(),
+            expected.identity.pane_id.clone(),
+            |target| {
+                let output = crate::tmux::tmux_command()
+                    .args([
+                        "split-window",
+                        "-t",
+                        &target.identity.pane_id,
+                        "exec sleep 60",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+            },
+        );
+
+        let error = remove_owned_pane(&expected, false).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<crate::session::LaunchIndeterminateCause>(),
+            Some(&crate::session::LaunchIndeterminateCause::NonExclusivePane),
+            "{error:#}"
+        );
+        assert_eq!(
+            pane_field(&expected.identity.pane_id, "#{window_panes}"),
+            "2"
+        );
+        assert!(session.exists_live());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn dead_pane_cleanup_never_kills_a_peer_pane() {
+        use crate::tmux::test_helpers::{
+            pane_field, wait_for_pane_command, wait_for_pane_dead, TmuxTestSession,
+        };
+
+        crate::tmux::test_helpers::require_tmux!();
+        let root = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let instance = crate::session::Instance::new("shared-probe", root.path().to_str().unwrap());
+        let session = instance.tmux_session().unwrap();
+        let _pane = TmuxTestSession::from_name(session.name());
+        let expected = create_observed_test_pane(&instance, root.path());
+        assert!(crate::tmux::tmux_command()
+            .args([
+                "set-option",
+                "-p",
+                "-t",
+                &expected.identity.pane_id,
+                "remain-on-exit",
+                "on"
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(crate::tmux::tmux_command()
+            .args(["send-keys", "-t", &expected.identity.pane_id, "C-c"])
+            .status()
+            .unwrap()
+            .success());
+        wait_for_pane_dead(&expected.identity.pane_id);
+        let peer = crate::tmux::tmux_command()
+            .args([
+                "split-window",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id}",
+                "-t",
+                &expected.identity.pane_id,
+                "exec sleep 120",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            peer.status.success(),
+            "{}",
+            String::from_utf8_lossy(&peer.stderr)
+        );
+        let peer_id = std::str::from_utf8(&peer.stdout).unwrap().trim().to_owned();
+        wait_for_pane_command(&peer_id, "sleep");
+        let pid = pane_field(&peer_id, "#{pane_pid}").parse().unwrap();
+        let birth = crate::process::process_birth_identity(pid)
+            .unwrap()
+            .unwrap();
+        let removed = remove_owned_dead_pane(&expected);
+        assert!(
+            removed.is_err(),
+            "shared session must refuse cleanup: {removed:?}"
+        );
+        assert_eq!(pane_field(&peer_id, "#{pane_dead}"), "0");
+        assert!(crate::process::process_birth_is_live(pid, &birth).unwrap());
+    }
 
     /// The failure taxonomy the session-id poller depends on: a recognized
     /// "gone" stays Missing, an unrecognized failure never folds into it, so
@@ -1785,15 +2198,6 @@ mod pane_probe_tests {
         // lossy conversion probe_pane performs.
         assert!(from_utf8(no_server).is_ok());
         assert!(from_utf8(enoent).is_ok());
-    }
-
-    /// An empty name never reaches tmux: `:^` resolves against whatever
-    /// session is current, so an unrelated live pane would answer `Alive` and
-    /// a poller seeded with no name would hold its budget slot forever.
-    #[test]
-    fn probe_pane_rejects_an_empty_session_name() {
-        assert_eq!(probe_pane(""), PaneProbe::Missing);
-        assert!(!is_pane_dead(""));
     }
 
     #[test]

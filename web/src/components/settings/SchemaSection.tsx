@@ -1,5 +1,6 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { CARD } from "../../lib/surfaces";
+import { primaryFields, visibleFields } from "../../lib/settingRow";
 import type { SettingsFieldDescriptor, SettingsValidation } from "../../lib/types";
 import {
   CollapsibleSection,
@@ -29,8 +30,11 @@ interface Props {
   /** CityHall curation: an allowlist and a denylist of field names. */
   onlyFields?: readonly string[];
   hideFields?: readonly string[];
-  /** The setup wizard shows rows without their config keys. */
-  hideKeys?: boolean;
+  /** A line under a text field's summary, drawn from the text as typed, that also describes the field. */
+  notes?: Partial<Record<string, (typed: string) => ReactNode>>;
+  /** The id of the "Needs restart" tag on the section heading above, so open rows that need a restart leave it off
+   *  and are described by it; one that applies at once says "Applies now". */
+  restartAbove?: string;
 }
 
 /** Client-side list-entry check mirroring the server rule. */
@@ -56,8 +60,14 @@ function listValidator(validation: SettingsValidation): ((value: string) => stri
   }
 }
 
-/** Custom widgets that edit a map or many values, so they need the row's full width. */
-const WIDE_CUSTOM_WIDGETS = new Set(["logging-targets", "smart-rename-model", "acp-defaults"]);
+/** Custom widgets that edit a map or many values, or lay out many choices, so they need the row's full width. */
+const WIDE_CUSTOM_WIDGETS = new Set([
+  "logging-targets",
+  "smart-rename-model",
+  "acp-defaults",
+  "theme-name",
+  "plugin-notifications",
+]);
 
 /** Composites the row names as a group: they have no single control for the label to focus. */
 function isGroup(d: SettingsFieldDescriptor): boolean {
@@ -85,7 +95,7 @@ function placement(d: SettingsFieldDescriptor): ControlPlacement {
 /** Keeps a schema/web mismatch visible instead of silently dropping the field. */
 function UnsupportedCustomWidget({ d, id }: { d: SettingsFieldDescriptor; id: string }) {
   return (
-    <div className="text-xs text-status-error bg-status-error/10 rounded-lg p-3">
+    <div className="text-xs md:text-meta text-status-error bg-status-error/10 rounded-lg p-3">
       No web control registered for "{d.label}" (custom widget "{id}"). Edit it from the TUI or <code>config.toml</code>
       .
     </div>
@@ -97,6 +107,7 @@ function renderField(
   values: Record<string, unknown>,
   save: (value: unknown) => Promise<boolean>,
   row: RowLabel,
+  onDraft?: (typed: string | null) => void,
 ) {
   const raw = values[d.field];
   const widget = d.widget;
@@ -115,6 +126,7 @@ function renderField(
           onChange={(v) => save(v)}
           mono={widget.mono}
           multiline={widget.multiline}
+          onDraft={onDraft}
         />
       );
     case "optional_text":
@@ -212,16 +224,12 @@ export function SchemaSection({
   focusRequest,
   onlyFields,
   hideFields,
-  hideKeys = false,
+  notes,
+  restartAbove,
 }: Props) {
-  const fields = schema.filter(
-    (d) =>
-      d.section === section &&
-      d.web_write.policy !== "local_only" &&
-      (!onlyFields || onlyFields.includes(d.field)) &&
-      !hideFields?.includes(d.field),
-  );
-  const primary = fields.filter((d) => !d.advanced && !d.tui_only);
+  const [typed, setTyped] = useState<Record<string, string | null>>({});
+  const fields = visibleFields(schema, section, onlyFields, hideFields);
+  const primary = primaryFields(fields);
   const advanced = fields.filter((d) => d.advanced && !d.tui_only);
   const tuiOnly = fields.filter((d) => d.tui_only);
 
@@ -240,7 +248,18 @@ export function SchemaSection({
     return () => cancelAnimationFrame(raf);
   }, [targetField]);
 
-  const wrap = (d: SettingsFieldDescriptor, node: (row: RowLabel) => React.ReactNode) => {
+  // The note follows the text the field shows: the draft while it is edited, else the saved value, so a rejected save
+  // rolls both back together.
+  const noteFor = (d: SettingsFieldDescriptor) => {
+    const note = notes?.[d.field];
+    if (!note) return undefined;
+    const saved = values[d.field];
+    return note(typed[d.field] ?? (typeof saved === "string" ? saved : ""));
+  };
+  const onDraftFor = (d: SettingsFieldDescriptor) =>
+    notes?.[d.field] ? (text: string | null) => setTyped((prev) => ({ ...prev, [d.field]: text })) : undefined;
+
+  const wrap = (d: SettingsFieldDescriptor, node: (row: RowLabel) => React.ReactNode, open = false) => {
     const isTarget = d.field === targetField;
     return (
       <div
@@ -249,7 +268,13 @@ export function SchemaSection({
         data-settings-field={`${d.section}.${d.field}`}
         className={isTarget ? "animate-settings-highlight" : undefined}
       >
-        <SettingRow descriptor={d} placement={placement(d)} group={isGroup(d)} hideKey={hideKeys}>
+        <SettingRow
+          descriptor={d}
+          placement={placement(d)}
+          group={isGroup(d)}
+          note={noteFor(d)}
+          restartAbove={open ? restartAbove : undefined}
+        >
           {(row) => node(row)}
         </SettingRow>
       </div>
@@ -273,19 +298,20 @@ export function SchemaSection({
     };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4" data-settings-section={section}>
       {primary.length > 0 && (
         // One raised card of rows split by hairlines, as a phone groups its settings; the folds below match it.
-        <div className={CARD}>
+        // overflow-hidden keeps a row's edge-to-edge hover tint inside the card's corners.
+        <div className={`${CARD} overflow-hidden`}>
           <div className="divide-y divide-surface-700/40">
-            {primary.map((d) => wrap(d, (row) => renderField(d, values, makeSave(d), row)))}
+            {primary.map((d) => wrap(d, (row) => renderField(d, values, makeSave(d), row, onDraftFor(d)), true))}
           </div>
         </div>
       )}
       {advanced.length > 0 && (
         <CollapsibleSection title="Advanced" subtitle={advancedSubtitle} defaultOpen={targetAdvanced}>
           <div className="divide-y divide-surface-700/40">
-            {advanced.map((d) => wrap(d, (row) => renderField(d, values, makeSave(d), row)))}
+            {advanced.map((d) => wrap(d, (row) => renderField(d, values, makeSave(d), row, onDraftFor(d))))}
           </div>
         </CollapsibleSection>
       )}
@@ -296,7 +322,7 @@ export function SchemaSection({
           defaultOpen={targetTuiOnly}
         >
           <div className="divide-y divide-surface-700/40">
-            {tuiOnly.map((d) => wrap(d, (row) => renderField(d, values, makeSave(d), row)))}
+            {tuiOnly.map((d) => wrap(d, (row) => renderField(d, values, makeSave(d), row, onDraftFor(d))))}
           </div>
         </CollapsibleSection>
       )}

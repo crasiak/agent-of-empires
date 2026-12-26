@@ -32,6 +32,7 @@ mod tests {
     fn schema_46_upgrade_initializes_journal_but_current_schema_never_recreates_it() {
         let _home = crate::session::test_support::isolate_app_dir();
         let root = crate::session::get_app_dir().unwrap();
+        crate::migrations::synthetic_fork_fixture(&root).unwrap();
         std::fs::write(root.join(super::super::VERSION_FILE), "61").unwrap();
         super::super::run_migrations().unwrap();
         assert_eq!(

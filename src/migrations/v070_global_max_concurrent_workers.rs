@@ -85,6 +85,7 @@ mod tests {
             let app = crate::session::get_app_dir().unwrap();
             let app = app.as_path();
             seed_profiles(app);
+            crate::migrations::synthetic_fork_fixture(app).unwrap();
             seed(app, ".schema_version", "29");
             if let Some(profile) = served {
                 let launch = serde_json::json!({

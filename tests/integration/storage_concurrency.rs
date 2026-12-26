@@ -154,6 +154,8 @@ fn test_cross_process_blocking_acquire() -> Result<()> {
         Ok(())
     })?;
     let id = storage.load()?[0].id.clone();
+    // The library storage above populated the app dir; the child CLI must admit it as fork history.
+    crate::common::mark_fork_lineage(&agent_of_empires::session::get_app_dir()?);
 
     let parent = HeldStorageUpdate::new(Storage::new_unwatched("default")?);
     let contended = home.join("child-contended");

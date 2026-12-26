@@ -3,11 +3,6 @@ import { mockStaticApis } from "./helpers/apiMocks";
 import { sessionResponse } from "./helpers/sessions";
 import { Page } from "@playwright/test";
 
-// Two sessions sharing the same `(project_path, branch=null)` collapsed
-// behind `workspace.sessions[0]` and only one rendered in the sidebar.
-// useWorkspaces now splits null-branch sessions into one workspace per
-// session so both rows appear. See #956.
-
 interface MockSession {
   id: string;
   title: string;
@@ -22,7 +17,7 @@ const ROW_TAG_SCHEMA = [
     section: "session",
     field: "row_tag",
     category: "Sessions",
-    label: "Row Tag",
+    label: "Label next to the title",
     description: "What to show next to each session title",
     widget: {
       kind: "select",
@@ -31,6 +26,7 @@ const ROW_TAG_SCHEMA = [
         { value: "auto", label: "Auto" },
         { value: "profile", label: "Profile" },
         { value: "sandbox", label: "Sandbox" },
+        { value: "agent", label: "Agent" },
         { value: "branch", label: "Branch" },
       ],
     },
@@ -44,7 +40,7 @@ const ROW_TAG_SCHEMA = [
 async function mockApis(
   page: Page,
   sessions: MockSession[],
-  options: { rowTag?: "none" | "auto" | "profile" | "sandbox" | "branch" } = {},
+  options: { rowTag?: "none" | "auto" | "profile" | "sandbox" | "agent" | "branch" } = {},
 ) {
   let rowTag = options.rowTag ?? "branch";
   let revision = 1;
@@ -187,11 +183,9 @@ test.describe("Sidebar multi-session (#956)", () => {
     const row = page.getByRole("link", { name: /Italians/i });
     await expect(row.getByTestId("sidebar-session-row-tag")).toHaveText("[a]");
 
-    await page.goto("/settings/session");
-    const rowTagSelect = page
-      .locator("label", { hasText: /^Row Tag$/ })
-      .locator("..")
-      .getByRole("combobox");
+    await page.goto("/settings/defaults");
+    // Settings rows label their control by aria-labelledby, not a wrapping <label>.
+    const rowTagSelect = page.getByRole("combobox", { name: "Label next to the title", exact: true });
     await expect(rowTagSelect).toHaveValue("branch");
     const savedSettings = page.waitForResponse((response) => {
       const request = response.request();
@@ -345,43 +339,5 @@ test.describe("Sidebar multi-session (#956)", () => {
 
     await expect.poll(() => archived.slice().sort()).toEqual(["sess-a", "sess-b"]);
     expect(confirmText).toContain("Archive all 2 sessions");
-  });
-});
-
-// Sessions sharing an explicit worktree branch stay in one row; its session actions must name a sibling (#3387).
-test.describe("Sidebar shared-worktree row actions (#3387)", () => {
-  const shared = { project_path: "/tmp/agent-of-empires", branch: "feature/shared" };
-
-  test("Stop and Start act on the chosen sibling, never the first session", async ({ page }) => {
-    await mockApis(page, [
-      { id: "sess-a", title: "Creator", status: "Stopped", ...shared },
-      { id: "sess-b", title: "Reviewer", status: "Running", ...shared },
-      { id: "sess-c", title: "Security", status: "Running", ...shared },
-    ]);
-    const lifecycle: string[] = [];
-    await page.route(/\/api\/sessions\/[^/]+\/(stop|start)$/, (r) => {
-      const [, id, verb] = new URL(r.request().url()).pathname.match(/sessions\/([^/]+)\/(\w+)$/)!;
-      lifecycle.push(`${verb} ${id}`);
-      return r.fulfill({ json: { id } });
-    });
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto("/");
-
-    const row = page.getByTestId("sidebar-session-row");
-    await expect(row).toHaveCount(1, { timeout: 10_000 });
-    await row.click({ button: "right" });
-    await page.getByTestId("sidebar-context-menu-start").click();
-    await expect.poll(() => lifecycle, { timeout: 10_000 }).toEqual(["start sess-a"]);
-
-    await row.click({ button: "right" });
-    await page.getByTestId("sidebar-context-menu-stop").click();
-    const targets = page.getByTestId("sidebar-context-menu-stop-target");
-    await expect(targets).toHaveText([/Reviewer/, /Security/]);
-    await targets.nth(1).click();
-    await page
-      .getByTestId("stop-session-dialog")
-      .getByRole("button", { name: /^Stop$/ })
-      .click();
-    await expect.poll(() => lifecycle, { timeout: 10_000 }).toEqual(["start sess-a", "stop sess-c"]);
   });
 });

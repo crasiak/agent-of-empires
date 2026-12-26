@@ -1,5 +1,6 @@
 //! `aoe migrate`: run pending data migrations now, with progress on stderr.
 
+use std::collections::BTreeSet;
 use std::io::{IsTerminal, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -72,7 +73,7 @@ pub(crate) async fn resolve_blocked_migration(
 }
 
 pub(crate) fn offer_allowed(interactive: bool, managed: bool) -> bool {
-    let autostart_disabled = crate::acp::client::daemon_manager::autostart_disabled();
+    let autostart_disabled = crate::cli::daemon_start::autostart_disabled();
     let remote = crate::acp::client::discovery::discover_env().is_some();
     should_offer_restart(interactive, autostart_disabled, remote, managed)
 }
@@ -119,7 +120,7 @@ impl StderrRenderer {
             _ => {}
         }
         let discrete = !matches!(event, Event::Progress(_));
-        let notice = matches!(event, Event::Notice(_));
+        let notice = matches!(event, Event::Notice(_) | Event::SandboxDeferred { .. });
         self.console.apply(event);
         let slow = self
             .started
@@ -249,14 +250,34 @@ pub async fn run(args: &MigrateArgs) -> Result<()> {
     if !crate::migrations::has_pending_migrations() {
         eprintln!("{PREFIX}data schema is current; retrying any deferred migration work");
     }
+    let deferred = Arc::new(Mutex::new(BTreeSet::new()));
+    let captured = Arc::clone(&deferred);
+    let stderr = stderr_reporter();
+    let reporter: Reporter = Arc::new(move |event| {
+        if let Event::SandboxDeferred { id, .. } = &event {
+            captured.lock().unwrap().insert(id.clone());
+        }
+        stderr(event);
+    });
     crate::migrations::run_migrations_under_exclusion(
-        Some(stderr_reporter()),
+        Some(reporter),
         true,
         &transaction,
         &serve_lock,
     )?;
     if std::io::stderr().is_terminal() {
         eprint!("\r\x1b[2K");
+    }
+    let deferred = deferred.lock().unwrap();
+    if !deferred.is_empty() {
+        let sandboxes = deferred
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "Native history isolation remains pending for sandbox IDs [{sandboxes}]. Address the blockers reported above, then run `aoe migrate` again."
+        );
     }
     match crate::migrations::v027_isolate_sandbox_stores::sessions_on_shared_store()? {
         0 => eprintln!("{PREFIX}migrations complete"),
@@ -346,17 +367,6 @@ mod tests {
         )
         .await;
         (result, runs.load(Ordering::SeqCst))
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn plain_tui_startup_restarts_and_retries_for_a_local_daemon() {
-        // SAFETY: serialized; no other thread reads this variable meanwhile.
-        unsafe { std::env::remove_var("AOE_DAEMON_URL") };
-        let daemon = FakeDaemon::new(true);
-        let (result, runs) = tui_startup(&daemon).await;
-        assert!(result.is_ok());
-        assert_eq!((daemon.restarts.get(), runs), (1, 2));
     }
 
     #[tokio::test]

@@ -4,6 +4,7 @@
 import { expect, type Page, type WebSocketRoute } from "@playwright/test";
 
 import { CLAUDE_PROFILE } from "../../src/lib/__tests__/agentProfileFixtures";
+import { RUNTIME_PROTOCOL_VERSION } from "../../src/lib/generated/runtimeProtocol";
 
 /** `prompt_id` is the client-minted id echoed on `UserPromptSent`. */
 export interface AcpPromptBody {
@@ -17,6 +18,9 @@ export interface AcpSessionMockOptions {
   initialEvents?: unknown[];
   /** Events replayed after a prompt POST, standing in for the agent's turn. */
   onPrompt?: (body: AcpPromptBody) => unknown[];
+  /** Refuse every prompt POST with this status, before admission; a list is used in order and
+   *  its last entry repeats, so each refusal can say something different. */
+  refusePrompt?: { status: number; body?: string } | Array<{ status: number; body?: string }>;
   onConfigOption?: (body: { config_id: string; value: string }) => unknown[];
   about?: Record<string, unknown>;
   /** Report the session trashed with a stopped worker (#2529). */
@@ -25,14 +29,12 @@ export interface AcpSessionMockOptions {
   archivedAt?: string;
   /** Report the worker as still starting. */
   workerStarting?: boolean;
-  /** The starting Session's `acp_agent`; defaults to claude. */
-  startingAgent?: string;
   /** Overrides the reported `acp_worker_state`. */
   workerState?: "absent" | "resuming" | "running" | "stopping";
-  /** The Session's `acp_session_id`, set once its Agent session exists. */
+  /** The Session's `acp_session_id`, set once its Agent session exists. Defaults to one, so the Session is ready. */
   acpSessionId?: string;
-  /** An import whose history hasn't loaded yet; its `acp_session_id` is set from creation. */
-  importPending?: boolean;
+  /** No Agent session yet, as a new or `/new`-cleared Session: the client reads a running Worker as starting. */
+  unassigned?: boolean;
   /** The profile's rate-limit auto-resume setting; omitted means unknown. */
   rateLimitAutoResume?: boolean;
   /** Daemon control state sent on connect, over idle defaults; the only way a rate limit reaches the client. */
@@ -49,6 +51,14 @@ export interface AcpSessionMock {
   telemetryPings: Array<{ surface?: string }>;
   /** Deliver events as frames, buffered until the WS connects. */
   pushEvents: (events: unknown[]) => void;
+  /** Send a fresh folded snapshot over the open WS, `reducedState` with `patch` over it. */
+  sendReducedState: (patch: Record<string, unknown>) => void;
+  /** Close the open ACP socket and, while `refuse` holds, close every redial at once. */
+  dropSocket: (refuse: boolean) => void;
+  /** Redials connect again; counts the connections made since. */
+  acceptSockets: () => void;
+  /** ACP socket connections made, redials included. */
+  socketConnections: () => number;
 }
 
 /**
@@ -83,6 +93,15 @@ function foldEventToRow(event: unknown, seq: number, nextGroup: () => string, op
     };
   }
   openMessageGroup.id = null;
+  if (ev.AgentThoughtChunk) {
+    return {
+      id: `think-${seq}`,
+      group_id: nextGroup(),
+      kind: "thinking",
+      at: now,
+      text: String(ev.AgentThoughtChunk.text ?? ""),
+    };
+  }
   if (ev.UserPromptSent) {
     const promptId = ev.UserPromptSent.prompt_id;
     return {
@@ -129,6 +148,8 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
 
   let seq = 0;
   let ws: WebSocketRoute | null = null;
+  let refuseSockets = false;
+  let connections = 0;
   const frameLog: string[] = [];
   // Rows keep their seq so replay pages rows over the same window as frames.
   const rowLog: Array<{ seq: number; row: Record<string, unknown> }> = [];
@@ -156,6 +177,16 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
     configOptionBodies: [],
     telemetryPings: [],
     pushEvents,
+    sendReducedState: (patch) => ws?.send(JSON.stringify({ kind: "reduced_state", state: snapshot(patch) })),
+    dropSocket: (refuse) => {
+      refuseSockets = refuse;
+      void ws?.close();
+      ws = null;
+    },
+    acceptSockets: () => {
+      refuseSockets = false;
+    },
+    socketConnections: () => connections,
   };
 
   await page.route("**/api/login/status*", (r) => r.fulfill({ json: { required: false, authenticated: true } }));
@@ -235,9 +266,10 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
             acp_worker_state:
               opts.workerState ??
               (opts.trashedAt || opts.archivedAt ? "stopped" : opts.workerStarting ? "resuming" : "running"),
-            ...(opts.workerStarting ? { acp_agent: opts.startingAgent ?? "claude" } : {}),
-            ...(opts.acpSessionId ? { acp_session_id: opts.acpSessionId } : {}),
-            ...(opts.importPending ? { import_pending: true } : {}),
+            ...(opts.workerStarting ? { acp_agent: "claude" } : {}),
+            ...(opts.acpSessionId || !(opts.unassigned || opts.workerStarting)
+              ? { acp_session_id: opts.acpSessionId ?? "acp-mock" }
+              : {}),
             ...(opts.rateLimitAutoResume === undefined ? {} : { rate_limit_auto_resume: opts.rateLimitAutoResume }),
             agent_profile: CLAUDE_PROFILE,
             ...opts.sessionFields,
@@ -311,6 +343,12 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
   await page.route("**/api/sessions/*/acp/prompt", async (r) => {
     const body = JSON.parse(r.request().postData() ?? "{}") as AcpPromptBody;
     handle.promptBodies.push(body);
+    if (opts.refusePrompt) {
+      // Refused before admission, so nothing is published and the client reads the failure from HTTP alone.
+      const refusals = Array.isArray(opts.refusePrompt) ? opts.refusePrompt : [opts.refusePrompt];
+      const refusal = refusals[Math.min(handle.promptBodies.length - 1, refusals.length - 1)]!;
+      return r.fulfill({ status: refusal.status, body: refusal.body ?? "refused" });
+    }
     await r.fulfill({ json: {} });
     // The daemon echoes `UserPromptSent` before the agent replies; without it the composer stays working (#3417).
     pushEvents([{ UserPromptSent: { text: body.text, prompt_id: body.prompt_id ?? null } }]);
@@ -330,7 +368,13 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
     // no-op
   });
   await page.routeWebSocket(/\/sessions\/[^/]+\/acp\/ws/, (route) => {
+    connections++;
+    if (refuseSockets) {
+      void route.close();
+      return;
+    }
     ws = route;
+    route.send(JSON.stringify({ kind: "protocol", version: RUNTIME_PROTOCOL_VERSION }));
     const since = Number(new URL(route.url()).searchParams.get("since") ?? "0");
     for (const frame of frameLog) {
       // pushEvents owns these serialized sequence envelopes.
@@ -341,30 +385,34 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
       JSON.stringify({
         kind: "transcript_snapshot",
         rows: rowLog.filter((entry) => entry.seq > since).map((entry) => entry.row),
+        base_seq: since,
+        has_more_history: false,
       }),
     );
-    if (opts.reducedState) {
-      const state = {
-        agent: "claude",
-        model: null,
-        mode: "Default",
-        current_plan: null,
-        in_flight_tool: null,
-        pending_approvals: [],
-        pending_elicitations: [],
-        thinking: null,
-        rate_limit: null,
-        available_commands: [],
-        available_modes: [],
-        current_mode_id: null,
-        turn_active: false,
-        cancelling: false,
-        compacting: false,
-        ...opts.reducedState,
-      };
-      route.send(JSON.stringify({ kind: "reduced_state", state }));
-    }
+    if (opts.reducedState) route.send(JSON.stringify({ kind: "reduced_state", state: snapshot() }));
   });
+
+  function snapshot(patch: Record<string, unknown> = {}) {
+    return {
+      agent: "claude",
+      model: null,
+      mode: "Default",
+      current_plan: null,
+      in_flight_tool: null,
+      pending_approvals: [],
+      pending_elicitations: [],
+      thinking: null,
+      rate_limit: null,
+      available_commands: [],
+      available_modes: [],
+      current_mode_id: null,
+      turn_active: false,
+      cancelling: false,
+      compacting: false,
+      ...opts.reducedState,
+      ...patch,
+    };
+  }
 
   pushEvents(opts.initialEvents ?? []);
   return handle;

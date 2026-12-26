@@ -107,19 +107,41 @@ impl CapturePollerSlot {
         }
     }
 
-    /// Take the handle `prior` offers if it serves `held`; report whether it did.
-    fn take_handle(&mut self, prior: &Self, held: Held<'_>) -> bool {
-        let serves = prior.serves(held);
-        if serves {
-            self.handle = prior.handle.clone();
-        }
-        serves
+    /// Return an offered live handle only while it serves the receiving execution.
+    /// Stopped handles remain useful to their owner's final drain, not as replacement watchers.
+    fn running_handle(&self, held: Held<'_>) -> Option<&Arc<Mutex<SessionPoller>>> {
+        self.handle.as_ref().filter(|handle| {
+            let poller = handle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            poller.serves(held.tool, held.execution) && poller.is_running()
+        })
     }
 
-    /// Take the repair pacing of a prior row about the same execution; a row whose execution
-    /// another process replaced does not inherit a window armed for the old one.
-    fn take_pacing(&mut self, prior: &Self, prior_held: Held<'_>, held: Held<'_>) {
-        if held == prior_held {
+    /// Take a compatible live offer. A missing or stopped offer leaves the current handle alone.
+    fn take_handle(&mut self, prior: &Self, held: Held<'_>) -> bool {
+        if let Some(handle) = prior.running_handle(held) {
+            self.handle = Some(Arc::clone(handle));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Take pacing for the same execution from a live offer or an actual pending repair.
+    /// An empty transient snapshot cannot clear the receiver's own repair window.
+    fn take_pacing(
+        &mut self,
+        prior: &Self,
+        prior_held: Held<'_>,
+        held: Held<'_>,
+        took_handle: bool,
+    ) {
+        if held == prior_held
+            && (took_handle
+                || prior.retry_after.is_some()
+                || prior.repair != PollerRepairBackoff::default())
+        {
             self.repair = prior.repair.clone();
             self.retry_after = prior.retry_after;
         }
@@ -135,10 +157,11 @@ impl CapturePollerSlot {
         unserved: Unserved,
     ) {
         self.settle(held);
-        if !self.take_handle(prior, held) && unserved == Unserved::Stop {
+        let took_handle = self.take_handle(prior, held);
+        if !took_handle && unserved == Unserved::Stop {
             prior.stop();
         }
-        self.take_pacing(prior, prior_held, held);
+        self.take_pacing(prior, prior_held, held, took_handle);
     }
 
     /// Take what a relaunch offers for the row that now runs `held`: the handle (stopping one
@@ -210,42 +233,6 @@ impl CapturePollerSlot {
     }
 }
 
-/// What a row may keep of a prior row's slot when it takes the whole slot over: a poller serves
-/// one tool on one execution, and the repair window it paces was armed for the same, so each is
-/// kept only while the receiving row still runs what the prior row ran.
-///
-/// Decided against the prior slot before the slot moves, since the move consumes it.
-pub(crate) struct Handoff {
-    keeps_handle: bool,
-    keeps_pacing: bool,
-}
-
-impl Handoff {
-    /// Stops the prior poller when the receiving row cannot use it: its thread keeps reading the
-    /// launch the row is giving up.
-    pub(crate) fn decide(prior: &CapturePollerSlot, prior_held: Held<'_>, held: Held<'_>) -> Self {
-        let keeps_handle = prior.serves(held);
-        if !keeps_handle {
-            prior.stop();
-        }
-        Self {
-            keeps_handle,
-            keeps_pacing: held == prior_held,
-        }
-    }
-
-    /// Drop what the move brought in that the receiving row cannot use.
-    pub(crate) fn settle(self, slot: &mut CapturePollerSlot) {
-        if !self.keeps_handle {
-            slot.handle = None;
-        }
-        if !self.keeps_pacing {
-            slot.repair = PollerRepairBackoff::default();
-            slot.retry_after = None;
-        }
-    }
-}
-
 #[cfg(test)]
 impl CapturePollerSlot {
     pub(crate) fn set_retry_after(&mut self, retry_after: Option<Instant>) {
@@ -280,16 +267,6 @@ mod tests {
         }
     }
 
-    fn slot_for(tool: &str, execution: Option<ActiveExecution>) -> CapturePollerSlot {
-        let mut slot = CapturePollerSlot::default();
-        slot.set_handle(Some(Arc::new(Mutex::new(SessionPoller::new(
-            "tmux".into(),
-            tool.into(),
-            execution,
-        )))));
-        slot
-    }
-
     fn paced(mut slot: CapturePollerSlot) -> CapturePollerSlot {
         slot.repair_mut().reprobe(Instant::now());
         slot.set_retry_after(Some(Instant::now()));
@@ -298,45 +275,6 @@ mod tests {
 
     fn has_pacing(slot: &CapturePollerSlot) -> bool {
         slot.retry_after().is_some() || *slot.repair() != PollerRepairBackoff::default()
-    }
-
-    #[test]
-    fn settle_keeps_a_handle_only_while_it_serves_the_held_execution() {
-        let (one, two) = (execution("one"), execution("two"));
-        for (held_tool, held_exec, keeps) in [
-            ("claude", Some(&one), true),
-            ("claude", Some(&two), false),
-            ("claude", None, false),
-            ("codex", Some(&one), false),
-        ] {
-            let mut slot = slot_for("claude", Some(one.clone()));
-            slot.settle(Held::new(held_tool, held_exec));
-            assert_eq!(slot.handle().is_some(), keeps, "{held_tool} {held_exec:?}");
-        }
-        let mut empty = CapturePollerSlot::default();
-        empty.settle(Held::new("claude", None));
-        assert!(empty.handle().is_none());
-    }
-
-    #[test]
-    fn handoff_carries_the_handle_and_pacing_only_for_the_same_run() {
-        let (one, two) = (execution("one"), execution("two"));
-        let prior_held = Held::new("claude", Some(&one));
-        // (receiving tool, receiving execution, keeps handle, keeps pacing)
-        for (tool, exec, handle, pacing) in [
-            ("claude", Some(&one), true, true),
-            ("claude", Some(&two), false, false),
-            ("codex", Some(&one), false, false),
-            ("claude", None, false, false),
-        ] {
-            let prior = paced(slot_for("claude", Some(one.clone())));
-            let held = Held::new(tool, exec);
-            let handoff = Handoff::decide(&prior, prior_held, held);
-            let mut moved = prior;
-            handoff.settle(&mut moved);
-            assert_eq!(moved.handle().is_some(), handle, "{tool} {exec:?}");
-            assert_eq!(has_pacing(&moved), pacing, "{tool} {exec:?}");
-        }
     }
 
     fn running_slot(tool: &str, execution: Option<ActiveExecution>) -> CapturePollerSlot {
@@ -385,46 +323,5 @@ mod tests {
             assert_eq!(has_pacing(&row), takes);
             prior.stop();
         }
-    }
-
-    #[test]
-    fn relaunch_timing_needs_a_stamped_launch_for_the_row_s_own_run() {
-        let (one, two) = (execution("one"), execution("two"));
-        let launched = paced(slot_for("claude", Some(one.clone())));
-        let launched_held = Held::new("claude", Some(&one));
-        // (stamped, receiving execution, takes the launch's deadline)
-        for (stamped, exec, takes) in [
-            (true, &one, true),
-            (false, &one, false),
-            (true, &two, false),
-        ] {
-            let mut row = paced(CapturePollerSlot::default());
-            row.set_retry_after(None);
-            row.adopt_relaunch(
-                &launched,
-                launched_held,
-                stamped,
-                Held::new("claude", Some(exec)),
-            );
-            assert_eq!(
-                row.retry_after().is_some(),
-                takes,
-                "stamped={stamped} {exec:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_repair_walked_on_a_clone_brings_its_deadline_and_only_a_running_poller() {
-        let mut walked = CapturePollerSlot::default();
-        let deadline = Instant::now() + std::time::Duration::from_secs(30);
-        walked.set_retry_after(Some(deadline));
-        let mut live = CapturePollerSlot::default();
-        live.adopt_repaired(&walked);
-        assert_eq!(live.retry_after(), Some(deadline));
-        assert!(
-            live.handle().is_none(),
-            "a walk that started nothing hands over no handle"
-        );
     }
 }

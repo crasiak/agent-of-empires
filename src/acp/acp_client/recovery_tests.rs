@@ -102,6 +102,7 @@ impl Runner {
             None,
             None,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -214,7 +215,7 @@ async fn stopped(client: &mut AcpClient) -> String {
     timeout(Duration::from_secs(5), async {
         loop {
             match client.next_event().await.unwrap() {
-                Event::Stopped { reason } => return reason,
+                Event::Stopped { reason, .. } => return reason,
                 Event::AgentStartupError { message, .. } => panic!("{message}"),
                 _ => {}
             }
@@ -294,110 +295,6 @@ async fn completed_turn_keeps_its_terminal_claim_when_eof_snapshots_it_active() 
 }
 
 #[tokio::test]
-async fn terminal_publication_survives_eof_while_the_event_channel_is_full() {
-    let _env = crate::session::test_support::EnvGuard::read_lock();
-    for (local, limited) in [(true, false), (false, false), (true, true), (false, true)] {
-        let mut runner = Runner::new();
-        let mut first = runner.attach(!local).await;
-        if local {
-            first.send_prompt("run", &[]).await.unwrap();
-            assert!(matches!(runner.frame().await, ControlBody::Prompt { .. }));
-        }
-        let capacity = first.inbound.as_ref().unwrap().max_capacity();
-        for index in 0..capacity {
-            runner
-                .send(ControlBody::Notify {
-                    method: "session/update".into(),
-                    params: serde_json::json!({"sessionId": "native", "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": {"type": "text", "text": format!("queued-{index}")}
-                    }}),
-                })
-                .await;
-        }
-        if limited {
-            runner
-                .send(ControlBody::PromptCompleted {
-                    prompt_req_id: 7,
-                    outcome: PromptOutcome::Error {
-                        code: -32000,
-                        message: "rate limit exceeded".into(),
-                        data: Some(serde_json::json!({"errorKind": "rate_limit"})),
-                    },
-                })
-                .await;
-        } else {
-            runner.complete("end_turn").await;
-        }
-        let claim = first
-            .reattach
-            .as_ref()
-            .unwrap()
-            .state
-            .terminal_claim
-            .clone();
-        timeout(Duration::from_secs(5), async {
-            while !claim.claimed() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(first.inbound.as_ref().unwrap().len(), capacity);
-        runner.send.send(None).await.unwrap();
-        timeout(Duration::from_secs(5), async {
-            while !first
-                .connection_task
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .is_finished()
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the transport must close while terminal publication is backpressured");
-        // EOF may still snapshot the turn as active; if recovery then fails,
-        // the fallback must not end the claimed turn a second time.
-        let loss = control::ControlLoss {
-            turn_in_flight: true,
-            ..first.control_loss().unwrap()
-        };
-        assert!(!first.claim_lost_turn(loss));
-        let mut terminals = 0;
-        let mut rate_limits = 0;
-        timeout(Duration::from_secs(5), async {
-            while let Some(event) = first.next_event().await {
-                terminals += usize::from(matches!(event, Event::Stopped { .. }));
-                rate_limits += usize::from(matches!(event, Event::RateLimit { .. }));
-            }
-        })
-        .await
-        .unwrap();
-        let mut next = runner.recover(&first, true).await;
-        runner.complete("end_turn").await;
-        runner
-            .call(
-                "terminal/release",
-                serde_json::json!({"terminalId": "unused"}),
-            )
-            .await;
-        next.test_flush_commands().await;
-        while let Ok(event) = next.inbound.as_mut().unwrap().try_recv() {
-            terminals += usize::from(matches!(event, Event::Stopped { .. }));
-        }
-        assert_eq!(
-            terminals, 1,
-            "a terminal claimed before EOF must reach the drain exactly once"
-        );
-        assert_eq!(rate_limits, usize::from(limited));
-        next.shutdown().await.unwrap();
-    }
-}
-
-#[tokio::test]
 async fn unfinished_lost_turn_is_claimed_once_by_the_fallback() {
     let _env = crate::session::test_support::EnvGuard::read_lock();
     let mut runner = Runner::new();
@@ -417,7 +314,7 @@ async fn cancelling_turn_recovers_with_only_the_original_grace_remaining() {
     let mut first = runner.attach(false).await;
     first.send_prompt("run", &[]).await.unwrap();
     assert!(matches!(runner.frame().await, ControlBody::Prompt { .. }));
-    first.cancel_prompt().await.unwrap();
+    first.cancel_prompt(None).await.unwrap();
     assert!(matches!(runner.frame().await, ControlBody::Cancel));
     loop {
         if matches!(
@@ -442,7 +339,7 @@ async fn cancelling_turn_recovers_with_only_the_original_grace_remaining() {
         .unwrap();
     runner.disconnect(&mut first).await;
     let mut next = runner.recover(&first, true).await;
-    next.cancel_prompt().await.unwrap();
+    next.cancel_prompt(None).await.unwrap();
     assert!(matches!(runner.frame().await, ControlBody::Cancel));
     next.test_flush_commands().await;
     assert!(
@@ -458,78 +355,51 @@ async fn cancelling_turn_recovers_with_only_the_original_grace_remaining() {
         .is_none());
 }
 
-/// A control loss while the first cancel is still being sent keeps its
-/// escalation: the recovered turn ends at the original deadline.
+/// A named cancel of an agent-initiated turn (a token, no prompt in flight)
+/// whose runner write fails reports no success and publishes no `Stopped`.
 #[tokio::test]
-async fn cancel_armed_before_its_send_survives_control_loss_mid_send() {
-    #[derive(Debug, Clone, Copy)]
-    enum Cancel {
-        Local,
-        Adopted,
-        SilentOrphan,
-    }
-    for case in [Cancel::Local, Cancel::Adopted, Cancel::SilentOrphan] {
-        let _env = match case {
-            Cancel::SilentOrphan => crate::session::test_support::EnvGuard::set(&[
-                ("AOE_SILENT_ORPHAN_GRACE_MS", "50"),
-                ("AOE_SILENT_ORPHAN_CHECK_INTERVAL_MS", "10"),
-            ]),
-            Cancel::Local | Cancel::Adopted => crate::session::test_support::EnvGuard::read_lock(),
-        };
-        let mut runner = Runner::new();
-        let mut first = runner.attach(matches!(case, Cancel::Adopted)).await;
-        let state = Arc::clone(&first.reattach.as_ref().unwrap().state);
-        let gate = state.cancel_send_gate.write().await;
-        if !matches!(case, Cancel::Adopted) {
-            first.send_prompt("run", &[]).await.unwrap();
-            assert!(matches!(runner.frame().await, ControlBody::Prompt { .. }));
-        }
-        match case {
-            Cancel::SilentOrphan => {
-                runner
-                    .send(ControlBody::Notify {
-                        method: "session/update".into(),
-                        params: serde_json::json!({"sessionId": "native", "update": {
-                            "sessionUpdate": "agent_message_chunk",
-                            "content": {"type": "text", "text": "progress"}
-                        }}),
-                    })
-                    .await;
-            }
-            Cancel::Local | Cancel::Adopted => first.cancel_prompt().await.unwrap(),
-        }
-        let deadline = timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some(deadline) = *state.cancel_deadline.lock().unwrap() {
-                    return deadline;
-                }
-                tokio::task::yield_now().await;
-            }
+async fn a_named_cancel_of_an_agent_turn_reports_a_failed_runner_write() {
+    let _env = crate::session::test_support::EnvGuard::read_lock();
+    let runner = Runner::new();
+    let mut first = runner.attach(false).await;
+    runner
+        .send(ControlBody::Notify {
+            method: "session/update".into(),
+            params: serde_json::json!({"sessionId": "native", "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "progress"}
+            }}),
         })
-        .await
-        .unwrap_or_else(|_| panic!("{case:?}: no deadline while the cancel send is held"));
-        while let Ok(frame) = runner.frames.try_recv() {
-            assert!(
-                !matches!(frame, ControlBody::Cancel),
-                "{case:?}: the held cancel must not reach the runner"
-            );
+        .await;
+    let live = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(live) = first.turns().current() {
+                return live;
+            }
+            tokio::task::yield_now().await;
         }
-        // Only the Tokio cancellation timer affects the grace assertion.
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(6)).await;
-        tokio::time::resume();
-        runner.disconnect(&mut first).await;
-        drop(gate);
-        let mut next = runner.recover(&first, true).await;
-        next.test_flush_commands().await;
-        assert!(
-            tokio::time::timeout_at(deadline - Duration::from_millis(1), next.next_event())
-                .await
-                .is_err(),
-            "{case:?}: recovery must retain the remaining grace"
-        );
-        assert_eq!(stopped(&mut next).await, "agent_unresponsive", "{case:?}");
+    })
+    .await
+    .expect("the agent-initiated turn must start");
+    let state = Arc::clone(&first.reattach.as_ref().unwrap().state);
+    // The runner is gone, so the control write fails.
+    runner.send.send(None).await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        while first.control_loss().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the client must see the runner go");
+    let outcome = first.cancel_prompt(Some(live)).await;
+    assert!(
+        matches!(outcome, Err(AcpError::AgentExited | AcpError::NotRunning)),
+        "{outcome:?}"
+    );
+    while let Ok(Some(event)) = timeout(Duration::from_millis(200), first.next_event()).await {
+        assert!(!matches!(event, Event::Stopped { .. }), "{event:?}");
     }
+    assert_eq!(state.turns.current(), Some(live));
 }
 
 #[tokio::test]
@@ -608,7 +478,7 @@ async fn recovered_completion_orders_updates_and_applies_rate_limit_parking() {
                     limited = true;
                     assert_eq!(info.resets_at.unwrap().as_unix_secs(), resets_at);
                 }
-                Event::Stopped { reason } => {
+                Event::Stopped { reason, .. } => {
                     assert_eq!(
                         reason,
                         if parked {
@@ -693,7 +563,7 @@ async fn rejected_prompt_over_the_runner_keeps_the_connection() {
             other => panic!("expected the prompt: {other:?}"),
         }
         if cancel_first {
-            client.cancel_prompt().await.unwrap();
+            client.cancel_prompt(None).await.unwrap();
             assert!(matches!(runner.frame().await, ControlBody::Cancel));
         }
         runner
@@ -710,13 +580,13 @@ async fn rejected_prompt_over_the_runner_keeps_the_connection() {
         let reason = timeout(Duration::from_secs(5), async {
             loop {
                 match client.next_event().await.expect("connection remains open") {
-                    Event::PromptRuntimeError { message } => {
+                    Event::PromptRuntimeError { message, .. } => {
                         surfaced = message.contains("a turn is already running");
                     }
                     Event::PromptRejected {
                         text, attachments, ..
                     } => returned = Some((text, attachments)),
-                    Event::Stopped { reason } => return reason,
+                    Event::Stopped { reason, .. } => return reason,
                     _ => {}
                 }
             }

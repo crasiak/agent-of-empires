@@ -1,35 +1,132 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
-import type { PluginPage } from "../../../lib/api";
-import { PluginPageButtons } from "../PluginPageButtons";
+import type { PluginPage, PluginUiEntry } from "../../../lib/api";
+import { PluginPageDrawerRows, PluginPageSidebarRows } from "../PluginPageButtons";
+import { TopBarPluginStrip } from "../TopBarPluginStrip";
 
-const h = vi.hoisted(() => ({ pages: null as PluginPage[] | null, navigate: vi.fn() }));
-vi.mock("../../../lib/pluginUiContext", () => ({ usePluginPages: () => h.pages }));
+const h = vi.hoisted(() => ({
+  pages: null as PluginPage[] | null,
+  entries: [] as PluginUiEntry[],
+  navigate: vi.fn(),
+}));
+vi.mock("../../../lib/pluginUiContext", () => ({ usePluginPages: () => h.pages, usePluginUiEntries: () => h.entries }));
 vi.mock("../../../lib/sessionRoute", () => ({ requestNavigate: (path: string) => h.navigate(path) }));
 
-const page = (id: string, title: string): PluginPage => ({
+const page = (id: string, title: string, placement?: PluginPage["placement"]): PluginPage => ({
   plugin_id: "acme.kit",
   id,
   title,
   icon: "kanban",
   url: `/api/plugins/acme.kit/pages/${id}`,
   capabilities: [],
+  placement,
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  h.entries = [];
+});
 
 it("renders one button per page, marks the open one, and navigates on click", () => {
   h.pages = [page("board", "Board"), page("stats", "Stats")];
   render(
     <MemoryRouter initialEntries={["/plugins/acme.kit/board"]}>
-      <PluginPageButtons />
+      <TopBarPluginStrip floating={false} sidebarVisible={false} />
     </MemoryRouter>,
   );
   expect(screen.getByRole("button", { name: "Board" }).getAttribute("aria-current")).toBe("page");
   expect(screen.getByRole("button", { name: "Stats" }).getAttribute("aria-current")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Stats" }));
   expect(h.navigate).toHaveBeenCalledExactlyOnceWith("/plugins/acme.kit/stats");
+});
+
+it("lists one drawer row per page, with its title, and navigates on tap", () => {
+  h.navigate.mockClear();
+  h.pages = [page("board", "Board"), page("stats", "Stats")];
+  window.history.pushState({}, "", "/plugins/acme.kit/board");
+  render(<PluginPageDrawerRows />);
+  const rows = within(screen.getByRole("navigation", { name: "Plugin pages" })).getAllByRole("button");
+  expect(rows.map((r) => r.textContent)).toEqual(["Board", "Stats"]);
+  expect(rows[0].getAttribute("aria-current")).toBe("page");
+  expect(rows[1].getAttribute("aria-current")).toBeNull();
+  fireEvent.click(rows[0]);
+  expect(h.navigate).toHaveBeenCalledExactlyOnceWith("/plugins/acme.kit/board");
+  window.history.pushState({}, "", "/");
+});
+
+it("leaves a page whose setting is off out of the header, the sidebar and the drawer", () => {
+  const off = (p: PluginPage): PluginPage => ({ ...p, hidden: true });
+  const lists = () => {
+    const { container, unmount } = render(
+      <MemoryRouter>
+        <div data-list="header">
+          <TopBarPluginStrip floating={false} sidebarVisible={false} />
+        </div>
+        <div data-list="sidebar">
+          <PluginPageSidebarRows compact={false} rowClass="row" />
+        </div>
+        <div data-list="drawer">
+          <PluginPageDrawerRows />
+        </div>
+      </MemoryRouter>,
+    );
+    const names = [...container.querySelectorAll<HTMLElement>("[data-list]")].map((list) =>
+      within(list)
+        .queryAllByRole("button")
+        .map((b) => b.getAttribute("aria-label") ?? b.textContent),
+    );
+    unmount();
+    return names;
+  };
+  const board = page("board", "Board");
+  const stats = page("stats", "Stats", "sidebar");
+  const desk = page("desk", "Desk", "sidebar");
+  h.pages = [off(board), off(stats), desk];
+  expect(lists()).toEqual([["Desk"], ["Desk"], ["Desk"]]);
+  h.pages = [board, { ...stats, hidden: false }, off(desk)];
+  expect(lists()).toEqual([["Board", "Stats"], ["Stats"], ["Board", "Stats"]]);
+});
+
+it("lists only sidebar pages as sidebar rows, icon only on the compact rail, and navigates on click", () => {
+  h.navigate.mockClear();
+  h.pages = [page("board", "Board"), page("stats", "Stats", "sidebar")];
+  window.history.pushState({}, "", "/plugins/acme.kit/stats");
+  const { rerender } = render(<PluginPageSidebarRows compact={false} rowClass="row" />);
+  const row = screen.getByRole("button");
+  expect(row.textContent).toBe("Stats");
+  expect(row.getAttribute("aria-label")).toBeNull();
+  expect(row.getAttribute("aria-current")).toBe("page");
+  expect(row.className).toContain("bg-surface-700/70");
+  fireEvent.click(row);
+  expect(h.navigate).toHaveBeenCalledExactlyOnceWith("/plugins/acme.kit/stats");
+
+  rerender(<PluginPageSidebarRows compact rowClass="row" />);
+  const compact = screen.getByRole("button", { name: "Stats" });
+  expect(compact.textContent).toBe("");
+  expect(compact.getAttribute("aria-current")).toBe("page");
+  window.history.pushState({}, "", "/");
+});
+
+it("ends a sidebar or drawer row with its capped count, the count in the row's name", () => {
+  const desk = page("desk", "Desk", "sidebar");
+  h.pages = [desk];
+  h.entries = [
+    { plugin_id: "acme.kit", id: "desk", slot: "page", payload: { aoe: { count: 120, label: "120 waiting" } } },
+  ];
+  render(
+    <>
+      <PluginPageSidebarRows compact={false} rowClass="row" />
+      <PluginPageDrawerRows />
+    </>,
+  );
+  const rows = screen.getAllByRole("button", { name: "Desk, 120 waiting" });
+  expect(rows).toHaveLength(2);
+  for (const row of rows) {
+    const pill = within(row).getByTestId("plugin-page-count");
+    expect(pill.textContent).toBe("99+");
+    expect(pill.getAttribute("aria-hidden")).toBe("true");
+  }
 });

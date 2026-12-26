@@ -91,7 +91,7 @@ export function SessionGroupModal({ sessionTitle, currentGroup, profile, onSave,
         </>
       }
     >
-      <p id={PROMPT_ID} className="text-[13px] text-text-secondary">
+      <p id={PROMPT_ID} className="text-[13px] md:text-body text-text-secondary">
         Move <span className="text-text-primary">{sessionTitle}</span> to a group.
       </p>
       <label htmlFor={`${DIALOG_ID}-existing`} className="block text-[12px] text-text-secondary">
@@ -151,13 +151,13 @@ export function SessionGroupModal({ sessionTitle, currentGroup, profile, onSave,
         data-testid="session-group-modal-input"
         className="w-full bg-surface-900 border border-surface-700 rounded px-2 py-1.5 text-[13px] font-mono text-text-primary focus:outline-none focus:border-brand-600"
       />
-      <p className="text-[12px] text-text-dim">
+      <p className="text-meta text-text-secondary">
         Leave blank to ungroup. Use <span className="font-mono">/</span> for hierarchy, for example{" "}
         <span className="font-mono">work/projects</span>. Repeated spaces in choices appear as{" "}
         <span className="font-mono">\u0020</span>.
       </p>
       {error && (
-        <p data-testid="session-group-modal-error" className="text-[12px] text-status-error">
+        <p data-testid="session-group-modal-error" className="text-[12px] md:text-meta text-status-error">
           {error}
         </p>
       )}

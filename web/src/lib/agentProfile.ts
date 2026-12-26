@@ -1,6 +1,15 @@
 /** Keep aligned with `ToolCards.renderToolCard`. */
 export type CardKind = "execute" | "read" | "edit" | "delete" | "search" | "fetch" | "think";
 
+/**
+ * An option prompt's highlight marker and the labels of its choices that ask for typed text.
+ * One shape for both what a plugin declares and what the profile carries.
+ */
+export interface FreeTextOptions {
+  selected: string;
+  labels: string[];
+}
+
 /** Wire shape of `SessionResponse.agent_profile`; mirrors `AgentProfileWire` in src/acp/agent_profiles.rs. */
 export interface AgentProfile {
   v: number;
@@ -22,6 +31,8 @@ export interface AgentProfile {
   /** `raw_name`s that launch an off-protocol subagent (opencode `task`), matched case-sensitively. */
   subagent_tool_names: string[];
   mcp_prefixes: string[];
+  /** Joins the server and the tool in an MCP call's title (Claude's `aoe: send`); null leaves titles unparsed. Absent from an older daemon. */
+  mcp_title_separator?: string | null;
   /** Tool names routed to a card when `tool.kind` doesn't indicate it. */
   card_aliases: Partial<Record<CardKind, string[]>>;
   special_titles: {
@@ -35,6 +46,8 @@ export interface AgentProfile {
   /** The regex comes from a plugin: run it over a bounded path. Absent from an older daemon. */
   memory_path_bounded?: boolean;
   mobile_monitor_only: boolean;
+  /** Enter on one of these choices opens a phone's keyboard. */
+  free_text_options: FreeTextOptions | null;
   fullscreen: boolean;
 }
 
@@ -56,10 +69,12 @@ export const DEFAULT_AGENT_PROFILE: AgentProfile = {
   legacy_mode_fallback: false,
   subagent_tool_names: [],
   mcp_prefixes: ["mcp__"],
+  mcp_title_separator: null,
   card_aliases: {},
   special_titles: { skill_names: [], schedule_names: [], harness_names: [], workflow_names: [] },
   memory_path_regex: null,
   mobile_monitor_only: false,
+  free_text_options: null,
   fullscreen: false,
 };
 

@@ -22,6 +22,7 @@ use crate::plugin::install::{
 };
 use crate::plugin::update_check::UpdateStatus;
 use crate::tui::components::hint_buttons::ListMouse;
+use crate::tui::components::text::wrapped_line_count;
 use crate::tui::styles::Theme;
 
 /// An open update review popup. Every update shows its changelog; `consent` is
@@ -346,53 +347,9 @@ fn read_log_tail(path: &Path, max_lines: usize) -> Vec<String> {
         .collect()
 }
 
-/// Rows `line` occupies under `Wrap { trim: true }` at `width` columns. Popup
-/// sizing and scroll bounds use it, so a wrapped line can never push the
-/// decision-key footer off the bottom edge.
-fn wrapped_rows(line: &Line, width: u16) -> u16 {
-    use unicode_width::UnicodeWidthStr;
-    if width == 0 {
-        return 1;
-    }
-    let max = width as usize;
-    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-    let trimmed = text.trim_end();
-    if trimmed.trim_start().is_empty() {
-        return 1;
-    }
-    let indent = trimmed.len() - trimmed.trim_start().len();
-    let mut rows: u16 = 1;
-    let mut used = trimmed[..indent].width().min(max);
-    let mut first_in_row = used == 0;
-    for word in trimmed.split_whitespace() {
-        let word_width = word.width().max(1);
-        let sep = if first_in_row { 0 } else { 1 };
-        if used + sep + word_width <= max {
-            used += sep + word_width;
-            first_in_row = false;
-        } else if word_width <= max {
-            rows = rows.saturating_add(1);
-            used = word_width;
-            first_in_row = false;
-        } else {
-            // A word wider than the popup hard-splits across rows.
-            let full = word_width.div_ceil(max);
-            if used > 0 {
-                rows = rows.saturating_add(1);
-            }
-            rows = rows.saturating_add((full - 1) as u16);
-            used = word_width - (full - 1) * max;
-            first_in_row = false;
-        }
-    }
-    rows
-}
-
 fn wrapped_rows_total(lines: &[Line], width: u16) -> u16 {
-    lines
-        .iter()
-        .map(|l| wrapped_rows(l, width))
-        .fold(0u16, u16::saturating_add)
+    let rows: usize = lines.iter().map(|l| wrapped_line_count(l, width)).sum();
+    u16::try_from(rows).unwrap_or(u16::MAX)
 }
 
 fn setting_type_label(t: aoe_plugin_api::SettingType) -> &'static str {
@@ -939,7 +896,7 @@ impl PluginManagerDialog {
         let preview_id = id.clone();
         tokio::spawn(async move {
             let result = async {
-                let endpoint = crate::acp::client::daemon_manager::require_local_read_daemon()
+                let endpoint = crate::cli::daemon_start::require_local_read_daemon()
                     .await
                     .map_err(|e| format!("Update refused: {e}"))?;
                 let client = crate::acp::client::HttpClient::new(endpoint)
@@ -2035,11 +1992,17 @@ impl PluginManagerDialog {
             return;
         }
         let width = area.width.clamp(1, 72);
-        let inner_width = width.saturating_sub(2).max(1);
-        let body_rows = wrapped_rows_total(&body, inner_width);
+        let block = Block::default()
+            .title(title.to_string())
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme.accent))
+            .padding(Padding::horizontal(1));
+        let text_width = block.inner(Rect { width, ..area }).width.max(1);
+        let body_rows = wrapped_rows_total(&body, text_width);
         // The footer is pinned in full but never starves the body.
-        let footer_rows = wrapped_rows_total(&footer, inner_width)
-            .min((area.height.saturating_sub(2) / 2).max(1));
+        let footer_rows =
+            wrapped_rows_total(&footer, text_width).min((area.height.saturating_sub(2) / 2).max(1));
         let height = body_rows
             .saturating_add(footer_rows)
             .saturating_add(2)
@@ -2048,12 +2011,6 @@ impl PluginManagerDialog {
         f.render_widget(Clear, rect);
         // The popup owns the keyboard, so only its own hints are clickable.
         self.mouse.borrow_mut().clear_hints();
-        let block = Block::default()
-            .title(title.to_string())
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme.accent))
-            .padding(Padding::horizontal(1));
         let inner = block.inner(rect);
         f.render_widget(block, rect);
         let footer_rows = if footer.is_empty() {
@@ -2062,13 +2019,7 @@ impl PluginManagerDialog {
             footer_rows.min(inner.height)
         };
         let body_height = inner.height.saturating_sub(footer_rows);
-        // Clamp so the last body row is reachable but not far overscrolled,
-        // with one slack row for wrap-estimation drift.
-        let max_scroll = if body_rows > body_height {
-            (body_rows - body_height).saturating_add(1)
-        } else {
-            0
-        };
+        let max_scroll = body_rows.saturating_sub(body_height);
         // A following popup pins to the newest rows, and writing that back
         // means a later `k` scrolls up from the bottom.
         if follow_tail {
@@ -2325,33 +2276,46 @@ impl PluginManagerDialog {
 }
 
 #[cfg(test)]
-mod wrapped_rows_tests {
-    use super::{wrapped_rows, wrapped_rows_total};
+mod popup_scroll_tests {
+    use super::{PluginManagerDialog, PopupContent};
+    use crate::tui::dialogs::test_render::{draw, find};
+    use ratatui::buffer::Buffer;
     use ratatui::prelude::*;
 
     fn line(s: &str) -> Line<'static> {
         Line::from(s.to_string())
     }
 
+    fn draw_scrolled_to_end(body: Vec<Line>, footer: Line) -> Buffer {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let dialog = PluginManagerDialog::new();
+        dialog.popup_scroll.set(u16::MAX);
+        draw(72, 10, |f, theme| {
+            dialog.draw_popup(
+                f,
+                f.area(),
+                theme,
+                PopupContent {
+                    body,
+                    footer: vec![footer],
+                    follow_tail: false,
+                    title: "Install",
+                },
+            )
+        })
+    }
+
     #[test]
-    fn wrapped_rows_cases() {
-        for (text, width, rows) in [
-            ("", 20, 1),
-            ("hello", 20, 1),
-            ("fits the row width", 18, 1),
-            ("alpha bravo", 7, 2),
-            ("alpha bravo charlie", 7, 3),
-            // Indentation counts toward the first row.
-            ("abcdef", 6, 1),
-            ("  abcdef", 6, 2),
-            // An over-wide word splits; after another word it starts fresh.
-            ("aaaaaaaaaaaaaaaaaaaa", 8, 3),
-            ("hi aaaaaaaaaaaaaaaaaaaa", 8, 4),
-        ] {
-            assert_eq!(wrapped_rows(&line(text), width), rows, "{text:?} @ {width}");
-        }
-        let lines = [line("alpha bravo"), line(""), line("x")];
-        assert_eq!(wrapped_rows_total(&lines, 7), 4);
+    #[serial_test::serial]
+    fn popup_shows_last_rows_of_lines_that_only_wrap_inside_the_padding() {
+        let prefix = "abcd ".repeat(13);
+        let sixty_nine_columns = line(&format!("{prefix}abcd"));
+        let mut body = vec![sixty_nine_columns.clone(), sixty_nine_columns];
+        body.extend((0..10).map(|i| line(&format!("row {i}"))));
+        body.push(line("END OF BODY"));
+        let buffer = draw_scrolled_to_end(body, line(&format!("{prefix}TAIL")));
+        find(&buffer, "END OF BODY");
+        find(&buffer, "TAIL");
     }
 }
 
@@ -2359,20 +2323,6 @@ mod wrapped_rows_tests {
 mod mouse_tests {
     use super::*;
     use crate::tui::dialogs::test_render::{draw, find};
-
-    fn result(slug: &str) -> DiscoveryResult {
-        DiscoveryResult {
-            slug: slug.to_string(),
-            html_url: String::new(),
-            description: None,
-            stars: 0,
-            badge: DiscoveryBadge::Unvetted,
-            featured: false,
-            suggestions: false,
-            install_command: String::new(),
-            source_avatar_url: String::new(),
-        }
-    }
 
     #[tokio::test]
     #[serial_test::serial]
@@ -2428,111 +2378,6 @@ mod mouse_tests {
             });
             find(&buffer, &notice);
         }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn one_tick_observes_latest_terminal_log_after_sender_closed() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let mut dialog = PluginManagerDialog::new();
-        let (tx, rx) = tokio::sync::watch::channel(UpdateObservation::default());
-        dialog.pending = Some(Pending::Apply(rx));
-        dialog.pending_plugin = Some("acme.latest".into());
-        dialog.open_popup(Popup::Progress(Progress {
-            title: "Updating acme.latest".into(),
-            log_path: PathBuf::new(),
-            daemon_job: None,
-            daemon_log: None,
-            done: None,
-        }));
-        tx.send_modify(|state| state.accepted = Some("accepted-job".into()));
-        for index in 0..1000 {
-            let log = crate::daemon::PluginJobLog {
-                path: "/daemon/logs/actual-file.log".into(),
-                exists: true,
-                tail: format!("newest output {index}"),
-                lines_returned: 1,
-                truncated: true,
-            };
-            tx.send_modify(|state| {
-                state.log = Some(std::sync::Arc::new(log));
-                if index == 999 {
-                    state.finished = Some(Err("terminal build failure".into()));
-                }
-            });
-        }
-        drop(tx);
-        assert!(dialog.tick());
-        assert!(dialog.pending.is_none());
-        let Some(Popup::Progress(progress)) = &dialog.popup else {
-            panic!("progress must remain visible")
-        };
-        assert_eq!(progress.daemon_job.as_deref(), Some("accepted-job"));
-        assert!(matches!(&progress.done, Some(Err(error)) if error == "terminal build failure"));
-        let buffer = draw(120, 40, |frame, theme| {
-            dialog.render(frame, frame.area(), theme)
-        });
-        find(&buffer, "newest output 999");
-        find(
-            &buffer,
-            "Full log on Daemon host: /daemon/logs/actual-file.log",
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn discover_rows_mark_only_suggestions_plugins() {
-        let temp = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_home(temp.path());
-        let mut d = PluginManagerDialog::new();
-        d.mode = Mode::Discover;
-        let mut flagged = result("owner/flagged");
-        flagged.suggestions = true;
-        d.discover_rows = vec![result("owner/plain"), flagged];
-
-        let buf = draw(120, 30, |f, theme| d.render(f, f.area(), theme));
-        let (_, marked) = find(&buf, "✦ Suggestions");
-        assert_eq!(marked, find(&buf, "owner/flagged").1);
-        assert_ne!(marked, find(&buf, "owner/plain").1);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn rows_select_then_open_and_only_the_open_popup_s_hints_click() {
-        let temp = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_home(temp.path());
-        let mut d = PluginManagerDialog::new();
-        d.mode = Mode::Discover;
-        d.discover_rows = vec![result("owner/alpha"), result("owner/beta")];
-
-        let buf = draw(100, 30, |f, theme| d.render(f, f.area(), theme));
-        let (x, y) = find(&buf, "owner/beta");
-        assert!(d.handle_hover(x, y));
-        assert_eq!(d.discover_selected, 0, "hover only tints");
-        assert_eq!(d.handle_click(x, y), None, "the first click selects");
-        assert_eq!(d.discover_selected, 1);
-        assert_eq!(d.handle_click(x, y).map(|k| k.code), Some(KeyCode::Enter));
-        let (x, y) = find(&buf, "/ search");
-        assert_eq!(
-            d.handle_click(x, y).map(|k| k.code),
-            Some(KeyCode::Char('/'))
-        );
-        let (hint_x, hint_y) = find(&buf, "d re-search");
-
-        d.open_popup(Popup::ConfirmUninstall {
-            id: "owner/beta".to_string(),
-        });
-        let buf = draw(100, 30, |f, theme| d.render(f, f.area(), theme));
-        let (x, y) = find(&buf, "y uninstall");
-        assert_eq!(
-            d.handle_click(x, y).map(|k| k.code),
-            Some(KeyCode::Char('y'))
-        );
-        assert_eq!(
-            d.handle_click(hint_x, hint_y),
-            None,
-            "the list's hints are inert under a popup"
-        );
     }
 
     #[test]

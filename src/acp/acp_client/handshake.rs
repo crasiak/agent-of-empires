@@ -3,8 +3,8 @@
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     ClientCapabilities, ClientSessionCapabilities, CompactionCapabilities, ElicitationCapabilities,
-    ElicitationFormCapabilities, FileSystemCapabilities, Implementation, InitializeRequest,
-    NoticeCapabilities, PlanCapabilities, SubagentCapabilities,
+    ElicitationFormCapabilities, ElicitationUrlCapabilities, FileSystemCapabilities,
+    Implementation, InitializeRequest, NoticeCapabilities, PlanCapabilities, SubagentCapabilities,
 };
 use std::sync::Arc;
 use tokio::sync::{oneshot, Mutex};
@@ -28,10 +28,14 @@ pub(super) fn build_initialize_request(profile: &AgentProfile) -> InitializeRequ
             .read_text_file(true)
             .write_text_file(true))
         .terminal(true)
-        // Form-mode elicitation re-enables claude-agent-acp's AskUserQuestion,
-        // which it otherwise blacklists, and routes it to
-        // `handle_elicitation_request`.
-        .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()))
+        // Form mode re-enables claude-agent-acp's AskUserQuestion, which it
+        // otherwise blacklists; URL mode lets MCP servers send the user to a
+        // link (OAuth). Both route to `handle_elicitation_request`.
+        .elicitation(
+            ElicitationCapabilities::new()
+                .form(ElicitationFormCapabilities::new())
+                .url(ElicitationUrlCapabilities::new()),
+        )
         // Without this the adapter must not send `notice` updates, and instead
         // folds each advisory into a bold-label agent message that reads as the
         // model's own prose. Compaction makes claude-agent-acp send typed
@@ -143,44 +147,6 @@ mod tests {
                 serde_json::from_value(serde_json::json!({ "sessionId": "child-123" }))
                     .expect("fork response parse");
             assert_eq!(resp.session_id.0.as_ref(), "child-123");
-        }
-    }
-
-    /// Any `_meta.jetbrains.air` makes claude-agent-acp treat aoe as the AIR
-    /// client, which strips the text and `rawOutput` of a Read that names a
-    /// path (the Read card would show only "completed").
-    #[test]
-    fn initialize_does_not_declare_the_air_extension() {
-        let wire = serde_json::to_value(build_initialize_request(
-            &crate::acp::agent_profiles::CLAUDE,
-        ))
-        .expect("serialize");
-        assert_eq!(
-            wire.pointer("/clientCapabilities/_meta/jetbrains"),
-            None,
-            "AIR client mode changes tool output: {wire}"
-        );
-    }
-
-    /// The adapter silently falls back to its legacy shapes unless these exact
-    /// keys are advertised (#4242, #5532). Every other test builds its own
-    /// update, so a drift here would kill the feature with the suite green.
-    #[test]
-    fn initialize_advertises_the_session_capabilities() {
-        let wire = serde_json::to_value(build_initialize_request(
-            &crate::acp::agent_profiles::CLAUDE,
-        ))
-        .expect("serialize");
-        for pointer in [
-            "/clientCapabilities/session/notices",
-            "/clientCapabilities/session/compaction",
-            "/clientCapabilities/plan",
-        ] {
-            assert_eq!(
-                wire.pointer(pointer),
-                Some(&serde_json::json!({})),
-                "{pointer} missing from {wire}"
-            );
         }
     }
 

@@ -103,6 +103,17 @@ describe("service worker push handler (#2491)", () => {
     expect(postMessage).toHaveBeenCalledTimes(shows ? 0 : 1);
   });
 
+  it.each<[string, unknown, boolean]>([
+    ["an Apple subscription", { endpoint: "https://web.push.apple.com/QGuQ" }, true],
+    ["an FCM subscription", { endpoint: "https://fcm.googleapis.com/fcm/send/x" }, false],
+  ])("lets the system open the link itself only on %s", async (_label, sub, opens) => {
+    const { handlers, showNotification, getSubscription } = loadSw();
+    getSubscription.mockResolvedValue(sub);
+    const url = "https://aoe.test/plugins/acme.desks/desk?link=c-1";
+    await dispatchPush(handlers, { title: "Ship it?", url, tag: "plugin:acme.desks:c-1", seq: 1 });
+    expect(showNotification.mock.calls[0][1].navigate).toBe(opens ? url : undefined);
+  });
+
   it("closes only notifications older than the clear's seq, for the cleared tag alone", async () => {
     const { handlers, showNotification, getNotifications, matchAll } = loadSw();
     const closes = [vi.fn(), vi.fn(), vi.fn()];
@@ -126,6 +137,18 @@ describe("service worker push handler (#2491)", () => {
     expect(showNotification.mock.calls[0][1].tag).toBe(APPROVAL_TAG);
   });
 
+  // Tags are per request. A clear for a resolved request carries a higher seq, but
+  // must not suppress a still-pending request's delayed notify under its own tag.
+  it("keeps a pending request's notify after another request's clear", async () => {
+    const { handlers, showNotification } = loadSw();
+    const pendingTag = "acp-approval-s1:a";
+    const answeredTag = "acp-approval-s1:b";
+    await dispatchPush(handlers, { kind: "clear", tag: answeredTag, seq: 10 });
+    await dispatchPush(handlers, { kind: "notify", title: "still pending", tag: pendingTag, seq: 1 });
+    expect(showNotification).toHaveBeenCalledTimes(1);
+    expect(showNotification.mock.calls[0][1].tag).toBe(pendingTag);
+  });
+
   it("on Apple shows a stale notify under its own tag and closes it, so the push is not silent", async () => {
     const { handlers, showNotification, getNotifications, getSubscription } = loadSw();
     getSubscription.mockResolvedValue({ endpoint: "https://web.push.apple.com/QGuQ" });
@@ -139,6 +162,29 @@ describe("service worker push handler (#2491)", () => {
     expect(showNotification.mock.calls[0][1].tag).toBe(`${APPROVAL_TAG}:stale`);
     expect(getNotifications).toHaveBeenLastCalledWith({ tag: `${APPROVAL_TAG}:stale` });
     expect(close).toHaveBeenCalled();
+  });
+
+  it.each<[string, string, boolean, string[]]>([
+    ["shows only the newer", "https://fcm.googleapis.com/fcm/send/x", false, ["new"]],
+    ["sends only the newer to a visible window", "https://fcm.googleapis.com/fcm/send/x", true, ["new"]],
+    ["on Apple shows the older under its own tag", "https://web.push.apple.com/QGuQ", true, ["new", "stale:old"]],
+  ])("when a newer notify overtakes one still looking for windows: %s", async (_case, endpoint, visible, expected) => {
+    const { handlers, showNotification, matchAll, getSubscription } = loadSw();
+    getSubscription.mockResolvedValue({ endpoint });
+    const seen: string[] = [];
+    showNotification.mockImplementation((title: string, o: { tag: string }) => {
+      seen.push(o.tag.endsWith(":stale") ? `stale:${title}` : title);
+    });
+    const postMessage = (m: { payload: { title: string } }) => seen.push(m.payload.title);
+    const windows = visible ? [{ visibilityState: "visible", focused: true, postMessage }] : [];
+    let release = (_: unknown) => {};
+    matchAll.mockReturnValueOnce(new Promise((resolve) => (release = resolve))).mockResolvedValue(windows);
+
+    const older = dispatchPush(handlers, { title: "old", tag: "plugin:a:1", seq: 1 });
+    await dispatchPush(handlers, { title: "new", tag: "plugin:a:1", seq: 2 });
+    release(windows);
+    await older;
+    expect(seen).toEqual(expected);
   });
 
   it("ignores a clear with no tag without throwing or showing", async () => {
@@ -187,6 +233,43 @@ describe("service worker notification click with focus-mode windows", () => {
       expect(clients[expected]!.focus).toHaveBeenCalled();
       expect(openWindow).not.toHaveBeenCalled();
     }
+  });
+
+  it("opens the plugin page a notification links to, also when the app is open elsewhere", async () => {
+    const { handlers, matchAll, openWindow, showNotification } = loadSw();
+    const url = "https://aoe.test/plugins/acme.desks/desk?link=c-1";
+    const tag = "plugin:acme.desks:c-1";
+    await dispatchPush(handlers, { title: "Ship it?", body: "Two checks are red.", url, tag, session_id: "" });
+    const [, options] = showNotification.mock.calls[0];
+    expect(options.tag).toBe(tag);
+
+    const open = client("/session/s1");
+    matchAll.mockResolvedValue([open]);
+    await click(handlers, options.data.url);
+    expect(open.navigate).toHaveBeenCalledWith(url);
+    expect(open.focus).toHaveBeenCalled();
+    expect(openWindow).not.toHaveBeenCalled();
+
+    matchAll.mockResolvedValue([]);
+    await click(handlers, options.data.url);
+    expect(openWindow).toHaveBeenCalledWith(url);
+  });
+
+  it("passes over a window that cannot be navigated, and opens a new one when none is left", async () => {
+    const { handlers, matchAll, openWindow } = loadSw();
+    const url = "https://aoe.test/plugins/acme.desks/desk?link=c-1";
+    const starting = client("/");
+    starting.navigate.mockRejectedValue(new TypeError("navigate failed"));
+    const other = client("/session/s1");
+    matchAll.mockResolvedValue([starting, other]);
+    await click(handlers, url);
+    expect(other.navigate).toHaveBeenCalledWith(url);
+    expect(other.focus).toHaveBeenCalled();
+    expect(openWindow).not.toHaveBeenCalled();
+
+    matchAll.mockResolvedValue([starting]);
+    await click(handlers, url);
+    expect(openWindow).toHaveBeenCalledWith(url);
   });
 });
 

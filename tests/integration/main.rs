@@ -6,10 +6,9 @@
 //! `tests/`. Tests run as `cargo test --test integration [<module>::<test>]`.
 //!
 //! Environment writers use the default `#[serial]` key; all other tests use
-//! default `#[parallel]` so readers cannot overlap a writer. Fixtures that
-//! poison concurrent consumers beyond that lock still need separate processes:
-//! `branch_exists_spawn_failure.rs` isolates `PATH`, and
-//! `filewatch_degradation.rs` isolates `AOE_FILE_WATCH=off`.
+//! default `#[parallel]` so readers cannot overlap a writer. A fixture that
+//! poisons concurrent consumers beyond that lock still needs its own process:
+//! `branch_exists_spawn_failure.rs` isolates `PATH`.
 //!
 //! Modules behind `#[cfg(debug_assertions)]` use test hooks and helpers that
 //! only debug builds compile, so release test builds (the Nix checks) skip them.
@@ -27,7 +26,6 @@ mod cli_read_server;
 mod common;
 #[cfg(unix)]
 mod frozen_environment;
-mod home_isolation;
 
 mod acp_aoe_agent;
 mod acp_lint_stream;
@@ -45,6 +43,8 @@ mod profile_selection_scope;
 mod recovery_hook_timeout;
 mod repo_config;
 mod session_id_acquisition;
+#[cfg(debug_assertions)]
+mod startup_lineage;
 mod status_detection;
 #[cfg(debug_assertions)]
 mod storage_concurrency;
@@ -56,6 +56,8 @@ mod update_command;
 mod worktree_integration;
 
 mod acp_mcp;
+#[cfg(debug_assertions)]
+mod mcp_oauth;
 
 mod acp_smoke;
 
@@ -78,14 +80,9 @@ mod acp_proxy_launch;
 mod acp_runner_control;
 mod acp_runner_orphan;
 mod agent_lifecycle_cli;
-mod build_cache_config;
 mod build_version_rerun;
 #[cfg(debug_assertions)]
 mod daemon_core_web_optional;
-mod filewatch_config_editor_burst;
-#[cfg(debug_assertions)]
-mod log_filter_watcher_migration;
-mod no_stale_doc_refs;
 mod plugin_install;
 #[cfg(debug_assertions)]
 mod project_create_dedupe;
@@ -102,8 +99,6 @@ mod serve_dynamic_profile_rewire;
 #[cfg(debug_assertions)]
 mod serve_filewatch_propagation;
 mod serve_mcp_crud;
-#[cfg(debug_assertions)]
-mod serve_response_compression;
 #[cfg(debug_assertions)]
 mod serve_settings_layers;
 #[cfg(debug_assertions)]

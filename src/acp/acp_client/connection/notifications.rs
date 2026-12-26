@@ -4,11 +4,9 @@
 use super::subagents::BackgroundReport;
 use crate::acp::agent_profiles::AgentProfile;
 use crate::acp::background_agent::{spawn_tailer, TailerStart, TranscriptSource};
-use crate::acp::state::{BackgroundTaskLaunch, Event, SubagentRecord};
+use crate::acp::state::{BackgroundTaskLaunch, Event, SubagentRecord, TurnIdentity};
 use crate::acp::task_transcript::{spawn_task_tailer, ActiveTasks};
-use agent_client_protocol::v1::schema::{
-    ContentBlock, SessionId, SessionNotification, SessionUpdate,
-};
+use agent_client_protocol::v1::schema::{ContentBlock, SessionId, SessionUpdate};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -20,14 +18,16 @@ use crate::acp::acp_client::between_prompt::BetweenPromptTracker;
 use crate::acp::acp_client::lifecycle::{
     forward_lifecycle_signals, LifecycleEnvelope, LifecycleSignal, TerminalClaim,
 };
+use crate::acp::acp_client::pre_assignment::PreAssignment;
 use crate::acp::acp_client::rate_limit::{record_rate_limit_report, AgentTurnText};
-use crate::acp::acp_client::session_identity::SessionIngress;
+use crate::acp::acp_client::session_identity::{Admitted, SessionIngress};
 use crate::acp::acp_client::session_sandbox::SessionSandbox;
 use crate::acp::acp_client::tool_context::{
     restore_wake_tool_title, shell_command, update_tool_context_cache, ToolCallContextCache,
     ToolContextCache,
 };
 use crate::acp::acp_client::transcript_filter::{is_transcript_event, transcript_event_kind};
+use crate::acp::acp_client::turns::TurnTracker;
 use crate::acp::acp_client::update_events::{
     lifecycle_events, map_update_to_events, qualify_compaction_id, restored_wake_tool_event,
     AgentMessageDedup, CompactionFold, CompactionTracker,
@@ -35,6 +35,19 @@ use crate::acp::acp_client::update_events::{
 use crate::acp::acp_client::watchdog::classify_watchdog_notification_signals;
 use crate::acp::acp_client::SessionState;
 use crate::acp::control_protocol::PromptOutcome;
+
+/// Keyed, so repeated refusals replace the same notice.
+fn subagent_limit_notice() -> Event {
+    Event::SessionNotice {
+        severity: "warning".into(),
+        title: "Subagent tracking limit reached".into(),
+        description: Some(
+            "Too many subagents are tracked at once, so new ones are not shown in this view until one goes idle and the agent announces them again."
+                .into(),
+        ),
+        key: Some("subagent-route-limit".into()),
+    }
+}
 
 pub(super) fn now_ms() -> i64 {
     crate::time::Timestamp::now().as_millis()
@@ -71,10 +84,13 @@ pub(super) struct Shared {
     pub(super) adopted_turn_active: AtomicBool,
     /// While set, the per-prompt watchdog owns idle detection.
     pub(super) prompt_in_flight: Arc<AtomicBool>,
+    pub(super) local_prompt_settled: tokio::sync::Notify,
+    pub(super) runner_completion_pending: AtomicBool,
     /// Bumped before each prompt so stale lifecycle envelopes are discarded.
     pub(super) prompt_epoch: AtomicU64,
     lifecycle_tx: mpsc::Sender<LifecycleEnvelope>,
     pub(super) between_prompt: BetweenPromptTracker,
+    pub(super) turns: Arc<TurnTracker>,
     /// Reset epochs (unix seconds) per rejected quota window. Cleared at each
     /// prompt and drained when a turn parks; a window that later reports a
     /// non-rejected status is removed (#3028, #3152).
@@ -82,6 +98,10 @@ pub(super) struct Shared {
     pub(super) cancel_deadline: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     #[cfg(test)]
     pub(super) cancel_send_gate: Arc<tokio::sync::RwLock<()>>,
+    #[cfg(test)]
+    terminal_publication_waiting: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    pub(super) transport_settlement_waiting: Arc<tokio::sync::Notify>,
     pub(super) adopted_completion_tx: watch::Sender<Option<PromptOutcome>>,
     /// A stored-session rejection already emitted its context reset.
     pub(super) context_reset_emitted: AtomicBool,
@@ -92,6 +112,11 @@ pub(super) struct Shared {
     pub(super) tool_context_cache: ToolContextCache,
     /// Merged snapshot per subagent session; see `subagents.rs`.
     pub(super) subagents: std::sync::Mutex<HashMap<String, SubagentRecord>>,
+    /// Children the load replayed, in order, merged into `subagents` and
+    /// published once when the load replies.
+    pub(super) replayed_children: std::sync::Mutex<Vec<String>>,
+    /// Children the log holds; a replay or post-load state leaves them as logged.
+    pub(super) logged_subagents: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Background children whose card waits for their final answer; see
     /// `subagents.rs`.
     pub(super) background_reports: std::sync::Mutex<HashMap<String, BackgroundReport>>,
@@ -105,6 +130,8 @@ pub(super) struct Shared {
     /// The agent closed the transport, as opposed to any other connection error.
     pub(super) transport_closed: AtomicBool,
     claude_home: Option<std::path::PathBuf>,
+    /// Marked assigned right before each `AcpSessionAssigned`.
+    pub(super) pre_assignment: Arc<PreAssignment>,
 }
 
 impl Shared {
@@ -119,6 +146,7 @@ impl Shared {
         sandbox: Option<&SessionSandbox>,
         ingress: Arc<SessionIngress>,
         claude_home: Option<std::path::PathBuf>,
+        pre_assignment: Arc<PreAssignment>,
     ) -> Self {
         // A sandboxed session's sub-agent transcripts live in the container.
         let bg_transcript_source = match sandbox {
@@ -142,13 +170,20 @@ impl Shared {
             terminal_claim: state.terminal_claim.clone(),
             adopted_turn_active: AtomicBool::new(false),
             prompt_in_flight,
+            local_prompt_settled: tokio::sync::Notify::new(),
+            runner_completion_pending: AtomicBool::new(false),
             prompt_epoch: AtomicU64::new(0),
             lifecycle_tx,
             between_prompt: BetweenPromptTracker::default(),
+            turns: state.turns.clone(),
             rate_limit_rejections: state.rate_limit_rejections.clone(),
             cancel_deadline: state.cancel_deadline.clone(),
             #[cfg(test)]
             cancel_send_gate: state.cancel_send_gate.clone(),
+            #[cfg(test)]
+            terminal_publication_waiting: state.terminal_publication_waiting.clone(),
+            #[cfg(test)]
+            transport_settlement_waiting: state.transport_settlement_waiting.clone(),
             adopted_completion_tx: watch::channel(None).0,
             context_reset_emitted: AtomicBool::new(false),
             agent_msg_dedup: Default::default(),
@@ -156,6 +191,8 @@ impl Shared {
             compaction: Default::default(),
             tool_context_cache: Arc::new(std::sync::Mutex::new(ToolCallContextCache::default())),
             subagents: Default::default(),
+            replayed_children: Default::default(),
+            logged_subagents: Default::default(),
             background_reports: Default::default(),
             subagent_activity_at: AtomicI64::new(0),
             subagent_seen: Default::default(),
@@ -164,6 +201,7 @@ impl Shared {
             aoe: AoeIngress::default(),
             transport_closed: AtomicBool::new(false),
             claude_home,
+            pre_assignment,
         }
     }
 
@@ -193,18 +231,38 @@ impl Shared {
             )
             .await;
         } else {
-            self.arm_for_subagent_activity();
+            self.arm_for_subagent_activity().await;
         }
     }
 
-    pub(super) fn arm_for_subagent_activity(&self) {
-        self.between_prompt.observe(
+    pub(super) async fn arm_for_subagent_activity(&self) {
+        let adopted = self.adopted_turn_active.load(Ordering::Relaxed);
+        let armed = self.between_prompt.observe(
             Some(&LifecycleSignal::SubagentActivity),
             None,
             now_ms(),
-            self.adopted_turn_active.load(Ordering::Relaxed),
+            adopted,
             &self.terminal_claim,
         );
+        if armed && !adopted {
+            self.start_turn().await;
+        }
+    }
+
+    /// Records a new turn and publishes its start, so it precedes the turn's
+    /// first event.
+    pub(super) async fn start_turn(&self) -> TurnIdentity {
+        let identity = self.turns.begin();
+        // An adopted turn inherits the cancel grace its predecessor armed.
+        if self.cancel_deadline.lock().unwrap().is_some() {
+            self.turns.begin_cancel(None);
+        }
+        self.emit(Event::TurnStarted {
+            generation: identity.generation,
+            ordinal: identity.ordinal,
+        })
+        .await;
+        identity
     }
 
     pub(super) async fn emit(&self, event: Event) {
@@ -220,16 +278,46 @@ impl Shared {
     }
 
     /// A claimed terminal must reach the drain even if SDK teardown cancels its caller.
-    pub(super) async fn publish_terminal(&self, reason: String, preceding: Vec<Event>) {
+    /// `owner` is the turn this terminal ends, read before a newer turn could begin.
+    pub(super) async fn publish_terminal(
+        &self,
+        owner: Option<TurnIdentity>,
+        reason: String,
+        preceding: Vec<Event>,
+    ) {
+        // Ended before `Stopped` is visible, so no cancel can claim a finished turn.
+        self.turns.end(owner);
         self.observe_turn_text(&Event::Stopped {
             reason: reason.clone(),
+            initiator: None,
         });
         let event_tx = self.event_tx.clone();
+        #[cfg(test)]
+        let waiting = self.terminal_publication_waiting.clone();
         let publication = tokio::spawn(async move {
             for event in preceding {
-                let _ = event_tx.send(event).await;
+                let send = event_tx.send(event);
+                #[cfg(not(test))]
+                let _ = send.await;
+                #[cfg(test)]
+                {
+                    tokio::pin!(send);
+                    let _ = std::future::poll_fn(|cx| {
+                        let poll = std::future::Future::poll(send.as_mut(), cx);
+                        if poll.is_pending() {
+                            waiting.notify_one();
+                        }
+                        poll
+                    })
+                    .await;
+                }
             }
-            let _ = event_tx.send(Event::Stopped { reason }).await;
+            let _ = event_tx
+                .send(Event::Stopped {
+                    reason,
+                    initiator: None,
+                })
+                .await;
         });
         let _ = publication.await;
     }
@@ -240,8 +328,9 @@ impl Shared {
         &self,
         id: SessionId,
     ) -> Result<(), agent_client_protocol::Error> {
-        let _guard = self.ingress.fence.lock().await;
+        let _guard = self.ingress.fence.write().await;
         let replay = self.ingress.finish(Some(id.clone()))?;
+        self.pre_assignment.mark_assigned();
         self.emit(Event::AcpSessionAssigned {
             acp_session_id: id.0.to_string(),
         })
@@ -251,9 +340,9 @@ impl Shared {
     }
 
     /// Replayed updates carry no local prompt, so they only rebuild state.
-    pub(super) async fn apply_replay(&self, replay: Vec<SessionNotification>) {
-        for notification in replay {
-            self.handle_notification(notification, false).await;
+    pub(super) async fn apply_replay(&self, replay: Vec<Admitted>) {
+        for admitted in replay {
+            self.handle_notification(admitted, false).await;
         }
     }
 
@@ -295,11 +384,7 @@ impl Shared {
     /// `local_prompt_signals` is false for a replayed update committed with
     /// the session: it belongs to no local prompt, so it must not reach the
     /// per-prompt watchdog.
-    pub(super) async fn handle_notification(
-        &self,
-        notification: SessionNotification,
-        local_prompt_signals: bool,
-    ) {
+    pub(super) async fn handle_notification(&self, admitted: Admitted, local_prompt_signals: bool) {
         // A frame the contract consumes without delivering (a lease renewal)
         // still proves the agent is alive.
         self.last_event_at.store(now_ms(), Ordering::Relaxed);
@@ -308,7 +393,7 @@ impl Shared {
         let epoch = self.prompt_epoch.load(Ordering::Relaxed);
         let ingested = self
             .aoe
-            .ingest(notification, local_prompt_signals, epoch, now_ms());
+            .ingest(admitted, local_prompt_signals, epoch, now_ms());
         self.handle_ingested(ingested).await;
     }
 
@@ -321,6 +406,9 @@ impl Shared {
             let _gate = self.aoe.lifecycle_gate.lock().await;
             let ingested = self.aoe.skip_frames(skipped, now_ms());
             self.handle_ingested(ingested).await;
+        }
+        if self.ingress.take_route_limit_hit() {
+            self.emit(subagent_limit_notice()).await;
         }
     }
 
@@ -341,7 +429,7 @@ impl Shared {
                 self.emit(event).await;
             }
             self.handle_adapter_notification(
-                frame.notification,
+                frame.admitted,
                 frame.local_prompt_signals,
                 frame.epoch,
             )
@@ -363,32 +451,49 @@ impl Shared {
 
     async fn handle_adapter_notification(
         &self,
-        mut notification: SessionNotification,
+        admitted: Admitted,
         local_prompt_signals: bool,
         epoch: u64,
     ) {
         // Subagent traffic never feeds the root session's dedup or compaction
         // state; it only proves the parent's turn is still live.
-        let from_child = self.ingress.child_route(&notification.session_id).is_some();
+        let Admitted {
+            mut notification,
+            from_child,
+            announced,
+            delegation,
+        } = admitted;
+        // Before the replay drop below, so a loaded child can still be evicted.
+        if let (SessionUpdate::SubagentUpdate(update), true) = (&notification.update, announced) {
+            self.ingress
+                .mark_delivered(&notification.session_id, update);
+        }
         let suppressing = self.suppress_history_replay.load(Ordering::Relaxed);
-        // Replayed children died with the old adapter; ingress already routed them.
-        if suppressing
-            && (from_child
+        // Until the first prompt, subagent updates only rebuild the roster.
+        if suppressing {
+            if let SessionUpdate::SubagentUpdate(update) = notification.update {
+                if announced {
+                    self.handle_suppressed_subagent_update(notification.session_id, update)
+                        .await;
+                }
+                return;
+            }
+            if from_child
                 || matches!(
                     notification.update,
-                    SessionUpdate::SubagentUpdate(_)
-                        | SessionUpdate::SessionMessage(_)
-                        | SessionUpdate::SessionMessageChunk(_)
-                ))
-        {
-            tracing::trace!(
-                target: "acp.protocol",
-                session = %self.session_label,
-                "dropping post-load subagent replay frame"
-            );
-            return;
+                    SessionUpdate::SessionMessage(_) | SessionUpdate::SessionMessageChunk(_)
+                )
+            {
+                tracing::trace!(
+                    target: "acp.protocol",
+                    session = %self.session_label,
+                    "dropping post-load subagent replay frame"
+                );
+                return;
+            }
         }
         match notification.update {
+            SessionUpdate::SubagentUpdate(_) if !announced => return,
             SessionUpdate::SubagentUpdate(update) => {
                 return self
                     .handle_subagent_update(
@@ -404,6 +509,7 @@ impl Shared {
                     .handle_session_message(
                         notification.session_id,
                         message,
+                        delegation,
                         local_prompt_signals,
                         epoch,
                     )
@@ -471,13 +577,15 @@ impl Shared {
         if lifecycle.is_some() || wakeup.is_some() {
             self.first_event_after_attach.store(true, Ordering::Relaxed);
         }
-        let prompt_active = self.prompt_in_flight.load(Ordering::Relaxed);
+        let prompt_active = self.prompt_in_flight.load(Ordering::Acquire);
+        let failed_main_turn = !prompt_active && self.terminal_claim.failed();
+        let adopted = self.adopted_turn_active.load(Ordering::Relaxed);
         if !prompt_active
             && self.between_prompt.observe(
                 lifecycle.as_ref(),
                 wakeup.as_ref(),
                 now_ms(),
-                self.adopted_turn_active.load(Ordering::Relaxed),
+                adopted,
                 &self.terminal_claim,
             )
         {
@@ -486,6 +594,10 @@ impl Shared {
                 session = %self.session_label,
                 "between-prompt watchdog armed for an agent-initiated turn"
             );
+            // An adopted turn already started when it was adopted.
+            if !adopted {
+                self.start_turn().await;
+            }
         }
         self.capture_rate_limit(&notification.update);
         let session_id = notification.session_id.0.to_string();
@@ -515,6 +627,9 @@ impl Shared {
         )
         .await;
         for mut event in events {
+            if failed_main_turn && matches!(event, Event::ThinkingStarted) {
+                continue;
+            }
             if let Event::BackgroundAgentLaunched {
                 agent_id,
                 output_file,
@@ -598,6 +713,14 @@ impl Shared {
                 &update_for_tool_context,
             );
             if !suppressing {
+                if !user_echo
+                    && matches!(event, Event::UserPromptSent { .. })
+                    && self
+                        .between_prompt
+                        .begin_remote_after_failure(now_ms(), &self.terminal_claim)
+                {
+                    self.start_turn().await;
+                }
                 self.observe_turn_text(&event);
             }
             if self.event_tx.send(event).await.is_err() {
@@ -654,7 +777,7 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::v1::schema::{ContentChunk, TextContent};
+    use agent_client_protocol::v1::schema::{ContentChunk, SessionNotification, TextContent};
 
     fn echo_shared(prompt_in_flight: bool) -> (Shared, mpsc::Receiver<Event>) {
         let (event_tx, event_rx) = mpsc::channel(8);
@@ -669,6 +792,7 @@ mod tests {
             None,
             Arc::new(SessionIngress::new(Some(SessionId::from("native")))),
             None,
+            Arc::new(PreAssignment::new(false)),
         );
         (shared, event_rx)
     }
@@ -681,7 +805,15 @@ mod tests {
         let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new("hello")));
         shared
             .handle_notification(
-                SessionNotification::new("native", SessionUpdate::UserMessageChunk(chunk)),
+                Admitted {
+                    notification: SessionNotification::new(
+                        "native",
+                        SessionUpdate::UserMessageChunk(chunk),
+                    ),
+                    from_child: false,
+                    announced: false,
+                    delegation: None,
+                },
                 local_prompt_signals,
             )
             .await;
@@ -724,21 +856,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn echo_trailing_its_stopped_is_dropped_within_the_grace_only() {
-        // (prompt text, ms since it ended, recorded)
-        for (prompt, ago_ms, recorded) in [
-            ("hello", 100, false),
-            ("hello", 10_000, true),
-            ("other", 100, true),
-        ] {
-            let (shared, event_rx) = echo_shared(false);
-            *shared.last_prompt.lock().unwrap() = (prompt.to_string(), now_ms() - ago_ms);
-            let events = user_chunk_events(shared, event_rx, true).await;
-            assert_eq!(
-                !events.is_empty(),
-                recorded,
-                "{prompt} ended {ago_ms}ms ago"
-            );
-        }
+    async fn a_live_remote_prompt_after_rejection_can_finish_but_echoes_and_replay_cannot() {
+        let (shared, mut events) = echo_shared(false);
+        assert!(shared.terminal_claim.claim_failed());
+        let failed_epoch = shared.terminal_claim.current_turn();
+        *shared.last_prompt.lock().unwrap() = ("rejected".into(), now_ms());
+        let notify = |update, live| {
+            shared.handle_notification(
+                Admitted {
+                    notification: SessionNotification::new("native", update),
+                    from_child: false,
+                    announced: false,
+                    delegation: None,
+                },
+                live,
+            )
+        };
+        let chunk = |text| ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
+        notify(SessionUpdate::UserMessageChunk(chunk("rejected")), true).await;
+        notify(SessionUpdate::UserMessageChunk(chunk("historical")), false).await;
+        notify(
+            SessionUpdate::AgentMessageChunk(chunk("late rejected reply")),
+            true,
+        )
+        .await;
+        assert!(shared.terminal_claim.failed());
+        assert_eq!(
+            shared.between_prompt.take_idle_fire(i64::MAX, false, false),
+            None
+        );
+        assert_eq!(shared.terminal_claim.current_turn(), failed_epoch);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::AgentMessageChunk { .. })
+        ));
+        assert!(events.try_recv().is_err());
+
+        notify(
+            SessionUpdate::UserMessageChunk(chunk("remote request")),
+            true,
+        )
+        .await;
+        notify(SessionUpdate::AgentMessageChunk(chunk("new reply")), true).await;
+        assert!(matches!(events.try_recv(), Ok(Event::TurnStarted { .. })));
+        assert!(
+            matches!(events.try_recv(), Ok(Event::UserPromptSent { text, .. }) if text == "remote request")
+        );
+        assert!(
+            matches!(events.try_recv(), Ok(Event::AgentMessageChunk { text, .. }) if text == "new reply")
+        );
+        assert!(shared
+            .between_prompt
+            .take_idle_fire(i64::MAX, false, false)
+            .is_some());
+        assert!(shared.terminal_claim.claim());
     }
 }

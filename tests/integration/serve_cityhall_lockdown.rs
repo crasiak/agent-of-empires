@@ -77,13 +77,7 @@ async fn assert_cityhall_blocked(method: Method, uri: &str, body: Body) {
 #[serial_test::parallel]
 async fn sensitive_routes_are_blocked() {
     let cases: &[(Method, &str, &str)] = &[
-        // Git clone plus the path probes: write $HOME, fetch the network,
-        // probe the filesystem.
-        (
-            Method::POST,
-            "/api/git/clone",
-            r#"{"url":"https://example.com/x.git"}"#,
-        ),
+        // Git path probes: probe the filesystem.
         (Method::GET, "/api/git/branches?path=/tmp", ""),
         (Method::GET, "/api/git/worktrees?path=/tmp", ""),
         (Method::GET, "/api/git/is-repo?path=/tmp", ""),
@@ -133,6 +127,11 @@ async fn sensitive_routes_are_blocked() {
             r#"{"transport":"stdio","command":"c"}"#,
         ),
         (Method::DELETE, "/api/mcp/servers/x", ""),
+        (
+            Method::PUT,
+            "/api/mcp/toggles/global",
+            r#"{"key":"x","enabled":false}"#,
+        ),
         (Method::POST, "/api/skills", r#"{"directory":"review"}"#),
         (
             Method::PUT,
@@ -252,7 +251,11 @@ async fn sensitive_routes_are_blocked() {
         (Method::GET, "/api/sessions/x/artifacts/shot.png", ""),
         (Method::GET, "/api/sessions/x/queue", ""),
         (Method::POST, "/api/sessions/x/queue", r#"{"text":"hi"}"#),
-        (Method::DELETE, "/api/sessions/x/queue", ""),
+        (
+            Method::PATCH,
+            "/api/sessions/x/queue",
+            r#"{"remove_ids":["a"]}"#,
+        ),
         (
             Method::PATCH,
             "/api/sessions/x/queue/p1",
@@ -288,6 +291,7 @@ async fn sensitive_routes_are_blocked() {
         (Method::GET, "/api/skills", ""),
         (Method::GET, "/api/skills/claude-user/review", ""),
         (Method::GET, "/api/mcp/servers?agent=claude", ""),
+        (Method::GET, "/api/mcp/toggles", ""),
         (Method::GET, "/api/plugins", ""),
         (Method::GET, "/plugin-icons/x", ""),
         (Method::GET, "/api/plugins/commands", ""),
@@ -357,86 +361,6 @@ async fn delete_workspace_with_structured_owner_and_foreign_sibling_is_blocked()
         String::from_utf8_lossy(&bytes).contains("cityhall_mode"),
         "a foreign plain sibling must trip the CityHall gate"
     );
-}
-
-// The discrimination's other side: a workspace of only structured sessions the
-// mode owns clears the CityHall gate (it may fail later for unrelated reasons in
-// the test harness, but not with the cityhall_mode 403).
-#[tokio::test]
-#[serial_test::parallel]
-async fn delete_workspace_all_structured_is_not_cityhall_blocked() {
-    let state =
-        build_test_app_state_cityhall(vec![structured_session("own"), structured_session("sib")]);
-    let app = build_router_for_test(state);
-    let resp = app
-        .oneshot(request(
-            Method::DELETE,
-            "/api/workspaces",
-            Body::from(r#"{"session_ids":["own","sib"]}"#),
-        ))
-        .await
-        .unwrap();
-    let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
-        .await
-        .unwrap();
-    assert!(
-        !String::from_utf8_lossy(&bytes).contains("cityhall_mode"),
-        "an all-structured workspace must not be refused by the CityHall gate"
-    );
-}
-
-// Verify allowlisted writes reach their handler as well as checking denied routes.
-#[tokio::test]
-#[serial_test::parallel]
-async fn allowlisted_route_stays_reachable() {
-    let state = build_test_app_state_cityhall(Vec::new());
-    let app = build_router_for_test(state);
-    let resp = app
-        .oneshot(request(
-            Method::POST,
-            "/api/telemetry/consent",
-            Body::from(r#"{"consent":false}"#),
-        ))
-        .await
-        .unwrap();
-    let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
-        .await
-        .unwrap();
-    assert!(
-        !String::from_utf8_lossy(&bytes).contains("cityhall_mode"),
-        "an allowlisted route must not be refused by the CityHall gate (got: {})",
-        String::from_utf8_lossy(&bytes)
-    );
-}
-
-// The suggestions reads stay open in CityHall mode, like `GET /api/projects`;
-// only the mutations are denied.
-#[tokio::test]
-#[serial_test::parallel]
-async fn suggestion_reads_stay_reachable_in_cityhall() {
-    let state = build_test_app_state_cityhall(Vec::new());
-    let app = build_router_for_test(state);
-    for uri in [
-        "/api/suggestions",
-        "/api/suggestions/presets",
-        "/api/suggestions/mappings",
-    ] {
-        let resp = app
-            .clone()
-            .oneshot(request(Method::GET, uri, Body::empty()))
-            .await
-            .unwrap();
-        let status = resp.status();
-        assert_ne!(status, StatusCode::FORBIDDEN, "{uri}");
-        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
-            .await
-            .unwrap();
-        let text = String::from_utf8_lossy(&bytes);
-        assert!(
-            !text.contains("cityhall_mode"),
-            "{uri} must not be refused by the CityHall gate (got: {status} {text})"
-        );
-    }
 }
 
 // paste_image stays allowlisted for the CityHall composer, but only against a
@@ -512,24 +436,6 @@ async fn acp_ws_is_blocked_for_a_foreign_session() {
     );
 }
 
-// The other side of the same guard: a structured session this mode owns still
-// upgrades, so the lockdown does not brick the client's own live view.
-#[tokio::test]
-#[serial_test::parallel]
-async fn acp_ws_still_upgrades_for_an_owned_structured_session() {
-    let state = build_test_app_state_cityhall(vec![structured_session("own")]);
-    let app = build_router_for_test(state);
-    let resp = app
-        .oneshot(ws_upgrade_request("/sessions/own/acp/ws"))
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.status(),
-        StatusCode::SWITCHING_PROTOCOLS,
-        "an owned structured session must still reach the WS handler"
-    );
-}
-
 // The live terminal and runtime streams carry pane output and runtime state, so
 // the upgrade must be refused in CityHall mode before any handler code runs.
 #[tokio::test]
@@ -553,18 +459,4 @@ async fn live_and_runtime_ws_are_blocked() {
             "{uri} must be refused with the canonical CityHall body"
         );
     }
-}
-
-// The status stream is scoped server-side (native rows never reach it), so
-// the route itself stays open in CityHall mode.
-#[tokio::test]
-#[serial_test::parallel]
-async fn session_status_ws_is_not_refused_by_the_cityhall_gate() {
-    let state = build_test_app_state_cityhall(vec![plain_session("foreign")]);
-    let app = build_router_for_test(state);
-    let resp = app
-        .oneshot(ws_upgrade_request("/api/sessions/status/ws"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
 }

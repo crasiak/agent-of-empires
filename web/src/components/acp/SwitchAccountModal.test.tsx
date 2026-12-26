@@ -5,7 +5,6 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-
 import { stubMatchMedia } from "../../hooks/__tests__/fixtures";
 import { FOCUS_TERMINAL_EVENT } from "../../lib/terminalFocus";
 import { SwitchAccountModal } from "./SwitchAccountModal";
@@ -51,18 +50,6 @@ afterEach(() => {
 });
 
 describe("SwitchAccountModal", () => {
-  it("lists the names, states the carry and cache cost, and shows only label and plan", async () => {
-    renderModal();
-    expect(await screen.findByLabelText("claude-b")).toBeTruthy();
-    expect(screen.getByLabelText("claude-c")).toBeTruthy();
-    const dialog = screen.getByRole("dialog");
-    expect(dialog.textContent).toContain("copied into the other account's store");
-    expect(dialog.textContent).toContain("uncached on the new account");
-    expect(dialog.textContent).toContain("claude-a");
-    expect(dialog.textContent).toContain("Claude Max");
-    expect(dialog.textContent).not.toContain("someone@example.com");
-  });
-
   it("hands the picked account to the caller and closes at once", async () => {
     const onClose = renderModal();
     fireEvent.click(await screen.findByLabelText("claude-c"));

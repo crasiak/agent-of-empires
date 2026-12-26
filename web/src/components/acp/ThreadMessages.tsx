@@ -1,4 +1,4 @@
-import { createContext, useContext, useMemo } from "react";
+import { createContext, Fragment, useContext, useMemo, useState } from "react";
 
 import { MessagePrimitive, useAui, useAuiState } from "@assistant-ui/react";
 
@@ -8,10 +8,18 @@ import { pickDiffs } from "../../lib/diffPreview";
 import { pickMemoryRecall } from "../../lib/memoryRecall";
 import { openInNewTab } from "../../lib/openInNewTab";
 import { ArtifactImage } from "./artifactMedia";
+import { DismissLabelledPromptContext } from "./dismissLabelledPrompt";
 import { DiffCommentsUserCard } from "../diff/comments/DiffCommentsUserCard";
 import { isDiffCommentsCardPayload, parseDiffCommentsSentinel } from "../diff/comments/buildPrompt";
-import { SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME } from "./activityMessages";
+import {
+  type GroupReasoning,
+  SUBAGENT_TASK_NAME,
+  TODO_GROUP_NAME,
+  TOOL_GROUP_NAME,
+  UNCONFIRMED_SEND,
+} from "./activityMessages";
 import { ElicitationAnswerCard } from "./ElicitationAnswerCard";
+import { SessionLink } from "../SessionLink";
 import { CopyMarkdownButton } from "./CopyMarkdownButton";
 import { Markdown } from "./Markdown";
 import { MessageCopyMenu } from "./MessageCopyMenu";
@@ -22,6 +30,42 @@ import { ToolCard } from "./ToolCards";
 // True while the parts render inside one shared bubble, so text drops its own.
 const SharedBubbleContext = createContext(false);
 
+/** Says politely when a message is marked Not sent or Not confirmed; rows already marked when it mounts (after a reload)
+ *  are not news. The transcript stays outside it. */
+export function SendResultStatus({ rows }: { rows: readonly ActivityRow[] }) {
+  const [seen, setSeen] = useState(() => ({ rows, labels: labelsOf(rows) }));
+  const [notice, setNotice] = useState({ text: "", count: 0 });
+  if (seen.rows !== rows) {
+    const labels = labelsOf(rows);
+    let next: string | null = null;
+    for (const [id, label] of labels) {
+      if (seen.labels.get(id) === label) continue;
+      const reason = rows.find((r) => r.id === id)?.sendFailure;
+      next = label === "notSent" ? "Your message was not sent." : "Your message may not have been sent.";
+      if (reason) next = `${next} ${reason}`;
+    }
+    setSeen({ rows, labels });
+    if (next !== null) setNotice({ text: next, count: notice.count + 1 });
+  }
+  // A new node per notice, so a repeated one is announced again; the region itself stays mounted.
+  return (
+    <div role="status" aria-live="polite" className="sr-only" data-testid="send-result-status">
+      {notice.count > 0 && <span key={notice.count}>{notice.text}</span>}
+    </div>
+  );
+}
+
+function labelsOf(rows: readonly ActivityRow[]): Map<string, string> {
+  return new Map(
+    rows.flatMap((r): [string, string][] =>
+      r.notSent ? [[r.id, "notSent"]] : r.unconfirmed ? [[r.id, "unconfirmed"]] : [],
+    ),
+  );
+}
+
+const LABEL_DISMISS =
+  "shrink-0 cursor-pointer text-text-secondary underline-offset-2 hover:text-text-primary hover:underline pointer-coarse:min-h-11 pointer-coarse:px-2";
+
 export function UserMessage() {
   const originPlugin = useAuiState(
     (s) => (s.message.metadata?.custom as { originPlugin?: unknown } | undefined)?.originPlugin,
@@ -29,6 +73,18 @@ export function UserMessage() {
   const originSession = useAuiState(
     (s) => (s.message.metadata?.custom as { originSession?: unknown } | undefined)?.originSession,
   );
+  const notSent = useAuiState((s) => (s.message.metadata?.custom as { notSent?: unknown } | undefined)?.notSent);
+  const unconfirmed = useAuiState(
+    (s) => (s.message.metadata?.custom as { unconfirmed?: unknown } | undefined)?.unconfirmed,
+  );
+  const attachmentsNotKept = useAuiState(
+    (s) => (s.message.metadata?.custom as { attachmentsNotKept?: unknown } | undefined)?.attachmentsNotKept,
+  );
+  const sendFailure = useAuiState(
+    (s) => (s.message.metadata?.custom as { sendFailure?: unknown } | undefined)?.sendFailure,
+  );
+  const messageId = useAuiState((s) => s.message.id);
+  const dismissLabelled = useContext(DismissLabelledPromptContext);
   // Cards (diff comments, elicitation answers) bring their own chrome.
   const shareBubble = useAuiState((s) => {
     const custom = s.message.metadata?.custom as { diffComments?: unknown; elicitationAnswers?: unknown } | undefined;
@@ -45,14 +101,53 @@ export function UserMessage() {
   const parts = <MessagePrimitive.Parts components={{ Text: UserText, Image: UserImage, File: UserFile }} />;
   return (
     <MessagePrimitive.Root className="group mt-4 flex flex-col items-end gap-1">
+      {(notSent === true || unconfirmed === true) && (
+        // Reversed so the label stays flush right with Dismiss before it, and is read first. A label too wide to share
+        // its line wraps Dismiss under it, still at the right.
+        <div className="flex max-w-full flex-row-reverse flex-wrap items-baseline gap-x-2 gap-y-1 text-meta">
+          {notSent === true ? (
+            <div data-testid="user-message-not-sent" className="text-status-error-text">
+              Not sent
+            </div>
+          ) : (
+            <div data-testid="user-message-unconfirmed" className="min-w-0 text-status-warning-text text-right">
+              {UNCONFIRMED_SEND}
+            </div>
+          )}
+          {dismissLabelled && (
+            <button
+              type="button"
+              onClick={() => dismissLabelled(messageId)}
+              aria-label={notSent === true ? "Dismiss this unsent message" : "Dismiss this unconfirmed message"}
+              className={LABEL_DISMISS}
+            >
+              Dismiss
+            </button>
+          )}
+        </div>
+      )}
+      {(notSent === true || unconfirmed === true) && typeof sendFailure === "string" && (
+        <div
+          data-testid="user-message-send-failure"
+          title={sendFailure}
+          className="line-clamp-3 max-w-full text-right text-meta text-text-secondary break-words"
+        >
+          {sendFailure}
+        </div>
+      )}
+      {typeof attachmentsNotKept === "number" && attachmentsNotKept > 0 && (
+        <div data-testid="user-message-attachments-not-kept" className="text-meta text-text-secondary text-right">
+          {attachmentsNotKept === 1 ? "1 attachment wasn't kept" : `${attachmentsNotKept} attachments weren't kept`}
+        </div>
+      )}
       {typeof originPlugin === "string" ? (
-        <div data-testid="user-message-origin" className="text-xs text-text-dim">
+        <div data-testid="user-message-origin" className="text-meta text-text-secondary">
           Sent by plugin {originPlugin}
         </div>
       ) : (
         typeof originSession === "string" && (
-          <div data-testid="user-message-origin" className="text-xs text-text-dim">
-            Sent by session {originSession.slice(0, 8)}
+          <div data-testid="user-message-origin" className="text-meta text-text-secondary">
+            Sent by session <SessionLink sessionId={originSession} testId="user-message-origin-link" />
           </div>
         )
       )}
@@ -60,7 +155,7 @@ export function UserMessage() {
         <div className="acp-copy-host flex max-w-[80%] min-w-0 flex-col items-end">
           <div
             data-testid="user-message-bubble"
-            className="flex min-w-0 flex-col gap-1.5 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 p-1.5 text-sm"
+            className="flex max-w-full min-w-0 flex-col gap-1.5 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 p-1.5 text-sm"
           >
             <SharedBubbleContext.Provider value>{parts}</SharedBubbleContext.Provider>
           </div>
@@ -90,7 +185,7 @@ function UserFile({ data, filename, mimeType }: { data: string; filename?: strin
     <button
       type="button"
       title={`Open ${mimeType}`}
-      className="flex max-w-full cursor-pointer items-center gap-1.5 self-end rounded-md border border-surface-700 bg-surface-900/60 px-2 py-1 text-left text-xs text-text-secondary hover:text-text-primary"
+      className="flex max-w-full cursor-pointer items-center gap-1.5 self-end rounded-md border border-surface-700 bg-surface-900/60 px-2 py-1 text-left text-xs md:text-meta text-text-secondary hover:text-text-primary"
       onClick={() => void openInNewTab(data, filename)}
     >
       <span aria-hidden>📎</span>
@@ -128,7 +223,10 @@ function UserText({ text }: { text: string }) {
   }
   return (
     <div className="acp-copy-host flex max-w-[80%] min-w-0 flex-col items-end">
-      <div className="min-w-0 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 px-3 py-1.5 text-sm">
+      <div
+        data-testid="user-message-bubble"
+        className="max-w-full min-w-0 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 px-3 py-1.5 text-sm"
+      >
         <Markdown text={text} smooth={false} breaks />
       </div>
       <div className="acp-copy-reveal">
@@ -165,7 +263,7 @@ function AssistantText({ text }: { text: string }) {
   if (compactionSummary) {
     return (
       <details className="rounded border border-surface-800 bg-surface-900/40">
-        <summary className="cursor-pointer select-none px-3 py-1 text-text-dim hover:text-text-secondary">
+        <summary className="cursor-pointer select-none px-3 py-1 text-text-secondary hover:text-text-primary">
           📝 Compaction summary
         </summary>
         <div className="px-3 pb-2">
@@ -191,10 +289,10 @@ function AssistantReasoning({ text }: { text: string }) {
   if (!text.trim()) return null;
   return (
     <details className="my-1 rounded border border-surface-800 bg-surface-900/40">
-      <summary className="cursor-pointer select-none px-3 py-1 text-text-dim hover:text-text-secondary">
+      <summary className="cursor-pointer select-none px-3 py-1 text-text-secondary hover:text-text-primary">
         Thinking
       </summary>
-      <div className="max-h-80 overflow-y-auto whitespace-pre-wrap px-3 pb-2 text-text-dim italic">{text}</div>
+      <div className="max-h-80 overflow-y-auto whitespace-pre-wrap px-3 pb-2 text-text-secondary italic">{text}</div>
     </details>
   );
 }
@@ -309,7 +407,24 @@ function useGroupPayload(argsText?: string) {
 }
 
 function AssistantToolGroup({ argsText }: ToolPart) {
-  return <ToolGroupCard items={useGroupPayload(argsText).children ?? []} />;
+  const { payload, children } = useGroupPayload(argsText);
+  const thinkingBefore = useMemo(() => {
+    const byIndex = new Map<number, string[]>();
+    for (const r of Array.isArray(payload?.reasoning) ? (payload.reasoning as GroupReasoning[]) : []) {
+      byIndex.set(r.before, [...(byIndex.get(r.before) ?? []), r.text]);
+    }
+    return new Map(
+      [...byIndex].map(([i, texts]) => [
+        i,
+        <Fragment key={i}>
+          {texts.map((text, n) => (
+            <AssistantReasoning key={n} text={text} />
+          ))}
+        </Fragment>,
+      ]),
+    );
+  }, [payload]);
+  return <ToolGroupCard items={children ?? []} thinkingBefore={thinkingBefore} />;
 }
 
 function AssistantTodoGroup({ argsText }: ToolPart) {

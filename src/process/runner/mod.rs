@@ -116,6 +116,9 @@ pub struct AcpRunnerArgs {
     /// Display name of the proxy a `neutral_boot` fallback dropped.
     #[arg(long)]
     pub degraded: Option<String>,
+    /// JSON `DeclaredCompat` the adapter is judged by.
+    #[arg(long)]
+    pub adapter_compat: Option<String>,
     /// Launch config the daemon wrote for the proxy; the runner removes it at exit.
     #[arg(long)]
     pub proxy_launch_config: Option<PathBuf>,
@@ -158,6 +161,11 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
     // Paths are derived from the session id; reject traversal before touching the filesystem.
     worker_registry::validate_session_id(&args.session_id).context("invalid --session-id")?;
     init_runner_logging(&args.session_id)?;
+    let _adapter_lease = match crate::session::get_app_dir() {
+        Ok(dir) => crate::acp::adapters::hold_version_lease(&dir, &args.agent_argv)
+            .context("lease the adapter version")?,
+        Err(_) => None,
+    };
 
     if let Ok(dir) = crate::session::get_app_dir() {
         let mut poll =
@@ -223,6 +231,12 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
         .transpose()
         .context("parsing proxy spec")?;
     record.degraded = args.degraded.clone();
+    record.adapter_compat = args
+        .adapter_compat
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .context("parsing adapter compat")?;
     let (control_listener, mut agent_child, agent_stdin, agent_stdout, agent_stderr) =
         register_and_spawn_agent(&args, &record)?;
     let agent_started_at = std::time::Instant::now();
@@ -737,7 +751,13 @@ mod tests {
         row.view = View::Structured;
         row.status = Status::Running;
         row.lifecycle_generation = 5;
-        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let storage = Storage::new_unwatched("default").unwrap();
+        storage
+            .update(|rows, _| {
+                *rows = vec![row.clone()];
+                Ok(())
+            })
+            .unwrap();
         let mut args = AcpRunnerArgs {
             socket: worker_registry::socket_path_for(&row.id).unwrap(),
             session_id: row.id.clone(),
@@ -755,6 +775,7 @@ mod tests {
             prime_runtime: None,
             proxy: None,
             degraded: None,
+            adapter_compat: None,
             proxy_launch_config: None,
             agent_argv: vec!["sh".into(), "-c".into(), "printf born > agent-born".into()],
         };
@@ -772,7 +793,6 @@ mod tests {
             Some("default".into()),
         )
         .with_generation(args.generation);
-        let storage = Storage::open_unwatched("default").unwrap();
         storage
             .update(|rows, _| {
                 rows[0].lifecycle_generation = 6;

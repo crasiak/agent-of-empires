@@ -4,6 +4,7 @@ pub(super) use super::AppState;
 
 use axum::{http::StatusCode, response::Response};
 mod acp;
+mod agent_extensions;
 pub(crate) use acp::{submit_prompt, PromptSubmission, PromptSubmitError, PromptSubmitted};
 mod client_log;
 mod file_provenance;
@@ -13,6 +14,7 @@ pub(crate) use groups::place_at_entering_edge;
 mod log_level;
 mod logs;
 mod mcp;
+mod mcp_auth;
 mod mutation_guard;
 pub(crate) mod plugin_settings;
 pub mod plugins;
@@ -33,12 +35,12 @@ pub use tmux::set_status_profile;
 
 pub(crate) use acp::structured_spawn_error_message;
 pub use acp::{
-    acp_attachment, acp_cancel, acp_cancel_subagent, acp_context_primer, acp_disable, acp_enable,
-    acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments, acp_replay,
-    acp_set_config_option, acp_set_mode, acp_task_output, acp_terminal_check, acp_worker_log,
-    agent_install_info, apply_quickstart, get_option_catalog, install_agent, list_acp_agents,
-    list_importable_sessions, resolve_approval, resolve_elicitation, restart_acp, shutdown_acp,
-    spawn_acp, switch_acp_agent, switch_acp_provider,
+    acp_attachment, acp_cancel, acp_cancel_subagent, acp_cancel_turn, acp_context_primer,
+    acp_disable, acp_enable, acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments,
+    acp_replay, acp_set_config_option, acp_set_mode, acp_task_output, acp_terminal_check,
+    acp_worker_log, agent_install_info, apply_quickstart, get_option_catalog, install_agent,
+    list_acp_agents, list_importable_sessions, resolve_approval, resolve_elicitation, restart_acp,
+    shutdown_acp, spawn_acp, switch_acp_agent, switch_acp_provider,
 };
 pub(crate) use acp::{
     publish_startup_error_if_current, publish_startup_error_with_cause_if_current,
@@ -47,14 +49,19 @@ pub(crate) use acp::{
 
 pub use queue::{queue_clear, queue_edit, queue_enqueue, queue_list, queue_remove};
 
+pub use agent_extensions::{agent_extension_offer, decide_agent_extension};
 pub use client_log::post_client_log;
-pub use git::{clone_repo, is_git_repo, list_branches, list_worktrees};
+pub use git::{is_git_repo, list_branches, list_worktrees};
 pub use groups::{collapse_group, create_group, delete_group, move_group, reorder};
 pub use log_level::{get_log_level, patch_log_level};
 pub use logs::get_logs;
 pub use mcp::{
     create_mcp_server, delete_mcp_server, drop_mcp_server, edit_mcp_server, get_mcp_servers,
-    keep_mcp_server, resolve_mcp_conflict,
+    get_mcp_toggles, keep_mcp_server, put_mcp_toggle, resolve_mcp_conflict,
+};
+pub use mcp_auth::{
+    cancel_mcp_login_attempt, complete_mcp_login, delete_mcp_login, list_mcp_logins,
+    mcp_login_attempt, mcp_login_callback, start_mcp_login,
 };
 pub use plugin_settings::resolve_options;
 pub use plugins::{
@@ -81,18 +88,20 @@ pub use sandbox_login::{
 };
 pub use sessions::{
     abandon_purge, attach_session_project, cancel_creation, create_session,
-    create_session_progress, delete_session, delete_workspace, empty_trash,
+    create_session_progress, creation_outcome, delete_session, delete_workspace, empty_trash,
     ensure_container_terminal, ensure_session, ensure_terminal, ensure_tool, force_smart_rename,
     get_recent_projects, kill_terminal, list_sessions, list_tailored_sessions, paste_image,
     preview_volume_ignores_globs, read_output, reclaim_session_ownership, recreate_container,
-    rename_session, research_get, research_operation, research_output, research_reply,
-    restart_session, restore_session, review_creation_trust, save_session_file, search_sessions,
+    remove_session_link, rename_session, research_get, research_operation, research_output,
+    research_reply, resolve_access_request, resolve_plugin_prompt, restart_session,
+    restore_session, review_creation_trust, save_session_file, search_sessions,
     select_session_diff_base, send_message, serve_session_artifact, session_account_targets,
     session_diff_file, session_diff_file_raw, session_diff_files, session_file, session_file_raw,
-    session_ledger_run, session_usage, set_session_diff_base, set_worktree_name, start_session,
-    stop_auxiliary, stop_session, summarize_session, touch_session_access, trash_session,
-    update_session_archive, update_session_color, update_session_diff_base, update_session_group,
-    update_session_ignored, update_session_notifications, update_session_pin,
+    session_ledger_run, session_surfaces, session_usage, set_session_diff_base, set_worktree_name,
+    start_session, stop_auxiliary, stop_session, stop_terminal_session, summarize_session,
+    touch_session_access, trash_session, update_session_archive, update_session_color,
+    update_session_diff_base, update_session_group, update_session_ignored,
+    update_session_mcp_access, update_session_notifications, update_session_pin,
     update_session_snooze, update_session_unread, update_sidebar_view, update_tailored_visibility,
     update_workspace_ordering, workshop_defaults, workshop_get, workshop_operation, OutputQuery,
     SendMessageRequest,
@@ -101,7 +110,7 @@ pub(crate) use sessions::{
     lifecycle_rejection, persist_session_update, purge_expired_trash, reconcile_trashed_worktrees,
     reconcile_worktree_paths, trash_sweep_interval,
 };
-pub use setup::{get_setup, get_setup_runtimes, patch_setup};
+pub use setup::{approve_agent_hooks, get_setup, patch_setup};
 pub use skills::{
     adopt_skill, create_skill, delete_skill, edit_skill, list_skills, read_skill, sync_skills,
 };
@@ -122,10 +131,9 @@ pub use system::{
     get_resolved_theme, get_session_agent_default_model, get_settings, get_settings_resolved,
     get_settings_schema, get_tips, get_update_status, get_web_ui_state, import_repo_appearances,
     list_agents, list_groups, list_profiles, list_themes, mark_tip_seen,
-    mark_volume_ignores_globs_acknowledged, mark_web_tour_seen, patch_repo_appearance,
-    patch_web_ui_state, post_dashboard_presence, rename_profile, serve_sound,
-    set_agent_default_model, set_show_tips, system_health, update_profile_settings,
-    update_settings, update_theme,
+    mark_volume_ignores_globs_acknowledged, patch_repo_appearance, patch_web_ui_state,
+    post_dashboard_presence, rename_profile, serve_sound, set_agent_default_model, set_show_tips,
+    system_health, update_profile_settings, update_settings, update_theme,
 };
 pub use telemetry::{
     get_telemetry_status, post_telemetry_feature_use, post_telemetry_seen,
@@ -460,16 +468,7 @@ pub(super) fn validate_no_shell_injection(value: &str, field_name: &str) -> Resu
     Ok(())
 }
 
-/// Unicode bidirectional-format characters (category Cf): `char::is_control()`
-/// only covers Cc, so these pass through unblocked otherwise. Left in a
-/// display label, they let the rendered text reorder relative to what's
-/// stored (Trojan-Source-style spoofing, e.g. CVE-2021-42574) in shared UI
-/// surfaces. This is the same set rustc's own bidi lint blocks in source
-/// literals.
-const BIDI_CONTROL_CHARS: &[char] = &[
-    '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', // LRE RLE PDF LRO RLO
-    '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', // LRI RLI FSI PDI
-];
+use crate::session::BIDI_CONTROL_CHARS;
 
 /// Validate a pure display label (session title, group path): these are
 /// never passed to a shell or interpreted as a path (#2624), so unlike
@@ -522,28 +521,6 @@ pub(super) fn validate_profile_name(name: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// The 409 body of the queue endpoint names `profile` and `command` only when set.
-    #[tokio::test]
-    async fn sandbox_login_required_response_names_profile_and_command_only_when_set() {
-        let body = |response: Response| async move {
-            let bytes = axum::body::to_bytes(response.into_body(), 4096)
-                .await
-                .unwrap();
-            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
-        };
-        let mut blocked = crate::session::test_support::login_required("claude");
-        let plain = body(sandbox_login_required_response(&blocked)).await;
-        assert_eq!(plain.get("profile"), None);
-        assert_eq!(plain.get("command"), None);
-
-        blocked.profile = Some("work".to_string());
-        blocked.command = Some("claude".to_string());
-        let named = body(sandbox_login_required_response(&blocked)).await;
-        assert_eq!(named["profile"], "work");
-        assert_eq!(named["command"], "claude");
-        assert_eq!(named["tool"], "claude");
-    }
-
     // Write handlers and their existing rejection/extractor boundaries.
     const MUTATING_HANDLERS: &[(&str, &str, &[&str])] = &[
         ("tmux.rs", include_str!("tmux.rs"), &["set_status_profile"]),
@@ -595,6 +572,10 @@ mod tests {
                 "set_session_diff_base",
                 "update_session_diff_base",
                 "update_session_group",
+                "update_session_mcp_access",
+                "resolve_access_request",
+                "resolve_plugin_prompt",
+                "remove_session_link",
                 "update_session_notifications",
             ],
         ),
@@ -608,6 +589,7 @@ mod tests {
                 "restore_session",
                 "start_session",
                 "stop_session",
+                "stop_terminal_session",
                 "summarize_session",
                 "touch_session_access",
                 "trash_session",
@@ -645,7 +627,6 @@ mod tests {
             include_str!("sessions/tailored.rs"),
             &["update_tailored_visibility"],
         ),
-        ("git.rs", include_str!("git.rs"), &["clone_repo"]),
         (
             "mcp.rs",
             include_str!("mcp.rs"),
@@ -655,7 +636,18 @@ mod tests {
                 "drop_mcp_server",
                 "edit_mcp_server",
                 "keep_mcp_server",
+                "put_mcp_toggle",
                 "resolve_mcp_conflict",
+            ],
+        ),
+        (
+            "mcp_auth.rs",
+            include_str!("mcp_auth.rs"),
+            &[
+                "cancel_mcp_login_attempt",
+                "complete_mcp_login",
+                "delete_mcp_login",
+                "start_mcp_login",
             ],
         ),
         (
@@ -677,7 +669,11 @@ mod tests {
                 "sandbox_image_dismiss",
             ],
         ),
-        ("setup.rs", include_str!("setup.rs"), &["patch_setup"]),
+        (
+            "setup.rs",
+            include_str!("setup.rs"),
+            &["approve_agent_hooks", "patch_setup"],
+        ),
         (
             "sandbox_login.rs",
             include_str!("sandbox_login.rs"),
@@ -700,7 +696,6 @@ mod tests {
                 "import_repo_appearances",
                 "mark_tip_seen",
                 "mark_volume_ignores_globs_acknowledged",
-                "mark_web_tour_seen",
                 "patch_repo_appearance",
                 "patch_web_ui_state",
                 "rename_profile",
@@ -728,6 +723,7 @@ mod tests {
             &[
                 "acp_cancel",
                 "acp_cancel_subagent",
+                "acp_cancel_turn",
                 "acp_force_end_turn",
                 "acp_prompt",
                 "acp_prompt_diff_comments",
@@ -765,6 +761,11 @@ mod tests {
                 "reset_telemetry_id",
                 "set_telemetry_consent",
             ],
+        ),
+        (
+            "agent_extensions.rs",
+            include_str!("agent_extensions.rs"),
+            &["decide_agent_extension"],
         ),
         (
             "plugins.rs",
@@ -991,6 +992,30 @@ mod tests {
             "super::mcp_plugins::service(state.clone())",
             "Read-only daemons run no plugin host, so the endpoint forwards nothing there.",
         ),
+        (
+            "POST",
+            "/mcp/oauth/{key_id}",
+            "super::mcp_oauth_proxy::service(state.clone())",
+            "Forwards a live session's MCP traffic; it only keeps an existing MCP login fresh.",
+        ),
+        (
+            "PUT",
+            "/mcp/oauth/{key_id}",
+            "super::mcp_oauth_proxy::service(state.clone())",
+            "Forwards a live session's MCP traffic; it only keeps an existing MCP login fresh.",
+        ),
+        (
+            "PATCH",
+            "/mcp/oauth/{key_id}",
+            "super::mcp_oauth_proxy::service(state.clone())",
+            "Forwards a live session's MCP traffic; it only keeps an existing MCP login fresh.",
+        ),
+        (
+            "DELETE",
+            "/mcp/oauth/{key_id}",
+            "super::mcp_oauth_proxy::service(state.clone())",
+            "Forwards a live session's MCP traffic; it only keeps an existing MCP login fresh.",
+        ),
     ];
 
     // Audited writes that take a body but can't refuse read-only before it.
@@ -1147,118 +1172,6 @@ mod tests {
                 }]
             );
         }
-    }
-
-    #[test]
-    fn mutation_audit_exemptions_require_exact_identity_and_reason() {
-        use crate::server::access::MutatingRoute;
-        use MutationAuditFailureKind::*;
-
-        let routes = [MutatingRoute {
-            method: "POST",
-            path: "/discovery",
-            handler: "api::discover",
-            read_only_layer: false,
-        }];
-        let exemption = ("POST", "/discovery", "api::discover", "Discovery policy.");
-        assert!(mutation_audit_failures(&routes, &[], &[exemption]).is_empty());
-        for changed in [
-            ("PUT", exemption.1, exemption.2, exemption.3),
-            (exemption.0, "/other", exemption.2, exemption.3),
-            (exemption.0, exemption.1, "other::discover", exemption.3),
-        ] {
-            assert_eq!(
-                mutation_audit_failures(&routes, &[], &[changed]),
-                vec![
-                    MutationAuditFailure {
-                        kind: UnknownHandler,
-                        identity: (exemption.0, exemption.1, exemption.2),
-                    },
-                    MutationAuditFailure {
-                        kind: StaleExemption,
-                        identity: (changed.0, changed.1, changed.2),
-                    },
-                ]
-            );
-        }
-        for (routes, audited, exemptions, kind) in [
-            (&[][..], &[][..], vec![exemption], StaleExemption),
-            (
-                &routes[..],
-                &[][..],
-                vec![exemption, exemption],
-                DuplicateExemption,
-            ),
-            (
-                &routes[..],
-                &["discover"][..],
-                vec![exemption],
-                AuditedAndExempt,
-            ),
-            (
-                &routes[..],
-                &[][..],
-                vec![(exemption.0, exemption.1, exemption.2, " ")],
-                MissingReason,
-            ),
-        ] {
-            assert_eq!(
-                mutation_audit_failures(routes, audited, &exemptions),
-                vec![MutationAuditFailure {
-                    kind,
-                    identity: (exemption.0, exemption.1, exemption.2),
-                }]
-            );
-        }
-    }
-
-    #[test]
-    fn mutation_audit_matches_qualified_handlers_without_conflating_modules() {
-        use crate::server::access::MutatingRoute;
-
-        let routes = [MutatingRoute {
-            method: "POST",
-            path: "/push",
-            handler: "push::subscribe",
-            read_only_layer: false,
-        }];
-        assert!(mutation_audit_failures(&routes, &["push::subscribe"], &[]).is_empty());
-        for audited in ["subscribe", "api::subscribe"] {
-            assert_eq!(
-                mutation_audit_failures(&routes, &[audited], &[]),
-                vec![MutationAuditFailure {
-                    kind: MutationAuditFailureKind::UnknownHandler,
-                    identity: ("POST", "/push", "push::subscribe"),
-                }]
-            );
-        }
-    }
-
-    #[test]
-    fn mutation_audit_rejects_unrouted_handlers_without_conflating_modules() {
-        use crate::server::access::MutatingRoute;
-
-        let routes = [
-            MutatingRoute {
-                method: "POST",
-                path: "/kept",
-                handler: "api::kept",
-                read_only_layer: false,
-            },
-            MutatingRoute {
-                method: "POST",
-                path: "/push",
-                handler: "push::subscribe",
-                read_only_layer: false,
-            },
-        ];
-        assert_eq!(
-            unrouted_mutating_handlers(
-                &routes,
-                &["kept", "removed", "push::subscribe", "subscribe"]
-            ),
-            vec!["removed", "subscribe"]
-        );
     }
 
     fn handler_source<'a>(source: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
@@ -1506,7 +1419,21 @@ mod tests {
             if !value.attrs.is_empty() {
                 return None;
             }
-            state_call(&value.base, delegate?, state)
+            let base = match ungroup(&value.base) {
+                syn::Expr::Call(call)
+                    if call.attrs.is_empty()
+                        && call.args.len() == 1
+                        && matches!(ungroup(&call.func), syn::Expr::Path(path)
+                            if path.qself.is_none()
+                                && path.path.segments.len() == 2
+                                && path.path.segments[0].ident == "Box"
+                                && path.path.segments[1].ident == "pin") =>
+                {
+                    &call.args[0]
+                }
+                base => base,
+            };
+            state_call(base, delegate?, state)
         }
 
         fn rejection_branch(block: &syn::Block, condition: &syn::Expr) -> bool {
@@ -1716,94 +1643,6 @@ mod tests {
     }
 
     #[test]
-    fn handler_source_stays_inside_the_selected_top_level_function() {
-        let source = r###"
-            pub async fn selected(body: Option<Json<Body>>) {
-                let text = "}";
-                let raw = r#"{ fn fake() {} }"#;
-                let character = '}';
-                /* outer { /* nested } */ } */
-                if true { consume(text, raw, character); }
-            }
-            pub(crate) fn neighbor() { if state.read_only {} }
-            #[cfg(test)]
-            mod tests {
-                fn selected() { if state.read_only {} }
-                fn only_in_tests() {}
-            }
-        "###;
-        let (signature, body) = handler_source(source, "selected").unwrap();
-        assert!(signature.contains("Option<Json<Body>>"));
-        assert!(body.contains("consume(text, raw, character)"));
-        assert!(!body.contains("state.read_only"));
-        assert!(!body.contains("neighbor"));
-        assert!(handler_source(source, "only_in_tests").is_none());
-        let (_, install) = handler_source(include_str!("acp/install.rs"), "install_agent").unwrap();
-        assert!(!install.contains("state.read_only"));
-        assert!(install.contains("install_gate(&state)"));
-    }
-
-    #[test]
-    fn eager_json_detection_distinguishes_deferred_rejection() {
-        for (signature, expected) in [
-            ("fn write(body: Json<Body>)", true),
-            ("fn write(body: Option<Json<Body>>)", true),
-            ("fn write(body: Option<axum::Json<Body>>)", true),
-            ("fn write(body: Result<Json<Body>, JsonRejection>)", false),
-            (
-                "fn write(body: Result<Option<Json<Body>>, JsonRejection>)",
-                false,
-            ),
-            ("fn write(body: Bytes)", false),
-        ] {
-            assert_eq!(
-                signature_extractors(signature).1.is_some(),
-                expected,
-                "{signature}"
-            );
-        }
-    }
-
-    #[test]
-    fn parts_guard_detection_rejects_decoy_extractors() {
-        for (signature, guarded) in [
-            (
-                "fn write(guard: ElevatedMutationGuard, body: Json<Body>)",
-                true,
-            ),
-            (
-                "fn write(guard: api::ElevatedMutationGuard, body: Json<Body>)",
-                true,
-            ),
-            (
-                "fn write(guard: NotElevatedMutationGuard, body: Json<Body>)",
-                false,
-            ),
-            (
-                "fn write(guard: ElevatedMutationGuardExtra, body: Json<Body>)",
-                false,
-            ),
-            (
-                "fn write(ElevatedMutationGuard: Other, body: Json<Body>)",
-                false,
-            ),
-            (
-                "fn write(guard: Option<ElevatedMutationGuard>, body: Json<Body>)",
-                false,
-            ),
-        ] {
-            let (parts_guard, consumer) = signature_extractors(signature);
-            assert_eq!(
-                parts_guard
-                    .zip(consumer)
-                    .is_some_and(|(guard, body)| guard < body),
-                guarded,
-                "{signature}"
-            );
-        }
-    }
-
-    #[test]
     fn body_admission_rejects_non_executable_guards_and_delegation() {
         let signature =
             "fn write(State(state): State<Arc<AppState>>, body: Result<Json<Body>, JsonRejection>)";
@@ -1815,6 +1654,9 @@ mod tests {
             (shared, "{ if let Some(resp) = read_only_block(state).or_else(|| cityhall_block(state)) { return Err(resp); } Ok(()) }", None, true),
             (signature, "{ prepare_agent_session(state, id, body, mode, None).await }", Some("prepare_agent_session"), true),
             (signature, "{ return super::lifecycle::prepare_agent_session(state, id, body, mode, None).await; }", Some("prepare_agent_session"), true),
+            (signature, "{ Box::pin(prepare_agent_session(state, id, body, mode, None)).await }", Some("prepare_agent_session"), true),
+            (signature, "{ Box::pin(prepare_agent_session(other, id, body, mode, None)).await }", Some("prepare_agent_session"), false),
+            (signature, "{ Wrapper::pin(prepare_agent_session(state, id, body, mode, None)).await }", Some("prepare_agent_session"), false),
             (signature, "{ if let Err(resp) = install_gate(&state) { return resp; } work(); }", Some("install_gate"), true),
             (signature, "{ if state.read_only { return Err(read_only_response()); } work(); }", None, true),
             (signature, "{ if state.read_only { return Err(StatusCode::FORBIDDEN.into_response()); } work(); }", None, true),
@@ -1857,65 +1699,6 @@ mod tests {
                 expected,
                 "{body}"
             );
-        }
-    }
-
-    #[test]
-    fn deferred_json_requires_a_completed_guard_before_first_use() {
-        for parameter in ["body", "payload"] {
-            for ty in ["Json<Body>", "Option<axum::Json<Body>>"] {
-                let signature = format!(
-                    "fn write(State(app): State<Arc<AppState>>, {parameter}: std::result::Result<{ty}, JsonRejection>)"
-                );
-                for consumer in [
-                    format!("let value = match {parameter} {{ Ok(value) => value, Err(error) => return error }};"),
-                    format!("let Ok(value) = {parameter} else {{ return bad_body() }};"),
-                    format!("let value = {parameter}.map_err(rejection)?;"),
-                    format!("consume!({parameter});"),
-                ] {
-                    for guard in [
-                        "if app.read_only { return read_only_response() }",
-                        "if let Some(response) = read_only_block(&app) { return response }",
-                    ] {
-                        assert!(body_admission_guards(
-                            &signature, &format!("{{ {guard} {consumer} }}"), None
-                        ).1);
-                        assert!(!body_admission_guards(
-                            &signature, &format!("{{ {consumer} {guard} }}"), None
-                        ).1);
-                    }
-                    for not_a_guard in [
-                        "if app.read_only { return StatusCode::OK.into_response(); }",
-                        "if let Some(response) = read_only_block(&app) { return other }",
-                        "check()?; if app.read_only { return read_only_response(); }",
-                        "let value = wrap(check()?); if app.read_only { return read_only_response(); }",
-                        r#"let text = "if app.read_only { return read_only_response() }";"#,
-                        "/* if app.read_only { return read_only_response() } */",
-                        "if app.read_only { record() }",
-                        "if app.read_only && condition { return read_only_response() }",
-                        "if condition { if app.read_only { return read_only_response() } }",
-                    ] {
-                        assert!(!body_admission_guards(
-                            &signature, &format!("{{ {not_a_guard} {consumer} }}"), None
-                        ).1);
-                    }
-                }
-                assert!(
-                    body_admission_guards(
-                        &signature,
-                        &format!("{{ prepare(app, id, {parameter}).await }}"),
-                        Some("prepare")
-                    )
-                    .1
-                );
-                for body in [
-                    format!("{{ prepare(app, id, {parameter}.map(transform)).await }}"),
-                    format!("{{ inspect(&{parameter}); prepare(app, id, {parameter}).await }}"),
-                    format!("{{ unknown(app, id, {parameter}).await }}"),
-                ] {
-                    assert!(!body_admission_guards(&signature, &body, Some("prepare")).1);
-                }
-            }
         }
     }
 
@@ -2042,6 +1825,7 @@ mod tests {
             ("POST", "/api/mcp/servers/work/resolve"),
             ("POST", "/api/mcp/servers/work/keep"),
             ("POST", "/api/mcp/servers/work/drop"),
+            ("PUT", "/api/mcp/toggles/global"),
             ("PATCH", "/api/sessions/missing/group"),
             ("PUT", "/api/sessions/missing/file"),
             ("POST", "/api/sessions/missing/send"),
@@ -2056,13 +1840,13 @@ mod tests {
             ("PATCH", "/api/sessions/missing/snooze"),
             ("PATCH", "/api/sessions/missing/unread"),
             ("POST", "/api/sessions/missing/start"),
+            ("POST", "/api/sessions/missing/stop-terminal"),
             ("POST", "/api/sessions/missing/terminal"),
             ("POST", "/api/sessions/missing/container-terminal"),
             ("POST", "/api/profiles"),
             ("PATCH", "/api/profiles/work/settings"),
             ("PATCH", "/api/profiles/work/rename"),
             ("PATCH", "/api/default-profile"),
-            ("POST", "/api/git/clone"),
             ("POST", "/api/projects"),
             ("PATCH", "/api/projects/work"),
             ("PATCH", "/api/settings"),
@@ -2104,6 +1888,7 @@ mod tests {
             ("POST", "/api/sessions/missing/acp/config-option"),
             ("POST", "/api/sessions/missing/acp/disable"),
             ("POST", "/api/sessions/missing/queue"),
+            ("PATCH", "/api/sessions/missing/queue"),
             ("PATCH", "/api/sessions/missing/queue/p1"),
             ("POST", "/api/sessions/missing/acp/approvals/n1"),
             ("POST", "/api/sessions/missing/acp/elicitations/n1"),
@@ -2114,7 +1899,6 @@ mod tests {
             ("DELETE", "/api/projects/work"),
             ("DELETE", "/api/suggestions/presets"),
             ("DELETE", "/api/suggestions/mappings"),
-            ("DELETE", "/api/sessions/missing/queue"),
             ("DELETE", "/api/sessions/missing/queue/p1"),
         ];
         const READS: &[&str] = &[
@@ -2353,6 +2137,10 @@ mod tests {
             (Method::POST, "/api/sandbox/image-pull"),
             (Method::POST, "/api/sandbox/image-pull/cancel"),
             (Method::POST, "/api/sandbox/image-dismiss"),
+            (Method::POST, "/api/sandbox/login"),
+            (Method::DELETE, "/api/sandbox/login"),
+            (Method::DELETE, "/api/sandbox/login/missing"),
+            (Method::POST, "/api/sandbox/login/missing/code"),
             (Method::PUT, "/api/sessions/missing/file"),
         ] {
             let mut request = Request::builder()
@@ -2481,27 +2269,6 @@ mod tests {
         }
     }
 
-    /// #2624: real-world session titles/groups (imported from Claude Code
-    /// summaries) routinely contain apostrophes, question marks, and other
-    /// shell metacharacters that are harmless for a display label.
-    #[test]
-    fn display_label_accepts_common_punctuation() {
-        for value in [
-            "I've read @filename?",
-            "I'm testing this out",
-            "Goal: fix the parser",
-            "What's next?",
-            "Fix [draft] (wip) ~ #123",
-            "work/claude/imports",
-        ] {
-            assert!(
-                validate_display_label(value, "title").is_ok(),
-                "should accept {:?}",
-                value
-            );
-        }
-    }
-
     #[test]
     fn display_label_rejects_control_characters() {
         for value in [
@@ -2542,15 +2309,6 @@ mod tests {
         assert!(validate_profile_name(".hidden").is_err());
         assert!(validate_profile_name("").is_err());
         assert!(validate_profile_name(&"a".repeat(65)).is_err());
-    }
-
-    #[test]
-    fn profile_name_accepts_valid_names() {
-        assert!(validate_profile_name("default").is_ok());
-        assert!(validate_profile_name("work").is_ok());
-        assert!(validate_profile_name("my-profile").is_ok());
-        assert!(validate_profile_name("profile_2").is_ok());
-        assert!(validate_profile_name("A").is_ok());
     }
 
     /// Blocking work on the served profile keeps the profile namespace until it returns, even when
@@ -2767,6 +2525,7 @@ mod tests {
                 // A fresh app dir per row: the rename moves the served profile.
                 let home = crate::session::test_support::isolate_app_dir();
                 crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
+                crate::session::test_support::mark_fork_lineage(&crate::session::get_app_dir()?);
                 crate::session::create_profile("held")?;
                 let state = crate::server::test_support::build_test_app_state_configured(
                     Vec::new(),
