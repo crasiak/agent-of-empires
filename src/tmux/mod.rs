@@ -3,7 +3,7 @@
 mod agent_pane;
 pub(crate) use agent_pane::{
     is_agent_unavailable as is_agent_pane_unavailable, is_not_running as is_agent_pane_not_running,
-    is_refusal as is_agent_pane_refusal, EndedPaneReceipt, PreviewClassification,
+    is_refusal as is_agent_pane_refusal, PreviewClassification,
 };
 pub(crate) mod composite;
 pub(crate) mod detect;

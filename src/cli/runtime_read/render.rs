@@ -1262,21 +1262,6 @@ mod tests {
         }
     }
 
-    /// The id of the row a projection actually showed.
-    ///
-    /// A human projection names a title, a group and a status, and any of them
-    /// can contain the letter a test is looking for, so an assertion on the
-    /// printed text passes whether the first or the last match was picked. The
-    /// id is the only part of a row that identifies it.
-    fn shown_id(stdout: &str) -> String {
-        serde_json::from_str::<serde_json::Value>(stdout)
-            .expect("a json projection is json")
-            .get("id")
-            .and_then(serde_json::Value::as_str)
-            .expect("a session projection carries an id")
-            .to_string()
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     #[serial_test::serial]

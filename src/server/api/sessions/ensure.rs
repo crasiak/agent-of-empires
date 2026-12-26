@@ -816,8 +816,7 @@ mod indeterminate_tests {
 mod tests {
     use super::*;
     use crate::tmux::test_helpers::{
-        bind_agent_pane, only_pane_id, wait_for_pane_command, wait_for_pane_shell,
-        TmuxTestSession,
+        bind_agent_pane, only_pane_id, wait_for_pane_command, wait_for_pane_shell, TmuxTestSession,
     };
 
     #[test]

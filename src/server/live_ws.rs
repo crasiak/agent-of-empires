@@ -4176,5 +4176,4 @@ mod tests {
         }
         assert!(history_prefix_changed(None, &next, 3));
     }
-
 }

@@ -1880,7 +1880,7 @@ impl LiveCaptureWorker {
                     && !name.is_empty()
                     && classification.retry_due(now, interval_cell.load(Ordering::Relaxed))
                 {
-                    let result = crate::tmux::Session::from_name(&name)
+                    let result = crate::tmux::Session::from_name(name)
                         .is_bound_agent_preview(&command_deadline)
                         .ok();
                     classification.observe(now, result);
@@ -3762,17 +3762,18 @@ mod tests {
         let (entered, dequeued) = channel();
         let (release, resume) = channel();
         let mut first = true;
-        let (mut worker, ready) = LiveCaptureWorker::spawn_with_publication_for_test(move |source| {
-            assert_eq!(std::sync::Arc::as_ptr(source) as usize, retained);
-            if first {
-                first = false;
-                entered.send(()).unwrap();
-                resume
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .unwrap();
-            }
-            source.validate_output()
-        });
+        let (mut worker, ready) =
+            LiveCaptureWorker::spawn_with_publication_for_test(move |source| {
+                assert_eq!(std::sync::Arc::as_ptr(source) as usize, retained);
+                if first {
+                    first = false;
+                    entered.send(()).unwrap();
+                    resume
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                }
+                source.validate_output()
+            });
         worker.set_target(guard.name(), None);
         worker.queue_source_for_test(
             source.clone(),
