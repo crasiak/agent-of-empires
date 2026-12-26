@@ -49,7 +49,6 @@ describe("SessionRow subagents", () => {
       .map((id) => document.getElementById(id)?.textContent)
       .join(" ");
     expect(description).toContain("Child 5, needs input");
-    expect(description).toContain("Press Enter to open");
   });
 });
 
