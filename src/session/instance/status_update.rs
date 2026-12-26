@@ -4668,7 +4668,11 @@ HISTORY_READY",
         assert!(session.try_capture_pane(20).is_ok());
         assert!(HookRead::load_for(&idle).is_none());
         idle.update_status_from_inventory(&live_inventory, &name, true);
-        assert_eq!(idle.status, Status::Idle, "the live frame must establish Idle");
+        assert_eq!(
+            idle.status,
+            Status::Idle,
+            "the live frame must establish Idle"
+        );
         assert_ne!(idle.detection.rule, Some(CAPTURE_FAILED_RULE));
 
         let mut running = idle.clone();
@@ -4740,10 +4744,12 @@ HISTORY_READY",
         let foreign = tmux::test_helpers::TmuxTestSession::new("foreign-exit-status");
         let _foreign_guard = spawn_pane(foreign.name(), "exec cat");
         let foreign_pane = tmux::test_helpers::only_pane_id(foreign.name());
-        let foreign_binding =
-            tmux::test_helpers::pane_field(&foreign_pane, "#{@aoe_agent_pane}");
+        let foreign_binding = tmux::test_helpers::pane_field(&foreign_pane, "#{@aoe_agent_pane}");
         assert!(!foreign_binding.is_empty());
-        for (label, invalid) in [("unverifiable", "corrupt"), ("replaced", foreign_binding.as_str())] {
+        for (label, invalid) in [
+            ("unverifiable", "corrupt"),
+            ("replaced", foreign_binding.as_str()),
+        ] {
             assert!(tmux::tmux_command()
                 .args(["set-option", "-t", &name, "@aoe_agent_pane", invalid])
                 .status()
@@ -4754,6 +4760,10 @@ HISTORY_READY",
             assert!(unavailable.agent_metadata_unavailable(&idle.id, &name));
             for path in ["inventory", "prefetched", "metadata-free"] {
                 let mut observed = idle.clone();
+                // Without a cached frame the stale dead metadata cannot fall back to
+                // `screen_unchanged` (which depends on second-boundary timing), so the poll
+                // must attempt the capture an unverifiable tuple has to refuse.
+                observed.detection.captured_at = None;
                 match path {
                     "inventory" => observed.update_status_from_inventory(&unavailable, &name, true),
                     "prefetched" => observed.update_status_once(Some(dead), Some(&name)),
