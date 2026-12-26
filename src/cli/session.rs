@@ -2060,7 +2060,7 @@ async fn capture_session(profile: &str, args: CaptureArgs) -> Result<()> {
         );
     }
 
-    let tmux_session = crate::tmux::Session::new(&inst.id, &inst.title)?;
+    let tmux_session = inst.tmux_session()?;
 
     let (content, status) = if !tmux_session.exists() {
         (String::new(), "stopped".to_string())
@@ -2872,6 +2872,8 @@ mod rename_tests {
             "{}",
             String::from_utf8_lossy(&created.stderr)
         );
+        let pane = crate::tmux::test_helpers::only_pane_id(&tmux_name);
+        crate::tmux::test_helpers::bind_agent_pane(&tmux_name, &pane);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let captured = crate::tmux::tmux_command()

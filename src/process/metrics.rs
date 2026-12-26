@@ -185,7 +185,11 @@ impl PaneRoots {
 
     fn root_for(&self, inst: &Instance, by_pid: &HashMap<u32, &ProcessRecord>) -> Option<u32> {
         let derived = crate::tmux::Session::generate_name(&inst.id, &inst.title);
-        let name = crate::tmux::resolve_agent_session_name_in(&self.panes, &inst.id, &derived);
+        let name = crate::tmux::resolve_agent_session_name(
+            self.panes.keys().map(String::as_str),
+            &inst.id,
+            &derived,
+        );
         let meta = self.panes.get(&name)?;
         if meta.pane_dead {
             return None;

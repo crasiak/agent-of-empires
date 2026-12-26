@@ -314,16 +314,10 @@ fn test_preview_click_opens_a_bare_url_with_no_osc8() {
     }
 }
 
-/// The same contract in Agent view, which is where the issue was reported and
-/// which renders through the in-process vt100 grid rather than `capture-pane`.
-/// The debug trace asserts a grid frame carried the target, rather than the
-/// test passing on a silent fall back to capture.
-///
-/// The pane runs a custom agent so it emits a known sequence without any real
-/// agent installed.
+/// Bound Agent previews preserve hyperlink targets through guarded capture.
 #[test]
 #[parallel]
-fn test_agent_view_click_opens_osc8_hyperlink_over_vt() {
+fn test_agent_view_click_opens_osc8_hyperlink_over_guarded_capture() {
     require_tmux!();
     if !TuiTestHarness::tmux_reemits_hyperlinks() {
         eprintln!("Skipping test: tmux older than 3.4 (no OSC 8)");
@@ -397,22 +391,19 @@ custom_agents = {{ "{LINK_AGENT}" = "{LINK_AGENT}" }}
     h.wait_for_timeout("LIVE", Duration::from_secs(15));
     h.wait_for_timeout(LINK_TEXT, Duration::from_secs(20));
 
-    // The channel arms on a throttle after the pane settles, so the preview can
-    // serve a frame or two from the capture fallback first. Wait for a frame
-    // the worker sampled from the grid that still carries the link.
+    // Establish a captured hyperlink before exercising its rendered click target.
     let log_path = config_dir.join("debug.log");
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-        if log
-            .lines()
-            .any(|l| l.contains("published a frame carrying OSC 8") && l.contains("from_grid=true"))
-        {
+        if log.lines().any(|l| {
+            l.contains("published a frame carrying OSC 8") && l.contains("from_grid=false")
+        }) {
             break;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "Agent view never published a VT grid frame carrying the link; log was:\n{log}"
+            "Agent view never published a guarded capture carrying the link; log was:\n{log}"
         );
         std::thread::sleep(Duration::from_millis(250));
     }

@@ -337,6 +337,248 @@ fn removed_integration_session_reports_response_not_sent() {
 }
 
 #[test]
+#[ignore = "stdin fixture invoked through a private executable alias"]
+fn permission_reply_fixture_process() {
+    use std::io::{Read, Write};
+    crossterm::terminal::enable_raw_mode().unwrap();
+    let mut input = std::io::stdin().lock();
+    let mut output = std::io::stdout().lock();
+    write!(output, "\r\nPERMISSION_FIXTURE_READY\r\n").unwrap();
+    output.flush().unwrap();
+    let mut received = Vec::new();
+    let mut buffer = [0; 64];
+    loop {
+        let count = input.read(&mut buffer).unwrap();
+        if count == 0 {
+            break;
+        }
+        received.extend(
+            buffer[..count]
+                .iter()
+                .copied()
+                .filter(|byte| !matches!(byte, b'\r' | b'\n')),
+        );
+        write!(
+            output,
+            "\r\nPERMISSION_REPLY:{}\r\n",
+            String::from_utf8_lossy(&received)
+        )
+        .unwrap();
+        output.flush().unwrap();
+    }
+    crossterm::terminal::disable_raw_mode().unwrap();
+}
+
+#[test]
+#[serial]
+fn native_permission_dispatch_re_adopts_only_a_unique_tool_after_binding_loss() {
+    use crate::tmux::test_helpers::{
+        require_tmux, settle_server, wait_for_pane_command, TmuxTestSession,
+    };
+    require_tmux!();
+    fn tmux(args: &[&str]) -> String {
+        let output = crate::tmux::TmuxCommandDeadline::new()
+            .run(crate::tmux::tmux_query_command().args(args))
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim_end_matches('\n')
+            .to_owned()
+    }
+    fn wait_ready(pane: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let screen = tmux(&["capture-pane", "-p", "-t", pane]);
+            if screen.contains("PERMISSION_FIXTURE_READY") {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "permission fixture {pane} was not ready: {screen:?}"
+            );
+            std::thread::yield_now();
+        }
+    }
+    for declared in [false, true] {
+        let mut env = create_test_env_empty();
+        let _driver = env.view.session_feed.terminal_driver_for_test();
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"
+id = "acme.cat-reply"
+name = "Synthetic cat reply"
+version = "1.0.0"
+api_version = 34
+[[agent_integrations]]
+tool = "cat"
+command = "cat"
+[agent_integrations.reply_fallback]
+allow = [{ kind = "literal", value = "allow-fixture" }, { kind = "named", value = "Enter" }]
+deny = [{ kind = "literal", value = "deny-fixture" }]
+"#,
+        )
+        .unwrap();
+        let plugins = if declared {
+            vec![crate::plugin::LoadedPlugin {
+                manifest,
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            }]
+        } else {
+            Vec::new()
+        };
+        let _registry = crate::plugin::install_test_registry(plugins);
+        let tool = if declared { "cat" } else { "codex" };
+        let executable = env._temp.path().join(tool);
+        let current = std::env::current_exe().unwrap();
+        std::fs::hard_link(&current, &executable)
+            .or_else(|_| std::fs::copy(&current, &executable).map(|_| ()))
+            .unwrap();
+        let helper = concat!(module_path!(), "::permission_reply_fixture_process")
+            .split_once("::")
+            .unwrap()
+            .1;
+        let command = format!(
+            "{} --ignored --exact {} --nocapture --test-threads=1",
+            crate::session::environment::shell_escape_script_word(executable.to_str().unwrap()),
+            crate::session::environment::shell_escape_script_word(helper),
+        );
+        let expected = if declared {
+            "PERMISSION_REPLY:allow-fixture"
+        } else {
+            "PERMISSION_REPLY:y"
+        };
+        for matches in [1, 0, 2] {
+            let mut inst = Instance::new(
+                "permission-loss-fixture",
+                env._temp.path().to_str().unwrap(),
+            );
+            inst.tool = tool.into();
+            inst.source_profile = "test".into();
+            let id = inst.id.clone();
+            let session = inst.tmux_session().unwrap();
+            let _owned = TmuxTestSession::from_name(session.name());
+            settle_server();
+            let shell = tmux(&[
+                "new-session",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id}",
+                "-s",
+                session.name(),
+                "sh -c 'printf SHELL_ONLY; exec sleep 3600'",
+            ]);
+            wait_for_pane_command(&shell, "sleep");
+            tmux(&["set-option", "-t", session.name(), "@aoe_kind", "agent"]);
+            let agent = tmux(&[
+                "new-window",
+                "-d",
+                "-t",
+                session.name(),
+                "-P",
+                "-F",
+                "#{pane_id}",
+                &command,
+            ]);
+            wait_for_pane_command(&agent, tool);
+            wait_ready(&agent);
+            session.try_capture_pane(20).unwrap();
+            assert!(
+                !tmux(&["display-message", "-p", "-t", &agent, "#{@aoe_agent_pane}"]).is_empty()
+            );
+            tmux(&["set-option", "-u", "-t", session.name(), "@aoe_agent_pane"]);
+            if matches == 0 {
+                tmux(&["kill-pane", "-t", &agent]);
+            }
+            if matches == 2 {
+                let other = tmux(&[
+                    "new-window",
+                    "-d",
+                    "-t",
+                    session.name(),
+                    "-P",
+                    "-F",
+                    "#{pane_id}",
+                    &command,
+                ]);
+                wait_for_pane_command(&other, tool);
+                wait_ready(&other);
+            }
+            tmux(&["select-window", "-t", &shell]);
+            Storage::new_unwatched("test")
+                .unwrap()
+                .update(|rows, _| {
+                    rows.push(inst.clone());
+                    Ok(())
+                })
+                .unwrap();
+            env.view.add_instance(inst);
+            env.view.info_dialog = None;
+            if declared {
+                let definition = env
+                    .view
+                    .get_instance(&id)
+                    .unwrap()
+                    .declared_agent()
+                    .unwrap();
+                env.view.execute_declared_permission_response(
+                    &id,
+                    crate::tui::dialogs::PermissionResponseChoice::Allow,
+                    &definition,
+                );
+            } else {
+                env.view.execute_permission_response(
+                    &id,
+                    crate::tui::dialogs::PermissionResponseChoice::Allow,
+                );
+            }
+            if matches == 1 {
+                assert!(env.view.info_dialog.is_none());
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !tmux(&["capture-pane", "-p", "-t", &agent]).contains(expected) {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "permission input did not reach {tool}"
+                    );
+                    std::thread::yield_now();
+                }
+                assert!(
+                    !tmux(&["display-message", "-p", "-t", &agent, "#{@aoe_agent_pane}"])
+                        .is_empty()
+                );
+            } else {
+                let reason = env.view.info_dialog.as_ref().unwrap().message();
+                assert!(
+                    reason.contains(if matches == 0 {
+                        "no matching pane"
+                    } else {
+                        "multiple matching panes"
+                    }),
+                    "{reason}"
+                );
+                assert!(
+                    tmux(&["display-message", "-p", "-t", &shell, "#{@aoe_agent_pane}"]).is_empty()
+                );
+                if matches == 2 {
+                    assert!(!tmux(&["capture-pane", "-p", "-t", &agent]).contains(expected));
+                }
+            }
+            assert!(!tmux(&["capture-pane", "-p", "-t", &shell]).contains(expected));
+        }
+    }
+}
+
+#[test]
 #[serial]
 fn declared_response_reports_missing_or_changed_session() {
     let manifest: aoe_plugin_api::PluginManifest = toml::from_str(

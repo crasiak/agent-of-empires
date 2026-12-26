@@ -513,18 +513,14 @@ pub(crate) fn pane_height_at(target: &str) -> Option<usize> {
         .and_then(|s| s.trim().parse().ok())
 }
 
-/// The terminal title the pane's program published over OSC, for callers
-/// outside the batched poll that reads it as part of [`crate::tmux::PaneMetadata`].
-///
-/// Only `display-message`'s own trailing newline comes off, where the sibling
-/// helpers above trim: the batched read does not trim either, and a title is
-/// matched by `^`-anchored rules, so trimming here would let the same pane
-/// read one way through the poller and another through `aoe session capture`.
+/// Test-only OSC title observation, preserving the pane's trailing newlines.
+#[cfg(test)]
 pub(crate) fn pane_title(session_name: &str) -> Option<String> {
     pane_title_at(&format!("={session_name}:^"))
 }
 
-/// [`pane_title`] of the pane `target` names.
+/// Read the title from a test-selected pane.
+#[cfg(test)]
 pub(crate) fn pane_title_at(target: &str) -> Option<String> {
     crate::tmux::tmux_query_command()
         .args(["display-message", "-t", target, "-p", "#{pane_title}"])
@@ -535,10 +531,8 @@ pub(crate) fn pane_title_at(target: &str) -> Option<String> {
         .map(|s| strip_display_delimiter(&s).to_string())
 }
 
-/// Drop the single newline `display-message -p` appends, and only that one.
-/// Trimming every trailing newline would also eat one the title itself
-/// carried, which is the difference between reporting a title and reporting a
-/// truncated one.
+/// Remove only the newline added by `display-message -p`.
+#[cfg(test)]
 fn strip_display_delimiter(raw: &str) -> &str {
     raw.strip_suffix('\n').unwrap_or(raw)
 }

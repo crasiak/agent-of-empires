@@ -775,41 +775,40 @@ impl Instance {
     /// Latency: the same window a resume attempt pays, sandboxed included, on the two launch
     /// shapes that can carry a doomed id. A brand-new session never reaches here.
     fn probe_pinned_fresh_launch(&mut self, sid: &str) -> Result<()> {
+        let diagnostic = self
+            .tmux_session()
+            .ok()
+            .and_then(|session| session.ended_diagnostic_receipt().ok());
         let probe = self.probe_resume(self.is_sandboxed());
         if matches!(probe, Ok(ProbeResult::Alive)) {
             return Ok(());
         }
         self.capture_poller.clear();
         probe?;
-        let detail = self.dead_pane_detail();
+        let detail = Self::dead_pane_detail(diagnostic.as_ref());
         anyhow::bail!("agent exited immediately when pinned to session id {sid}{detail}")
     }
 
-    /// Last line of the agent's own output in the dead pane, as a ": <line>"
-    /// suffix for an error message. `remain-on-exit` keeps the content
-    /// readable, so this surfaces the agent's diagnosis ("Session ID ... is
-    /// already in use") rather than a generic failure. tmux appends its own
-    /// `Pane is dead (status N)` banner below that output; skip it, since the
-    /// caller already knows the pane died.
-    ///
-    /// `capture_pane` captures with `-e`, so the agent's line still carries the
-    /// SGR sequences it was printed with (an agent error line is routinely red).
-    /// Strip them before this lands in `last_error`, which is persisted and
-    /// rendered as plain text by the TUI and the dashboard; stripping first also
-    /// keeps the banner filter working when `remain-on-exit-format` is styled.
-    fn dead_pane_detail(&self) -> String {
-        self.tmux_session()
-            .ok()
-            .and_then(|session| session.capture_pane(20).ok())
-            .and_then(|output| {
-                crate::tmux::utils::strip_ansi(&output)
-                    .lines()
-                    .rev()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty() && !line.starts_with("Pane is dead"))
-                    .map(|line| format!(": {line}"))
+    /// A labelled diagnostic from the frozen launch receipt, never a live status read.
+    fn dead_pane_detail(receipt: Option<&crate::tmux::EndedPaneReceipt>) -> String {
+        let Some(receipt) = receipt else {
+            return ": ended-pane diagnostic unavailable (no retained original tuple)".into();
+        };
+        let output = match receipt.capture_diagnostic(20) {
+            Ok(output) => output,
+            Err(error) => return format!(": ended-pane diagnostic refused: {error}"),
+        };
+        crate::tmux::utils::strip_ansi(&output)
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| {
+                !line.is_empty()
+                    && !line.starts_with("Pane is dead")
+                    && *line != "Output from ended pane:"
             })
-            .unwrap_or_default()
+            .map(|line| format!(": {line} (from ended pane)"))
+            .unwrap_or_else(|| ": ended pane contained no diagnostic text".into())
     }
 
     fn should_probe_pinned_fresh_launch(&self, sid: Option<&str>) -> bool {
@@ -1503,6 +1502,8 @@ mod tests {
                 .status()
                 .unwrap()
                 .success());
+            let pane = crate::tmux::test_helpers::only_pane_id(&name);
+            crate::tmux::test_helpers::bind_agent_pane(&name, &pane);
             crate::tmux::refresh_session_cache();
             let ended = std::rc::Rc::new(std::cell::Cell::new(false));
             if end_past_grace {

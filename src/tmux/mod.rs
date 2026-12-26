@@ -1,5 +1,10 @@
 //! tmux integration module
 
+mod agent_pane;
+pub(crate) use agent_pane::{
+    is_agent_unavailable as is_agent_pane_unavailable, is_not_running as is_agent_pane_not_running,
+    is_refusal as is_agent_pane_refusal, EndedPaneReceipt, PreviewClassification,
+};
 pub(crate) mod composite;
 pub(crate) mod detect;
 pub(crate) mod env;
@@ -22,7 +27,7 @@ pub(crate) mod wraps;
 
 pub use composite::PaneGeom;
 pub use detect::{HookObservation, InputLine, Observation, ObservationKey};
-pub(crate) use session::{exec_shell_argv, peel_trailing_semicolons, submit_text, SubmitText};
+pub(crate) use session::{exec_shell_argv, submit_text, SubmitText, GUARDED_PREVIEW_INTERVAL_MS};
 pub use session::{
     PaneCursor, PaneEnvMutation, Session, SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL, VT_OWNER_TTL,
 };
@@ -338,6 +343,43 @@ pub struct PaneMetadata {
     /// the signal the passive-resize reconcile can compare against what it
     /// applied without false mismatches.
     pub window_size: Option<(u16, u16)>,
+}
+
+/// Readable pane identities and physically present sessions with unavailable metadata.
+#[derive(Debug, Clone, Default)]
+pub struct PaneInventory {
+    pub metadata: HashMap<String, PaneMetadata>,
+    pub unavailable: HashSet<String>,
+}
+
+impl PaneInventory {
+    pub(crate) fn unavailable_for_shape(&self, shape: &NameShape<'_>) -> bool {
+        self.unavailable.iter().any(|name| shape.matches(name))
+    }
+
+    pub(crate) fn agent_metadata_unavailable(&self, id: &str, resolved: &str) -> bool {
+        !self.metadata.contains_key(resolved)
+            && (self.unavailable.contains(resolved)
+                || self
+                    .unavailable
+                    .iter()
+                    .any(|name| name.ends_with(&id_suffix(id))))
+    }
+
+    pub fn blocks_agent_recovery(&self, id: &str, derived: &str) -> bool {
+        let suffix = id_suffix(id);
+        let shape = NameShape::agent(&suffix);
+        self.blocks_absence_recovery(derived)
+            || self.unavailable.iter().any(|name| name.ends_with(&suffix))
+            || self.metadata.iter().any(|(name, pane)| {
+                shape.matches_marked(name, pane.session_kind.as_deref()) && !pane.pane_dead
+            })
+    }
+
+    pub fn blocks_absence_recovery(&self, name: &str) -> bool {
+        self.unavailable.contains(name)
+            || self.metadata.get(name).is_some_and(|pane| !pane.pane_dead)
+    }
 }
 
 static SESSION_REFRESH_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1305,12 +1347,20 @@ pub(crate) fn pane_metadata_for_shape<'a>(
 }
 
 pub(crate) fn agent_pane_metadata_in<'a>(
-    panes: &'a HashMap<String, PaneMetadata>,
+    panes: &'a PaneInventory,
     id: &str,
     title: &str,
 ) -> anyhow::Result<Option<(&'a str, &'a PaneMetadata)>> {
     let derived = Session::generate_name(id, title);
-    pane_metadata_for_shape(panes, &derived, &NameShape::agent(&id_suffix(id)))
+    let suffix = id_suffix(id);
+    let shape = NameShape::agent(&suffix);
+    anyhow::ensure!(
+        !panes.unavailable.contains(&derived)
+            && (panes.metadata.contains_key(&derived)
+                || !panes.unavailable.iter().any(|name| name.ends_with(&suffix))),
+        "agent pane binding is unavailable"
+    );
+    pane_metadata_for_shape(&panes.metadata, &derived, &shape)
 }
 
 /// `resolve_session_name` for the agent pane, against names alone: with no
@@ -1331,20 +1381,24 @@ pub fn resolve_agent_session_name<'a>(
     .to_owned()
 }
 
-/// [`resolve_agent_session_name`] against a [`batch_pane_metadata`] snapshot
+/// [`resolve_agent_session_name`] against a [`batch_pane_inventory`] snapshot
 /// the caller is about to index, with an O(1) fast path for the overwhelmingly
 /// common case where the derived name is live. Without it the per-instance poll
 /// loops would each scan every live session on every pass.
 pub fn resolve_agent_session_name_in(
-    pane_metadata: &HashMap<String, PaneMetadata>,
+    pane_metadata: &PaneInventory,
     session_id: &str,
     derived: &str,
 ) -> String {
-    if pane_metadata.contains_key(derived) {
+    if pane_metadata.metadata.contains_key(derived) || pane_metadata.unavailable.contains(derived) {
         return derived.to_string();
     }
     resolve_agent_session_name(
-        pane_metadata.keys().map(String::as_str),
+        pane_metadata
+            .metadata
+            .keys()
+            .chain(pane_metadata.unavailable.iter())
+            .map(String::as_str),
         session_id,
         derived,
     )
@@ -1484,17 +1538,16 @@ fn stop_aoe_sessions<'a>(
         .count()
 }
 
-/// Fetch the first pane of each aoe session.
+/// Fetch each aoe session's bound pane, or its first inventory row when unbound.
 ///
-/// An empty map proves absence. A missing server or a successful empty session
-/// inventory also proves absence when `list-panes` has no current target.
-/// Other query failures return `Err`; recovery and status pollers must retain
-/// possibly-live resources until a later successful inventory.
-pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
+/// Unavailable bindings retain session presence separately from readable metadata.
+/// Server absence or a successful empty inventory confirms absence; other failures
+/// return `Err`. Neither unavailable presence nor missing metadata authorizes input.
+pub fn batch_pane_inventory() -> anyhow::Result<PaneInventory> {
     let start = Instant::now();
     // Fields that may contain `|` ride `TAIL_SEP` after `pane_pid`.
     let format = concat!(
-        "#{pane_id}|#{@aoe_launch_identity}|",
+        "#{pane_id}|#{@aoe_launch_identity}|binding=#{@aoe_agent_pane}|",
         "#{session_name}|#{session_id}|#{pane_id}|#{@aoe_kind}|#{pane_index}|#{window_index}|#{pane_dead}|#{window_width}|#{window_height}",
         "|#{pane_current_command}",
         "|#{pane_start_command}|#{pane_pid}\x1f#{window_activity}\x1f#{@aoe_tool_owner}\x1f#{pane_title}"
@@ -1503,11 +1556,11 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
     command.args(["list-panes", "-a", "-F", format]);
     let output = run_tmux_command_with_timeout(&mut command);
 
-    let result: anyhow::Result<HashMap<String, PaneMetadata>> = match output {
+    let result: anyhow::Result<PaneInventory> = match output {
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
-            let mut panes = parse_pane_metadata(&stdout);
-            if panes.iter().any(|(name, pane)| {
+            let mut inventory = parse_pane_inventory(&stdout);
+            if inventory.metadata.iter().any(|(name, pane)| {
                 name.starts_with(TOOL_PREFIX)
                     && (pane.pane_dead || matches!(pane.tool_owner, ToolPaneOwner::Unmarked))
             }) {
@@ -1531,9 +1584,9 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
                                 && crate::process::process_birth_is_live(server.pid, &server.birth)
                                     .unwrap_or(false)
                             {
-                                panes = parse_pane_metadata(rows);
+                                inventory = parse_pane_inventory(rows);
                                 let server = std::sync::Arc::new(server);
-                                for (name, pane) in &mut panes {
+                                for (name, pane) in &mut inventory.metadata {
                                     if name.starts_with(TOOL_PREFIX) {
                                         pane.server = Some(server.clone());
                                     }
@@ -1543,7 +1596,7 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
                     }
                 }
             }
-            Ok(panes)
+            Ok(inventory)
         }
         Ok(out) => {
             let confirmed_empty = std::str::from_utf8(&out.stderr)
@@ -1556,7 +1609,7 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
                 .is_ok_and(|inventory| inventory.status.success() && inventory.stdout.is_empty());
             if tmux_no_server_running(&out.stderr) || confirmed_empty {
                 tracing::trace!(target: "tmux.pane", "tmux inventory confirms no panes");
-                Ok(HashMap::new())
+                Ok(PaneInventory::default())
             } else {
                 tracing::warn!(
                     target: "tmux.pane",
@@ -1579,7 +1632,7 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
     // Trace: polled every ~2s.
     tracing::trace!(
         target: "tmux.pane",
-        sessions = result.as_ref().map(|m| m.len()).unwrap_or(0),
+        sessions = result.as_ref().map(|m| m.metadata.len() + m.unavailable.len()).unwrap_or(0),
         duration_ms = start.elapsed().as_millis() as u64,
         "batch pane metadata fetched",
     );
@@ -1683,10 +1736,46 @@ fn split_pane_metadata_tail(line: &str) -> (&str, Option<&str>, Option<&str>, Op
     (head, Some(activity), Some(owner), title)
 }
 
-/// Parse the output of `tmux list-panes -a` into a map of session name to pane metadata.
-/// Filters to aoe sessions and keeps each session's first-listed pane:
-/// `list-panes -a` lists windows by index, then panes by index, so that is the
-/// lowest window's lowest pane whatever `pane-base-index` is.
+/// Partition one successful observation into readable metadata and unavailable presence.
+/// Unbound first-listed rows are inventory only, never capture or input authority.
+fn parse_pane_inventory(output: &str) -> PaneInventory {
+    let metadata = parse_pane_metadata(output);
+    let mut unavailable = HashSet::new();
+    for line in output.lines() {
+        let mut fields = line.splitn(4, '|');
+        let (_, _, binding, row) = (fields.next(), fields.next(), fields.next(), fields.next());
+        let Some(name) = row
+            .and_then(|row| row.split('|').next())
+            .filter(|name| name.starts_with(SESSION_PREFIX))
+        else {
+            continue;
+        };
+        if !metadata.contains_key(name) && unavailable.insert(name.to_owned()) {
+            let reason = match binding
+                .and_then(|value| value.strip_prefix("binding="))
+                .filter(|value| !value.is_empty())
+            {
+                Some(encoded) => match agent_pane::Identity::decode(encoded) {
+                    Ok(_) => "stored tuple does not match an observed pane".to_owned(),
+                    Err(error) => format!("invalid stored tuple: {error}"),
+                },
+                None => "pane metadata could not be read".to_owned(),
+            };
+            tracing::warn!(target: "tmux.pane", session = name, %reason,
+                "pane metadata unavailable; retaining session presence");
+        }
+    }
+    PaneInventory {
+        metadata,
+        unavailable,
+    }
+}
+
+/// Fetch readable pane metadata, never proof that omitted sessions are absent.
+pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
+    batch_pane_inventory().map(|inventory| inventory.metadata)
+}
+
 fn parse_pane_metadata(output: &str) -> HashMap<String, PaneMetadata> {
     let mut map = HashMap::new();
     // Lowest window index per session, and the window each kept pane came from.
@@ -1702,6 +1791,22 @@ fn parse_pane_metadata(output: &str) -> HashMap<String, PaneMetadata> {
                 fields.next().unwrap_or(""),
                 crate::session::launch_identity::LaunchReport::decode(encoded, pane_id),
             )
+        } else {
+            (line, None)
+        };
+        let (line, binding) = if let Some(rest) = line.strip_prefix("binding=") {
+            let Some((encoded, rest)) = rest.split_once('|') else {
+                continue;
+            };
+            let binding = if encoded.is_empty() {
+                None
+            } else {
+                let Ok(binding) = agent_pane::Identity::decode(encoded) else {
+                    continue;
+                };
+                Some(binding)
+            };
+            (rest, binding)
         } else {
             (line, None)
         };
@@ -1764,7 +1869,15 @@ fn parse_pane_metadata(output: &str) -> HashMap<String, PaneMetadata> {
         let Some((pane_start_command, pane_pid)) = rest.rsplit_once(FIELD_SEP) else {
             continue;
         };
+        let missing_dead_pid = pane_dead == "1" && pane_pid.is_empty();
         let pane_pid = pane_pid.trim().parse().ok();
+        if binding.as_ref().is_some_and(|binding| {
+            binding.pane_id != pane_id
+                || binding.session_id != session_id
+                || (Some(binding.pid) != pane_pid && !missing_dead_pid)
+        }) {
+            continue;
+        }
         if !session_name.starts_with(SESSION_PREFIX) {
             continue;
         }
@@ -2846,9 +2959,9 @@ fn configured_tmux_server_identity(
 ) -> anyhow::Result<Option<(String, u32)>> {
     let mut command = tmux_query_command();
     command.args(["list-sessions", "-F", "#{socket_path}|#{pid}"]);
-    let output = deadline
-        .run(&mut command)
-        .map_err(|error| anyhow::anyhow!("failed to inspect configured tmux server: {error}"))?;
+    let output = deadline.run(&mut command).map_err(|error| {
+        anyhow::Error::new(error).context("failed to inspect configured tmux server")
+    })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if configured_tmux_server_is_absent(&stderr) {
@@ -5260,6 +5373,43 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_inventory_blocks_recovery_without_fabricating_a_pane() {
+        let id = "abcd1234-dead-beef";
+        let derived = Session::generate_name(id, "Current");
+        let renamed = Session::generate_name(id, "Earlier");
+        let neighbor = Session::generate_name("feed5678-other", "Healthy");
+        for name in [&derived, &renamed] {
+            let rows = format!("%1||binding=corrupt|{name}|$1|%1|agent|0|0|0|80|24|cat|cat|42\n%2||binding=|{neighbor}|$2|%2|agent|0|0|0|80|24|cat|cat|43\n");
+            let inventory = parse_pane_inventory(&rows);
+            let resolved = resolve_agent_session_name_in(&inventory, id, &derived);
+            assert_eq!(resolved, *name);
+            assert!(inventory.unavailable.contains(name));
+            assert!(!inventory.metadata.contains_key(name));
+            assert!(inventory.metadata.contains_key(&neighbor));
+            assert!(inventory.blocks_agent_recovery(id, &derived));
+            assert!(inventory.blocks_absence_recovery(&resolved));
+            assert!(agent_pane_metadata_in(&inventory, id, "Current").is_err());
+            assert!(!inventory.blocks_absence_recovery("absent"));
+        }
+        let another = Session::generate_name(id, "Another");
+        let ambiguous = PaneInventory {
+            metadata: Default::default(),
+            unavailable: HashSet::from([renamed, another]),
+        };
+        assert_eq!(
+            resolve_agent_session_name_in(&ambiguous, id, &derived),
+            derived
+        );
+        assert!(ambiguous.blocks_agent_recovery(id, &derived));
+        for (dead, blocks) in [("0", true), ("1", false)] {
+            let rows = format!("%1||binding=|{derived}|$1|%1|agent|0|0|{dead}|80|24|cat|cat|42\n");
+            let inventory = parse_pane_inventory(&rows);
+            assert!(inventory.unavailable.is_empty());
+            assert_eq!(inventory.blocks_absence_recovery(&derived), blocks);
+        }
+    }
+
+    #[test]
     fn resolve_agent_session_name_in_agrees_with_the_scan_on_both_paths() {
         // The poll loops go through the map wrapper for its O(1) hit path; it
         // must not diverge from the scan it short-circuits.
@@ -5300,7 +5450,14 @@ mod tests {
         ] {
             let map = meta(&names);
             assert_eq!(
-                resolve_agent_session_name_in(&map, ID, &derived),
+                resolve_agent_session_name_in(
+                    &PaneInventory {
+                        metadata: map.clone(),
+                        unavailable: HashSet::new()
+                    },
+                    ID,
+                    &derived
+                ),
                 resolve_agent_session_name(names.iter().copied(), ID, &derived),
                 "fast path and scan disagree for {names:?}"
             );

@@ -1526,6 +1526,8 @@ mod tests {
             .output()
             .expect("tmux");
         assert!(created.status.success(), "the test needs a real pane");
+        let pane = crate::tmux::test_helpers::only_pane_id(&name);
+        crate::tmux::test_helpers::bind_agent_pane(&name, &pane);
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name);
         crate::tmux::refresh_session_cache();
 

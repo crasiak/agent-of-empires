@@ -886,7 +886,7 @@ pub(super) fn apply_tick_status_decisions(
     prev: &mut std::collections::HashMap<String, Status>,
     tracking: &std::collections::HashMap<String, PriorTickTracking>,
     suppressed_ids: &std::collections::HashSet<String>,
-    pane_metadata: Option<&std::collections::HashMap<String, crate::tmux::PaneMetadata>>,
+    pane_metadata: Option<&crate::tmux::PaneInventory>,
     sandbox_health: &std::collections::HashMap<String, SandboxHealth>,
 ) {
     let now = crate::time::Timestamp::now();
@@ -914,7 +914,7 @@ fn apply_tick_status_decision(
     previous: Option<Status>,
     tracking: Option<&PriorTickTracking>,
     suppressed: bool,
-    pane_metadata: Option<&std::collections::HashMap<String, crate::tmux::PaneMetadata>>,
+    pane_metadata: Option<&crate::tmux::PaneInventory>,
     sandbox_health: Option<&std::collections::HashMap<String, SandboxHealth>>,
     now: crate::time::Timestamp,
 ) -> Option<Status> {
@@ -991,7 +991,7 @@ fn apply_tick_status_decision(
         &inst.id,
         &crate::tmux::Session::generate_name(&inst.id, &inst.title),
     );
-    inst.update_status_with_metadata(pane_metadata.get(&session_name), Some(&session_name));
+    inst.update_status_from_inventory(pane_metadata, &session_name, false);
     baseline
 }
 
@@ -1038,7 +1038,7 @@ pub(super) fn supplementary_tick_tracking(cache: &RuntimeReadCache) -> Supplemen
 pub(super) fn apply_supplementary_tick(
     cache: &mut RuntimeReadCache,
     prior: &SupplementaryTick,
-    pane_metadata: Option<&std::collections::HashMap<String, crate::tmux::PaneMetadata>>,
+    pane_metadata: Option<&crate::tmux::PaneInventory>,
 ) {
     let now = crate::time::Timestamp::now();
     for row in &mut cache.alias_only_instances {
@@ -2707,7 +2707,7 @@ mod tests {
             &mut prev,
             &tracking,
             &std::collections::HashSet::new(),
-            Some(&std::collections::HashMap::new()),
+            Some(&crate::tmux::PaneInventory::default()),
             &Default::default(),
         );
 
@@ -2834,7 +2834,7 @@ mod tests {
             &mut prev,
             &Default::default(),
             &std::collections::HashSet::new(),
-            Some(&std::collections::HashMap::new()),
+            Some(&crate::tmux::PaneInventory::default()),
             &Default::default(),
         );
 
@@ -2862,7 +2862,7 @@ mod tests {
             &mut prev,
             &Default::default(),
             &std::collections::HashSet::from([id]),
-            Some(&std::collections::HashMap::new()),
+            Some(&crate::tmux::PaneInventory::default()),
             &Default::default(),
         );
 
@@ -2872,6 +2872,54 @@ mod tests {
             vec![(0, Status::Error)],
             "a transition the tick does own must still be reported"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn tick_holds_ambiguous_and_auxiliary_looking_unavailable_agents() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        for ambiguous in [false, true] {
+            let mut row = Instance::new("Current", "/tmp");
+            row.status = Status::Waiting;
+            row.live_status_baseline = Some(Status::Waiting);
+            row.last_error.set("retained diagnostic");
+            let identity = serde_json::from_value(serde_json::json!({"agent":"pi","account":"personal","launcher":"direct","profile":"fixture"})).unwrap();
+            row.launch_identity = Some(identity);
+            let retained = row.last_error.clone();
+            let launch = row.launch_identity.clone();
+            let unavailable = if ambiguous {
+                [
+                    crate::tmux::Session::generate_name(&row.id, "Earlier"),
+                    crate::tmux::Session::generate_name(&row.id, "Another"),
+                ]
+                .into_iter()
+                .collect()
+            } else {
+                std::collections::HashSet::from([crate::tmux::Session::generate_name(
+                    &row.id,
+                    "term Earlier",
+                )])
+            };
+            let inventory = crate::tmux::PaneInventory {
+                metadata: Default::default(),
+                unavailable,
+            };
+            let mut prev = std::collections::HashMap::from([(row.id.clone(), row.status)]);
+            let tracking =
+                std::collections::HashMap::from([(row.id.clone(), PriorTickTracking::of(&row))]);
+            let mut rows = vec![row];
+            apply_tick_status_decisions(
+                &mut rows,
+                &mut prev,
+                &tracking,
+                &Default::default(),
+                Some(&inventory),
+                &Default::default(),
+            );
+            assert_eq!(rows[0].status, Status::Waiting);
+            assert_eq!(rows[0].last_error, retained);
+            assert_eq!(rows[0].launch_identity, launch);
+        }
     }
 
     #[test]
@@ -3262,6 +3310,8 @@ mod tests {
             "tmux new-session failed: {}",
             String::from_utf8_lossy(&created.stderr)
         );
+        let pane = crate::tmux::test_helpers::only_pane_id(&session_name);
+        crate::tmux::test_helpers::bind_agent_pane(&session_name, &pane);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let pane = crate::tmux::tmux_query_command()
@@ -3325,7 +3375,10 @@ mod tests {
                 &mut prev,
                 &tracking,
                 &std::collections::HashSet::new(),
-                Some(&metadata),
+                Some(&crate::tmux::PaneInventory {
+                    metadata: metadata.clone(),
+                    unavailable: Default::default(),
+                }),
                 &Default::default(),
             );
             tracking = instances
@@ -3401,7 +3454,10 @@ mod tests {
             &mut prev,
             &tracking,
             &std::collections::HashSet::new(),
-            Some(&metadata),
+            Some(&crate::tmux::PaneInventory {
+                metadata: metadata.clone(),
+                unavailable: Default::default(),
+            }),
             &Default::default(),
         );
         assert_eq!(instances[0].status, Status::Idle);
@@ -3501,6 +3557,10 @@ mod tests {
             crate::server::reload::load_profiles_for_reload(&state.file_watch);
         assert_eq!(loaded.cache.alias_only_instances[0].status, Status::Running);
         assert_eq!(loaded.cache.alias_only_instances[0].idle_entered_at, None);
+        let metadata = crate::tmux::PaneInventory {
+            metadata,
+            unavailable: Default::default(),
+        };
         apply_supplementary_tick(&mut loaded.cache, &prior, Some(&metadata));
         let row = &loaded.cache.alias_only_instances[0];
         assert_eq!(row.status, Status::Idle);
@@ -4197,6 +4257,10 @@ mod tests {
                 window_size: None,
             },
         )]);
+        let metadata = crate::tmux::PaneInventory {
+            metadata,
+            unavailable: Default::default(),
+        };
         cache.alias_only_instances = vec![stored.clone()];
         apply_supplementary_tick(&mut cache, &prior, Some(&metadata));
         assert_eq!(cache.alias_only_instances[0].status, Status::Idle);

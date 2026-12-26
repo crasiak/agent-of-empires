@@ -200,7 +200,7 @@ pub(super) async fn daemon_startup_recovery_mark(
     // On probe failure we cannot distinguish "all panes dead" from "tmux unreachable", and
     // treating the latter as the former would trigger spurious recovery cascades that kill
     // possibly-alive panes.
-    let pane_meta = match crate::tmux::batch_pane_metadata() {
+    let pane_meta = match crate::tmux::batch_pane_inventory() {
         Ok(map) => map,
         Err(e) => {
             tracing::warn!(
@@ -222,10 +222,7 @@ pub(super) async fn daemon_startup_recovery_mark(
                     &i.id,
                     &crate::tmux::Session::generate_name(&i.id, &i.title),
                 );
-                let has_live_tmux = pane_meta
-                    .get(&session_name)
-                    .map(|m| !m.pane_dead)
-                    .unwrap_or(false);
+                let has_live_tmux = pane_meta.blocks_agent_recovery(&i.id, &session_name);
                 !failed_repairs.contains(&i.id)
                     && (!state.cityhall_mode || i.is_structured())
                     && !has_live_tmux
@@ -319,7 +316,7 @@ pub(super) async fn daemon_startup_recovery_cascade(
 
             // Re-check both `is_recovery_candidate` AND tmux liveness after acquiring the
             // lock.
-            let pane_meta = match crate::tmux::batch_pane_metadata() {
+            let pane_meta = match crate::tmux::batch_pane_inventory() {
                 Ok(map) => map,
                 Err(e) => {
                     tracing::warn!(
@@ -347,10 +344,7 @@ pub(super) async fn daemon_startup_recovery_cascade(
                             &i.id,
                             &crate::tmux::Session::generate_name(&i.id, &i.title),
                         );
-                        let has_live_tmux = pane_meta
-                            .get(&session_name)
-                            .map(|m| !m.pane_dead)
-                            .unwrap_or(false);
+                        let has_live_tmux = pane_meta.blocks_agent_recovery(&i.id, &session_name);
                         i.lifecycle_generation == inst.lifecycle_generation
                             && i.source_profile == inst.source_profile
                             && !has_live_tmux
@@ -671,6 +665,95 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn unavailable_binding_never_becomes_a_startup_recovery_candidate() {
+        use crate::tmux::test_helpers::{
+            bind_agent_pane, pane_field, require_tmux, settle_server, wait_for_pane_command,
+            TmuxTestSession,
+        };
+        require_tmux!();
+        let _home = crate::session::test_support::isolate_app_dir();
+        let ledger = tempfile::tempdir().unwrap();
+        let _env = crate::session::test_support::EnvGuard::set(&[(
+            crate::session::recovery::RECOVERY_ATTEMPT_DIR_ENV,
+            ledger.path(),
+        )]);
+        for corrupt in [false, true] {
+            for retitled in [false, true] {
+                let project = tempfile::tempdir().unwrap();
+                let mut row = crate::session::Instance::new(
+                    "Binding recovery",
+                    project.path().to_str().unwrap(),
+                );
+                row.agent_session_id = Some(uuid::Uuid::new_v4().to_string());
+                let name = crate::tmux::Session::generate_name(&row.id, &row.title);
+                let guard = TmuxTestSession::from_name(name.clone());
+                settle_server();
+                let output = crate::tmux::tmux_command()
+                    .args([
+                        "new-session",
+                        "-d",
+                        "-P",
+                        "-F",
+                        "#{pane_id}",
+                        "-s",
+                        &name,
+                        "exec cat",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success());
+                let pane = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+                wait_for_pane_command(&pane, "cat");
+                bind_agent_pane(&name, &pane);
+                if corrupt {
+                    assert!(crate::tmux::tmux_command()
+                        .args(["set-option", "-t", &name, "@aoe_agent_pane", "corrupt"])
+                        .status()
+                        .unwrap()
+                        .success());
+                } else {
+                    assert!(crate::tmux::tmux_command()
+                        .args(["respawn-pane", "-k", "-t", &pane, "exec cat"])
+                        .status()
+                        .unwrap()
+                        .success());
+                    wait_for_pane_command(&pane, "cat");
+                }
+                if retitled {
+                    row.title = "Renamed in storage".into();
+                }
+                let binding = pane_field(&pane, "#{@aoe_agent_pane}");
+                let inventory = crate::tmux::batch_pane_inventory().unwrap();
+                assert!(inventory.unavailable.contains(&name));
+                assert!(!inventory.metadata.contains_key(&name));
+                let resolved = crate::tmux::resolve_agent_session_name_in(
+                    &inventory,
+                    &row.id,
+                    &crate::tmux::Session::generate_name(&row.id, &row.title),
+                );
+                assert_eq!(resolved, name);
+                assert!(crate::session::recovery::is_recovery_candidate(&row));
+                assert!(!crate::session::recovery::orphaned_agent_process_alive(
+                    &row
+                ));
+                let id = row.id.clone();
+                let state = test_support::build_test_app_state(vec![row]);
+                assert!(daemon_startup_recovery_mark(
+                    state.clone(),
+                    &std::collections::HashSet::new()
+                )
+                .await
+                .is_none());
+                assert!(!crate::session::recovery::recovery_attempted_this_boot().contains(&id));
+                assert!(!state.recovery_pending.read().unwrap().contains(&id));
+                assert_eq!(pane_field(&pane, "#{@aoe_agent_pane}"), binding);
+                assert_eq!(pane_field(&pane, "#{session_name}"), guard.name());
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn failed_startup_repair_is_not_consumed_as_a_recovery_attempt() {
         if !crate::tmux::is_tmux_available() {
             crate::test_require::skip_or_fail("tmux not available");
@@ -699,7 +782,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&started.stderr)
         );
-        let panes = crate::tmux::batch_pane_metadata().expect("owned probe authority is healthy");
+        let panes = crate::tmux::batch_pane_inventory().expect("owned probe authority is healthy");
         let present = crate::tmux::tmux_command()
             .args(["has-session", "-t", probe.name()])
             .output()
@@ -715,7 +798,7 @@ mod tests {
             &crate::tmux::Session::generate_name(&row.id, &row.title),
         );
         assert!(
-            !panes.contains_key(&candidate_session),
+            !panes.blocks_absence_recovery(&candidate_session),
             "candidate still has no tmux pane"
         );
         assert!(crate::session::recovery::is_recovery_candidate(&row));

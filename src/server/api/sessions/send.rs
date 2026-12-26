@@ -245,18 +245,31 @@ async fn send_terminal_message_inner(
             );
             if require_idle {
                 let pane_id = verified_idle_pane(&mut instance)?;
-                crate::tmux::Session::send_text_to_pane(
+                instance.tmux_session()?.send_keys_to_pane(
                     &pane_id,
                     &message,
                     instance.send_keys_enter_delay(),
                 )?;
             } else {
+                let session = instance.tmux_session()?;
+                // Preserve the checked original's typed refusal before inventory loses it.
+                if target.checked.is_some() {
+                    match session
+                        .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())
+                    {
+                        Err(error) if crate::tmux::is_agent_pane_not_running(&error) => {
+                            return Err(TerminalNotRunning.into());
+                        }
+                        Err(error) if crate::tmux::is_agent_pane_refusal(&error) => {
+                            return Err(error)
+                        }
+                        _ => {}
+                    }
+                }
                 anyhow::ensure!(
                     super::ensure::ready_agent_session(&instance)?.is_some(),
                     TerminalNotRunning
                 );
-                let session = instance.tmux_session()?;
-                // Readiness, the draft check and the keys all address this one pane.
                 let pane = match target.checked {
                     Some(pane) => pane,
                     None => session
@@ -379,12 +392,15 @@ fn verified_idle_pane(instance: &mut Instance) -> anyhow::Result<String> {
     );
 
     // A successful fresh capture plus visible built-in evidence excludes fallback and stale hooks.
-    let output = crate::tmux::tmux_command()
-        .args(["capture-pane", "-p", "-e", "-t", &pane.pane_id])
-        .output()
+    let session = instance
+        .tmux_session()
         .map_err(|_| VerifiedIdleUnavailable)?;
-    anyhow::ensure!(output.status.success(), VerifiedIdleUnavailable);
-    let content = String::from_utf8(output.stdout).map_err(|_| VerifiedIdleUnavailable)?;
+    #[cfg(test)]
+    crate::tmux::test_helpers::before_verified_idle_capture(&pane.pane_id);
+    let deadline = crate::tmux::TmuxCommandDeadline::new();
+    let content = session
+        .try_capture_current_screen_in_with(&pane.pane_id, &deadline)
+        .map_err(|_| VerifiedIdleUnavailable)?;
     anyhow::ensure!(
         positive_idle_capture(
             &report.identity.agent,
@@ -1014,7 +1030,8 @@ mod send_output_tests {
             LaunchAccount, LaunchIdentity, LaunchReport, Launcher,
         };
         use crate::tmux::test_helpers::{
-            only_pane_id, tmux_available, wait_for_pane_command, TmuxTestSession,
+            on_verified_idle_capture, only_pane_id, pane_field, tmux_available,
+            wait_for_pane_command, TmuxTestSession,
         };
         if !tmux_available() {
             return;
@@ -1033,8 +1050,13 @@ mod send_output_tests {
             "'{}' -c 'while IFS= read -r line; do printf \"%s\\n\" \"$line\"; done'",
             agent_binary.display()
         );
+        #[derive(Clone, Copy, Debug)]
+        enum Change {
+            Move,
+            Respawn,
+        }
         let past_only = format!("pi>\n{}", "unrecognized screen\n".repeat(80));
-        for (screen, reported, unrelated, duplicate, admitted) in [
+        for ((screen, reported, unrelated, duplicate, admitted), change) in [
             ("pi>\n", false, false, false, false),
             ("unrecognized screen\n", true, false, false, false),
             ("Esc to interrupt\n", true, false, false, false),
@@ -1049,7 +1071,13 @@ mod send_output_tests {
             ("pi>\n", true, true, false, false),
             ("pi>\n", true, false, true, false),
             ("pi>\n", true, false, false, true),
-        ] {
+        ]
+        .into_iter()
+        .map(|case| (case, None))
+        .chain([
+            (("pi>\n", true, false, false, false), Some(Change::Move)),
+            (("pi>\n", true, false, false, false), Some(Change::Respawn)),
+        ]) {
             let mut row = Instance::new("guarded", root.path().to_str().unwrap());
             row.tool = "pi".into();
             row.status = Status::Idle;
@@ -1211,6 +1239,91 @@ mod send_output_tests {
                     assert!(!verified_agent_pane(&row, &unsafe_pane));
                 }
             }
+            let replacement_received = root.path().join(format!("{}.replacement", row.id));
+            let changed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let foreign_session = change.map(|_| TmuxTestSession::new("verified_idle_foreign"));
+            if let Some(change) = change {
+                crate::tmux::Session::from_name(&name)
+                    .with_agent_tool("pi")
+                    .try_capture_pane_in(&pane_id, 0)
+                    .unwrap();
+                let binding = pane_field(&pane_id, "#{@aoe_agent_pane}");
+                assert!(!binding.is_empty());
+                let pid: u32 = pane_field(&pane_id, "#{pane_pid}").parse().unwrap();
+                let birth = crate::process::process_birth_identity(pid)
+                    .unwrap()
+                    .unwrap();
+                let destination = if matches!(change, Change::Move) {
+                    let output = crate::tmux::tmux_command()
+                        .args([
+                            "new-session",
+                            "-d",
+                            "-P",
+                            "-F",
+                            "#{pane_id}",
+                            "-s",
+                            foreign_session.as_ref().unwrap().name(),
+                            "sleep 3600",
+                        ])
+                        .output()
+                        .unwrap();
+                    assert!(output.status.success());
+                    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+                } else {
+                    String::new()
+                };
+                let replacement_command = format!(
+                    "stty -echo; cat '{}'; exec {input_reader} > '{}'",
+                    scene.display(),
+                    replacement_received.display(),
+                );
+                let pane = pane_id.clone();
+                let replacement = replacement_received.clone();
+                let reached = changed.clone();
+                on_verified_idle_capture(&pane_id, move || {
+                    assert_eq!(pane_field(&pane, "#{@aoe_agent_pane}"), binding);
+                    let output = match change {
+                        Change::Move => crate::tmux::tmux_command()
+                            .args(["join-pane", "-d", "-s", &pane, "-t", &destination])
+                            .output(),
+                        Change::Respawn => crate::tmux::tmux_command()
+                            .args(["respawn-pane", "-k", "-t", &pane, &replacement_command])
+                            .output(),
+                    }
+                    .unwrap();
+                    assert!(
+                        output.status.success(),
+                        "{change:?}: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    if matches!(change, Change::Move) {
+                        assert!(crate::process::process_birth_is_live(pid, &birth).unwrap());
+                    }
+                    wait_for_pane_command(&pane, "pi");
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    loop {
+                        let output = crate::tmux::tmux_command()
+                            .args(["capture-pane", "-p", "-t", &pane])
+                            .output()
+                            .unwrap();
+                        assert!(output.status.success());
+                        if positive_idle_capture(
+                            "pi",
+                            &String::from_utf8(output.stdout).unwrap(),
+                            "",
+                        ) && (matches!(change, Change::Move) || replacement.exists())
+                        {
+                            break;
+                        }
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "{change:?}: replacement idle screen not ready"
+                        );
+                        std::thread::yield_now();
+                    }
+                    reached.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
             let result = send_terminal_message_inner(
                 &state.session_service,
                 &row.id,
@@ -1222,6 +1335,15 @@ mod send_output_tests {
                 &mut None,
             )
             .await;
+            if change.is_some() {
+                assert!(
+                    changed.load(std::sync::atomic::Ordering::SeqCst),
+                    "full verification must reach the capture race seam"
+                );
+                assert!(
+                    matches!(&result, Err(SendKeysError::Preparation { detail, .. }) if detail["error"] == "verified_idle_unavailable")
+                );
+            }
             if admitted {
                 result.expect("guard must admit positively observed input");
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1259,6 +1381,9 @@ mod send_output_tests {
                                 .unwrap(),
                             b""
                         );
+                    }
+                    if matches!(change, Some(Change::Respawn)) {
+                        assert_eq!(std::fs::read(&replacement_received).unwrap(), b"");
                     }
                     if std::time::Instant::now() >= deadline {
                         break;

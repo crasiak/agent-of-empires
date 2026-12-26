@@ -106,6 +106,16 @@ pub(crate) fn configured_wake(profile: &str) -> anyhow::Result<String> {
 }
 
 pub(crate) fn send_wake(instance: &Instance, message: &str) -> anyhow::Result<bool> {
+    send_wake_with(instance, message, |session| {
+        session.send_keys_with_delay(message, instance.send_keys_enter_delay())
+    })
+}
+
+fn send_wake_with(
+    instance: &Instance,
+    message: &str,
+    deliver: impl FnOnce(&crate::tmux::Session) -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
     if message.is_empty() {
         return Ok(false);
     }
@@ -113,7 +123,8 @@ pub(crate) fn send_wake(instance: &Instance, message: &str) -> anyhow::Result<bo
         crate::session::afk::wake::post(instance, message)?;
         return Ok(false); // Queued automation is not confirmed terminal input.
     }
-    let session = crate::tmux::Session::new(&instance.id, &instance.title)?;
+    let session =
+        crate::tmux::Session::new(&instance.id, &instance.title)?.with_agent_tool(&instance.tool);
     if !session.exists() {
         return Ok(false);
     }
@@ -142,7 +153,7 @@ pub(crate) fn send_wake(instance: &Instance, message: &str) -> anyhow::Result<bo
     {
         return Ok(false);
     }
-    session.send_keys_with_delay(message, instance.send_keys_enter_delay())?;
+    deliver(&session)?;
     Ok(true)
 }
 
@@ -199,8 +210,7 @@ mod tests {
         Instance::new("Test Session", "/tmp/test-project")
     }
 
-    /// A tool-swap restart must not remove a container whose session a peer
-    /// lifecycle operation still owns (#3972).
+    /// A delayed wake reaches its delivery sink only for the same current launch.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
@@ -217,7 +227,7 @@ mod tests {
         std::fs::write(
             &tmux,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \" $* \" in *\" list-panes \"*) echo '0 0 %1' ;; esac\nexit 0\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
                 calls.display()
             ),
         )
@@ -281,13 +291,18 @@ mod tests {
                 })
                 .unwrap();
             std::fs::write(&calls, "").unwrap();
-            let sent = send_wake(&expected, "AUTOMATIC WAKE").unwrap();
+            let delivered = std::cell::Cell::new(false);
+            let sent = send_wake_with(&expected, "AUTOMATIC WAKE", |_| {
+                delivered.set(true);
+                Ok(())
+            })
+            .unwrap();
             let commands = std::fs::read_to_string(&calls).unwrap_or_default();
             assert_eq!(sent, mode == "unchanged", "{mode}: {commands}");
-            assert_eq!(
-                commands.contains("send-keys"),
-                mode == "unchanged",
-                "{mode}: {commands}"
+            assert_eq!(delivered.get(), mode == "unchanged", "{mode}: {commands}");
+            assert!(
+                !commands.contains("send-keys"),
+                "the launch-fence test has no terminal sink"
             );
         }
     }

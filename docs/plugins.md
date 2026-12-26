@@ -241,7 +241,9 @@ without deleting those directories. Recovery never removes nonempty, replaced,
 or unrelated directories.
 Partial journals, legacy markers, and interrupted publication remain fenced;
 a started macOS image operation also requires manual inspection when ownership
-is uncertain.
+is uncertain. macOS owner birth records require the PID and BSD process start time.
+Older audit-token birth records remain fenced for manual recovery; recovery never
+reinterprets them as physical process births.
 Same-boot Linux recovery requires the original PID namespace. After a reboot,
 recovery requires a matching, nonempty machine identity; missing or foreign
 identity leaves the journal fenced.
