@@ -85,8 +85,11 @@ pub fn shim_node() -> Result<&'static Path, String> {
 /// this marker names the maintained fork.
 pub fn mark_fork_lineage(app_dir: &Path) {
     std::fs::create_dir_all(app_dir).expect("create app dir");
-    std::fs::write(app_dir.join(".schema_lineage"), "lineage = \"crasiak-fork\"\n")
-        .expect("write schema lineage marker");
+    std::fs::write(
+        app_dir.join(".schema_lineage"),
+        "lineage = \"crasiak-fork\"\n",
+    )
+    .expect("write schema lineage marker");
 }
 
 /// Keeps a spawned or in-process aoe off the developer's systemd user manager.
