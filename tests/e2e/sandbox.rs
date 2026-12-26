@@ -151,11 +151,18 @@ exit 1
     )
     .unwrap();
     h.run_cli_ok(&["migrate"]);
-    fs::write(
-        crate::harness::app_dir_in(h.home_path()).join(".schema_version"),
-        schema.to_string(),
-    )
-    .unwrap();
+    let app = crate::harness::app_dir_in(h.home_path());
+    fs::write(app.join(".schema_version"), schema.to_string()).unwrap();
+    // A real store at a cursor before the fork's AFK migrations (42 onward) has no AFK roots;
+    // the fork refuses one that does as development state, so lowering the cursor drops them.
+    if schema < 41 {
+        for entry in fs::read_dir(&app).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy().starts_with("afk") {
+                fs::remove_dir_all(entry.path()).unwrap();
+            }
+        }
+    }
 
     let mut instance = Instance::new("Legacy sandbox", h.project_path().to_str().unwrap());
     instance.tool = "codex".into();

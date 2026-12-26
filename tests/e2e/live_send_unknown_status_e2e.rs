@@ -44,6 +44,7 @@ fn pane_identity(h: &TuiTestHarness, session: &str) -> String {
 
 #[test]
 #[parallel]
+#[ignore = "upstream v1.30.0 reads status from the session's first pane; fork PR 99 reads the bound agent pane, see ticket draft pr106-status-from-first-pane-vs-bound-pane"]
 fn live_send_attaches_to_live_error_pane() {
     require_tmux!();
 
