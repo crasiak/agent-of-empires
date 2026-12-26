@@ -39,10 +39,11 @@ fn clean_scope(repo: &Repository, draft: &Request) -> Result<()> {
     }
     let mut options = git2::StatusOptions::new();
     options
+        .update_index(false)
         .include_untracked(true)
         .recurse_untracked_dirs(true)
         .include_ignored(true)
-        .pathspec(&root);
+        .pathspec(&root)?;
     ensure!(repo.statuses(Some(&mut options))?.is_empty(), "Selected skill has local/staged/untracked changes; preserve and reconcile them before Workshop Review");
     Ok(())
 }
@@ -460,6 +461,7 @@ pub(super) fn reconcile(draft: &Request) -> Result<CommitReceipt> {
         worktree
             .statuses(Some(
                 git2::StatusOptions::new()
+                    .update_index(false)
                     .include_untracked(true)
                     .recurse_untracked_dirs(true)
                     .include_ignored(true)
