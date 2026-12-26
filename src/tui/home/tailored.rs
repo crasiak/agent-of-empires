@@ -1631,16 +1631,16 @@ impl HomeView {
         instance.ensure_startable()?;
         let name = instance.tmux_session()?.name().to_string();
         let title = instance.title.clone();
-        let capture = live_send::LiveCaptureWorker::spawn(self.preview_wake.clone());
+        let mut capture = live_send::LiveCaptureWorker::spawn(self.preview_wake.clone());
         capture.set_vt_enabled(self.vt_live_enabled);
-        capture.set_target(name.clone());
+        capture.set_target(&name, None);
         capture.set_live(true);
         capture.set_capture_lines(40);
         let lease = self
             .session_feed
             .native_live_lease()
             .ok_or_else(|| anyhow::anyhow!("Native terminal input is unavailable"))?;
-        let send = live_send::LiveSendWorker::spawn(name, Some(capture.waker()), lease);
+        let send = live_send::LiveSendWorker::spawn(name, Some(capture.waker()), lease, None, true);
         Ok(CaptureTerminal {
             session_id: id.to_owned(),
             title,

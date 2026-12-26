@@ -1806,7 +1806,7 @@ async fn restart_session(profile: &str, args: SessionIdArgs) -> Result<()> {
         }
         match send_restart_wake(&working, &wake_msg) {
             Ok(true) => {
-                let _input = working.lock_for_input()?;
+                let _input = working.lock_for_input(Some(working.lifecycle_generation))?;
                 storage.update(|instances, _groups| {
                     if let Some(stored) = instances.iter_mut().find(|i| i.id == session_id) {
                         if stored.active_execution.as_ref().map(|e| &e.launch_id)

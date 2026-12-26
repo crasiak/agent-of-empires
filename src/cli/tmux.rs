@@ -40,7 +40,7 @@ pub async fn run_profile(profile: &str, args: TmuxProfileArgs) -> Result<()> {
         ProfileSelection::Detailed => Some(StatusProfile::Detailed),
         ProfileSelection::Inherit => None,
     };
-    let client = crate::acp::client::HttpClient::new(crate::acp::client::require_daemon().await?)?;
+    let client = crate::acp::client::HttpClient::new(super::daemon_start::require_daemon().await?)?;
     let reply = client
         .set_status_profile(&StatusProfileRequest {
             profile: profile.to_owned(),

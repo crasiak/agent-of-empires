@@ -260,7 +260,7 @@ pub(crate) fn post(instance: &Instance, text: &str) -> Result<()> {
         );
         std::thread::sleep(Duration::from_millis(25));
     };
-    let _input = instance.lock_for_input()?;
+    let _input = instance.lock_for_input(Some(instance.lifecycle_generation))?;
     current_instance(&binding)?;
     let runtime = Store::authority(&app, &binding.profile, &binding.instance_id, false)?;
     let _authority = runtime.lock_existing(TIMEOUT)?;

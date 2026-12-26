@@ -117,7 +117,7 @@ pub(crate) fn send_wake(instance: &Instance, message: &str) -> anyhow::Result<bo
     if !session.exists() {
         return Ok(false);
     }
-    let _input = instance.lock_for_input()?;
+    let _input = instance.lock_for_input(Some(instance.lifecycle_generation))?;
     let storage = crate::session::Storage::new_unwatched(&instance.effective_profile())?;
     let Some(current) = storage
         .load()?
@@ -252,6 +252,7 @@ mod tests {
             "command",
             "view",
             "binding",
+            "generation",
             "missing-current",
             "missing-scheduled",
         ] {
@@ -270,6 +271,7 @@ mod tests {
                 "command" => current.command = "pi".into(),
                 "view" => current.view = View::Structured,
                 "binding" => current.active_execution.as_mut().unwrap().binding.agent = "pi".into(),
+                "generation" => current.lifecycle_generation += 1,
                 "missing-current" => current.active_execution = None,
                 "missing-scheduled" => expected.active_execution = None,
                 _ => {}
@@ -281,7 +283,17 @@ mod tests {
                 })
                 .unwrap();
             std::fs::write(&calls, "").unwrap();
-            let sent = send_wake(&expected, "AUTOMATIC WAKE").unwrap();
+            let result = send_wake(&expected, "AUTOMATIC WAKE");
+            let sent = if mode == "generation" {
+                let error = result.unwrap_err();
+                assert!(matches!(
+                    error.downcast_ref::<crate::session::LifecycleReservationError>(),
+                    Some(crate::session::LifecycleReservationError::Superseded)
+                ));
+                false
+            } else {
+                result.unwrap()
+            };
             let commands = std::fs::read_to_string(&calls).unwrap_or_default();
             assert_eq!(sent, mode == "unchanged", "{mode}: {commands}");
             assert_eq!(
