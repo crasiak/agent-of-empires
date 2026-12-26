@@ -111,7 +111,7 @@ async fn serve_mutation_once(
                 .all(|(got, want)| got == want || want == "{id}"),
             "unexpected request path: {path}"
         );
-        incoming.collect().await.unwrap();
+        let request_body = incoming.collect().await.unwrap().to_bytes();
         let _ = tx.send(CapturedRequest {
             method: parts.method.to_string(),
             path: path.to_string(),
@@ -119,6 +119,7 @@ async fn serve_mutation_once(
                 .headers
                 .get(RUNTIME_EPOCH_HEADER)
                 .map(|value| value.to_str().unwrap().to_owned()),
+            body: request_body,
         });
         reply(status, headers, body)
     })
@@ -210,6 +211,7 @@ struct CapturedRequest {
     method: String,
     path: String,
     epoch: Option<String>,
+    body: Bytes,
 }
 
 async fn next_request(rx: tokio::sync::oneshot::Receiver<CapturedRequest>) -> CapturedRequest {
