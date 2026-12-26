@@ -42,7 +42,7 @@ fn clean_scope(repo: &Repository, draft: &Request) -> Result<()> {
         .include_untracked(true)
         .recurse_untracked_dirs(true)
         .include_ignored(true)
-        .pathspec(&root);
+        .pathspec(&root)?;
     ensure!(repo.statuses(Some(&mut options))?.is_empty(), "Selected skill has local/staged/untracked changes; preserve and reconcile them before Workshop Review");
     Ok(())
 }
