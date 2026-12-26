@@ -4235,7 +4235,6 @@ mod tests {
             self
         }
 
-        #[cfg(target_os = "linux")]
         fn instance(mut self, instance: &'a str) -> Self {
             self.instance = instance;
             self
