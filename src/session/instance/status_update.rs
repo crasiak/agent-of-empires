@@ -4614,6 +4614,153 @@ HISTORY_READY",
         );
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn original_agent_exit_replaces_live_status_without_live_capture() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let (_hooks, _base, _hooks_tmp) = crate::hooks::test_support::BaseGuard::ready();
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+
+        let rule = "\u{2500}".repeat(40);
+        let frame = home.path().join("idle.txt");
+        std::fs::write(
+            &frame,
+            format!(
+                "Twelve is a dozen.\n{rule}\n\n{rule}\n/tmp\n0.0%/272k (auto)   gpt-5.5 \u{2022} medium\n"
+            ),
+        )
+        .unwrap();
+        let mut idle = Instance::new("original-agent-exit-status", "/tmp");
+        idle.tool = "pi".into();
+        idle.view = crate::session::View::Terminal;
+        idle.status = Status::Running;
+        let name = tmux::Session::generate_name(&idle.id, &idle.title);
+        let _guard = spawn_pane(&name, &format!("cat {}; exec cat", shell_quote(&frame)));
+        assert!(wait_for_pane(&name, "Twelve is a dozen."));
+        let pane = tmux::test_helpers::only_pane_id(&name);
+        tmux::test_helpers::wait_for_pane_command(&pane, "cat");
+        let cache = tmux::SessionCacheGuard::capture();
+        cache.force_present(&[name.as_str()]);
+        let live_inventory = tmux::batch_pane_inventory().unwrap();
+        let live = live_inventory.metadata.get(&name).unwrap();
+        assert!(!live.pane_dead);
+        assert!(live.pane_pid.is_some_and(|pid| pid > 1));
+        let session = idle.tmux_session().unwrap();
+        assert!(session.try_capture_pane(20).is_ok());
+        assert!(HookRead::load_for(&idle).is_none());
+        idle.update_status_from_inventory(&live_inventory, &name, true);
+        assert_eq!(idle.status, Status::Idle, "the live frame must establish Idle");
+        assert_ne!(idle.detection.rule, Some(CAPTURE_FAILED_RULE));
+
+        let mut running = idle.clone();
+        write_hook_status(&idle.id, "running");
+        running.update_status_once(Some(live), Some(&name));
+        assert_eq!(running.status, Status::Running);
+        crate::hooks::cleanup_hook_status_dir(&idle.id);
+        let binding = tmux::test_helpers::pane_field(&pane, "#{@aoe_agent_pane}");
+        assert!(!binding.is_empty());
+        assert!(tmux::tmux_command()
+            .args(["set-option", "-p", "-t", &pane, "remain-on-exit", "on"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(tmux::tmux_command()
+            .args(["send-keys", "-t", &pane, "C-d"])
+            .status()
+            .unwrap()
+            .success());
+        tmux::test_helpers::wait_for_pane_dead(&pane);
+        let dead_inventory = tmux::batch_pane_inventory().unwrap();
+        let dead = dead_inventory.metadata.get(&name).unwrap();
+        assert!(dead.pane_dead);
+        assert_eq!(dead.pane_id, live.pane_id);
+        assert_eq!(dead.session_id, live.session_id);
+        let native_pid = tmux::test_helpers::pane_field(&pane, "#{pane_pid}");
+        if native_pid.is_empty() {
+            assert_eq!(dead.pane_pid, None);
+        } else {
+            assert_eq!(dead.pane_pid, live.pane_pid);
+            assert_eq!(dead.pane_pid, Some(native_pid.parse().unwrap()));
+        }
+        assert!(session.confirms_retained_dead_pane(dead));
+        assert!(session.try_capture_pane(20).is_err());
+        assert!(session
+            .live_pane_target_with_deadline(&tmux::TmuxCommandDeadline::new())
+            .is_err());
+        assert!(session.paste_text("must not reach an ended agent").is_err());
+        assert!(matches!(
+            idle.input_line_in(&session, &pane, &tmux::TmuxCommandDeadline::new()),
+            tmux::InputLine::Unknown
+        ));
+
+        let mut mismatches = Vec::new();
+        for (label, inventory, hooked, previous) in [
+            ("inventory Idle", true, false, &idle),
+            ("metadata-free Idle", false, false, &idle),
+            ("metadata-free Running", false, false, &running),
+            ("metadata-free hook", false, true, &running),
+        ] {
+            let mut observed = previous.clone();
+            if hooked {
+                write_hook_status(&idle.id, "running");
+            }
+            if inventory {
+                observed.update_status_from_inventory(&dead_inventory, &name, true);
+            } else {
+                observed.update_status_once(None, Some(&name));
+            }
+            crate::hooks::cleanup_hook_status_dir(&idle.id);
+            if observed.status != Status::Error {
+                mismatches.push(format!(
+                    "{label}: native_pid={native_pid:?}, status={:?}, rule={:?}",
+                    observed.status, observed.detection.rule
+                ));
+            }
+        }
+
+        let foreign = tmux::test_helpers::TmuxTestSession::new("foreign-exit-status");
+        let _foreign_guard = spawn_pane(foreign.name(), "exec cat");
+        let foreign_pane = tmux::test_helpers::only_pane_id(foreign.name());
+        let foreign_binding =
+            tmux::test_helpers::pane_field(&foreign_pane, "#{@aoe_agent_pane}");
+        assert!(!foreign_binding.is_empty());
+        for (label, invalid) in [("unverifiable", "corrupt"), ("replaced", foreign_binding.as_str())] {
+            assert!(tmux::tmux_command()
+                .args(["set-option", "-t", &name, "@aoe_agent_pane", invalid])
+                .status()
+                .unwrap()
+                .success());
+            assert!(!session.confirms_retained_dead_pane(dead));
+            let unavailable = tmux::batch_pane_inventory().unwrap();
+            assert!(unavailable.agent_metadata_unavailable(&idle.id, &name));
+            for path in ["inventory", "prefetched", "metadata-free"] {
+                let mut observed = idle.clone();
+                match path {
+                    "inventory" => observed.update_status_from_inventory(&unavailable, &name, true),
+                    "prefetched" => observed.update_status_once(Some(dead), Some(&name)),
+                    _ => observed.update_status_once(None, Some(&name)),
+                }
+                assert_eq!(observed.status, Status::Idle, "{label}, {path}");
+                assert!(observed.last_error.is_none(), "{label}, {path}");
+                assert_eq!(
+                    observed.detection.rule,
+                    Some(CAPTURE_FAILED_RULE),
+                    "{label}, {path}"
+                );
+            }
+            assert!(session.try_capture_pane(20).is_err());
+        }
+        assert!(tmux::tmux_command()
+            .args(["set-option", "-t", &name, "@aoe_agent_pane", &binding])
+            .status()
+            .unwrap()
+            .success());
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
     /// Pi's extension-written hook file decides its status over the screen,
     /// the screen still decides without one, and a dead pane is an Error.
     #[test]
