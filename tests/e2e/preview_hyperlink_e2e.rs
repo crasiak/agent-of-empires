@@ -17,6 +17,7 @@ use crate::harness::{app_dir_in, require_tmux, TuiTestHarness};
 
 const LINK_TEXT: &str = "OPENME-LINK";
 const LINK_URL: &str = "https://example.com/aoe-e2e";
+const LINK_AGENT: &str = "linkagent";
 
 /// Assert the link row is underlined, then click it and wait for the URL to
 /// reach the browser seam. Shared by both transports.
