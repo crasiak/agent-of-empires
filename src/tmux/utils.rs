@@ -580,39 +580,6 @@ pub(crate) fn capture_pane_birth_inventory(
     Ok(inventory)
 }
 
-/// Identity printed by `new-session`, not a later name-based lookup.
-pub(crate) fn created_pane_observation(
-    stdout: &[u8],
-) -> Result<crate::session::LegacyToolObservation> {
-    let text = std::str::from_utf8(stdout)?;
-    let mut parts = text.trim_end_matches(['\r', '\n']).splitn(5, '|');
-    let fields: [Option<&str>; 5] = std::array::from_fn(|_| parts.next());
-    let [Some(session_id), Some(pane_id), Some(pane_pid), Some(server_pid), Some(socket)] = fields
-    else {
-        bail!("malformed created pane identity");
-    };
-    let identity = crate::session::LegacyToolIdentity {
-        session_id: session_id.to_owned(),
-        pane_id: pane_id.to_owned(),
-        pane_pid: Some(pane_pid.parse()?),
-    };
-    anyhow::ensure!(
-        crate::tmux::ToolSession::valid_identity(&identity) && !socket.is_empty(),
-        "invalid created pane identity"
-    );
-    let pid = server_pid.parse()?;
-    let birth = crate::process::process_birth_identity(pid)?
-        .ok_or_else(|| anyhow::anyhow!("created pane server birth unavailable"))?;
-    Ok(crate::session::LegacyToolObservation {
-        identity,
-        server: std::sync::Arc::new(crate::session::TmuxServerIdentity {
-            socket: socket.to_owned(),
-            pid,
-            birth,
-        }),
-    })
-}
-
 pub(crate) struct OwnedPaneProbe {
     pub(crate) state: PaneProbe,
     pub(crate) shell: bool,
@@ -1229,18 +1196,14 @@ pub(crate) fn pane_height_at(target: &str) -> Option<usize> {
         .and_then(|s| s.trim().parse().ok())
 }
 
-/// The terminal title the pane's program published over OSC, for callers
-/// outside the batched poll that reads it as part of [`crate::tmux::PaneMetadata`].
-///
-/// Only `display-message`'s own trailing newline comes off, where the sibling
-/// helpers above trim: the batched read does not trim either, and a title is
-/// matched by `^`-anchored rules, so trimming here would let the same pane
-/// read one way through the poller and another through `aoe session capture`.
+/// Test-only OSC title observation, preserving the pane's trailing newlines.
+#[cfg(test)]
 pub(crate) fn pane_title(session_name: &str) -> Option<String> {
     pane_title_at(&format!("={session_name}:^"))
 }
 
-/// [`pane_title`] of the pane `target` names.
+/// Read the title from a test-selected pane.
+#[cfg(test)]
 pub(crate) fn pane_title_at(target: &str) -> Option<String> {
     crate::tmux::tmux_query_command()
         .args(["display-message", "-t", target, "-p", "#{pane_title}"])
@@ -1251,10 +1214,8 @@ pub(crate) fn pane_title_at(target: &str) -> Option<String> {
         .map(|s| strip_display_delimiter(&s).to_string())
 }
 
-/// Drop the single newline `display-message -p` appends, and only that one.
-/// Trimming every trailing newline would also eat one the title itself
-/// carried, which is the difference between reporting a title and reporting a
-/// truncated one.
+/// Remove only the newline added by `display-message -p`.
+#[cfg(test)]
 fn strip_display_delimiter(raw: &str) -> &str {
     raw.strip_suffix('\n').unwrap_or(raw)
 }

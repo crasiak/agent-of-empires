@@ -373,7 +373,7 @@ impl HomeView {
         let Some(tokens) = permission_response_tokens(&response, choice) else {
             return;
         };
-        let tmux_session = match crate::tmux::Session::new(&inst.id, &inst.title) {
+        let tmux_session = match inst.tmux_session() {
             Ok(s) => s,
             Err(e) => {
                 self.info_dialog = Some(InfoDialog::new(
@@ -434,7 +434,7 @@ impl HomeView {
             ));
             return;
         }
-        let tmux = match crate::tmux::Session::new(&inst.id, &inst.title) {
+        let tmux = match inst.tmux_session() {
             Ok(session) => session,
             Err(error) => {
                 self.info_dialog = Some(InfoDialog::new("Respond Failed", &error.to_string()));
@@ -649,18 +649,23 @@ mod deliver_to_live_pane_tests {
             /// The checked pane is moved into another session after its text is typed.
             MoveBeforeEnter,
         }
-        for (case, then) in [
-            ("unpinned", Then::Unpin),
-            ("killed", Then::Kill),
-            ("moved", Then::Move),
-            ("moved-before-enter", Then::MoveBeforeEnter),
-        ] {
+        for (bound, case, then) in [false, true].into_iter().flat_map(|bound| {
+            [
+                (bound, "unpinned", Then::Unpin),
+                (bound, "killed", Then::Kill),
+                (bound, "moved", Then::Move),
+                (bound, "moved-before-enter", Then::MoveBeforeEnter),
+            ]
+        }) {
             let session = TmuxTestSession::new("tui_send");
             start_cat(&session);
             let other = TmuxTestSession::new("tui_send_other");
             start_cat(&other);
             let first = only_pane_id(session.name());
             let checked = split_pane(session.name(), "exec cat");
+            if bound {
+                crate::tmux::test_helpers::bind_agent_pane(session.name(), &checked);
+            }
             let dir = tempfile::tempdir().unwrap();
             let pin = crate::tmux::vt::register_live_target_for_test(
                 session.name(),

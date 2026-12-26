@@ -206,10 +206,10 @@ test.describe("at 375px, where Recreate isn't offered", () => {
 
 test("New Session names the Project as its sidebar header does", async ({ page }) => {
   await mockRepoAppearances(page, { [`/tmp/${TITLE}`]: { alias: "Infra stack" } });
-  const { banner } = await openGoneSession(page);
+  const { card } = await openGoneSession(page);
   const projectHeader = page.locator(`[data-testid="sidebar-group-header"][data-group-id="/tmp/${TITLE}"]`);
   await expect(projectHeader.getByText("Infra stack", { exact: true })).toBeVisible();
-  await expect(banner.getByRole("button", { name: "New Session in Infra stack", exact: true })).toBeVisible();
+  await expect(card.getByRole("button", { name: "New Session in Infra stack", exact: true })).toBeVisible();
 });
 
 test("a queued message can't start the Session either", async ({ page }) => {

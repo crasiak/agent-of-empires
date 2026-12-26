@@ -1,14 +1,24 @@
+# Fork allowances (crasiak/agent-of-empires, admitted 2026-12-26 in the upstream v1.30.0 sync, PR 106):
+# - src/migrations/v061_reconcile_runtime_lineages.rs is upstream's v046_reconcile_runtime_lineages.rs
+#   under the fork's migration number; its 2 test references keep upstream's allowance.
+# - src/session/afk/delegation/batch_control/tests.rs, src/session/launch_identity.rs and
+#   src/session/ledger_restart.rs are fork tests that parse fork CLI commands through crate::cli.
+#   Moving them into client-owned test modules removes these allowances (ticket draft
+#   core-references-fork-cli-tests).
 18 src/acp/client/http.rs
 2 src/acp/event_store/replay.rs
 3 src/migrations/v027_isolate_sandbox_stores.rs
 3 src/migrations/v033_isolate_sandbox_content.rs
-2 src/migrations/v046_reconcile_runtime_lineages.rs
+2 src/migrations/v061_reconcile_runtime_lineages.rs
 1 src/plugin/agent_integration.rs
 3 src/plugin/fetch.rs
 2 src/plugin/host_api.rs
 2 src/plugin/install.rs
+4 src/session/afk/delegation/batch_control/tests.rs
 2 src/session/deletion.rs
 3 src/session/instance/start.rs
 1 src/session/instance/status.rs
+2 src/session/launch_identity.rs
+3 src/session/ledger_restart.rs
 1 src/status_hooks.rs
 2 src/theme/mod.rs

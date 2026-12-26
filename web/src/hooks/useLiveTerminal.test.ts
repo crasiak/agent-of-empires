@@ -3,7 +3,7 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MAX_RETRIES, retryDelayMs } from "../lib/wsBackoff";
-import { useLiveTerminal } from "./useLiveTerminal";
+import { retainViewportHistory, useLiveTerminal, type LiveFrame } from "./useLiveTerminal";
 
 const auth = vi.hoisted(() => ({ token: null as string | null }));
 vi.mock("../lib/token", () => ({ getToken: () => auth.token }));
@@ -91,6 +91,118 @@ const patch = (seq: number, base: number, lines: [number, string][], shift = 0) 
   shift,
   lines,
   ...meta,
+});
+
+describe("bound viewport history", () => {
+  it("retains the preload while patch coordinates address only viewport rows, including wraps", () => {
+    const { result, ws } = mount();
+    expect(ws.json().find((message) => message.type === "caps")).toMatchObject({ patch: true, viewport: true });
+    ws.deliver({ type: "transport", grid: true, viewport_window: 8 });
+    ws.deliver({ ...frame(1, "h0\nh1\na\nb\nc\n"), wrapped: [0, 2] });
+    ws.deliver({ ...patch(2, 1, [[2, "d"]], 1), history: 6, wrapped: [1] });
+    expect(result.current.state.frame).toMatchObject({
+      lines: ["h0", "h1", "a", "b", "c", "d"],
+      wrapped: [0, 2, 4],
+      history: 6,
+    });
+    ws.deliver({ ...patch(3, 2, [[2, "e"]], 1), history: 7 });
+    expect(result.current.state.frame?.lines).toEqual(["h0", "h1", "a", "b", "c", "d", "e"]);
+    expect(result.current.state.stats).toMatchObject({ frames: 1, patches: 2, resyncs: 0 });
+  });
+
+  it("grows retained history up to the negotiated window without replacing the preload", () => {
+    const { result, ws } = mount();
+    ws.deliver({ type: "transport", grid: true, viewport_window: 5 });
+    ws.deliver({ ...frame(1, "a\nb\nc\n"), history: 0 });
+    for (let i = 1; i <= 3; i++) {
+      ws.deliver({ ...patch(i + 1, i, [[2, String.fromCharCode(99 + i)]], 1), history: i });
+    }
+    expect(result.current.state.frame?.lines).toEqual(["b", "c", "d", "e", "f"]);
+    expect(result.current.state.stats).toMatchObject({ frames: 1, patches: 3, resyncs: 0 });
+  });
+
+  it("replaces retained history on a full refresh at an unchanged saturated history depth", () => {
+    const { result, ws } = mount();
+    ws.deliver({ type: "transport", grid: true, viewport_window: 5 });
+    ws.deliver({ ...frame(1, "old0\nold1\na\nb\nc\n"), history: 2000 });
+    ws.deliver({ ...frame(2, "new0\nnew1\nx\ny\nz\n"), history: 2000 });
+    ws.deliver({ ...patch(3, 2, [[1, "Y"]]), history: 2000 });
+    expect(result.current.state.frame?.lines).toEqual(["new0", "new1", "x", "Y", "z"]);
+    expect(result.current.state.stats.resyncs).toBe(0);
+  });
+
+  it("requires a fresh full baseline after geometry or window announcements", () => {
+    const { result, ws } = mount();
+    ws.deliver({ type: "transport", grid: true, viewport_window: 5 });
+    ws.deliver(frame(1, "old0\nold1\na\nb\nc\n"));
+    ws.deliver({ type: "transport", grid: true, viewport_window: 5 });
+    ws.deliver(patch(2, 1, [[0, "not-a-baseline"]]));
+    expect(ws.json().filter((message) => message.type === "resync")).toHaveLength(1);
+    ws.deliver({ ...frame(3, "h\na\nb\nc\nd\n"), rows: 2 });
+    ws.deliver({ ...patch(4, 3, [[1, "e"]], 1), rows: 2, history: 6 });
+    expect(result.current.state.frame?.lines).toEqual(["a", "b", "c", "d", "e"]);
+  });
+
+  it("returns to whole-window patch coordinates when the scoped transport ends", () => {
+    const { result, ws } = mount();
+    ws.deliver({ type: "transport", grid: true, viewport_window: 5 });
+    ws.deliver(frame(1, "old0\nold1\na\nb\nc\n"));
+    ws.deliver({ type: "transport", grid: false });
+    ws.deliver(frame(2, "s0\ns1\ns2\ns3\ns4\n"));
+    ws.deliver(patch(3, 2, [[4, "changed"]]));
+    expect(result.current.state.frame?.lines).toEqual(["s0", "s1", "s2", "s3", "changed"]);
+  });
+
+  it("clears cached history and its baseline on an unavailable frame", () => {
+    const { result, ws } = mount();
+    ws.deliver({ type: "transport", grid: true, viewport_window: 5 });
+    ws.deliver(frame(1, "old0\nold1\na\nb\nc\n"));
+    ws.deliver({ ...frame(0, "Unavailable\n"), rows: 0, history: 0 });
+    expect(result.current.state.frame?.lines).toEqual(["Unavailable"]);
+    ws.deliver({ type: "transport", grid: true, viewport_window: 5 });
+    ws.deliver({ ...frame(2, "n0\nn1\nn2\n"), history: 0 });
+    ws.deliver({ ...patch(3, 2, [[2, "n3"]], 1), history: 1 });
+    expect(result.current.state.frame?.lines).toEqual(["n0", "n1", "n2", "n3"]);
+  });
+
+  it("does not reuse display history or queued old messages across sockets", () => {
+    vi.useFakeTimers();
+    try {
+      const { result, ws } = mount();
+      ws.deliver({ type: "transport", grid: true, viewport_window: 5 });
+      ws.deliver(frame(1, "old0\nold1\na\nb\nc\n"));
+      ws.readyState = FakeWS.CLOSED;
+      act(() => ws.onclose?.(new CloseEvent("close")));
+      act(() => result.current.manualReconnect());
+      const fresh = FakeWS.sockets[1]!;
+      fresh.open();
+      fresh.deliver({ type: "transport", grid: true, viewport_window: 5 });
+      fresh.deliver({ ...frame(1, "x\ny\nz\n"), history: 0 });
+      fresh.deliver({ ...patch(2, 1, [[2, "next"]], 1), history: 1 });
+      ws.deliver(frame(9, "old-late\n"));
+      expect(result.current.state.frame?.lines).toEqual(["x", "y", "z", "next"]);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  const held: LiveFrame = { ...meta, content: "h0\nh1\na\nb\nc\n", lines: ["h0", "h1", "a", "b", "c"] };
+  const next: LiveFrame = { ...meta, history: 6, content: "b\nc\nd\n", lines: ["b", "c", "d"] };
+  it.each<[string, LiveFrame | null, LiveFrame]>([
+    ["no original cache", null, next],
+    ["alternate screen entered", held, { ...next, altScreen: true }],
+    ["alternate screen left", { ...held, altScreen: true }, next],
+    ["row geometry changed", held, { ...next, rows: 2 }],
+    ["history decreased", held, { ...next, history: 4 }],
+    ["history gap", held, { ...next, history: 9 }],
+    ["inconsistent prior coordinates", { ...held, history: 0 }, next],
+    ["prior composite", { ...held, pane0: { left: 0, top: 0, cols: 4, rows: 3 } }, next],
+    ["new composite", held, { ...next, pane0: { left: 0, top: 0, cols: 4, rows: 3 } }],
+    ["unavailable geometry", held, { ...next, rows: 0 }],
+  ])("does not splice old bytes after %s", (_reason, previous, incoming) => {
+    expect(retainViewportHistory(previous, incoming, 8)).toBe(incoming);
+  });
 });
 
 describe("row patches", () => {

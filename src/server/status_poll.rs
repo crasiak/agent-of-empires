@@ -512,7 +512,7 @@ pub(super) async fn status_poll_loop_observed(
             drop(snapshot_guard);
             seed_tick_tracking(&mut loaded.instances, &prev_tracking);
             crate::tmux::refresh_session_cache();
-            let pane_metadata = crate::tmux::batch_pane_metadata();
+            let pane_metadata = crate::tmux::batch_pane_inventory();
             let pending = match crate::tmux::ToolSession::pending_retirement_targets() {
                 Ok(pending) => pending,
                 Err(source) => {

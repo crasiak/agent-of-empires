@@ -529,6 +529,13 @@ last_seen_version = "{}"
             env!("CARGO_PKG_VERSION")
         );
         std::fs::write(config_dir.join("config.toml"), config_content).expect("write config.toml");
+        // The seeded config makes this app dir non-empty before its first run, so name it as
+        // fork history; otherwise migration admission refuses it as an unidentified import.
+        std::fs::write(
+            config_dir.join(".schema_lineage"),
+            "lineage = \"crasiak-fork\"\n",
+        )
+        .expect("write schema lineage marker");
 
         // Create default profile directory.
         std::fs::create_dir_all(config_dir.join("profiles").join("default"))

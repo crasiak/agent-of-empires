@@ -1077,6 +1077,9 @@ impl LiveCaptureWake {
 /// never see a frame torn across a retarget or budget change.
 #[derive(Debug)]
 pub(in crate::tui) struct CaptureFrame {
+    pub(in crate::tui) invalidates_cache: bool,
+    #[cfg(unix)]
+    revoked: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Target generation at capture time, compared against the worker's current one so a
     /// frame captured before a retarget is dropped instead of landing under the new view.
     pub(in crate::tui) generation: u64,
@@ -1090,9 +1093,220 @@ pub(in crate::tui) struct CaptureFrame {
 
 #[derive(Debug)]
 struct ClipboardFrame {
+    #[cfg(unix)]
+    revoked: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     generation: u64,
     target: String,
     text: String,
+}
+
+// Only these private pending messages retain channels. Their final drop stays off paint.
+struct PendingCapture {
+    frame: CaptureFrame,
+    #[cfg(unix)]
+    source: Option<std::sync::Arc<crate::tmux::vt::VtChannel>>,
+}
+
+struct PendingClipboard {
+    frame: ClipboardFrame,
+    #[cfg(unix)]
+    source: Option<std::sync::Arc<crate::tmux::vt::VtChannel>>,
+}
+
+#[derive(Default)]
+struct PendingPublications {
+    capture: Option<PendingCapture>,
+    clipboard: Option<PendingClipboard>,
+}
+
+struct PublicationGate {
+    pending: std::sync::Mutex<PendingPublications>,
+    changed: std::sync::Condvar,
+    /// The worker's destination snapshot; key and generation together identify a frame.
+    target: std::sync::Arc<std::sync::Mutex<std::sync::Arc<CaptureTarget>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    latest: std::sync::Arc<std::sync::Mutex<Option<CaptureFrame>>>,
+    clipboard: std::sync::Arc<std::sync::Mutex<Option<ClipboardFrame>>>,
+    wake: std::sync::Arc<tokio::sync::Notify>,
+}
+
+struct PublicationDrain<'a>(&'a PublicationGate);
+
+impl Drop for PublicationDrain<'_> {
+    fn drop(&mut self) {
+        let pending = {
+            let mut pending = self
+                .0
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            self.0
+                .stop
+                .store(true, std::sync::atomic::Ordering::Release);
+            std::mem::take(&mut *pending)
+        };
+        drop(pending);
+    }
+}
+
+#[cfg(all(test, unix))]
+type PublicationVerifier =
+    Box<dyn FnMut(&std::sync::Arc<crate::tmux::vt::VtChannel>) -> bool + Send>;
+#[cfg(all(test, unix))]
+type PublicationTest = (PublicationVerifier, std::sync::mpsc::Sender<()>);
+
+#[cfg(unix)]
+impl CaptureFrame {
+    fn refuse(&mut self) {
+        #[cfg(unix)]
+        {
+            self.revoked = None;
+        }
+        self.invalidates_cache = true;
+        self.content =
+            "Preview unavailable: retained pane identity changed or could not be verified".into();
+        self.cursor = None;
+    }
+}
+
+impl PublicationGate {
+    fn nudge(&self) {
+        let _pending = self.pending.lock().unwrap();
+        self.changed.notify_one();
+    }
+
+    fn queue_capture(&self, pending: PendingCapture) {
+        let replaced = {
+            let mut slot = self.pending.lock().unwrap();
+            if self.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                drop(slot);
+                return;
+            }
+            let replaced = slot.capture.replace(pending);
+            self.changed.notify_one();
+            replaced
+        };
+        drop(replaced);
+    }
+
+    fn queue_clipboard(&self, pending: PendingClipboard) {
+        let replaced = {
+            let mut slot = self.pending.lock().unwrap();
+            if self.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                drop(slot);
+                return;
+            }
+            let replaced = slot.clipboard.replace(pending);
+            self.changed.notify_one();
+            replaced
+        };
+        drop(replaced);
+    }
+
+    fn current(&self, target: &str, generation: u64) -> bool {
+        let current = lock_capture_target(&self.target);
+        current.key() == target
+            && current.generation == generation
+            && !self.stop.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn run(&self, #[cfg(all(test, unix))] mut test: Option<PublicationTest>) {
+        use std::sync::atomic::Ordering;
+        let _drain = PublicationDrain(self);
+        loop {
+            let (batch, stopped) = {
+                let mut pending = self.pending.lock().unwrap();
+                while pending.capture.is_none()
+                    && pending.clipboard.is_none()
+                    && !self.stop.load(Ordering::Relaxed)
+                {
+                    pending = self.changed.wait(pending).unwrap();
+                }
+                (
+                    std::mem::take(&mut *pending),
+                    self.stop.load(Ordering::Acquire),
+                )
+            };
+            if stopped {
+                // Stop and dequeue share the producer lock, leaving no late source behind.
+                drop(batch);
+                return;
+            }
+            let mut committed = false;
+            if let Some(pending) = batch.capture {
+                #[cfg(unix)]
+                let mut pending = pending;
+                if self.current(&pending.frame.target, pending.frame.generation) {
+                    #[cfg(unix)]
+                    if let Some(source) = pending.source.as_ref() {
+                        #[cfg(test)]
+                        let valid = match test.as_mut() {
+                            Some((verify, _)) => verify(source),
+                            None => source.validate_output(),
+                        };
+                        #[cfg(not(test))]
+                        let valid = source.validate_output();
+                        if valid {
+                            pending.frame.revoked = Some(source.revocation_token());
+                        } else {
+                            pending.frame.refuse();
+                        }
+                    }
+                    // Serialize the final generation check and ready commit with retarget.
+                    let target = lock_capture_target(&self.target);
+                    if target.key() == pending.frame.target
+                        && target.generation == pending.frame.generation
+                        && !self.stop.load(Ordering::Relaxed)
+                    {
+                        *self.latest.lock().unwrap() = Some(pending.frame);
+                        committed = true;
+                    }
+                }
+            }
+            if let Some(pending) = batch.clipboard {
+                #[cfg(unix)]
+                let mut pending = pending;
+                if self.current(&pending.frame.target, pending.frame.generation) {
+                    #[cfg(unix)]
+                    let valid = pending.source.as_ref().is_none_or(|source| {
+                        #[cfg(test)]
+                        let valid = match test.as_mut() {
+                            Some((verify, _)) => verify(source),
+                            None => source.validate_output(),
+                        };
+                        #[cfg(not(test))]
+                        let valid = source.validate_output();
+                        if valid {
+                            pending.frame.revoked = Some(source.revocation_token());
+                        }
+                        valid
+                    });
+                    #[cfg(not(unix))]
+                    let valid = true;
+                    let target = lock_capture_target(&self.target);
+                    if valid
+                        && target.key() == pending.frame.target
+                        && target.generation == pending.frame.generation
+                        && !self.stop.load(Ordering::Relaxed)
+                    {
+                        *self.clipboard.lock().unwrap() = Some(pending.frame);
+                        committed = true;
+                    }
+                }
+            }
+            // Ready commit is the release boundary, not a promise about later paint/lifetime.
+            {
+                let _target = lock_capture_target(&self.target);
+                if committed && !self.stop.load(Ordering::Relaxed) {
+                    self.wake.notify_one();
+                }
+            }
+            #[cfg(all(test, unix))]
+            if let Some((_, done)) = test.as_ref() {
+                let _ = done.send(());
+            }
+        }
+    }
 }
 
 /// An immutable capture destination. A recovered agent uses only its receipt pane;
@@ -1181,21 +1395,36 @@ pub(in crate::tui) struct LiveCaptureWorker {
     /// serve as a heartbeat because idle content is deduplicated, so render watches this
     /// counter and replaces a worker that stops advancing.
     cycles: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    publication: std::sync::Arc<PublicationGate>,
+    #[cfg(test)]
+    publication_thread: Option<std::thread::JoinHandle<()>>,
     #[cfg(test)]
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for LiveCaptureWorker {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        {
+            let _target = lock_capture_target(&self.thread_target);
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         // Wake the worker so it sees `stop` and exits now rather than after
         // its current inter-capture sleep.
         self.nudge();
+        self.publication.nudge();
         #[cfg(test)]
         if let Some(thread) = self.thread.take() {
             if let Err(panic) = thread.join() {
                 // Preserve the original test panic instead of aborting on a
                 // second panic from cleanup.
+                if !std::thread::panicking() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+        }
+        #[cfg(test)]
+        if let Some(thread) = self.publication_thread.take() {
+            if let Err(panic) = thread.join() {
                 if !std::thread::panicking() {
                     std::panic::resume_unwind(panic);
                 }
@@ -1210,20 +1439,9 @@ const PANE_COUNT_PROBE_MS: u64 = 1_000;
 /// Use the composite preview only for an unzoomed split window.
 /// Missing or malformed observations retain the single-pane transport.
 fn probe_pane_count(name: &str, deadline: &crate::tmux::TmuxCommandDeadline) -> u16 {
-    let mut command = crate::tmux::tmux_command();
-    command.args([
-        "display-message",
-        "-p",
-        "-t",
-        &format!("={name}:^"),
-        "-F",
-        "#{window_panes} #{window_zoomed_flag}",
-    ]);
-    let out = deadline
-        .run(&mut command)
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok());
+    let out = crate::tmux::Session::from_name(name)
+        .pane_format("#{window_panes} #{window_zoomed_flag}", deadline)
+        .ok();
     let Some(out) = out else { return 1 };
     let mut fields = out.split_whitespace();
     let count: u16 = fields.next().and_then(|f| f.parse().ok()).unwrap_or(1);
@@ -1246,6 +1464,14 @@ fn capture_composited(
     let session = crate::tmux::Session::from_name(name);
     match session.capture_window_composited_with_cursor_with_deadline(lines, deadline) {
         Ok((content, cursor)) => (Some(content), cursor),
+        Err(error) if crate::tmux::is_agent_pane_unavailable(&error) => {
+            let label = if crate::tmux::is_agent_pane_refusal(&error) {
+                "Preview refused"
+            } else {
+                "Preview unavailable"
+            };
+            (Some(format!("{label}: {error:#}")), None)
+        }
         Err(_) if forward_empty => (Some(String::new()), None),
         Err(_) => (None, None),
     }
@@ -1338,6 +1564,19 @@ fn capture_composited_over_grid(
     )
 }
 
+fn guarded_capture_wait_ms(guarded: bool, configured_ms: u64, elapsed_ms: Option<u64>) -> u64 {
+    if !guarded {
+        return 0;
+    }
+    elapsed_ms
+        .map(|elapsed| {
+            configured_ms
+                .max(crate::tmux::GUARDED_PREVIEW_INTERVAL_MS)
+                .saturating_sub(elapsed)
+        })
+        .unwrap_or(0)
+}
+
 /// The default capture transport: one `capture-pane` fork that folds in the
 /// cursor probe. Shared by the worker's non-VT path on all platforms.
 fn capture_via_tmux(
@@ -1349,6 +1588,14 @@ fn capture_via_tmux(
     let session = crate::tmux::Session::from_name(&target.session);
     match session.capture_pane_with_cursor_with_deadline(lines, target.pane.as_deref(), deadline) {
         Ok((content, cur)) => (Some(content), cur),
+        Err(error) if crate::tmux::is_agent_pane_unavailable(&error) => {
+            let label = if crate::tmux::is_agent_pane_refusal(&error) {
+                "Preview refused"
+            } else {
+                "Preview unavailable"
+            };
+            (Some(format!("{label}: {error:#}")), None)
+        }
         Err(_) if forward_empty && target.pane.is_none() => (Some(String::new()), None),
         Err(_) => (None, None),
     }
@@ -1390,6 +1637,24 @@ impl LiveCaptureWorker {
             None,
             #[cfg(test)]
             None,
+            #[cfg(all(test, unix))]
+            None,
+        )
+    }
+
+    #[cfg(all(test, unix))]
+    pub(in crate::tui) fn spawn_with_publication_for_test(
+        verify: impl FnMut(&std::sync::Arc<crate::tmux::vt::VtChannel>) -> bool + Send + 'static,
+    ) -> (Self, std::sync::mpsc::Receiver<()>) {
+        let (done, ready) = channel();
+        (
+            Self::spawn_inner(
+                std::sync::Arc::new(tokio::sync::Notify::new()),
+                Some(Box::new(|| (None, None))),
+                None,
+                Some((Box::new(verify), done)),
+            ),
+            ready,
         )
     }
 
@@ -1400,7 +1665,13 @@ impl LiveCaptureWorker {
     ) -> (Self, std::sync::mpsc::Receiver<(u64, usize)>) {
         let (tx, rx) = std::sync::mpsc::channel();
         (
-            Self::spawn_inner(wake, Some(Box::new(capture)), Some(tx)),
+            Self::spawn_inner(
+                wake,
+                Some(Box::new(capture)),
+                Some(tx),
+                #[cfg(unix)]
+                None,
+            ),
             rx,
         )
     }
@@ -1409,6 +1680,7 @@ impl LiveCaptureWorker {
         wake: std::sync::Arc<tokio::sync::Notify>,
         #[cfg(test)] mut test_capture: Option<TestCapture>,
         #[cfg(test)] cycle_done: Option<std::sync::mpsc::Sender<(u64, usize)>>,
+        #[cfg(all(test, unix))] publication_test: Option<PublicationTest>,
     ) -> Self {
         #[cfg(test)]
         let scripted_capture = test_capture.is_some();
@@ -1436,14 +1708,31 @@ impl LiveCaptureWorker {
         let cycles = Arc::new(AtomicU64::new(0));
         let cycles_cell = cycles.clone();
         let lines_cell = capture_lines.clone();
-        let slot = latest.clone();
         let target_cell = thread_target.clone();
+        let publication = Arc::new(PublicationGate {
+            pending: Mutex::new(PendingPublications::default()),
+            changed: Condvar::new(),
+            target: thread_target.clone(),
+            stop: stop.clone(),
+            latest: latest.clone(),
+            clipboard: clipboard.clone(),
+            wake,
+        });
+        let gate = publication.clone();
+        let publication_thread = std::thread::spawn(move || {
+            gate.run(
+                #[cfg(all(test, unix))]
+                publication_test,
+            )
+        });
+        #[cfg(not(test))]
+        drop(publication_thread);
+        let producer_gate = publication.clone();
         let interval_cell = interval_ms.clone();
         let live_cell = live.clone();
         let forward_empty_cell = forward_empty.clone();
         let nudge_thread = nudge.clone();
         let stop_flag = stop.clone();
-        let clipboard_cell = clipboard.clone();
         #[cfg(unix)]
         let vt_enabled_cell = vt_enabled.clone();
         #[cfg(unix)]
@@ -1453,6 +1742,8 @@ impl LiveCaptureWorker {
         let thread = std::thread::spawn(move || {
             let mut last_generation = 0;
             let mut observed_wake = 0;
+            let mut classification = crate::tmux::PreviewClassification::default();
+            let mut last_guarded_capture: Option<std::time::Instant> = None;
 
             #[cfg(unix)]
             let mut next_authoritative_capture: Option<std::time::Instant> = None;
@@ -1469,11 +1760,8 @@ impl LiveCaptureWorker {
             // debounce, for its latency cap. `None` whenever nothing is pending; cleared on
             // publish, on retarget, and when a cycle ends with nothing deferred.
             let mut pending_since: Option<std::time::Instant> = None;
-            // Render the live preview from an in-process vt100 grid fed by `tmux pipe-pane`
-            // (and, on tmux 3.8+, route input back through the same socket) instead of
-            // scraping `capture-pane` and forking `send-keys` per keystroke. Default on;
-            // `[tmux] vt_live` turns it off via `vt_enabled_cell`, re-read every cycle. A
-            // pane that cannot arm a channel falls back to capture.
+            // Bound agents stream verified output only; their input stays on tmux.
+            // Ineligible panes and disabled VT use guarded capture.
             #[cfg(unix)]
             let mut vt_source: Option<std::sync::Arc<crate::tmux::vt::VtChannel>> = None;
             #[cfg(unix)]
@@ -1557,6 +1845,8 @@ impl LiveCaptureWorker {
                 // name unchanged.
                 if last_generation != generation_now {
                     last_generation = generation_now;
+                    classification = crate::tmux::PreviewClassification::default();
+                    last_guarded_capture = None;
                     last_captured = None;
                     last_published_budget = 0;
                     last_published_cursor = None;
@@ -1585,6 +1875,18 @@ impl LiveCaptureWorker {
                     last_pane_probe = None;
                     composite_layout = None;
                 }
+                let now = std::time::Instant::now();
+                if !scripted_capture
+                    && !name.is_empty()
+                    && classification.retry_due(now, interval_cell.load(Ordering::Relaxed))
+                {
+                    let result = crate::tmux::Session::from_name(&name)
+                        .is_bound_agent_preview(&command_deadline)
+                        .ok();
+                    classification.observe(now, result);
+                }
+                let guarded_preview =
+                    !scripted_capture && !name.is_empty() && classification.guarded();
                 // Adopt finished arms before the enable checks below so a
                 // setting toggled off meanwhile tears the channel down at once.
                 #[cfg(unix)]
@@ -1627,6 +1929,7 @@ impl LiveCaptureWorker {
                 #[cfg(unix)]
                 let clipboard_capture_enabled = !pinned
                     && !scripted_capture
+                    && !guarded_preview
                     && clipboard_capture_enabled_cell.load(Ordering::Relaxed);
                 // The throttle resets even when no channel is armed (a failed
                 // arm attempt), so re-enabling always arms on the next cycle.
@@ -1653,7 +1956,25 @@ impl LiveCaptureWorker {
                     osc52_seen = 0;
                     last_osc52_arm = None;
                 }
-                if lines > 0 && !name.is_empty() {
+                #[cfg(unix)]
+                let guarded_capture = guarded_preview && vt_source.is_none();
+                #[cfg(not(unix))]
+                let guarded_capture = guarded_preview;
+                let capture_floor = interval_cell
+                    .load(Ordering::Relaxed)
+                    .max(crate::tmux::GUARDED_PREVIEW_INTERVAL_MS);
+                let capture_wait = guarded_capture_wait_ms(
+                    guarded_capture,
+                    interval_cell.load(Ordering::Relaxed),
+                    last_guarded_capture.map(|at| at.elapsed().as_millis() as u64),
+                );
+                if capture_wait > 0 {
+                    defer_wait_ms = Some(capture_wait);
+                }
+                if lines > 0 && !name.is_empty() && capture_wait == 0 {
+                    if guarded_preview {
+                        last_guarded_capture = Some(std::time::Instant::now());
+                    }
                     let forward_empty_policy = forward_empty_cell.load(Ordering::Relaxed);
                     // Keep a lazy count of the target window's panes so a hand-made split
                     // stops being invisible: one tiny fork every couple of seconds.
@@ -1784,11 +2105,11 @@ impl LiveCaptureWorker {
                                 },
                             ));
                         }
-                        // A channel whose forwarder disconnected stops updating its grid,
-                        // so drop it and fall back to capture for this pane; the throttle
-                        // re-arms after `VT_REARM_INTERVAL` (a session restart reuses the
-                        // name) without thrashing on a permanently broken pane.
-                        if vt_source.as_ref().is_some_and(|v| !v.is_alive()) {
+                        // A broken pipe can retry for the same verified target. Identity
+                        // loss keeps the refused channel, never a name-based replacement.
+                        if vt_source.as_ref().is_some_and(|v| {
+                            !v.is_alive() && v.validate_output_with_deadline(&command_deadline)
+                        }) {
                             shutdown_vt_source(&mut vt_source, &command_deadline);
                             vt_source_lease = None;
                             next_authoritative_capture = None;
@@ -1865,6 +2186,17 @@ impl LiveCaptureWorker {
                     } else {
                         capture_via_tmux(&target, lines, forward_empty, &command_deadline)
                     };
+                    #[cfg(unix)]
+                    let source_valid = vt_source.as_ref().is_none_or(|source| {
+                        source.validate_output_with_deadline(&command_deadline)
+                    });
+                    #[cfg(unix)]
+                    let (capture, cursor_now) = if source_valid {
+                        (capture, cursor_now)
+                    } else {
+                        clipboard_now = None;
+                        (Some("Preview unavailable: retained pane identity changed or could not be verified".into()), None)
+                    };
                     // Chunk-arrival timing for the repaint-quiescence debounce, only while
                     // sampling a live VT grid; `None` on the capture fallback and non-unix,
                     // which leaves pacing to the publish floor.
@@ -1882,14 +2214,17 @@ impl LiveCaptureWorker {
                     // clipboard (#2420).
                     if still_current {
                         if let Some(text) = clipboard_now {
-                            if let Ok(mut guard) = clipboard_cell.lock() {
-                                *guard = Some(ClipboardFrame {
+                            producer_gate.queue_clipboard(PendingClipboard {
+                                #[cfg(unix)]
+                                source: vt_source.clone(),
+                                frame: ClipboardFrame {
+                                    #[cfg(unix)]
+                                    revoked: None,
                                     generation: generation_now,
                                     target: target.key().to_owned(),
                                     text,
-                                });
-                            }
-                            wake.notify_one();
+                                },
+                            });
                         }
                     }
                     if let Some(content) = capture {
@@ -1911,13 +2246,19 @@ impl LiveCaptureWorker {
                             {
                                 let since =
                                     last_published_at.map(|t| t.elapsed().as_millis() as u64);
-                                let floor = publish_floor_wait_ms(since);
+                                let refused = content.starts_with("Preview refused:")
+                                    || content.starts_with("Preview unavailable:");
+                                let floor = if refused {
+                                    0
+                                } else {
+                                    publish_floor_wait_ms(since)
+                                };
                                 // Repaint-quiescence debounce (VT path only): hold a
                                 // changed frame while output streams back-to-back so a
                                 // multi-chunk clear-then-reprint publishes once settled
                                 // (#2903). A lone chunk reports not-streaming and never
                                 // waits, preserving the #2822 echo path.
-                                let debounce = match vt_timing {
+                                let debounce = match vt_timing.filter(|_| !refused) {
                                     Some((since_last_chunk, gap)) => {
                                         let streaming = gap < SAMPLE_QUIESCENCE_MS;
                                         let held = pending_since
@@ -1940,15 +2281,20 @@ impl LiveCaptureWorker {
                                             "preview: published a frame carrying OSC 8"
                                         );
                                     }
-                                    if let Ok(mut guard) = slot.lock() {
-                                        *guard = Some(CaptureFrame {
+                                    producer_gate.queue_capture(PendingCapture {
+                                        #[cfg(unix)]
+                                        source: vt_source.clone().filter(|_| source_valid),
+                                        frame: CaptureFrame {
+                                            invalidates_cache: refused,
+                                            #[cfg(unix)]
+                                            revoked: None,
                                             generation: generation_now,
                                             target: target.key().to_owned(),
                                             budget: lines,
                                             content: content.clone(),
                                             cursor: cursor_now,
-                                        });
-                                    }
+                                        },
+                                    });
                                     last_captured = Some(content);
                                     last_published_budget = lines;
                                     last_published_cursor = cursor_now;
@@ -1962,7 +2308,6 @@ impl LiveCaptureWorker {
                                             "preview: first frame after retarget"
                                         );
                                     }
-                                    wake.notify_one();
                                 } else {
                                     // Held by the floor or the debounce: defer, don't
                                     // drop. `last_captured` stays stale so the next cycle
@@ -2022,6 +2367,8 @@ impl LiveCaptureWorker {
                 let vt_active = false;
                 let ms = if vt_active {
                     LIVE_CAPTURE_INTERVAL_FAST_MS
+                } else if guarded_preview {
+                    capture_floor
                 } else {
                     interval_cell.load(Ordering::Relaxed)
                 };
@@ -2080,6 +2427,9 @@ impl LiveCaptureWorker {
             vt_lease,
             clipboard_capture_enabled,
             cycles,
+            publication,
+            #[cfg(test)]
+            publication_thread: Some(publication_thread),
             #[cfg(test)]
             thread: Some(thread),
         }
@@ -2171,19 +2521,26 @@ impl LiveCaptureWorker {
         if self.target.session == session && self.target.pane.as_ref() == pane {
             return false;
         }
-        self.target = std::sync::Arc::new(CaptureTarget {
+        let next = std::sync::Arc::new(CaptureTarget {
             session: session.to_owned(),
             pane: pane.cloned(),
             generation: self.target.generation.wrapping_add(1),
         });
-        if let Ok(mut latest) = self.latest.lock() {
-            *latest = None;
+        self.target = next.clone();
+        {
+            // Clear the mailboxes under the destination lock: the publication gate commits
+            // under the same lock, so no old-generation frame can land after the clear.
+            let mut current = lock_capture_target(&self.thread_target);
+            *current = next;
+            if let Ok(mut latest) = self.latest.lock() {
+                *latest = None;
+            }
+            if let Ok(mut clipboard) = self.clipboard.lock() {
+                *clipboard = None;
+            }
         }
-        if let Ok(mut clipboard) = self.clipboard.lock() {
-            *clipboard = None;
-        }
-        *lock_capture_target(&self.thread_target) = self.target.clone();
         self.nudge();
+        self.publication.nudge();
         true
     }
 
@@ -2230,7 +2587,20 @@ impl LiveCaptureWorker {
     /// Take the newest frame since the last call, or `None` when nothing new arrived, in
     /// which case the render loop keeps the current preview.
     pub(in crate::tui) fn take_latest(&self) -> Option<CaptureFrame> {
-        self.latest.lock().ok().and_then(|mut guard| guard.take())
+        let frame = self.latest.lock().ok()?.take()?;
+        #[cfg(unix)]
+        let frame = {
+            let mut frame = frame;
+            if frame
+                .revoked
+                .as_ref()
+                .is_some_and(|revoked| revoked.load(std::sync::atomic::Ordering::Acquire))
+            {
+                frame.refuse();
+            }
+            frame
+        };
+        Some(frame)
     }
 
     /// Snapshot of the worker's cycle counter for render-side stall detection. Publication
@@ -2257,6 +2627,14 @@ impl LiveCaptureWorker {
     /// emitted since the last call, if any.
     pub(in crate::tui) fn take_agent_clipboard(&self) -> Option<String> {
         let frame = self.clipboard.lock().ok()?.take()?;
+        #[cfg(unix)]
+        if frame
+            .revoked
+            .as_ref()
+            .is_some_and(|revoked| revoked.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return None;
+        }
         self.capture_identity_is_current(&frame.target, frame.generation)
             .then_some(frame.text)
     }
@@ -2265,6 +2643,84 @@ impl LiveCaptureWorker {
     #[cfg(test)]
     pub(in crate::tui) fn current_generation_for_test(&self) -> u64 {
         self.target.generation
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn stop_for_test(&mut self) {
+        {
+            let _target = lock_capture_target(&self.thread_target);
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.nudge();
+        self.publication.nudge();
+        if let Some(thread) = self.thread.take() {
+            thread.join().expect("capture worker must stop cleanly");
+        }
+        if let Some(thread) = self.publication_thread.take() {
+            thread.join().expect("publication gate must stop cleanly");
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(in crate::tui) fn queue_source_for_test(
+        &self,
+        source: std::sync::Arc<crate::tmux::vt::VtChannel>,
+        content: &str,
+        clipboard: &str,
+    ) {
+        let target = self.target.key().to_owned();
+        let generation = self.current_generation_for_test();
+        let mut pending = self.publication.pending.lock().unwrap();
+        pending.capture = Some(PendingCapture {
+            source: Some(source.clone()),
+            frame: CaptureFrame {
+                revoked: None,
+                invalidates_cache: false,
+                generation,
+                target: target.clone(),
+                budget: 200,
+                content: content.into(),
+                cursor: None,
+            },
+        });
+        pending.clipboard = Some(PendingClipboard {
+            source: Some(source),
+            frame: ClipboardFrame {
+                revoked: None,
+                generation,
+                target,
+                text: clipboard.into(),
+            },
+        });
+        self.publication.changed.notify_one();
+    }
+
+    /// Hand-publish a frame into the mailbox for consumer-side tests.
+    #[cfg(test)]
+    pub(in crate::tui) fn inject_frame_for_test(&self, budget: usize, content: &str) {
+        self.inject_frame_with_cursor_for_test(budget, content, None);
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn inject_frame_with_cursor_for_test(
+        &self,
+        budget: usize,
+        content: &str,
+        cursor: Option<crate::tmux::PaneCursor>,
+    ) {
+        if let Ok(mut latest) = self.latest.lock() {
+            *latest = Some(CaptureFrame {
+                invalidates_cache: content.starts_with("Preview refused:")
+                    || content.starts_with("Preview unavailable:"),
+                #[cfg(unix)]
+                revoked: None,
+                generation: self.current_generation_for_test(),
+                target: self.target.key().to_owned(),
+                budget,
+                content: content.to_string(),
+                cursor,
+            });
+        }
     }
 }
 
@@ -2392,9 +2848,6 @@ fn dispatch_via_fork(
         TmuxAction::HexBytes(bytes) => pane.send_raw_bytes(bytes),
         TmuxAction::Paste(text) => pane.paste(text),
         TmuxAction::Resize { cols, rows } => {
-            // tmux checks ownership in the same command queue as the resize; the worker's
-            // earlier heartbeat check only filters stale batches and cannot authorize a
-            // later subprocess.
             let owner = resize_owner
                 .ok_or_else(|| anyhow::anyhow!("live-send resize has no owner token"))?;
             let resized = match pinned {
@@ -2900,6 +3353,21 @@ mod tests {
     // chord-list tests below cover the configurable exit path.
 
     #[test]
+    fn guarded_capture_cannot_be_accelerated_by_input_wakes() {
+        let mut last = None;
+        let mut captured = Vec::new();
+        for now in (0_u64..=700).step_by(25) {
+            if guarded_capture_wait_ms(true, 25, last.map(|at| now - at)) == 0 {
+                captured.push(now);
+                last = Some(now);
+            }
+        }
+        assert_eq!(captured, [0, 300, 600]);
+        assert_eq!(guarded_capture_wait_ms(true, 1_000, Some(300)), 700);
+        assert_eq!(guarded_capture_wait_ms(false, 1_000, Some(1)), 0);
+    }
+
+    #[test]
     fn chord_matching_is_exact_with_ctrl_case_folding() {
         let ctrl_q = parse_chord("C-q").unwrap();
         let leader = parse_chord(DEFAULT_LEADER).unwrap();
@@ -3283,6 +3751,156 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn queued_agent_frame_and_clipboard_refuse_a_changed_binding() {
+        use crate::tmux::test_helpers::require_tmux;
+        require_tmux!();
+        let dir = tempfile::tempdir().unwrap();
+        let (guard, source) = crate::tmux::vt::bound_output_for_test(dir.path());
+        let retained = std::sync::Arc::as_ptr(&source) as usize;
+        let (entered, dequeued) = channel();
+        let (release, resume) = channel();
+        let mut first = true;
+        let (mut worker, ready) = LiveCaptureWorker::spawn_with_publication_for_test(move |source| {
+            assert_eq!(std::sync::Arc::as_ptr(source) as usize, retained);
+            if first {
+                first = false;
+                entered.send(()).unwrap();
+                resume
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            }
+            source.validate_output()
+        });
+        worker.set_target(guard.name(), None);
+        worker.queue_source_for_test(
+            source.clone(),
+            "queued-original-frame",
+            "queued-original-copy",
+        );
+        dequeued
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(worker.take_latest().is_none());
+        assert!(worker.take_agent_clipboard().is_none());
+        assert!(crate::tmux::tmux_command()
+            .args([
+                "set-option",
+                "-t",
+                guard.name(),
+                "@aoe_agent_pane",
+                "changed-receipt"
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        release.send(()).unwrap();
+        ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let frame = worker.take_latest().unwrap();
+        assert!(frame.invalidates_cache);
+        assert!(frame.content.starts_with("Preview unavailable:"));
+        assert!(!frame.content.contains("queued-original-frame"));
+        assert!(worker.frame_is_current(&frame));
+        assert!(worker.take_agent_clipboard().is_none());
+        assert!(!source.is_alive());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_gate_retains_exact_sources_and_drains_on_stop() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        let timeout = Duration::from_secs(5);
+        let dir = tempfile::tempdir().unwrap();
+        let (original, _) = crate::tmux::vt::dummy_channel_with_input(
+            "aoe_test_gate_original",
+            &dir.path().join("original"),
+            false,
+        );
+        let (newer, _) = crate::tmux::vt::dummy_channel_with_input(
+            "aoe_test_gate_newer",
+            &dir.path().join("newer"),
+            false,
+        );
+        let original_ptr = Arc::as_ptr(&original) as usize;
+        let newer_ptr = Arc::as_ptr(&newer) as usize;
+        let original_weak = Arc::downgrade(&original);
+        let newer_weak = Arc::downgrade(&newer);
+        let revoked = original.revocation_token();
+        let (entered, dequeued) = channel();
+        let (release, resume) = channel();
+        let (mut worker, ready) =
+            LiveCaptureWorker::spawn_with_publication_for_test(move |source| {
+                entered.send(Arc::as_ptr(source) as usize).unwrap();
+                resume.recv_timeout(timeout).unwrap()
+            });
+        worker.set_target("a", None);
+        worker.queue_source_for_test(original.clone(), "released-original", "copy-original");
+        assert_eq!(dequeued.recv_timeout(timeout).unwrap(), original_ptr);
+        worker.queue_source_for_test(newer.clone(), "overwritten-pending", "overwritten-copy");
+        worker.queue_source_for_test(newer.clone(), "newer-unverified", "copy-newer");
+        assert!(worker.take_latest().is_none());
+        assert!(worker.take_agent_clipboard().is_none());
+        release.send(true).unwrap();
+        assert_eq!(dequeued.recv_timeout(timeout).unwrap(), original_ptr);
+        release.send(true).unwrap();
+        ready.recv_timeout(timeout).unwrap();
+        assert_eq!(dequeued.recv_timeout(timeout).unwrap(), newer_ptr);
+        let frame = worker.take_latest().unwrap();
+        assert_eq!(frame.content, "released-original");
+        assert_eq!(
+            worker.take_agent_clipboard().as_deref(),
+            Some("copy-original")
+        );
+        worker.restore_latest(frame);
+        revoked.store(true, std::sync::atomic::Ordering::Release);
+        let refused = worker.take_latest().unwrap();
+        assert!(
+            refused.invalidates_cache,
+            "restored ready bytes honor sticky revocation"
+        );
+        assert!(refused.content.starts_with("Preview unavailable:"));
+        worker.set_target("b", None);
+        worker.set_target("a", None);
+        release.send(true).unwrap();
+        ready.recv_timeout(timeout).unwrap();
+        assert!(
+            worker.take_latest().is_none(),
+            "ABA rejects an in-flight verified frame"
+        );
+        assert!(worker.take_agent_clipboard().is_none());
+        worker.queue_source_for_test(original, "stopping-inflight", "stopping-copy");
+        assert_eq!(dequeued.recv_timeout(timeout).unwrap(), original_ptr);
+        worker.queue_source_for_test(newer, "stopping-pending", "pending-copy");
+        worker
+            .stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        worker.publication.nudge();
+        release.send(true).unwrap();
+        worker.stop_for_test();
+        assert!(worker.take_latest().is_none());
+        assert!(worker.take_agent_clipboard().is_none());
+        assert!(original_weak.upgrade().is_none());
+        assert!(
+            newer_weak.upgrade().is_none(),
+            "stop drains source-owning pending slots"
+        );
+        assert!(worker.publication.pending.lock().unwrap().capture.is_none());
+        assert!(worker
+            .publication
+            .pending
+            .lock()
+            .unwrap()
+            .clipboard
+            .is_none());
+    }
+
+    #[test]
     fn retarget_invalidates_capture_and_clipboard_mailboxes() {
         // Swapping the target must clear any queued capture so the render
         // never applies the previous pane's bytes under the new view.
@@ -3290,6 +3908,9 @@ mod tests {
         worker.set_capture_lines(40);
         if let Ok(mut latest) = worker.latest.lock() {
             *latest = Some(CaptureFrame {
+                invalidates_cache: false,
+                #[cfg(unix)]
+                revoked: None,
                 generation: 0,
                 target: String::new(),
                 budget: 40,
@@ -3306,6 +3927,8 @@ mod tests {
         let generation = worker.current_generation_for_test();
         if let Ok(mut clipboard) = worker.clipboard.lock() {
             *clipboard = Some(ClipboardFrame {
+                #[cfg(unix)]
+                revoked: None,
                 generation: generation.wrapping_sub(1),
                 target: String::new(),
                 text: "stale secret".to_string(),
@@ -3318,6 +3941,8 @@ mod tests {
 
         if let Ok(mut clipboard) = worker.clipboard.lock() {
             *clipboard = Some(ClipboardFrame {
+                #[cfg(unix)]
+                revoked: None,
                 generation,
                 target: "aoe_test_capture_new_target".to_string(),
                 text: "current copy".to_string(),
@@ -3327,6 +3952,53 @@ mod tests {
             worker.take_agent_clipboard().as_deref(),
             Some("current copy"),
         );
+    }
+
+    #[test]
+    fn agent_preview_deadlines_publish_unavailable_without_cursor() {
+        let name = format!("{}unavailable_fixture", crate::tmux::SESSION_PREFIX);
+        let target = CaptureTarget {
+            session: name.clone(),
+            ..CaptureTarget::default()
+        };
+        for forward_empty in [false, true] {
+            let spent = crate::tmux::TmuxCommandDeadline::until(std::time::Instant::now());
+            for (frame, cursor) in [
+                capture_via_tmux(&target, 20, forward_empty, &spent),
+                capture_composited(&name, 20, forward_empty, &spent),
+            ] {
+                let frame = frame.expect("unavailable agent preview must replace stale content");
+                assert!(frame.starts_with("Preview unavailable:"), "{frame}");
+                assert!(frame.contains("deadline"));
+                assert!(!frame.contains("restart"));
+                assert!(cursor.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn auxiliary_preview_deadlines_keep_their_empty_frame_policy() {
+        for prefix in [
+            crate::tmux::TERMINAL_PREFIX,
+            crate::tmux::CONTAINER_TERMINAL_PREFIX,
+            crate::tmux::TOOL_PREFIX,
+        ] {
+            let name = format!("{prefix}unavailable_fixture");
+            let target = CaptureTarget {
+                session: name.clone(),
+                ..CaptureTarget::default()
+            };
+            for forward_empty in [false, true] {
+                let spent = crate::tmux::TmuxCommandDeadline::until(std::time::Instant::now());
+                for (frame, cursor) in [
+                    capture_via_tmux(&target, 20, forward_empty, &spent),
+                    capture_composited(&name, 20, forward_empty, &spent),
+                ] {
+                    assert_eq!(frame, forward_empty.then(String::new), "{name}");
+                    assert!(cursor.is_none());
+                }
+            }
+        }
     }
 
     #[test]

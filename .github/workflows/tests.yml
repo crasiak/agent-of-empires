@@ -22,8 +22,7 @@ env:
   # Killswitch: repo variable RUNS_ON_DISABLED=true sends RunsOn jobs to
   # GitHub-hosted runners and keeps kache off AWS (e.g. during an AWS outage).
   RUNS_ON_DISABLED: ${{ vars.RUNS_ON_DISABLED }}
-  # .cargo/config.toml caps jobs at 4 for shared dev machines; CI runners are
-  # single-tenant, so use every vCPU.
+  # Use every vCPU unless a leg sets a memory bound below.
   CARGO_BUILD_JOBS: default
 
 permissions:
@@ -75,6 +74,9 @@ jobs:
       contents: read
       id-token: write
     env:
+      # Hosted 16 GiB runners cannot fit concurrent root lib/test compilers.
+      # Keep larger RunsOn runners and the smaller bare-core leg unchanged.
+      CARGO_BUILD_JOBS: ${{ (matrix.leg == 'core-rest' || matrix.leg == 'web-e2e') && (github.event.pull_request.head.repo.fork || github.repository != 'agent-of-empires/agent-of-empires' || vars.RUNS_ON_DISABLED == 'true') && '1' || 'default' }}
       # A missing required tool (tmux, node, jq, python3, curl, perl, ACP shim,
       # aoe-agent adapter) fails its test instead of skipping it. Every leg
       # installs or provides the first four below; the ACP shim and adapter deps
@@ -298,9 +300,9 @@ jobs:
           # Lib tests first, as in the web-e2e build. It stays in this step so
           # build.rs never runs without the stubs.
           if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
-            cargo nextest run --lib --no-run
+            python3 .github/scripts/nix-build-diagnostics.py cargo nextest run --lib --no-run
           fi
-          cargo nextest run --no-run
+          python3 .github/scripts/nix-build-diagnostics.py cargo nextest run --no-run
       - name: Cargo test (default features, everything except e2e)
         if: matrix.leg == 'core-rest' && github.event_name != 'push'
         # Echo the temp root so a silently-dropped TMPDIR is visible in the log

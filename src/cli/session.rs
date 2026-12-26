@@ -2110,7 +2110,7 @@ async fn capture_session(profile: &str, args: CaptureArgs) -> Result<()> {
         );
     }
 
-    let tmux_session = crate::tmux::Session::new(&inst.id, &inst.title)?;
+    let tmux_session = inst.tmux_session()?;
 
     let (content, status) = if !tmux_session.exists() {
         (String::new(), "stopped".to_string())

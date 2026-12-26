@@ -1497,6 +1497,7 @@ mod tests {
                 .success());
             let _cleanup = TmuxTestSession::from_name(session.name());
             let pane = only_pane_id(session.name());
+            crate::tmux::test_helpers::bind_agent_pane(session.name(), &pane);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while !shows(&pane, "for shortcuts") {
                 assert!(
@@ -1685,6 +1686,7 @@ blocked_markers = ["reached the concurrent session limit"]
             .success());
         let _cleanup = TmuxTestSession::from_name(session.name());
         let pane = only_pane_id(session.name());
+        crate::tmux::test_helpers::bind_agent_pane(session.name(), &pane);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !session
             .try_capture_pane_in(&pane, 0)
@@ -1717,34 +1719,47 @@ blocked_markers = ["reached the concurrent session limit"]
             return;
         }
         let _guard = crate::session::test_support::isolate_app_dir();
-        // (case, tool, readiness captures that fail, replaced after its capture, want)
-        for (case, tool, failures, replaced, want) in [
+        #[derive(Clone, Copy, PartialEq)]
+        enum AfterCapture {
+            Keep,
+            Repaint,
+            Respawn,
+        }
+        // (case, tool, capture failures, post-capture change, want)
+        for (case, tool, failures, after, want) in [
             (
-                "draft-then-replaced",
+                "draft-then-repainted",
                 "claude",
                 0,
-                true,
+                AfterCapture::Repaint,
                 PaneReadiness::Drafted,
+            ),
+            (
+                "draft-then-respawned",
+                "claude",
+                0,
+                AfterCapture::Respawn,
+                PaneReadiness::Unreadable,
             ),
             (
                 "first-capture-fails",
                 "claude",
                 1,
-                false,
+                AfterCapture::Keep,
                 PaneReadiness::Drafted,
             ),
             (
                 "both-captures-fail",
                 "claude",
                 2,
-                false,
+                AfterCapture::Keep,
                 PaneReadiness::Unreadable,
             ),
             (
                 "no-rules-both-fail",
                 "no-manifest-agent",
                 2,
-                false,
+                AfterCapture::Keep,
                 PaneReadiness::NoPromptRule,
             ),
         ] {
@@ -1767,6 +1782,7 @@ blocked_markers = ["reached the concurrent session limit"]
                 .success());
             let _cleanup = TmuxTestSession::from_name(session.name());
             let pane = only_pane_id(session.name());
+            crate::tmux::test_helpers::bind_agent_pane(session.name(), &pane);
             let shows = |text: &str| {
                 session
                     .try_capture_pane_in(&pane, 0)
@@ -1788,32 +1804,60 @@ blocked_markers = ["reached the concurrent session limit"]
             wait_until_shown("❯ half typed");
 
             crate::tmux::test_helpers::fail_screen_captures(&pane, failures);
-            if replaced {
-                // After the capture, the pane is replaced by a screen with no input box.
+            if after != AfterCapture::Keep {
                 let replaced = pane.clone();
+                let original_pid = crate::tmux::test_helpers::pane_field(&pane, "#{pane_pid}");
                 crate::tmux::test_helpers::on_screen_captured(&pane, move || {
-                    assert!(crate::tmux::tmux_command()
-                        .args([
-                            "respawn-pane",
-                            "-k",
-                            "-t",
-                            &replaced,
-                            "printf 'another screen\\n'; exec cat",
-                        ])
-                        .status()
-                        .unwrap()
-                        .success());
+                    if after == AfterCapture::Respawn {
+                        assert!(crate::tmux::tmux_command()
+                            .args([
+                                "respawn-pane",
+                                "-k",
+                                "-t",
+                                &replaced,
+                                "printf 'another screen\\n'; exec cat",
+                            ])
+                            .status()
+                            .unwrap()
+                            .success());
+                    } else {
+                        assert!(crate::tmux::tmux_command()
+                            .args([
+                                "send-keys",
+                                "-t",
+                                &replaced,
+                                "C-u",
+                                ";",
+                                "send-keys",
+                                "-t",
+                                &replaced,
+                                "-l",
+                                "\x1b[H\x1b[2Janother screen",
+                                ";",
+                                "send-keys",
+                                "-t",
+                                &replaced,
+                                "Enter",
+                            ])
+                            .status()
+                            .unwrap()
+                            .success());
+                    }
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                     while !crate::tmux::tmux_command()
                         .args(["capture-pane", "-p", "-t", &replaced])
                         .output()
                         .is_ok_and(|out| {
-                            String::from_utf8_lossy(&out.stdout).contains("another screen")
+                            let screen = String::from_utf8_lossy(&out.stdout);
+                            screen.contains("another screen") && !screen.contains("for shortcuts")
                         })
                     {
                         assert!(std::time::Instant::now() < deadline, "the new screen shows");
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }
+                    let current_pid =
+                        crate::tmux::test_helpers::pane_field(&replaced, "#{pane_pid}");
+                    assert_eq!(current_pid == original_pid, after == AfterCapture::Repaint);
                 });
             }
             let (readiness, checked) = readiness_in(&instance, &session, Some(pane.clone()));

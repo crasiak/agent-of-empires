@@ -2231,7 +2231,7 @@ pub fn respond(
         .as_ref()
         .context("provider no longer has a pending prompt")?;
     validate_response(prompt, &response)?;
-    let tmux = crate::tmux::Session::new(&instance.id, &instance.title)?;
+    let tmux = instance.tmux_session()?;
     ensure!(
         tmux.exists() && !tmux.is_pane_dead(),
         "target session is not live"

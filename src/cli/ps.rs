@@ -560,17 +560,28 @@ fn is_agent_session_name(name: &str, marker: Option<&str>) -> bool {
         && crate::tmux::SessionKind::of(name, marker) == Some(crate::tmux::SessionKind::Agent)
 }
 
-/// First-pane pid from the batch `list-panes` snapshot (the same first pane
-/// `process::get_pane_pid` targets with `^.0`), so ps spawns no tmux per
-/// instance. Falls back to `lookup` only for a session not known to be absent
-/// whose pid the snapshot lacks.
+/// Hold CLI status when an inventory cannot identify the agent pane.
+fn poll_inventory_status(inst: &mut Instance, inventory: &crate::tmux::PaneInventory) -> String {
+    let name = crate::tmux::resolve_agent_session_name_in(
+        inventory,
+        &inst.id,
+        &crate::tmux::Session::generate_name(&inst.id, &inst.title),
+    );
+    inst.update_status_from_inventory(inventory, &name, true);
+    name
+}
+
+/// Unavailable identities must not use the positional PID fallback.
 fn pane_pid_for(
-    meta: &std::collections::HashMap<String, crate::tmux::PaneMetadata>,
+    inventory: &crate::tmux::PaneInventory,
     name: &str,
     exists: impl Fn(&str) -> Option<bool>,
     lookup: impl Fn(&str) -> Option<u32>,
 ) -> Option<u32> {
-    pane_pid_or(meta.get(name), || {
+    if inventory.unavailable.contains(name) {
+        return None;
+    }
+    pane_pid_or(inventory.metadata.get(name), || {
         if exists(name) == Some(false) {
             None
         } else {
@@ -607,7 +618,7 @@ fn collect_tmux_states(instances: &mut [Instance]) -> Vec<TmuxState> {
     }
 
     crate::tmux::refresh_session_cache();
-    let meta = match crate::tmux::batch_pane_metadata() {
+    let inventory = match crate::tmux::batch_pane_inventory() {
         Ok(meta) => meta,
         Err(err) => {
             tracing::warn!(error = %err, "failed to collect tmux pane metadata");
@@ -615,6 +626,7 @@ fn collect_tmux_states(instances: &mut [Instance]) -> Vec<TmuxState> {
         }
     };
 
+    let meta = &inventory.metadata;
     let live = crate::tmux::probe_live_sessions();
     let markers: std::collections::HashMap<&str, Option<&str>> = live
         .as_ref()
@@ -628,12 +640,7 @@ fn collect_tmux_states(instances: &mut [Instance]) -> Vec<TmuxState> {
         if inst.is_structured() {
             continue;
         }
-        let name = crate::tmux::resolve_agent_session_name_in(
-            &meta,
-            &inst.id,
-            &crate::tmux::Session::generate_name(&inst.id, &inst.title),
-        );
-        inst.update_status_once(meta.get(&name), Some(&name));
+        let name = poll_inventory_status(inst, &inventory);
         let signals = Signals::new(
             meta.get(&name).and_then(|m| m.window_activity),
             crate::session::unread_enabled().then_some(inst.unread),
@@ -654,12 +661,16 @@ fn collect_tmux_states(instances: &mut [Instance]) -> Vec<TmuxState> {
         states.push(TmuxState {
             session_name: name.clone(),
             status: inst.status,
-            pid: pane_pid_for(
-                &meta,
-                &name,
-                |name| exists_in_run(live.as_ref(), name),
-                crate::process::get_pane_pid,
-            ),
+            pid: if inventory.agent_metadata_unavailable(&inst.id, &name) {
+                None
+            } else {
+                pane_pid_for(
+                    &inventory,
+                    &name,
+                    |name| exists_in_run(live.as_ref(), name),
+                    crate::process::get_pane_pid,
+                )
+            },
             activity_epoch: crate::tmux::session_activity(&name),
             agent,
             signals,
@@ -667,7 +678,7 @@ fn collect_tmux_states(instances: &mut [Instance]) -> Vec<TmuxState> {
         known.insert(name);
     }
 
-    for (name, m) in &meta {
+    for (name, m) in meta {
         let marker = markers.get(name.as_str()).copied().flatten();
         if known.contains(name) || !is_agent_session_name(name, marker) {
             continue;
@@ -680,7 +691,7 @@ fn collect_tmux_states(instances: &mut [Instance]) -> Vec<TmuxState> {
                 Status::Idle
             },
             pid: pane_pid_for(
-                &meta,
+                &inventory,
                 name,
                 |name| exists_in_run(live.as_ref(), name),
                 crate::process::get_pane_pid,
@@ -1061,6 +1072,10 @@ mod tests {
             ("aoe_live_1".to_string(), pane(Some(4242))),
             ("aoe_nopid_2".to_string(), pane(None)),
         ]);
+        let meta = crate::tmux::PaneInventory {
+            metadata: meta,
+            unavailable: std::collections::HashSet::from(["aoe_unavailable_8".into()]),
+        };
         let lookups = std::cell::RefCell::new(Vec::new());
         let lookup = |name: &str| {
             lookups.borrow_mut().push(name.to_string());
@@ -1086,6 +1101,10 @@ mod tests {
             "unknown existence keeps the lookup"
         );
         assert_eq!(pane_pid_for(&meta, "aoe_nopid_2", exists, lookup), None);
+        assert_eq!(
+            pane_pid_for(&meta, "aoe_unavailable_8", |_| Some(true), lookup),
+            None
+        );
         assert_eq!(
             *lookups.borrow(),
             ["aoe_base_index_one_4", "aoe_unknown_5"],
@@ -1123,6 +1142,42 @@ mod tests {
         guard.force_present(&["aoe_cached_7"]);
         assert_eq!(exists_in_run(None, "aoe_cached_7"), Some(true));
         assert_eq!(exists_in_run(None, "aoe_absent_6"), Some(false));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn cli_status_holds_unresolved_unavailable_presence() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        for ambiguous in [false, true] {
+            let mut row = Instance::new("Current", "/tmp");
+            row.status = Status::Waiting;
+            row.last_error.set("retained diagnostic");
+            row.launch_identity = Some(serde_json::from_value(serde_json::json!({"agent":"pi","account":"personal","launcher":"direct","profile":"fixture"})).unwrap());
+            let retained = row.last_error.clone();
+            let launch = row.launch_identity.clone();
+            let derived = crate::tmux::Session::generate_name(&row.id, &row.title);
+            let unavailable = if ambiguous {
+                [
+                    crate::tmux::Session::generate_name(&row.id, "Earlier"),
+                    crate::tmux::Session::generate_name(&row.id, "Another"),
+                ]
+                .into_iter()
+                .collect()
+            } else {
+                std::collections::HashSet::from([crate::tmux::Session::generate_name(
+                    &row.id,
+                    "term Earlier",
+                )])
+            };
+            let inventory = crate::tmux::PaneInventory {
+                metadata: Default::default(),
+                unavailable,
+            };
+            assert_eq!(poll_inventory_status(&mut row, &inventory), derived);
+            assert_eq!(row.status, Status::Waiting);
+            assert_eq!(row.last_error, retained);
+            assert_eq!(row.launch_identity, launch);
+        }
     }
 
     #[test]

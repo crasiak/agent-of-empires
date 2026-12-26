@@ -63,8 +63,14 @@ def count(root: Path) -> dict[str, int]:
 
 
 def read_limits() -> dict[str, int]:
-    rows = (line.split() for line in LIMITS.read_text().splitlines() if line)
+    # `#` lines record why a file has an allowance; they are not limits.
+    rows = (line.split() for line in LIMITS.read_text().splitlines() if line and not line.startswith("#"))
     return {path: int(limit) for limit, path in rows}
+
+
+def comments() -> str:
+    """The `#` lines in the limits file, kept by `--update`."""
+    return "".join(f"{line}\n" for line in LIMITS.read_text().splitlines() if line.startswith("#"))
 
 
 def self_test() -> None:
@@ -89,7 +95,7 @@ def main() -> int:
         return 0
     counts = count(REPO_ROOT)
     if "--update" in sys.argv:
-        LIMITS.write_text("".join(f"{n} {path}\n" for path, n in counts.items()))
+        LIMITS.write_text(comments() + "".join(f"{n} {path}\n" for path, n in counts.items()))
         return 0
     limits = read_limits()
     over = {path: n for path, n in counts.items() if n > limits.get(path, 0)}

@@ -565,6 +565,8 @@ export async function spawnAoeServe(opts: SpawnOptions): Promise<ServeHandle> {
   // Skip historical host-hook migrations that can write outside the isolated HOME.
   // The runner lock and AFK migrations still execute from the pre-AFK schema.
   writeFileSync(join(appDir, ".schema_version"), "41");
+  // A cursor below the published fork range is admitted only with the fork's lineage marker.
+  writeFileSync(join(appDir, ".schema_lineage"), 'lineage = "crasiak-fork"\n');
   // General live tests exercise launches, not the one-time TUI approval flow.
   // Scopes stay off so specs never reach the host's systemd user manager.
   writeFileSync(join(appDir, "config.toml"), SYSTEMD_OFF);

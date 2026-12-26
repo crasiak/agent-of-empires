@@ -287,12 +287,19 @@ export function useLiveTerminal(
           ws.send(encodeControl({ type: "window", lines: desired.window }));
         }
         ws.send(encodeControl({ type: "cadence", fast: desired.fast }));
-        ws.send(encodeControl({ type: "caps", deflate: supportsFrameDeflate(), patch: true }));
+        ws.send(encodeControl({ type: "caps", deflate: supportsFrameDeflate(), patch: true, viewport: true }));
       };
 
       let hasReceivedData = false;
       let lastSeq: number | null = null;
       let resyncPending = false;
+      let viewportWindow: number | null = null;
+      let wireViewport: string[] | null = null;
+      let displayHistory: LiveFrame | null = null;
+      const resetViewport = () => {
+        wireViewport = null;
+        displayHistory = null;
+      };
       const handleMessageText = (text: string) => {
         if (wsRef.current !== ws) return;
         let msg: LiveServerMessage;
@@ -314,6 +321,16 @@ export function useLiveTerminal(
           return;
         }
         if (msg.type === "transport") {
+          const window =
+            msg.grid && Number.isSafeInteger(msg.viewport_window) && (msg.viewport_window ?? 0) > 0
+              ? msg.viewport_window!
+              : null;
+          if (viewportWindow != null || window != null) {
+            resetViewport();
+            lastSeq = null;
+            resyncPending = false;
+          }
+          viewportWindow = window;
           const transport = msg.grid ? "grid" : "snapshot";
           const transportReason = msg.grid ? null : (msg.reason ?? null);
           setState((prev) =>
@@ -337,8 +354,8 @@ export function useLiveTerminal(
         let content: string;
         let lines: string[];
         if (msg.type === "patch") {
-          const prev = read().frame;
-          if (prev?.lines == null || lastSeq == null || msg.base !== lastSeq) {
+          const baseline = viewportWindow == null ? read().frame?.lines : wireViewport;
+          if (baseline == null || lastSeq == null || msg.base !== lastSeq) {
             if (!resyncPending) {
               resyncPending = true;
               stats.resyncs += 1;
@@ -346,7 +363,7 @@ export function useLiveTerminal(
             }
             return;
           }
-          lines = applyPatch(prev.lines, msg.shift, msg.lines);
+          lines = applyPatch(baseline, msg.shift, msg.lines);
           content = lines.join("\n") + "\n";
           stats.patches += 1;
         } else {
@@ -355,8 +372,13 @@ export function useLiveTerminal(
           resyncPending = false;
           stats.frames += 1;
         }
+        if (msg.seq === 0 || msg.rows === 0) {
+          resetViewport();
+          viewportWindow = null;
+        }
+        if (viewportWindow != null) wireViewport = lines.slice(-msg.rows);
         lastSeq = msg.seq;
-        const incoming: LiveFrame = {
+        let incoming: LiveFrame = {
           content,
           lines,
           seq: msg.seq,
@@ -370,6 +392,10 @@ export function useLiveTerminal(
           pane0: msg.pane0,
           wrapped: msg.wrapped,
         };
+        if (viewportWindow != null) {
+          if (msg.type === "patch") incoming = retainViewportHistory(displayHistory, incoming, viewportWindow);
+          displayHistory = incoming;
+        }
         // Keep the capture window covering the full history while reading, or old lines fall out.
         if (readingRef.current) {
           const full = Math.min(4000, incoming.rows + incoming.history);
@@ -397,6 +423,8 @@ export function useLiveTerminal(
       };
 
       ws.onclose = (event: CloseEvent) => {
+        resetViewport();
+        viewportWindow = null;
         if (disposed || wsRef.current !== ws) return;
         disposeInflater();
         if (probedSocket === ws) stopProbe();
@@ -709,6 +737,36 @@ export function frameLines(content: string): string[] {
   const lines = content.split("\n");
   if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
   return lines;
+}
+
+/** Retain only contiguous rows from this socket's prior bound viewport, never a missing history gap. */
+export function retainViewportHistory(previous: LiveFrame | null, incoming: LiveFrame, window: number): LiveFrame {
+  if (
+    !previous ||
+    previous.altScreen ||
+    incoming.altScreen ||
+    incoming.rows === 0 ||
+    previous.rows !== incoming.rows ||
+    incoming.history < previous.history ||
+    previous.pane0 ||
+    incoming.pane0
+  )
+    return incoming;
+  const oldLines = previous.lines ?? frameLines(previous.content);
+  const newLines = incoming.lines ?? frameLines(incoming.content);
+  const oldStart = previous.history + previous.rows - oldLines.length;
+  const nextStart = incoming.history + incoming.rows - newLines.length;
+  const prefix = nextStart - oldStart;
+  if (oldStart < 0 || prefix < 0 || prefix > oldLines.length) return incoming;
+  const joined = oldLines.slice(0, prefix).concat(newLines);
+  const skip = Math.max(0, joined.length - Math.max(incoming.rows, Math.min(4000, window)));
+  const lines = joined.slice(skip);
+  const wrapped = (previous.wrapped ?? [])
+    .filter((i) => i < prefix)
+    .concat((incoming.wrapped ?? []).map((i) => i + prefix))
+    .filter((i) => i >= skip && i + 1 < joined.length)
+    .map((i) => i - skip);
+  return { ...incoming, lines, content: lines.join("\n") + "\n", wrapped };
 }
 
 export function applyPatch(prev: readonly string[], shift: number, changed: readonly [number, string][]): string[] {

@@ -19,6 +19,17 @@ function twoRepoSessions(): MockSessionInput[] {
   ];
 }
 
+async function resolvedColor(page: Page, token: string): Promise<string> {
+  return await page.evaluate((name) => {
+    const probe = document.createElement("span");
+    probe.style.color = `var(${name})`;
+    document.body.append(probe);
+    const rgb = getComputedStyle(probe).color;
+    probe.remove();
+    return rgb;
+  }, token);
+}
+
 function groupedSessions(): MockSessionInput[] {
   return [
     { id: "s-f1", title: "feat-one", project_path: "/tmp/project", branch: "feat/one", group: "feature" },

@@ -248,7 +248,7 @@ pub(crate) fn apply_selected_status_bar_locked(
 ) -> Result<bool> {
     use crate::session::config::{resolve_tmux_setting, TmuxSetting, TmuxSettingAction};
     let paint = || {
-        let theme = crate::tui::styles::load_theme(&crate::session::config::resolve_theme_name());
+        let theme = crate::theme::load_theme(&crate::session::config::resolve_theme_name());
         apply_status_bar(session_name, title, branch, sandbox, &theme)
     };
     let owns_bar = resolve_tmux_setting(TmuxSetting::StatusBar, config) == TmuxSettingAction::Apply;

@@ -70,11 +70,11 @@ fn show_option(socket: &std::path::Path, session: &str, opt: &str) -> String {
 }
 
 /// A Web tab that opens while the TUI is in live mode falls back to capture frames, since
-/// the TUI's preview holds the pane's VT pipe. Taking control must make the real TUI give
-/// the pipe up, so the same socket moves onto the grid.
+/// the TUI owns the size lock. The same Web socket must claim it, demote the TUI,
+/// and deliver input and guarded output without depending on a preview pipe.
 #[test]
 #[parallel]
-fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
+fn test_web_claim_takes_control_from_the_tuis_guarded_preview() {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message as Ws;
 
@@ -87,7 +87,11 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
     let mut h = TuiTestHarness::new("live_takeover_pipe");
     write_live_send_config(&h);
     let bin = h.install_path_command("fake-agent");
-    std::fs::write(bin.join("fake-agent"), "#!/bin/sh\nsleep 300\n").expect("write sleeping agent");
+    std::fs::write(
+        bin.join("fake-agent"),
+        "#!/bin/sh\nprintf 'TAKEOVER_READY\\n'\nwhile IFS= read -r line; do printf 'TAKEOVER_REPLY:%s\\n' \"$line\"; done\n",
+    )
+    .expect("write responding agent");
 
     let project = h.project_path();
     let add = h.run_cli(&["add", project.to_str().unwrap(), "-t", "Takeover"]);
@@ -105,8 +109,7 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
         .expect("session id")
         .to_string();
 
-    // A deadline only bounds failure, so the startup waits allow a cold start after a
-    // build. The claim-to-grid wait below is bound by the daemon's re-arm window instead.
+    // Allow a cold start after a build, but observe each readiness condition.
     const STARTUP: Duration = Duration::from_secs(30);
     h.spawn_tui();
     let runtime_state = h.home_path().join("runtime-state");
@@ -121,26 +124,17 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
     h.wait_for_timeout("Takeover", STARTUP);
     h.send_keys("Enter");
     h.wait_for_timeout("LIVE", STARTUP);
+    h.wait_for_timeout("TAKEOVER_READY", STARTUP);
 
     let socket = h.home_path().join("tmux.sock");
     let agent_session = list_sessions_on(&socket)
         .into_iter()
         .find(|name| name.starts_with("aoe_dev_") && !name.starts_with("aoe_e2e_"))
         .expect("agent tmux session exists");
-    let tui_pipe = crate::harness::wait_until(STARTUP, Duration::from_millis(50), || {
-        let owner = show_option(&socket, &agent_session, "@aoe_vt_owner");
-        if owner.is_empty() {
-            Err("the TUI preview never armed its VT pipe".to_string())
-        } else {
-            Ok(owner)
-        }
-    });
-    // The live worker takes the size lock on its own thread, so wait for it too: a Web
-    // resize on a vacant lock would claim it.
-    crate::harness::wait_until(STARTUP, Duration::from_millis(50), || {
+    let tui_owner = crate::harness::wait_until(STARTUP, Duration::from_millis(50), || {
         let owner = show_option(&socket, &agent_session, "@aoe_size_owner");
         if owner.starts_with("tui-") {
-            Ok(())
+            Ok(owner)
         } else {
             Err(format!(
                 "the TUI never took the size lock; holder is {owner:?}"
@@ -215,37 +209,41 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
         assert_eq!(owner["is_owner"], false, "{owner}");
         assert_eq!(owner["owner"], "tui", "{owner}");
         assert_eq!(fallback["grid"], false, "{fallback}");
-        assert_eq!(fallback["reason"], "pipe_owned", "{fallback}");
-
         ws.send(Ws::Text(r#"{"type":"claim"}"#.into()))
             .await
             .unwrap();
-        // The claim queues the re-arm before it replies, so the grid transport can
-        // arrive first. The daemon retries arming for twice the VT lease TTL.
-        let (mut claimed, mut grid) = (false, None);
+        until(&mut ws, Duration::from_secs(10), "Web ownership", |v| {
+            v["type"] == "size_owner" && v["is_owner"] == true
+        })
+        .await;
+        let owner = show_option(&socket, &agent_session, "@aoe_size_owner");
+        assert!(
+            owner.starts_with("live-") && owner != tui_owner,
+            "{owner:?}"
+        );
+        h.wait_for_timeout("Web dashboard took control", STARTUP);
+
+        ws.send(Ws::Text(r#"{"type":"resync"}"#.into()))
+            .await
+            .unwrap();
+        let ready = until(&mut ws, Duration::from_secs(10), "fresh output", |v| {
+            v["type"] == "frame" && v.to_string().contains("TAKEOVER_READY")
+        })
+        .await;
+        assert!(!ready.to_string().contains("TAKEOVER_REPLY:TAKEOVER_INPUT"));
+        ws.send(Ws::Binary(b"TAKEOVER_INPUT\r".to_vec().into()))
+            .await
+            .unwrap();
         until(
             &mut ws,
             Duration::from_secs(10),
-            "claimed and grid transport",
+            "input acknowledgement",
             |v| {
-                match v["type"].as_str() {
-                    Some("size_owner") if v["is_owner"] == true => claimed = true,
-                    Some("transport") if grid.is_none() => grid = Some(v.clone()),
-                    _ => {}
-                }
-                claimed && grid.is_some()
+                matches!(v["type"].as_str(), Some("frame" | "patch"))
+                    && v.to_string().contains("TAKEOVER_REPLY:TAKEOVER_INPUT")
             },
         )
         .await;
-        let grid = grid.unwrap();
-        assert_eq!(grid["grid"], true, "{grid}");
-        // Read while the socket is open: closing it releases the daemon's pipe.
-        let owner = show_option(&socket, &agent_session, "@aoe_vt_owner");
-        assert!(
-            !owner.is_empty() && owner != tui_pipe,
-            "the Web socket's grid must hold the pipe, not the TUI ({tui_pipe}); got {owner:?}"
-        );
         let _ = ws.close(None).await;
     });
-    h.assert_screen_contains("Web dashboard took control");
 }

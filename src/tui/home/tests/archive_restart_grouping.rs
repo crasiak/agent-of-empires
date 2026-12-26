@@ -1503,6 +1503,168 @@ fn paint_never_forks_tmux_even_with_empty_absent_or_expired_caches() {
             );
         }
     }
+
+    #[cfg(unix)]
+    {
+        use std::sync::{mpsc::channel, Arc};
+        use std::time::Duration;
+        let timeout = Duration::from_secs(5);
+        env.view.view_mode = ViewMode::Structured;
+        env.view
+            .mutate_instance(&id, |inst| inst.status = Status::Running);
+        let inst = env.view.get_instance(&id).unwrap();
+        let target = crate::tmux::Session::generate_name(&inst.id, &inst.title);
+        session_guard.force_present(&[&target]);
+        let dir = tempfile::tempdir().unwrap();
+        let (source, _) =
+            crate::tmux::vt::dummy_channel_with_input(&target, &dir.path().join("channel"), false);
+        let retained = Arc::as_ptr(&source) as usize;
+        let weak = Arc::downgrade(&source);
+        let paint_thread = std::thread::current().id();
+        let (entered, dequeued) = channel();
+        let (release, resume) = channel();
+        let (mut worker, ready) =
+            crate::tui::home::live_send::LiveCaptureWorker::spawn_with_publication_for_test(
+                move |source| {
+                    assert_ne!(std::thread::current().id(), paint_thread);
+                    assert_eq!(Arc::as_ptr(source) as usize, retained);
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(timeout).unwrap();
+                    true
+                },
+            );
+        worker.set_target(&target, None);
+        env.view.preview_capture_worker = Some(worker);
+        env.view.preview_capture_target = Some(target);
+        env.view.preview_cache = Default::default();
+        env.view.agent_clipboard_forward = false;
+        env.view
+            .preview_capture_worker
+            .as_ref()
+            .unwrap()
+            .queue_source_for_test(source, "source-tagged-release", "source-tagged-copy");
+        dequeued.recv_timeout(timeout).unwrap();
+        {
+            let _armed = crate::tmux::fork_probe::arm();
+            crate::tmux::fork_probe::take();
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            terminal
+                .draw(|f| env.view.render(f, f.area(), &theme, None))
+                .unwrap();
+            assert_eq!(crate::tmux::fork_probe::take(), 0);
+        }
+        assert!(!env
+            .view
+            .preview_cache
+            .content
+            .contains("source-tagged-release"));
+        assert!(env
+            .view
+            .preview_capture_worker
+            .as_ref()
+            .unwrap()
+            .take_latest()
+            .is_none());
+        assert!(env
+            .view
+            .preview_capture_worker
+            .as_ref()
+            .unwrap()
+            .take_agent_clipboard()
+            .is_none());
+        release.send(()).unwrap();
+        dequeued.recv_timeout(timeout).unwrap();
+        release.send(()).unwrap();
+        ready.recv_timeout(timeout).unwrap();
+        assert!(
+            weak.upgrade().is_none(),
+            "ready mailboxes cannot retain a channel for paint to drop"
+        );
+        {
+            let _armed = crate::tmux::fork_probe::arm();
+            crate::tmux::fork_probe::take();
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            terminal
+                .draw(|f| env.view.render(f, f.area(), &theme, None))
+                .unwrap();
+            assert_eq!(crate::tmux::fork_probe::take(), 0);
+        }
+        assert_eq!(env.view.preview_cache.content, "source-tagged-release");
+        assert!(env
+            .view
+            .preview_capture_worker
+            .as_ref()
+            .unwrap()
+            .take_agent_clipboard()
+            .is_none());
+    }
+}
+
+#[test]
+#[serial]
+fn refusal_clears_a_frozen_preview_and_pending_copy() {
+    for captured_lines in [30, 100] {
+        let mut env = create_test_env_with_sessions(1);
+        let id = env.view.instance_at(0).id.clone();
+        env.view.selected_session = Some(id.clone());
+        let target = "aoe_test_frozen_refusal".to_string();
+        env.view.sync_preview_capture_worker(Some(target.clone()));
+        env.view
+            .preview_capture_worker
+            .as_mut()
+            .unwrap()
+            .stop_for_test();
+        env.view.preview_cache.store_capture(
+            "previous pane bytes\n".repeat(captured_lines),
+            id,
+            target,
+            1,
+            (80, 24),
+            None,
+        );
+        env.view.preview_cache.ensure_parsed();
+        env.view.preview_visible_rows = 20;
+        env.view.preview_scroll_offset = 40;
+        env.view.preview_selection = Some(crate::tui::home::preview::PreviewSelection {
+            anchor: (0, 0),
+            extent: (4, 0),
+            finalized: true,
+        });
+        env.view.preview_copy_pending = true;
+        env.view.preview_copy_text = Some("previous pane bytes".into());
+        env.view
+            .preview_capture_worker
+            .as_ref()
+            .unwrap()
+            .inject_frame_for_test(
+                200,
+                "Preview unavailable: retained pane identity changed or could not be verified",
+            );
+        env.view.refresh_preview_cache_if_needed(80, 24);
+        assert!(env
+            .view
+            .preview_cache
+            .content
+            .starts_with("Preview unavailable:"));
+        assert!(!env
+            .view
+            .preview_cache
+            .content
+            .contains("previous pane bytes"));
+        assert!(env.view.preview_cache.parsed_text.is_none());
+        assert!(env.view.preview_cache.links.is_empty());
+        assert!(env.view.preview_selection.is_none());
+        assert!(!env.view.preview_copy_pending);
+        assert!(env.view.take_preview_copy_text().is_none());
+        assert_eq!(env.view.preview_scroll_offset, 0);
+        assert!(env
+            .view
+            .preview_capture_worker
+            .as_ref()
+            .unwrap()
+            .take_latest()
+            .is_none());
+    }
 }
 
 /// Pointer repair reaches storage and Home through the canonical snapshot.

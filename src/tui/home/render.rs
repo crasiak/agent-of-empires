@@ -3371,7 +3371,10 @@ impl HomeView {
             worker.restore_latest(frame);
             return;
         }
-        if frozen && !(self.live_pinned_pane().is_some() && frame.content.is_empty()) {
+        if frozen
+            && !frame.invalidates_cache
+            && !(self.live_pinned_pane().is_some() && frame.content.is_empty())
+        {
             // While frozen, a routine fresh frame would shift the held content out from
             // under the reader, so apply only when the held snapshot cannot cover the read
             // and this frame extends coverage, or was captured at the full budget and
@@ -3387,6 +3390,15 @@ impl HomeView {
                 return;
             }
         }
+        let invalidates_cache = frame.invalidates_cache;
+        if invalidates_cache {
+            self.clear_preview_selection();
+            self.preview_copy_pending = false;
+            self.preview_copy_text = None;
+            self.preview_scroll_offset = 0;
+            self.preview_text_view = super::PreviewTextView::default();
+            select(self).links.clear();
+        }
         // All reject/restore paths are complete. Move the owned mailbox frame
         // into the cache without copying its content.
         let frame_budget = frame.budget;
@@ -3399,6 +3411,10 @@ impl HomeView {
             (width, height),
             frame.cursor,
         );
+
+        if invalidates_cache {
+            return;
+        }
 
         // An empty frame always applies: terminal / container panes forward empties so a
         // cleared shell drops its stale text, and there is no offset to clamp anyway.

@@ -154,6 +154,33 @@ fn staging_directory_identity(directory: &crate::session::AnchoredDir) -> Result
     Ok((device, inode))
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn macos_staging_owner_birth_valid(pid: u32, start_id: &str) -> bool {
+    let mut fields = start_id.split(':');
+    let (Some("bsd"), Some(native_pid), Some(seconds), Some(microseconds), None) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        return false;
+    };
+    let (Ok(native_pid), Ok(seconds), Ok(microseconds)) = (
+        native_pid.parse::<u32>(),
+        seconds.parse::<u64>(),
+        microseconds.parse::<u64>(),
+    ) else {
+        return false;
+    };
+    pid > 1
+        && pid <= i32::MAX as u32
+        && native_pid == pid
+        && seconds > 0
+        && microseconds < 1_000_000
+        && start_id == format!("bsd:{native_pid}:{seconds}:{microseconds}")
+}
+
 fn staging_evidence(
     root: &crate::session::AnchoredDir,
 ) -> Result<(StagingEvidence, Vec<crate::process::StagingProcess>, bool)> {
@@ -200,13 +227,7 @@ fn staging_evidence(
     );
     #[cfg(target_os = "macos")]
     anyhow::ensure!(
-        evidence
-            .owner_birth
-            .start_id
-            .strip_prefix("audit:")
-            .is_some_and(
-                |token| token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
-            ),
+        macos_staging_owner_birth_valid(evidence.owner_pid, &evidence.owner_birth.start_id),
         "invalid staging owner birth identity"
     );
     let mut writers = Vec::new();
@@ -3046,6 +3067,53 @@ fn write_lock(id: &str, fetched: &FetchedPlugin, manifest_hash: &str, trust: &st
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn macos_staging_owner_birth_requires_the_native_pid_start_time() {
+        let valid = [
+            (42, "bsd:42:1795188800:0"),
+            (42, "bsd:42:1795188800:999999"),
+            (i32::MAX as u32, "bsd:2147483647:1:12"),
+        ];
+        for (pid, start) in valid {
+            assert!(
+                super::macos_staging_owner_birth_valid(pid, start),
+                "{start}"
+            );
+        }
+        let invalid = [
+            (42, "bsd:43:1795188800:1"),
+            (0, "bsd:0:1:0"),
+            (1, "bsd:1:1:0"),
+            (2147483648, "bsd:2147483648:1:0"),
+            (42, "bsd:42:0:0"),
+            (42, "bsd:42:1:1000000"),
+            (42, "bsd:42:18446744073709551616:0"),
+            (42, "bsd:42:1:18446744073709551616"),
+            (42, "bsd:42:-1:0"),
+            (42, "bsd:42:1:-1"),
+            (42, "bsd:+42:1:0"),
+            (42, "bsd:042:1:0"),
+            (42, "bsd:42:+1:0"),
+            (42, "bsd:42:01:0"),
+            (42, "bsd:42:1:+1"),
+            (42, "bsd:42:1:01"),
+            (42, "bsd:42:1"),
+            (42, "bsd:42:1:0:extra"),
+            (42, "bsd:42:1:0\n"),
+            (42, "bsd:42:1: 0"),
+            (42, "proc:1795188800"),
+            (
+                42,
+                "audit:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            ),
+        ];
+        for (pid, start) in invalid {
+            assert!(
+                !super::macos_staging_owner_birth_valid(pid, start),
+                "{start}"
+            );
+        }
+    }
     use super::*;
     use crate::session::test_support::isolate_app_dir;
     use aoe_plugin_api::UiSlot;

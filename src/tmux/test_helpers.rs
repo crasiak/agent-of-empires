@@ -115,6 +115,36 @@ pub(crate) fn pane_field(target: &str, format: &str) -> String {
         .to_string()
 }
 
+/// Bind a caller-owned synthetic pane by PID, independently of its simulated tool label.
+pub(crate) fn bind_agent_pane(session_name: &str, pane_id: &str) {
+    let pid: u32 = pane_field(pane_id, "#{pane_pid}").parse().unwrap();
+    let birth = crate::process::process_birth_identity(pid)
+        .unwrap()
+        .expect("owned pane is live");
+    let session = crate::tmux::Session::from_name(session_name)
+        .with_agent_tool("fixture")
+        .with_agent_process(pid, birth);
+    assert_eq!(
+        session
+            .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())
+            .unwrap(),
+        pane_id
+    );
+}
+
+/// Observe an explicitly owned fixture pane, including a non-agent sibling or refused target.
+pub(crate) fn capture_owned_pane(pane: &str) -> String {
+    let output = crate::tmux::TmuxCommandDeadline::new()
+        .run(crate::tmux::tmux_query_command().args(["capture-pane", "-p", "-e", "-t", pane]))
+        .expect("capture owned fixture pane");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("UTF-8 fixture capture")
+}
+
 pub(crate) fn only_pane_id(session_name: &str) -> String {
     let id = pane_field(session_name, "#{pane_id}");
     assert!(
@@ -485,5 +515,45 @@ pub(crate) fn foreground_check_step(pane: &str) -> String {
     match steps.iter().position(|(watched, _)| watched == pane) {
         Some(index) => format!(" && {}", steps.remove(index).1),
         None => String::new(),
+    }
+}
+
+static CONTINUATION_REPAIR_HOOKS: HookRegistry = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn on_continuation_repair(pane: &str, hook: impl FnOnce() + Send + 'static) {
+    CONTINUATION_REPAIR_HOOKS
+        .lock()
+        .unwrap()
+        .push((pane.to_owned(), Box::new(hook)));
+}
+
+pub(crate) fn before_continuation_repair(pane: &str) {
+    for hook in take_hooks(&CONTINUATION_REPAIR_HOOKS, pane) {
+        hook();
+    }
+}
+
+static VERIFIED_IDLE_CAPTURE_HOOKS: HookRegistry = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn on_verified_idle_capture(pane: &str, hook: impl FnOnce() + Send + 'static) {
+    VERIFIED_IDLE_CAPTURE_HOOKS
+        .lock()
+        .unwrap()
+        .push((pane.to_owned(), Box::new(hook)));
+}
+
+pub(crate) fn before_verified_idle_capture(pane: &str) {
+    for hook in take_hooks(&VERIFIED_IDLE_CAPTURE_HOOKS, pane) {
+        hook();
+    }
+}
+
+mod tests {
+    #[test]
+    fn server_state_runs_under_the_tmux_command_timeout() {
+        let executions = || crate::tmux::TMUX_COMMAND_EXECUTIONS.with(std::cell::Cell::get);
+        let before = executions();
+        let _ = super::server_state();
+        assert_eq!(executions(), before + 1);
     }
 }

@@ -1037,6 +1037,8 @@ impl Instance {
     /// from whether the incoming account's transcript exists, so a carry after
     /// it pins an id the agent then rejects as already in use, killing the pane
     /// (#3399).
+    // Eight independent launch inputs; a struct only for the lint would hide them at call sites.
+    #[allow(clippy::too_many_arguments)]
     fn stop_carry_and_prepare_in(
         &mut self,
         storage: &dyn crate::session::SessionStore,

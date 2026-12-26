@@ -184,10 +184,8 @@ test.describe("Sidebar multi-session (#956)", () => {
     await expect(row.getByTestId("sidebar-session-row-tag")).toHaveText("[a]");
 
     await page.goto("/settings/defaults");
-    const rowTagSelect = page
-      .locator("label", { hasText: /^Label next to the title$/ })
-      .locator("..")
-      .getByRole("combobox");
+    // Settings rows label their control by aria-labelledby, not a wrapping <label>.
+    const rowTagSelect = page.getByRole("combobox", { name: "Label next to the title", exact: true });
     await expect(rowTagSelect).toHaveValue("branch");
     const savedSettings = page.waitForResponse((response) => {
       const request = response.request();

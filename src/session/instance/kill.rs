@@ -1607,4 +1607,172 @@ mod tests {
         );
         drop(path);
     }
+
+    /// A takeover relaunch can replace the row's pane while its old poller keeps the same agent and
+    /// the same absence of execution, so identity alone accepts it. The pane is what tells the two
+    /// apart, and the poller goes before the pane does.
+    #[test]
+    #[serial_test::serial]
+    fn tearing_down_a_pane_stops_the_poller_watching_it() {
+        if crate::tmux::tmux_command()
+            .arg("-V")
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let profile = "pane-teardown-stops-poller";
+        let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
+        let mut inst = Instance::new("pane-teardown", "/tmp/test");
+        inst.source_profile = profile.to_string();
+        storage
+            .update(|instances, _groups| {
+                instances.push(inst.clone());
+                Ok(())
+            })
+            .unwrap();
+
+        let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
+        let _ = crate::tmux::tmux_command()
+            .args(["kill-session", "-t", &name])
+            .output();
+        let created = crate::tmux::tmux_command()
+            .args(["new-session", "-d", "-s", &name, "-x", "80", "-y", "24"])
+            .output()
+            .expect("tmux");
+        assert!(created.status.success(), "the test needs a real pane");
+
+        let mut poller = crate::session::poller::SessionPoller::new(
+            name.clone(),
+            inst.tool.clone(),
+            inst.active_execution.clone(),
+        );
+        assert_eq!(
+            poller.start(inst.id.clone(), Box::new(|| None), Box::new(|_| {}), None,),
+            crate::session::poller::PollerSpawn::Spawned
+        );
+        inst.capture_poller
+            .set_handle(Some(std::sync::Arc::new(std::sync::Mutex::new(poller))));
+        assert!(inst.capture_poller.is_running(), "fixture: it is running");
+        assert!(
+            inst.active_execution.is_none(),
+            "fixture: no execution on either side"
+        );
+
+        let _ = inst.kill_clean_locked();
+
+        assert!(
+            !inst.capture_poller.is_running(),
+            "the poller stops before the pane it watches does"
+        );
+    }
+
+    /// A TUI watching this row treats a pane that dies under a live status as an
+    /// agent crash and marks it Error, so the stored status must already read
+    /// Stopped when the pane receives its kill signal, as the TUI's own stop does.
+    #[test]
+    #[serial_test::serial]
+    fn stop_stores_stopped_before_the_pane_is_killed() {
+        if crate::tmux::tmux_command()
+            .arg("-V")
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let profile = "stop-stores-stopped-first";
+        let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
+        let mut inst = Instance::new("stop-order", "/tmp/test");
+        inst.source_profile = profile.to_string();
+        inst.status = Status::Running;
+        storage
+            .update(|instances, _groups| {
+                instances.push(inst.clone());
+                Ok(())
+            })
+            .unwrap();
+
+        let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
+        let _ = crate::tmux::tmux_command()
+            .args(["kill-session", "-t", &name])
+            .output();
+        let created = crate::tmux::tmux_command()
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                &name,
+                "-x",
+                "80",
+                "-y",
+                "24",
+                "sleep 600",
+            ])
+            .output()
+            .expect("tmux");
+        assert!(created.status.success(), "the test needs a real pane");
+        let pane = crate::tmux::test_helpers::only_pane_id(&name);
+        crate::tmux::test_helpers::bind_agent_pane(&name, &pane);
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name);
+        crate::tmux::refresh_session_cache();
+
+        // Read the stored rows synchronously as the first kill signal is about
+        // to be sent; a pane-side trap would race the SIGKILL escalation.
+        struct SnapshotAtFirstSignal {
+            sessions: std::path::PathBuf,
+            snapshot: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+        }
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SnapshotAtFirstSignal {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if event.metadata().target() != "process.signal" {
+                    return;
+                }
+                let mut snapshot = self.snapshot.lock().unwrap();
+                if snapshot.is_none() {
+                    *snapshot = Some(std::fs::read_to_string(&self.sessions).unwrap());
+                }
+            }
+        }
+        let snapshot = std::sync::Arc::default();
+        let layer = SnapshotAtFirstSignal {
+            sessions: storage.sessions_path().to_path_buf(),
+            snapshot: std::sync::Arc::clone(&snapshot),
+        };
+        {
+            use tracing_subscriber::layer::SubscriberExt;
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::Registry::default().with(layer),
+            );
+            tracing::callsite::rebuild_interest_cache();
+            inst.stop().expect("stop");
+        }
+
+        let at_kill = snapshot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("stop signals the pane's process tree");
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&at_kill).unwrap();
+        let row = rows
+            .iter()
+            .find(|row| row["id"] == inst.id.as_str())
+            .expect("the row is stored");
+        assert_eq!(
+            row["status"],
+            serde_json::to_value(Status::Stopped).unwrap(),
+            "the stored status is Stopped before the pane dies"
+        );
+    }
 }

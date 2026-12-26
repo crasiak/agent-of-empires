@@ -1246,14 +1246,19 @@ printf done > "{completed}"
                 "{}",
                 String::from_utf8_lossy(&killed.stderr)
             );
-            assert!(matches!(
-                sdk.ensure_agent(&id, &StartSessionBody::default(), &readonly_epoch)
-                    .await,
-                Err(agent_of_empires::daemon::DaemonClientError::Status {
-                    code: Some(agent_of_empires::daemon::ApiErrorCode::ReadOnly),
-                    ..
-                })
-            ));
+            let readonly_result = sdk
+                .ensure_agent(&id, &StartSessionBody::default(), &readonly_epoch)
+                .await;
+            assert!(
+                matches!(
+                    &readonly_result,
+                    Err(agent_of_empires::daemon::DaemonClientError::Status {
+                        code: Some(agent_of_empires::daemon::ApiErrorCode::ReadOnly),
+                        ..
+                    })
+                ),
+                "unexpected read-only ensure response: {readonly_result:?}"
+            );
             assert_eq!(
                 std::fs::read_to_string(&launched).unwrap(),
                 "started",

@@ -5,8 +5,8 @@
 //! bytes stream through `pipe-pane` into an in-process grid, frames publish
 //! the moment the grid changes (held while the app is inside a DEC 2026
 //! synchronized-output bracket, so a half-drawn repaint is never shipped),
-//! and on tmux 3.8 or newer keystrokes go back over the same socket
-//! (older tmux delivers them with `send-keys`). The paired host and
+//! while bound-agent input stays on tuple-fenced tmux send/paste. Eligible
+//! auxiliary panes can use socket input on tmux 3.8 or newer. The paired host and
 //! container shells, and every fallback, poll `tmux capture-pane` snapshots
 //! on a cadence and deliver input with `tmux send-keys -H`. Either way there
 //! is no PTY and no `tmux attach`: scrollback is just a bigger window the
@@ -92,8 +92,9 @@
 //!     against a stable position via its spacer model.
 //!   `{"type":"resync"}`: the client lost patch continuity; the next publish
 //!     is a full frame.
-//!   `{"type":"caps","deflate":bool,"patch":bool}`: client capability
-//!     advertisement. `patch:true` enables row patches (above).
+//!   `{"type":"caps","deflate":bool,"patch":bool,"viewport":bool}`: client
+//!     capabilities. `patch:true` enables row patches; `viewport:true` accepts
+//!     bound viewport patch coordinates beside a retained history preload.
 //!     With `deflate:true`, frame messages switch from JSON text to
 //!     BINARY: a connection-lifetime raw-deflate stream, sync-flushed per
 //!     frame, carrying `u32-LE length || frame JSON` records in the
@@ -404,6 +405,8 @@ struct LiveSettings {
     /// Client advertised `caps.patch`: publish row patches when few rows
     /// changed. Set-once.
     patch: AtomicBool,
+    /// Client can keep a viewport patch baseline beside its display history.
+    viewport_patches: AtomicBool,
     /// The next publish must be a full frame (client resync).
     force_full: AtomicBool,
     /// [`live_now_ms`] until which frames at a pane geometry other than the
@@ -428,6 +431,7 @@ impl LiveSettings {
             is_owner: AtomicBool::new(false),
             deflate: AtomicBool::new(false),
             patch: AtomicBool::new(false),
+            viewport_patches: AtomicBool::new(false),
             force_full: AtomicBool::new(false),
             resize_settle_until_ms: AtomicU64::new(0),
             #[cfg(unix)]
@@ -635,6 +639,98 @@ fn plan_patch<'a>(
     Some(changed)
 }
 
+type PublishedFrame = (String, Option<crate::tmux::PaneCursor>, Vec<u32>);
+type TransportAnnouncement = (
+    bool,
+    Option<LiveTransportReason>,
+    Option<ViewportPatchWindow>,
+);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ViewportPatchWindow {
+    lines: usize,
+    cols: u16,
+    rows: u16,
+    alternate: bool,
+}
+
+impl ViewportPatchWindow {
+    fn for_sample(
+        enabled: bool,
+        lines: usize,
+        cursor: Option<&crate::tmux::PaneCursor>,
+    ) -> Option<Self> {
+        cursor
+            .filter(|cursor| enabled && cursor.pane_height > 0)
+            .map(|cursor| Self {
+                lines,
+                cols: cursor.pane_width,
+                rows: cursor.pane_height,
+                alternate: cursor.alternate_on,
+            })
+    }
+}
+
+fn viewport_rows<'a, 'b>(lines: &'a [&'b str], rows: u16) -> &'a [&'b str] {
+    &lines[lines.len().saturating_sub(usize::from(rows))..]
+}
+
+fn viewport_wraps(wrapped: &[u32], line_count: usize, rows: u16) -> Vec<u32> {
+    let skip = line_count.saturating_sub(usize::from(rows));
+    wrapped
+        .iter()
+        .filter_map(|row| (*row as usize).checked_sub(skip).map(|row| row as u32))
+        .collect()
+}
+
+// Full samples verify the retained prefix even when history depth saturates or an erase/refill hides a reset.
+fn history_prefix_changed(
+    previous: Option<&PublishedFrame>,
+    next: &PublishedFrame,
+    rows: u16,
+) -> bool {
+    let (Some(previous), Some(cursor)) = (previous, next.1.as_ref()) else {
+        return true;
+    };
+    let Some(old_cursor) = previous.1.as_ref() else {
+        return true;
+    };
+    if cursor.history_size < old_cursor.history_size {
+        return true;
+    }
+    let old = frame_lines(&previous.0);
+    let new = frame_lines(&next.0);
+    let prefix = new.len().saturating_sub(usize::from(rows));
+    let old_end = u64::from(old_cursor.history_size) + u64::from(old_cursor.pane_height);
+    let next_end = u64::from(cursor.history_size) + u64::from(rows);
+    let (Some(old_start), Some(next_start)) = (
+        old_end.checked_sub(old.len() as u64),
+        next_end.checked_sub(new.len() as u64),
+    ) else {
+        return true;
+    };
+    let Some(skip) = next_start
+        .checked_sub(old_start)
+        .and_then(|offset| usize::try_from(offset).ok())
+    else {
+        return true;
+    };
+    let Some(end) = skip.checked_add(prefix).filter(|end| *end <= old.len()) else {
+        return true;
+    };
+    old[skip..end] != new[..prefix]
+        || !previous
+            .2
+            .iter()
+            .filter(|row| (**row as usize) >= skip && (**row as usize) < end)
+            .map(|row| *row as usize - skip)
+            .eq(next
+                .2
+                .iter()
+                .filter(|row| (**row as usize) < prefix)
+                .map(|row| *row as usize))
+}
+
 /// Only the size owner of a writable connection may type or paste.
 fn input_allowed(read_only: bool, is_owner: bool) -> bool {
     !read_only && is_owner
@@ -679,10 +775,48 @@ async fn read_size_holder(tmux_name: &str) -> Option<String> {
         .map(|(id, _)| id)
 }
 
+struct LiveOutput {
+    message: Message,
+    #[cfg(unix)]
+    source: Option<Arc<crate::tmux::vt::VtChannel>>,
+}
+
+impl LiveOutput {
+    async fn verified(self) -> Option<Message> {
+        #[cfg(unix)]
+        if let Some(source) = self.source {
+            if !tokio::task::spawn_blocking(move || source.validate_output())
+                .await
+                .unwrap_or(false)
+            {
+                return None;
+            }
+        }
+        Some(self.message)
+    }
+}
+
+impl From<Message> for LiveOutput {
+    fn from(message: Message) -> Self {
+        Self {
+            message,
+            #[cfg(unix)]
+            source: None,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl LiveOutput {
+    fn from_grid(message: Message, source: Option<Arc<crate::tmux::vt::VtChannel>>) -> Self {
+        Self { message, source }
+    }
+}
+
 /// Sends [`size_owner_json`], reading the holder from tmux for a non-owner, and records the
 /// kind it named.
 async fn send_size_owner(
-    tx: &tokio::sync::mpsc::Sender<Message>,
+    tx: &tokio::sync::mpsc::Sender<LiveOutput>,
     settings: &LiveSettings,
     tmux_name: &str,
     is_owner: bool,
@@ -696,13 +830,13 @@ async fn send_size_owner(
     };
     *sent = Some(holder_kind(is_owner, holder.as_deref(), own_id));
     let json = size_owner_json(is_owner, holder.as_deref(), own_id);
-    let _ = tx.send(Message::Text(json.into())).await;
+    let _ = tx.send(Message::Text(json.into()).into()).await;
 }
 
 /// Tells a non-owner when the kind of window holding the lock changes, such as the TUI
 /// taking it from another tab or the lock going vacant.
 async fn refresh_size_holder(
-    tx: &tokio::sync::mpsc::Sender<Message>,
+    tx: &tokio::sync::mpsc::Sender<LiveOutput>,
     settings: &LiveSettings,
     tmux_name: &str,
     own_id: &str,
@@ -713,7 +847,7 @@ async fn refresh_size_holder(
     }
     let holder = read_size_holder(tmux_name).await;
     if let Some(json) = holder_update(&mut sent, holder.as_deref(), own_id) {
-        let _ = tx.send(Message::Text(json.into())).await;
+        let _ = tx.send(Message::Text(json.into()).into()).await;
     }
 }
 
@@ -725,8 +859,16 @@ fn clipboard_json(text: &str) -> String {
 /// reasons no user can see (an old tmux, a pane that would not seed, a split
 /// window), and the fallback tears where the grid does not, so a viewer
 /// debugging "it still tears" needs to know which one it has.
-fn transport_json(grid: bool, reason: Option<LiveTransportReason>) -> String {
-    live_json(&LiveServerMessage::Transport { grid, reason })
+fn transport_json(
+    grid: bool,
+    reason: Option<LiveTransportReason>,
+    viewport_window: Option<usize>,
+) -> String {
+    live_json(&LiveServerMessage::Transport {
+        grid,
+        reason,
+        viewport_window,
+    })
 }
 
 /// Names pipe contention only when it is why the grid is not in use, not a split
@@ -810,8 +952,16 @@ impl FrameDeflater {
     }
 }
 
-/// One iteration's fetch result, normalizing the vt100-grid sample and the
-/// legacy capture-pane fork onto the same downstream publish/death logic.
+fn preview_error_frame(error: &anyhow::Error) -> String {
+    let label = if crate::tmux::is_agent_pane_refusal(error) {
+        "Preview refused"
+    } else {
+        "Preview unavailable"
+    };
+    format!("{label}: {error:#}")
+}
+
+/// One capture iteration, sharing frame and death handling across grid and tmux sources.
 enum CaptureOutcome {
     /// A renderable frame: ANSI content, the cursor (reliability-filtered
     /// before publishing), and the rows that soft-wrap.
@@ -1066,17 +1216,23 @@ struct TestHooks {
 }
 
 #[cfg(test)]
-struct CaptureCycleWitness(Option<tokio::sync::mpsc::OwnedPermit<Message>>, bool, bool);
+struct CaptureCycleWitness(
+    Option<tokio::sync::mpsc::OwnedPermit<LiveOutput>>,
+    bool,
+    bool,
+);
 
 #[cfg(test)]
 impl Drop for CaptureCycleWitness {
     fn drop(&mut self) {
         if let Some(permit) = self.0.take() {
-            permit.send(Message::Text(
-                serde_json::json!({"type": "test_cycle", "grid": self.1, "settled_seed": self.2})
-                    .to_string()
-                    .into(),
-            ));
+            permit.send(
+                Message::Text(
+                    serde_json::json!({"type": "test_cycle", "grid": self.1, "settled_seed": self.2})
+                        .to_string()
+                        .into(),
+                ).into(),
+            );
         }
     }
 }
@@ -1106,6 +1262,18 @@ async fn handle_live_ws_inner(
         }
     }
 
+    let name = tmux_name.clone();
+    let attempted = Instant::now();
+    let classified = tokio::task::spawn_blocking(move || {
+        crate::tmux::Session::from_name(&name)
+            .is_bound_agent_preview(&crate::tmux::TmuxCommandDeadline::new())
+    })
+    .await
+    .ok()
+    .and_then(Result::ok);
+    let mut classification = crate::tmux::PreviewClassification::default();
+    classification.observe(attempted, classified);
+    let guarded_preview = classification.guarded();
     let settings = Arc::new(LiveSettings::new());
     // Identifies this connection in the cross-process size-owner lock (shared
     // with the web PTY attach and the native TUI via tmux user options).
@@ -1123,7 +1291,9 @@ async fn handle_live_ws_inner(
     // The agent surface renders from the shared VT grid when one arms (the native TUI
     // preview shares it).
     #[cfg(unix)]
-    let vt_acquired = if transport == LiveTransport::Grid && config.tmux.vt_live {
+    let grid_requested = transport == LiveTransport::Grid && config.tmux.vt_live;
+    #[cfg(unix)]
+    let vt_acquired = if grid_requested {
         let name = tmux_name.clone();
         tokio::task::spawn_blocking(move || {
             let deadline = crate::tmux::TmuxCommandDeadline::new();
@@ -1153,7 +1323,7 @@ async fn handle_live_ws_inner(
     #[cfg(unix)]
     let observer_wanted = transport == LiveTransport::Snapshot || clipboard_forward;
     #[cfg(unix)]
-    let osc52 = if observer_wanted && vt.is_none() {
+    let osc52 = if !guarded_preview && observer_wanted && vt.is_none() {
         let name = tmux_name.clone();
         tokio::task::spawn_blocking(move || crate::tmux::vt::Osc52Channel::acquire(&name))
             .await
@@ -1167,7 +1337,7 @@ async fn handle_live_ws_inner(
 
     // Frames and pings funnel through one channel so the sender task is
     // the only writer on the socket.
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Message>(8);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<LiveOutput>(8);
 
     // Capture loop.
     let capture_settings = Arc::clone(&settings);
@@ -1196,7 +1366,7 @@ async fn handle_live_ws_inner(
         // Opened on the fallback because another process held the pipe: taking
         // the size lock may let this socket arm the grid.
         #[cfg(unix)]
-        let rearm_eligible = vt_pipe_owned;
+        let mut rearm_eligible = vt_pipe_owned;
         #[cfg(unix)]
         let mut vt_pipe_owned = vt_pipe_owned;
         // The grid in `capture_vt` came from a re-arm, so losing the lock releases it.
@@ -1229,10 +1399,10 @@ async fn handle_live_ws_inner(
             (None, Instant::now() - PANE_COUNT_PROBE_INTERVAL);
         #[cfg(unix)]
         let mut first_publish_wait_started: Option<Instant> = None;
-        let mut last_published: Option<(String, Option<crate::tmux::PaneCursor>, Vec<u32>)> = None;
+        let mut last_published: Option<PublishedFrame> = None;
         // Announced on the first frame and whenever it flips, so a client can
         // report the transport rather than infer it.
-        let mut announced_transport: Option<(bool, Option<LiveTransportReason>)> = None;
+        let mut announced_transport: Option<TransportAnnouncement> = None;
         // Patch baseline.
         let mut last_sent: Option<(Vec<String>, u32)> = None;
         let mut seq: u64 = 0;
@@ -1248,10 +1418,101 @@ async fn handle_live_ws_inner(
         let mut last_heartbeat = std::time::Instant::now() - SIZE_OWNER_HEARTBEAT;
         let mut last_reclaim = std::time::Instant::now() - SIZE_OWNER_HEARTBEAT;
         let mut last_holder_check = std::time::Instant::now();
+        let mut last_guarded_sample: Option<Instant> = None;
         loop {
             if capture_cancelled.is_cancelled() {
                 break;
             }
+            #[cfg(unix)]
+            if let Some(source) = capture_vt.clone() {
+                if !tokio::task::spawn_blocking(move || source.validate_output())
+                    .await
+                    .unwrap_or(false)
+                {
+                    let unavailable = frame_json("Preview unavailable: retained pane identity changed or could not be verified", None, 0, &[]);
+                    let _ = capture_tx
+                        .send(Message::Text(unavailable.into()).into())
+                        .await;
+                    break;
+                }
+            }
+            let screen = (capture_settings.screen_rows.load(Ordering::Relaxed) as usize)
+                .max(DEFAULT_WINDOW_LINES);
+            let small = capture_settings.window_lines.load(Ordering::Relaxed) <= screen * 4;
+            let interval =
+                capture_interval_ms(capture_settings.fast.load(Ordering::Relaxed), small, false)
+                    .max(crate::tmux::GUARDED_PREVIEW_INTERVAL_MS);
+            #[cfg(unix)]
+            let guarded_capture = classification.guarded() && capture_vt.is_none();
+            #[cfg(not(unix))]
+            let guarded_capture = classification.guarded();
+            if guarded_capture {
+                let wait = last_guarded_sample
+                    .map(|at| Duration::from_millis(interval).saturating_sub(at.elapsed()))
+                    .unwrap_or_default();
+                tokio::select! {
+                    _ = capture_cancelled.cancelled() => break,
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            }
+            let now = Instant::now();
+            if classification.retry_due(now, interval) {
+                let name = capture_tmux.clone();
+                let classified = tokio::task::spawn_blocking(move || {
+                    crate::tmux::Session::from_name(&name)
+                        .is_bound_agent_preview(&crate::tmux::TmuxCommandDeadline::new())
+                })
+                .await
+                .ok()
+                .and_then(Result::ok);
+                classification.observe(now, classified);
+                #[cfg(unix)]
+                if grid_requested || !classification.guarded() {
+                    // Retry classification without granting a size-lock takeover.
+                    if grid_requested {
+                        let name = capture_tmux.clone();
+                        let acquired = tokio::task::spawn_blocking(move || {
+                            crate::tmux::vt::VtChannel::acquire_with_deadline(
+                                &name,
+                                &crate::tmux::TmuxCommandDeadline::new(),
+                            )
+                        })
+                        .await
+                        .ok();
+                        vt_pipe_owned = matches!(
+                            acquired,
+                            Some(Err(crate::tmux::vt::VtUnavailable::PipeOwned))
+                        );
+                        rearm_eligible = vt_pipe_owned;
+                        if let Some(Ok(ch)) = acquired {
+                            vt_clipboard_seen = ch.clipboard_sequence();
+                            vt_rx = Some(ch.subscribe());
+                            *capture_slot.lock().unwrap() = Some(Arc::clone(&ch));
+                            capture_vt = Some(ch);
+                        }
+                    }
+                    if !classification.guarded() && observer_wanted && capture_vt.is_none() {
+                        let name = capture_tmux.clone();
+                        capture_osc52 = tokio::task::spawn_blocking(move || {
+                            crate::tmux::vt::Osc52Channel::acquire(&name)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some(ch) = capture_osc52.as_ref() {
+                            osc52_seen = ch.clipboard_sequence();
+                            output_rx = Some(ch.subscribe_output());
+                        }
+                        last_observer_try = Instant::now();
+                    }
+                    dirty = true;
+                    last_published = None;
+                    last_sent = None;
+                    announced_transport = None;
+                    first_publish_wait_started = None;
+                }
+            }
+            let guarded_preview = classification.guarded();
             // Whatever demoted this socket, a re-armed grid is not its to keep.
             // Other viewers keep their own handles.
             #[cfg(unix)]
@@ -1364,7 +1625,7 @@ async fn handle_live_ws_inner(
             // A leftover pipe refuses the guarded arm until the pane next writes.
             #[cfg(unix)]
             if observer_retry_due(
-                transport == LiveTransport::Snapshot,
+                !guarded_preview && transport == LiveTransport::Snapshot,
                 capture_vt.is_none() && capture_osc52.is_none(),
                 last_observer_try.elapsed(),
             ) {
@@ -1408,12 +1669,16 @@ async fn handle_live_ws_inner(
             };
 
             let sample_started = std::time::Instant::now();
+            if guarded_preview {
+                last_guarded_sample = Some(sample_started);
+            }
             let lines = capture_settings.window_lines.load(Ordering::Relaxed);
 
             // Fetch tmux's authoritative rendered cells.
             let outcome: CaptureOutcome;
             #[cfg(unix)]
             let mut grid_frame = false;
+            let mut viewport_patch = None;
             // An idle cycle skips the capture and stays out of the sample stats.
             #[cfg(unix)]
             let idle_cycle;
@@ -1488,6 +1753,10 @@ async fn handle_live_ws_inner(
                     }
                     (None, Some(ch)) if grid_transport_eligible(pane_count.0, lines) => {
                         grid_frame = true;
+                        let scoped = ch.is_bound_agent()
+                            && capture_settings.fast.load(Ordering::Relaxed)
+                            && capture_settings.patch.load(Ordering::Relaxed)
+                            && capture_settings.viewport_patches.load(Ordering::Relaxed);
                         match tokio::task::spawn_blocking(move || {
                             let deadline = crate::tmux::TmuxCommandDeadline::new();
                             ch.sample_with_deadline(lines, &deadline)
@@ -1495,6 +1764,11 @@ async fn handle_live_ws_inner(
                         .await
                         {
                             Ok(sample) => {
+                                viewport_patch = ViewportPatchWindow::for_sample(
+                                    scoped,
+                                    lines,
+                                    sample.cursor.as_ref(),
+                                );
                                 grid_incomplete = sample.incomplete;
                                 CaptureOutcome::Frame(sample.content, sample.cursor, sample.wrapped)
                             }
@@ -1527,6 +1801,14 @@ async fn handle_live_ws_inner(
                                 )
                             }
                             Ok(_) => CaptureOutcome::Dead,
+                            Err(error)
+                                if guarded_preview
+                                    || crate::tmux::is_agent_pane_refusal(&error) =>
+                            {
+                                last_sent = None;
+                                last_published = None;
+                                CaptureOutcome::Frame(preview_error_frame(&error), None, Vec::new())
+                            }
                             Err(_) => break,
                         }
                     }
@@ -1554,6 +1836,13 @@ async fn handle_live_ws_inner(
                         CaptureOutcome::Frame(capture.content, capture.cursor, capture.wrapped)
                     }
                     Ok(Ok(_)) => CaptureOutcome::Dead,
+                    Ok(Err(error))
+                        if guarded_preview || crate::tmux::is_agent_pane_refusal(&error) =>
+                    {
+                        last_sent = None;
+                        last_published = None;
+                        CaptureOutcome::Frame(preview_error_frame(&error), None, Vec::new())
+                    }
                     _ => break,
                 };
             }
@@ -1783,13 +2072,31 @@ async fn handle_live_ws_inner(
                                 }
                                 source.clipboard_after(&mut osc52_seen)
                             }
-                            (None, Some(ch)) => ch.clipboard_after(&mut vt_clipboard_seen),
+                            (None, Some(ch)) => {
+                                let source = Arc::clone(ch);
+                                let mut seen = vt_clipboard_seen;
+                                match tokio::task::spawn_blocking(move || {
+                                    let clipboard = source.clipboard_after(&mut seen);
+                                    (clipboard, seen)
+                                })
+                                .await
+                                {
+                                    Ok((clipboard, seen)) => {
+                                        vt_clipboard_seen = seen;
+                                        clipboard
+                                    }
+                                    Err(_) => None,
+                                }
+                            }
                             (None, None) => None,
                         };
                         if clipboard_forward && capture_settings.is_owner.load(Ordering::Relaxed) {
                             if let Some(text) = clipboard {
                                 if capture_tx
-                                    .send(Message::Text(clipboard_json(&text).into()))
+                                    .send(LiveOutput::from_grid(
+                                        Message::Text(clipboard_json(&text).into()),
+                                        capture_vt.clone(),
+                                    ))
                                     .await
                                     .is_err()
                                 {
@@ -1891,14 +2198,29 @@ async fn handle_live_ws_inner(
                     let announce = (
                         grid_frame,
                         transport_reason(grid_frame, vt_pipe_owned, pane_count.0, lines),
+                        viewport_patch,
                     );
-                    if announced_transport != Some(announce) {
+                    let transport_changed = announced_transport != Some(announce);
+                    let scoped_reset = transport_changed
+                        && (viewport_patch.is_some()
+                            || announced_transport.is_some_and(|previous| previous.2.is_some()));
+                    if transport_changed {
                         announced_transport = Some(announce);
                         // The two transports serialize the same screen from different
                         // sources, and carry their own scrollback depth with it.
                         last_sent = None;
                         if capture_tx
-                            .send(Message::Text(transport_json(announce.0, announce.1).into()))
+                            .send(
+                                Message::Text(
+                                    transport_json(
+                                        announce.0,
+                                        announce.1,
+                                        announce.2.map(|scope| scope.lines),
+                                    )
+                                    .into(),
+                                )
+                                .into(),
+                            )
                             .await
                             .is_err()
                         {
@@ -1908,12 +2230,24 @@ async fn handle_live_ws_inner(
                     let frame = (content, cursor, wrapped);
                     // A resync republishes even when the frame is unchanged.
                     let force_full = capture_settings.force_full.swap(false, Ordering::Relaxed);
-                    if force_full || last_published.as_ref() != Some(&frame) {
+                    let history_refresh = viewport_patch.is_some_and(|scope| {
+                        history_prefix_changed(last_published.as_ref(), &frame, scope.rows)
+                    });
+                    let unchanged = last_published.as_ref() == Some(&frame);
+                    if force_full || history_refresh || scoped_reset || !unchanged {
                         seq += 1;
-                        let lines = frame_lines(&frame.0);
+                        let all_lines = frame_lines(&frame.0);
+                        let lines = viewport_patch.map_or(all_lines.as_slice(), |scope| {
+                            viewport_rows(&all_lines, scope.rows)
+                        });
+                        let scoped_wrapped = viewport_patch
+                            .map(|scope| viewport_wraps(&frame.2, all_lines.len(), scope.rows));
+                        let wrapped = scoped_wrapped.as_deref().unwrap_or(&frame.2);
                         let history = frame.1.as_ref().map_or(0, |c| c.history_size);
                         let alt = frame.1.as_ref().is_some_and(|c| c.alternate_on);
-                        let patch = if capture_settings.patch.load(Ordering::Relaxed) && !force_full
+                        let patch = if capture_settings.patch.load(Ordering::Relaxed)
+                            && !force_full
+                            && !history_refresh
                         {
                             last_sent.as_ref().and_then(|(prev, prev_history)| {
                                 let shift = if alt {
@@ -1921,7 +2255,7 @@ async fn handle_live_ws_inner(
                                 } else {
                                     history.saturating_sub(*prev_history) as usize
                                 };
-                                plan_patch(prev, &lines, shift).map(|changed| (changed, shift))
+                                plan_patch(prev, lines, shift).map(|changed| (changed, shift))
                             })
                         } else {
                             None
@@ -1929,7 +2263,7 @@ async fn handle_live_ws_inner(
                         let json = match patch {
                             Some((changed, shift)) => {
                                 stats.patches += 1;
-                                patch_json(&changed, shift, seq, frame.1.as_ref(), &frame.2)
+                                patch_json(&changed, shift, seq, frame.1.as_ref(), wrapped)
                             }
                             None => frame_json(&frame.0, frame.1.as_ref(), seq, &frame.2),
                         };
@@ -1951,6 +2285,11 @@ async fn handle_live_ws_inner(
                             },
                             None => Message::Text(json.into()),
                         };
+                        #[cfg(unix)]
+                        let msg =
+                            LiveOutput::from_grid(msg, capture_vt.clone().filter(|_| grid_frame));
+                        #[cfg(not(unix))]
+                        let msg = LiveOutput::from(msg);
                         if capture_tx.send(msg).await.is_err() {
                             break; // socket gone
                         }
@@ -1964,10 +2303,13 @@ async fn handle_live_ws_inner(
                     dead_probes += 1;
                     if dead_probes >= 3 {
                         let _ = capture_tx
-                            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                                code: CLOSE_CODE_PTY_DEAD,
-                                reason: "pty_dead".into(),
-                            })))
+                            .send(
+                                Message::Close(Some(axum::extract::ws::CloseFrame {
+                                    code: CLOSE_CODE_PTY_DEAD,
+                                    reason: "pty_dead".into(),
+                                }))
+                                .into(),
+                            )
                             .await;
                         break;
                     }
@@ -2037,10 +2379,29 @@ async fn handle_live_ws_inner(
                             Some(message) => message,
                             None => break,
                         },
-                        _ = ping.tick() => Message::Ping(vec![].into()),
+                        _ = ping.tick() => Message::Ping(vec![].into()).into(),
+                    };
+                    // Reserve capacity before verification; enqueue without another await.
+                    if futures_util::future::poll_fn(|cx| ws_sender.poll_ready_unpin(cx))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let Some(message) = message.verified().await else {
+                        let unavailable = frame_json("Preview unavailable: retained pane identity changed or could not be verified", None, 0, &[]);
+                        let _ = ws_sender.send(Message::Text(unavailable.into())).await;
+                        let _ = ws_sender.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                            code: CLOSE_CODE_TRY_AGAIN_LATER,
+                            reason: "pane_identity_unavailable".into(),
+                        }))).await;
+                        break;
                     };
                     let closing = matches!(message, Message::Close(_));
-                    if ws_sender.send(message).await.is_err() || closing {
+                    if ws_sender.start_send_unpin(message).is_err()
+                        || ws_sender.flush().await.is_err()
+                        || closing
+                    {
                         break;
                     }
                 }
@@ -2252,13 +2613,16 @@ async fn handle_live_ws_inner(
                                 send_size_owner(&out_tx, &settings, &tmux_name, owned, &owner_id).await;
                                 nudge.notify_one();
                             }
-                            LiveClientMessage::Caps { deflate, patch } => {
+                            LiveClientMessage::Caps { deflate, patch, viewport } => {
                                 // Set-once.
                                 if deflate {
                                     settings.deflate.store(true, Ordering::Relaxed);
                                 }
                                 if patch {
                                     settings.patch.store(true, Ordering::Relaxed);
+                                }
+                                if viewport == Some(true) {
+                                    settings.viewport_patches.store(true, Ordering::Relaxed);
                                 }
                             }
                             LiveClientMessage::Paste { text, submit } => {
@@ -2338,10 +2702,26 @@ struct LiveStats {
     sync_held: u64,
 }
 
-/// Number of panes in the session's first window, or `None` if tmux could
-/// not answer.
+/// The agent's window and geometry; auxiliaries retain their existing pane selection.
 #[cfg(unix)]
 fn window_pane_probe(tmux_name: &str) -> Option<PaneProbe> {
+    let deadline = crate::tmux::TmuxCommandDeadline::new();
+    let session = crate::tmux::Session::from_name(tmux_name);
+    if session.is_bound_agent_preview(&deadline).ok()? {
+        let text = session
+            .pane_format(
+                "#{window_panes} #{pane_id} #{pane_width} #{pane_height} #{history_size}",
+                &deadline,
+            )
+            .ok()?;
+        let mut fields = text.split_whitespace();
+        return Some(PaneProbe {
+            count: fields.next()?.parse().ok()?,
+            pane0: fields.next()?.to_owned(),
+            size: (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?),
+            history: fields.next()?.parse().ok()?,
+        });
+    }
     let target = format!("={tmux_name}:^");
     let mut command = crate::tmux::tmux_command();
     command.args([
@@ -2584,7 +2964,69 @@ fn frame_json(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn guarded_preview_operation_failures_are_unavailable_not_refused() {
+        let error = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "tmux deadline",
+        ))
+        .context("capture failed");
+        let frame = super::preview_error_frame(&error);
+        assert!(frame.starts_with("Preview unavailable:"), "{frame}");
+        assert!(frame.contains("capture failed") && frame.contains("tmux deadline"));
+        assert!(!frame.contains("restart"));
+        let frame =
+            super::preview_error_frame(&anyhow::anyhow!("effect acknowledgement unconfirmed"));
+        assert!(frame.starts_with("Preview unavailable:"), "{frame}");
+        assert!(frame.contains("unconfirmed"));
+    }
+
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn queued_grid_frame_and_clipboard_revalidate_the_retained_source() {
+        use crate::tmux::test_helpers::require_tmux;
+        require_tmux!();
+        let dir = tempfile::tempdir().unwrap();
+        let (guard, source) = crate::tmux::vt::bound_output_for_test(dir.path());
+        let verified =
+            LiveOutput::from_grid(Message::Text("original-frame".into()), Some(source.clone()));
+        assert!(verified.verified().await.is_some());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        assert!(tx
+            .send(LiveOutput::from_grid(
+                Message::Text("queued-original-frame".into()),
+                Some(source.clone())
+            ))
+            .await
+            .is_ok());
+        assert!(tx
+            .send(LiveOutput::from_grid(
+                Message::Text(clipboard_json("queued-original-copy").into()),
+                Some(source.clone())
+            ))
+            .await
+            .is_ok());
+        assert!(crate::tmux::tmux_command()
+            .args([
+                "set-option",
+                "-t",
+                guard.name(),
+                "@aoe_agent_pane",
+                "changed-receipt"
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        for _ in 0..2 {
+            assert!(rx.recv().await.unwrap().verified().await.is_none());
+        }
+        assert!(!source.is_alive());
+        assert!(source.take_clipboard().is_none());
+    }
 
     #[test]
     fn input_needs_a_writable_owner() {
@@ -3643,4 +4085,96 @@ mod tests {
             "accepted input must clear the canonical marker even if the tab closed"
         );
     }
+
+    #[test]
+    fn viewport_baselines_keep_preload_history_out_of_patch_coordinates() {
+        let preload = frame_lines("h0\nh1\na\nb\nc\n");
+        let full: Vec<String> = preload.iter().map(|line| line.to_string()).collect();
+        let baseline: Vec<String> = viewport_rows(&preload, 3)
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        let next = ["b", "c", "d"];
+        assert!(plan_patch(&full, &next, 1).is_none());
+        assert_eq!(plan_patch(&baseline, &next, 1), Some(vec![(2, "d")]));
+        assert_eq!(viewport_wraps(&[0, 2, 3], preload.len(), 3), vec![0, 1]);
+    }
+
+    #[test]
+    fn full_window_truth_detects_history_changes_hidden_from_the_viewport_and_depth() {
+        let mut cursor = crate::tmux::PaneCursor {
+            x: 0,
+            y: 0,
+            visible: true,
+            pane_height: 3,
+            history_size: 2000,
+            pane_width: 80,
+            alternate_on: false,
+            mouse_tracking: false,
+            mouse_sgr: false,
+            mouse_all: false,
+            position_reliable: true,
+            composite_pane0: None,
+        };
+        let previous = (
+            "old\nhistory\nsame\nsame\nsame\n".to_owned(),
+            Some(cursor),
+            vec![0, 2],
+        );
+        let next = (
+            "history\nsame\nsame\nsame\nsame\n".to_owned(),
+            Some(cursor),
+            vec![2],
+        );
+        assert_eq!(
+            viewport_rows(&frame_lines(&previous.0), 3),
+            viewport_rows(&frame_lines(&next.0), 3)
+        );
+        assert!(!history_prefix_changed(Some(&previous), &previous, 3));
+        assert!(history_prefix_changed(Some(&previous), &next, 3));
+        let wraps = (previous.0.clone(), Some(cursor), vec![1, 2]);
+        assert!(history_prefix_changed(Some(&previous), &wraps, 3));
+        // Equal depths below the limit can also hide an erase followed by a refill.
+        cursor.history_size = 5;
+        let previous = (previous.0, Some(cursor), previous.2);
+        let next = (next.0, Some(cursor), next.2);
+        assert!(history_prefix_changed(Some(&previous), &next, 3));
+    }
+
+    #[test]
+    fn viewport_history_reuse_requires_the_current_prefix_to_match_contiguous_original_rows() {
+        let mut cursor = crate::tmux::PaneCursor {
+            x: 0,
+            y: 0,
+            visible: true,
+            pane_height: 3,
+            history_size: 5,
+            pane_width: 80,
+            alternate_on: false,
+            mouse_tracking: false,
+            mouse_sgr: false,
+            mouse_all: false,
+            position_reliable: true,
+            composite_pane0: None,
+        };
+        let previous = ("h0\nh1\na\nb\nc\n".to_owned(), Some(cursor), vec![0, 2]);
+        cursor.history_size = 6;
+        let next = ("h1\na\nb\nc\nd\n".to_owned(), Some(cursor), vec![1]);
+        assert!(!history_prefix_changed(Some(&previous), &next, 3));
+        cursor.history_size = 5;
+        let complete = ("same\n".repeat(8), Some(cursor), vec![]);
+        cursor.history_size = 4;
+        let shrunk = ("same\n".repeat(7), Some(cursor), vec![]);
+        assert!(history_prefix_changed(Some(&complete), &shrunk, 3));
+        for history in [4, 9] {
+            cursor.history_size = history;
+            let next = (next.0.clone(), Some(cursor), next.2.clone());
+            assert!(
+                history_prefix_changed(Some(&previous), &next, 3),
+                "{history}"
+            );
+        }
+        assert!(history_prefix_changed(None, &next, 3));
+    }
+
 }

@@ -7353,6 +7353,7 @@ async fn send_strips_bracketed_paste_escape_from_captured_snippet() {
     let _pane_guard = crate::tmux::test_helpers::TmuxTestSession::from_name(pane.clone());
     let pane_id = crate::tmux::test_helpers::only_pane_id(&pane);
     crate::tmux::test_helpers::wait_for_pane_command(&pane_id, "cat");
+    crate::tmux::test_helpers::bind_agent_pane(&pane, &pane_id);
     crate::tmux::refresh_session_cache();
     let state = crate::server::test_support::build_test_app_state(vec![inst]);
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;

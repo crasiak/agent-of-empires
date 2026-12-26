@@ -212,7 +212,7 @@ impl NativeSessionStore {
 
     pub(crate) fn refresh_pane_observations(&self, instance: &Instance) -> Result<()> {
         self.check_available()?;
-        let panes = match crate::tmux::batch_pane_metadata() {
+        let panes = match crate::tmux::batch_pane_inventory() {
             Ok(panes) => Some(panes),
             Err(error) => {
                 tracing::warn!(target: "server.session_store", session = %instance.id, "post-effect pane observation failed: {error}");

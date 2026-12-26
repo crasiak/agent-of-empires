@@ -49,12 +49,9 @@ fn stale_pending_vt_arm_is_fenced_after_disconnect() {
     let gate = h.home_path().join("vt-arm-gate");
     std::fs::create_dir(&gate).unwrap();
     h.stop_daemon_on_drop();
-    let bin = h.install_path_command("fake-agent");
-    std::fs::write(
-        bin.join("fake-agent"),
-        "#!/bin/sh\nprintf 'VT-ORIGINAL\\n'\nexec sleep 120\n",
-    )
-    .unwrap();
+    h.append_config(
+        "[tools.vtfence]\ncommand = \"printf 'VT-ORIGINAL\\n'; exec sleep 120\"\nhotkey = \"Alt+t\"",
+    );
 
     let project = h.project_path();
     h.run_cli_ok(&["add", project.to_str().unwrap(), "-t", "VT Fence"]);
@@ -63,12 +60,16 @@ fn stale_pending_vt_arm_is_fenced_after_disconnect() {
         serde_json::from_slice(&std::fs::read(app.join("profiles/default/sessions.json")).unwrap())
             .unwrap();
     let row = rows.iter().find(|row| row.title == "VT Fence").unwrap();
-    let session = agent_of_empires::tmux::Session::generate_name(&row.id, &row.title);
+    let session =
+        agent_of_empires::tmux::ToolSession::generate_name(&row.id, &row.title, "vtfence");
     let target = format!("={session}:^.0");
 
     h.spawn_tui();
     h.wait_for_runtime_ready();
     h.wait_for("VT Fence");
+    h.send_keys("M-t");
+    h.wait_for("Tool: vtfence");
+    // Enter opens live mode; Tab is the tmux-attach alternative.
     h.send_keys("Enter");
     h.wait_for_timeout("LIVE", Duration::from_secs(10));
     wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
@@ -82,6 +83,10 @@ fn stale_pending_vt_arm_is_fenced_after_disconnect() {
         session,
         "the gate held an unrelated preview target"
     );
+    assert_eq!(tmux_field(&h, &target, "#{@aoe_kind}").unwrap(), "tool");
+    assert!(tmux_field(&h, &target, "#{@aoe_agent_pane}")
+        .unwrap()
+        .is_empty());
     assert_eq!(tmux_field(&h, &target, "#{pane_pipe}").unwrap(), "0");
     let pane_id = tmux_field(&h, &target, "#{pane_id}").unwrap();
     let original_pid = tmux_field(&h, &target, "#{pane_pid}").unwrap();

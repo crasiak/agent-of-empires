@@ -2189,7 +2189,7 @@ async fn stop_with_commit(
     };
     let stopped = effect.is_ok();
     let prepared = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let panes = match crate::tmux::batch_pane_metadata() {
+        let panes = match crate::tmux::batch_pane_inventory() {
             Ok(panes) => Some(panes),
             Err(error) => {
                 tracing::warn!(target: "http.api.sessions", "post-stop pane observation failed: {error}");
@@ -5092,7 +5092,7 @@ async fn prepare_agent_session_inner(
                         }
                     }
                 }
-                let panes = match crate::tmux::batch_pane_metadata() {
+                let panes = match crate::tmux::batch_pane_inventory() {
                     Ok(panes) => Some(panes),
                     Err(error) => {
                         tracing::warn!(target: "http.api.sessions", session = %started.id, "post-launch pane observation failed: {error}");

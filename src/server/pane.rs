@@ -46,10 +46,11 @@ pub(super) fn legacy_tool_scope(
 pub(super) fn legacy_tool_scope_for_panes(
     rows: &[crate::session::Instance],
     raw_tools: &std::collections::HashMap<String, Vec<String>>,
-    panes: Option<&std::collections::HashMap<String, crate::tmux::PaneMetadata>>,
+    panes: Option<&crate::tmux::PaneInventory>,
 ) -> Option<crate::tmux::LegacyToolScope> {
     let panes = panes?;
     panes
+        .metadata
         .iter()
         .any(|(name, pane)| {
             name.starts_with(crate::tmux::TOOL_PREFIX)
@@ -62,14 +63,48 @@ pub(super) fn observe_auxiliary(
     id: &str,
     title: &str,
     target: &crate::session::AuxiliaryTarget,
-    panes: Option<&std::collections::HashMap<String, crate::tmux::PaneMetadata>>,
+    panes: Option<&crate::tmux::PaneInventory>,
     profile: &str,
     legacy_scope: Option<&crate::tmux::LegacyToolScope>,
 ) -> crate::session::PaneObservation {
     use crate::session::{AuxiliaryTarget, PaneObservation};
-    let Some(panes) = panes else {
+    let Some(inventory) = panes else {
         return PaneObservation::default();
     };
+    let suffix = format!("_{}", crate::cli::truncate_id(id, 8));
+    let (prefix, suffix, kind) = match target {
+        AuxiliaryTarget::Host { index } => (
+            crate::tmux::TERMINAL_PREFIX.to_owned(),
+            if *index == 0 {
+                suffix
+            } else {
+                format!("{suffix}_t{index}")
+            },
+            crate::tmux::SessionKind::Terminal,
+        ),
+        AuxiliaryTarget::Container { index } => (
+            crate::tmux::CONTAINER_TERMINAL_PREFIX.to_owned(),
+            if *index == 0 {
+                suffix
+            } else {
+                format!("{suffix}_t{index}")
+            },
+            crate::tmux::SessionKind::ContainerTerminal,
+        ),
+        AuxiliaryTarget::Tool { tool_name } => (
+            crate::tmux::ToolSession::name_prefix(tool_name),
+            suffix,
+            crate::tmux::SessionKind::Tool,
+        ),
+    };
+    if inventory.unavailable_for_shape(&crate::tmux::NameShape {
+        prefix: &prefix,
+        suffix: &suffix,
+        kind,
+    }) {
+        return PaneObservation::default();
+    }
+    let panes = &inventory.metadata;
     let metadata = match target {
         AuxiliaryTarget::Host { index } => {
             crate::tmux::TerminalSession::metadata_in(id, title, *index, panes)
@@ -131,7 +166,7 @@ fn observe_metadata(
 
 fn observe_agent(
     instance: &crate::session::Instance,
-    panes: Option<&std::collections::HashMap<String, crate::tmux::PaneMetadata>>,
+    panes: Option<&crate::tmux::PaneInventory>,
 ) -> crate::session::PaneObservation {
     if instance.is_structured() {
         return observe_metadata(Ok(None));
@@ -205,7 +240,7 @@ fn live_extra_terminals(
 pub(super) fn sample_panes(
     instance: &mut crate::session::Instance,
     tools: &[String],
-    panes: Option<&std::collections::HashMap<String, crate::tmux::PaneMetadata>>,
+    panes: Option<&crate::tmux::PaneInventory>,
     legacy_scope: Option<&crate::tmux::LegacyToolScope>,
     pending: Option<&[(String, String)]>,
 ) {
@@ -213,7 +248,7 @@ pub(super) fn sample_panes(
     instance.agent_pane = observe_agent(instance, panes);
     let sandboxed = instance.is_sandboxed();
     let extra = panes
-        .map(|panes| live_extra_terminals(&instance.id, panes))
+        .map(|panes| live_extra_terminals(&instance.id, &panes.metadata))
         .unwrap_or_default();
     for target in [
         Some(AuxiliaryTarget::Host { index: 0 }),
@@ -307,7 +342,7 @@ pub(super) async fn seed_initial_observations(
     state: &Arc<AppState>,
     pending: Option<&[(String, String)]>,
 ) -> anyhow::Result<()> {
-    let panes = tokio::task::spawn_blocking(crate::tmux::batch_pane_metadata).await?;
+    let panes = tokio::task::spawn_blocking(crate::tmux::batch_pane_inventory).await?;
     if let Err(error) = &panes {
         tracing::warn!(target: "server.status", %error, "initial pane observations are unavailable");
     }
@@ -352,7 +387,7 @@ fn sample_auxiliary_after_ensure(
         instance.lifecycle_generation == generation && instance.title == title,
         crate::session::LifecycleReservationError::Superseded
     );
-    let panes = crate::tmux::batch_pane_metadata();
+    let panes = crate::tmux::batch_pane_inventory();
     let pane = observe_auxiliary(
         &instance.id,
         &instance.title,
@@ -606,7 +641,7 @@ pub(super) async fn stop_native_auxiliary(
             }
             Ok(())
         })();
-        let panes = crate::tmux::batch_pane_metadata();
+        let panes = crate::tmux::batch_pane_inventory();
         if !tool_only {
             instance.release_lifecycle_reservation(&native, LifecycleOperation::Stop)?;
         }
@@ -988,6 +1023,17 @@ async fn probe_tmux_readiness(tmux_name: &str) -> PaneReadiness {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unavailable_agent_inventory_is_unknown_not_absent_or_alive() {
+        let row = crate::session::Instance::new("Current", "/tmp");
+        let old_name = crate::tmux::Session::generate_name(&row.id, "Earlier");
+        let mut inventory = crate::tmux::PaneInventory::default();
+        inventory.unavailable.insert(old_name);
+        let observed = super::observe_agent(&row, Some(&inventory));
+        assert_eq!(observed.state, crate::session::PanePresence::Unknown);
+        assert!(observed.legacy_tool.is_none());
+    }
+
     use super::*;
 
     #[test]
@@ -1022,6 +1068,10 @@ mod tests {
                 pane("term", false),
             ),
         ]);
+        let panes = crate::tmux::PaneInventory {
+            metadata: panes,
+            unavailable: Default::default(),
+        };
         sample_panes(&mut row, &[], Some(&panes), None, None);
         let observed: Vec<_> = row
             .auxiliary
@@ -1039,7 +1089,7 @@ mod tests {
         sample_panes(
             &mut row,
             &[],
-            Some(&std::collections::HashMap::new()),
+            Some(&crate::tmux::PaneInventory::default()),
             None,
             None,
         );
@@ -1092,7 +1142,7 @@ mod tests {
             } else {
                 assert_eq!(*state.canonical_health.read().await, prior);
             }
-            let panes = std::collections::HashMap::new();
+            let panes = crate::tmux::PaneInventory::default();
             {
                 let mut rows = state.instances.write().await;
                 sample_panes(&mut rows[0], &[], Some(&panes), None, None);
@@ -1663,7 +1713,10 @@ mod tests {
             window_activity: None,
             window_size: Some((80, 24)),
         };
-        let mut panes = std::collections::HashMap::from([(name.clone(), metadata)]);
+        let mut panes = crate::tmux::PaneInventory {
+            metadata: std::collections::HashMap::from([(name.clone(), metadata)]),
+            unavailable: Default::default(),
+        };
         let legacy = observe_auxiliary(
             id,
             "After rename",
@@ -1678,7 +1731,7 @@ mod tests {
         assert_eq!(identity.session_id, "$42");
         assert_eq!(identity.pane_id, "%42");
         assert_eq!(identity.pane_pid, Some(4242));
-        panes.get_mut(&name).unwrap().tool_owner = ToolPaneOwner::Invalid;
+        panes.metadata.get_mut(&name).unwrap().tool_owner = ToolPaneOwner::Invalid;
         let invalid = observe_auxiliary(
             id,
             "After rename",
@@ -1689,7 +1742,7 @@ mod tests {
         );
         assert_eq!(invalid.state, PanePresence::Unknown);
         assert!(invalid.legacy_tool.is_none());
-        let metadata = panes.get_mut(&name).unwrap();
+        let metadata = panes.metadata.get_mut(&name).unwrap();
         metadata.tool_owner = ToolPaneOwner::Named {
             instance_id: id.into(),
             tool_name: "yazi".into(),

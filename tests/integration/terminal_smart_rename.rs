@@ -113,6 +113,7 @@ fn create_pane(name: &str, typed: &str) {
         .expect("tmux new-session");
     assert!(status.success(), "tmux new-session failed for {name}");
 
+    let intended = tmux::Session::from_name(name).with_agent_tool("cat");
     let mut pane = String::new();
     let mut ready = false;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -125,7 +126,10 @@ fn create_pane(name: &str, typed: &str) {
             .output()
             .expect("tmux capture-pane");
         pane = String::from_utf8_lossy(&output.stdout).into_owned();
-        if output.status.success() && pane.lines().any(|line| line.trim_end() == typed) {
+        if output.status.success()
+            && pane.lines().any(|line| line.trim_end() == typed)
+            && intended.try_capture_pane(20).is_ok()
+        {
             ready = true;
             break;
         }
