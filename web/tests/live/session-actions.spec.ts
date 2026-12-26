@@ -98,7 +98,13 @@ test.describe("group edit (#1726)", () => {
     const assertCombined = async () => {
       await expect(headers).toHaveCount(1, { timeout: 10_000 });
       await expect(headers).toHaveAttribute("data-group-id", "Review/Done");
+      // The header shows its session count only while collapsed, so collapse to read it.
+      const expand = headers.locator("button[aria-expanded]");
+      await expand.click();
+      await expect(expand).toHaveAttribute("aria-expanded", "false");
       await expect(headers.getByTestId("sidebar-group-session-count")).toHaveText("(2)");
+      await expand.click();
+      await expect(expand).toHaveAttribute("aria-expanded", "true");
       await expect(page.getByTestId("sidebar-session-row").filter({ hasText: "Alpha" })).toBeVisible();
       await expect(page.getByTestId("sidebar-session-row").filter({ hasText: "Beta" })).toBeVisible();
     };

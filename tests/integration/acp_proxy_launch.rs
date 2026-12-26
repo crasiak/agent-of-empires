@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use agent_of_empires::process::worker_registry;
 use serial_test::serial;
 
-use crate::common::{set_temp_home, shim_node, shim_path, shim_ready};
+use crate::common::{mark_fork_lineage, set_temp_home, shim_node, shim_path, shim_ready};
 
 const PROXY_SPEC_JSON: &str = r#"{"plugin_id":"fake-proxy","command":"p","args":[],"failure_policy":"neutral_boot","display_name":"Fake","compat":{"agent_names":[],"min_version":null}}"#;
 
@@ -34,6 +34,8 @@ fn proxy_receives_argv_and_owner_only_launch_config_removed_at_session_end() {
     let temp = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
     std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let _home = set_temp_home(temp.path());
+    // The runner admits its app store at startup; this one holds fork-written state.
+    mark_fork_lineage(&agent_of_empires::session::get_app_dir().unwrap());
     let record_dir = temp.path().join("record");
     std::fs::create_dir_all(&record_dir).unwrap();
 
@@ -137,6 +139,8 @@ fn runner_exit_ignores_a_launch_config_env_it_was_not_given_by_flag() {
     let temp = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
     std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let _home = set_temp_home(temp.path());
+    // The runner admits its app store at startup; this one holds fork-written state.
+    mark_fork_lineage(&agent_of_empires::session::get_app_dir().unwrap());
     let victim = temp.path().join("victim");
     std::fs::write(&victim, b"keep").unwrap();
 
@@ -187,6 +191,8 @@ fn assert_no_orphans(session_id: &str, proxy_mode: &str, end: impl FnOnce(&str, 
     let temp = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
     std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let _home = set_temp_home(temp.path());
+    // The runner admits its app store at startup; this one holds fork-written state.
+    mark_fork_lineage(&agent_of_empires::session::get_app_dir().unwrap());
     let record_dir = temp.path().join("record");
     std::fs::create_dir_all(&record_dir).unwrap();
 

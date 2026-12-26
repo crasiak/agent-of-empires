@@ -4019,7 +4019,15 @@ mod tests {
         let pin = std::sync::Arc::new(crate::tmux::test_helpers::test_agent_identity("%2"));
         worker.set_target("session", Some(&pin));
         wait_for_capture_cycle(&worker, &done, 10);
-        let frame = worker.take_latest().expect("new pane preview");
+        // The publication gate commits a queued frame after the cycle reports, so wait for it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let frame = loop {
+            if let Some(frame) = worker.take_latest() {
+                break frame;
+            }
+            assert!(std::time::Instant::now() < deadline, "new pane preview");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
         assert!(worker.frame_is_current(&frame));
         assert_eq!(frame.target, "%2");
         assert_eq!(frame.content, "new pane output");

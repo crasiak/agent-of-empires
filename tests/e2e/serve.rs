@@ -2139,7 +2139,9 @@ fn cli_serve_disabled_web_replay_preserves_owner_and_credentials() {
     let app = app_dir_in(h.home_path());
     let version_path = app.join(".schema_version");
     let version = std::fs::read(&version_path).unwrap();
-    std::fs::write(&version_path, "39").unwrap();
+    // v060 still reads acp-workers. An older cursor would hold AFK roots it predates, which
+    // admission refuses before the restart stops the predecessor.
+    std::fs::write(&version_path, "59").unwrap();
     let workers = app.join("acp-workers");
     block_workers_dir(&workers);
     h.run_cli_err(&["serve", "--restart"]);
