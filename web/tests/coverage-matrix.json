@@ -5988,7 +5988,11 @@
       "id": "story.sidebar-filter",
       "kind": "mocked-playwright",
       "risk": "low",
-      "specs": ["tests/sidebar-grouping.spec.ts", "tests/sidebar-highlight-filter.spec.ts", "tests/sidebar-filter-bar.spec.ts"],
+      "specs": [
+        "tests/sidebar-grouping.spec.ts",
+        "tests/sidebar-highlight-filter.spec.ts",
+        "tests/sidebar-filter-bar.spec.ts"
+      ],
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/sidebar/HighlightFilter.tsx",

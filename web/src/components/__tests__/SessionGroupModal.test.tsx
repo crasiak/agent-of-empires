@@ -44,11 +44,16 @@ afterEach(() => {
 
 describe("SessionGroupModal", () => {
   it.each([" team /api ", "team  space/api"])("saves the existing path %j without normalizing it", async (path) => {
-    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify([{ path, session_count: 1 }]))));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify([{ path, session_count: 1 }]))),
+    );
     const { saveBtn, onSave } = setup("current/not-listed");
     const select = screen.getByRole("combobox", { name: "Existing group" });
     await waitFor(() =>
-      expect(screen.getAllByRole("option").map((option) => (option as HTMLOptionElement).value)).toContain(`group:${path}`),
+      expect(screen.getAllByRole("option").map((option) => (option as HTMLOptionElement).value)).toContain(
+        `group:${path}`,
+      ),
     );
     expect(screen.getByRole("option", { name: '"current/not-listed"' })).not.toBeNull();
     fireEvent.change(select, { target: { value: `group:${path}` } });

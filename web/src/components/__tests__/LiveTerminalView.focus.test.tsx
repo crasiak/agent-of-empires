@@ -111,7 +111,9 @@ describe("LiveTerminalView agent focus on a sidebar select", () => {
       const view = (held: boolean) => (
         <LiveTerminalView
           readOnly={held && gate === "read-only"}
-          session={held && gate === "error-held" ? { ...session, status: "Error", last_error: "resume failed" } : session}
+          session={
+            held && gate === "error-held" ? { ...session, status: "Error", last_error: "resume failed" } : session
+          }
         />
       );
       const { rerender } = render(view(false));
