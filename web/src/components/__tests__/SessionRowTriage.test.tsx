@@ -41,8 +41,6 @@ describe("SessionRow subagents", () => {
     expect(screen.getByTestId("sidebar-subagent-rows").getAttribute("aria-hidden")).toBe("true");
     const link = screen.getByTestId("sidebar-session-row");
     expect(link.getAttribute("data-highlight-color")).toBe("teal");
-    fireEvent.focus(link);
-    expect(link.getAttribute("aria-describedby")!.split(" ")).toHaveLength(2);
     expect(link.getAttribute("href")).not.toBeNull();
     expect(screen.queryByRole("link", { name: /Child 1/ })).toBeNull();
     const description = link

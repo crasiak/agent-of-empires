@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { fireEvent, renderHook, waitFor } from "@testing-library/react";
+import { fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { PluginCommand, PluginUiEntry } from "../../lib/api";
