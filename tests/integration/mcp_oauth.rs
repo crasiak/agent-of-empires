@@ -2597,7 +2597,6 @@ fn cli_command(
     args: &[&str],
 ) -> tokio::process::Command {
     // The in-process daemon and fixtures have populated this app dir before the CLI's first run.
-    crate::common::mark_fork_lineage(&agent_of_empires::session::get_app_dir().unwrap());
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_aoe"));
     command
         .current_dir(home.path())

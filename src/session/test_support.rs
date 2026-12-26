@@ -498,8 +498,8 @@ fn install_env_vars(path: PathBuf, temp: Option<TempDir>) -> AppDirGuard {
     }
 }
 
-/// Name a fixture's pre-seeded app dir as fork history. Migration admission refuses a
-/// non-empty unversioned dir, or a cursor below the published fork range, without this marker.
+/// Name a fixture app dir as fork history. Migration admission refuses a seeded cursor
+/// below the published fork range without this marker.
 pub(crate) fn mark_fork_lineage(app_dir: &Path) {
     std::fs::create_dir_all(app_dir).expect("create app dir");
     std::fs::write(

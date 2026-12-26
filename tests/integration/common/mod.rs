@@ -80,9 +80,8 @@ pub fn shim_node() -> Result<&'static Path, String> {
     .map_err(Clone::clone)
 }
 
-/// Marks a fixture app dir as fork history before aoe's first run. Migration admission
-/// refuses a non-empty unversioned dir, or a cursor below the published fork range, unless
-/// this marker names the maintained fork.
+/// Marks a fixture app dir as fork history. Migration admission refuses a seeded cursor
+/// below the published fork range unless this marker names the maintained fork.
 pub fn mark_fork_lineage(app_dir: &Path) {
     std::fs::create_dir_all(app_dir).expect("create app dir");
     std::fs::write(
@@ -95,11 +94,10 @@ pub fn mark_fork_lineage(app_dir: &Path) {
 /// Keeps a spawned or in-process aoe off the developer's systemd user manager.
 pub const SYSTEMD_OFF: &str = "[systemd]\nenabled = false\n";
 
-/// Appends [`SYSTEMD_OFF`] to the `config.toml` in `app_dir`, which is then seeded fork
-/// history (see [`mark_fork_lineage`]).
+/// Appends [`SYSTEMD_OFF`] to the `config.toml` in `app_dir`.
 pub fn disable_systemd_scopes(app_dir: &Path) {
     use std::io::Write;
-    mark_fork_lineage(app_dir);
+    std::fs::create_dir_all(app_dir).expect("create app dir");
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

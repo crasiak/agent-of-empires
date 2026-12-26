@@ -484,7 +484,7 @@ pub(crate) fn ensure_schema_supported() -> Result<u32> {
     }
     let current = afk_schema::read_cursor(&app)?;
     ensure_supported_version(current, CURRENT_VERSION)?;
-    lineage::admit(&app, current, false)?;
+    lineage::admit(&app, current)?;
     Ok(current)
 }
 
@@ -593,11 +593,11 @@ fn lock_admitted_store() -> Result<(std::path::PathBuf, std::fs::File, u32)> {
     // Refuse ambiguous stores before creating even the runner's lock file.
     let current = afk_schema::read_cursor(&app)?;
     ensure_supported_version(current, CURRENT_VERSION)?;
-    lineage::admit(&app, current, false)?;
+    lineage::admit(&app, current)?;
     let runner_lock = runner_lock::acquire(std::time::Duration::from_secs(30))?;
     let current = afk_schema::read_cursor(&app)?;
     ensure_supported_version(current, CURRENT_VERSION)?;
-    lineage::admit(&app, current, true)?;
+    lineage::admit(&app, current)?;
     afk_schema::ensure_mainline(&app, current)?;
     lineage::publish(&app)?;
     Ok((app, runner_lock, current))

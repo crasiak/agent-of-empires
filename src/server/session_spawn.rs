@@ -2504,7 +2504,6 @@ mod tests {
         let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
         let app = crate::session::get_app_dir().unwrap();
         crate::session::purge_owners::initialize(&app).unwrap();
-        crate::session::test_support::mark_fork_lineage(&app);
         crate::tmux::tool_retirement::initialize(&app).unwrap();
         crate::session::config::update_app_state(|state| {
             state.has_acknowledged_agent_hooks = true;

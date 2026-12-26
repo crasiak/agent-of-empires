@@ -49,11 +49,58 @@ fn ambiguous_histories_refuse_before_any_store_or_lock_write() {
         "[session]\nagent_status_hooks = false\n",
     )
     .unwrap();
+    // Home Manager and Ledger seed config before the first run; no release has run here.
+    run_migrations().unwrap();
+    assert_eq!(get_current_version(), CURRENT_VERSION);
+    assert!(app.join(".schema_lineage").is_file());
+}
+
+/// A fork main (cdbbd0790, schema 86) run that stopped after v061 leaves cursor 61, its
+/// private AFK roots and no lineage marker, because cdbbd0790 never wrote one. Migrations
+/// 1 to 61 keep the fork's numbering in this registry, so this child run produces the same
+/// store once the marker it publishes is removed.
+#[test]
+#[serial_test::serial]
+fn unmarked_fork_main_run_stopped_at_61_resumes() {
+    const CHILD: &str = "AOE_TEST_INTERRUPT_FORK_MAIN_MIGRATION";
+    if std::env::var_os(CHILD).is_some() {
+        let reporter: progress::Reporter = std::sync::Arc::new(|event| {
+            if matches!(event, progress::Event::Finished { version: 61, .. }) {
+                std::process::exit(73);
+            }
+        });
+        run_migrations_with(Some(reporter)).unwrap();
+        panic!("production runner did not reach the interruption checkpoint");
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+    let app = crate::session::get_app_dir().unwrap();
+    fs::write(
+        app.join("config.toml"),
+        "[session]\nagent_status_hooks = false\n",
+    )
+    .unwrap();
+    let output = crate::process::run_with_timeout(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "migrations::lineage_tests::unmarked_fork_main_run_stopped_at_61_resumes",
+                "--nocapture",
+            ])
+            .env(CHILD, "1"),
+        std::time::Duration::from_secs(60),
+    )
+    .unwrap()
+    .expect("interrupted migration child exceeded its deadline");
+    assert_eq!(output.status.code(), Some(73), "{output:?}");
+    assert_eq!(fs::read_to_string(app.join(VERSION_FILE)).unwrap(), "61");
+    fs::remove_file(app.join(".schema_lineage")).unwrap();
+    assert!(app.join("afk").is_dir());
+    run_migrations().unwrap();
+    assert_eq!(get_current_version(), CURRENT_VERSION);
+    assert!(app.join(".schema_lineage").is_file());
     let before = snapshot(&app);
-    assert!(
-        run_migrations().is_err(),
-        "missing cursor with existing data is not fresh"
-    );
+    run_migrations().unwrap();
     assert_eq!(snapshot(&app), before);
 }
 
@@ -92,7 +139,7 @@ fn fork86_upgrades_preserving_policy_and_a_second_run_changes_nothing() {
 
     run_migrations().unwrap();
     assert_eq!(get_current_version(), CURRENT_VERSION);
-    lineage::admit(&app, CURRENT_VERSION, false).unwrap();
+    lineage::admit(&app, CURRENT_VERSION).unwrap();
     let config: toml::Table = fs::read_to_string(app.join("config.toml"))
         .unwrap()
         .parse()
@@ -191,7 +238,7 @@ fn interrupted_fork88_resumes_with_proven_lineage() {
     .unwrap();
     run_migrations().unwrap();
     assert_eq!(get_current_version(), CURRENT_VERSION);
-    lineage::admit(&app, CURRENT_VERSION, false).unwrap();
+    lineage::admit(&app, CURRENT_VERSION).unwrap();
     let before = snapshot(&app);
     run_migrations().unwrap();
     assert_eq!(snapshot(&app), before);
@@ -230,7 +277,7 @@ fn interrupted_fresh_production_run_resumes_before82() {
     assert_eq!(output.status.code(), Some(73), "{output:?}");
     assert_eq!(fs::read_to_string(app.join(VERSION_FILE)).unwrap(), "1");
     let marker = fs::read(app.join(".schema_lineage")).unwrap();
-    lineage::admit(&app, 1, false).unwrap();
+    lineage::admit(&app, 1).unwrap();
     run_migrations().unwrap();
     assert_eq!(get_current_version(), CURRENT_VERSION);
     assert_eq!(fs::read(app.join(".schema_lineage")).unwrap(), marker);
@@ -247,7 +294,7 @@ fn fresh_install_records_lineage_and_reaches_current_schema() {
     assert!(fs::read_dir(&app).unwrap().next().is_none());
     run_migrations().unwrap();
     assert_eq!(get_current_version(), CURRENT_VERSION);
-    lineage::admit(&app, CURRENT_VERSION, false).unwrap();
+    lineage::admit(&app, CURRENT_VERSION).unwrap();
     let before = snapshot(&app);
     run_migrations().unwrap();
     assert_eq!(snapshot(&app), before);
