@@ -2525,6 +2525,7 @@ mod tests {
                 // A fresh app dir per row: the rename moves the served profile.
                 let home = crate::session::test_support::isolate_app_dir();
                 crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
+                crate::session::test_support::mark_fork_lineage(&crate::session::get_app_dir()?);
                 crate::session::create_profile("held")?;
                 let state = crate::server::test_support::build_test_app_state_configured(
                     Vec::new(),

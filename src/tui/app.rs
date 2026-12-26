@@ -5214,6 +5214,29 @@ mod tests {
         );
     }
 
+    /// Runs an async test body on a 16 MiB stack. The merged pull tests drive `App` key and
+    /// pull paths whose debug-build frames overflow libtest's default 2 MiB thread stack.
+    fn run_with_large_stack<F, Fut>(body: F)
+    where
+        F: FnOnce() -> Fut + Send,
+        Fut: std::future::Future<Output = ()>,
+    {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(16 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("test runtime")
+                        .block_on(body())
+                })
+                .expect("spawn large-stack test thread")
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        });
+    }
+
     fn key_app() -> (App, Terminal<TuiBackend>) {
         let mut app = App::new(
             "test",
@@ -5541,9 +5564,13 @@ mod tests {
     /// after it was first seen with nothing on offer, not one for a tag that moved before this
     /// TUI saw the pull, and not another image's. A Done with no digest records nothing and
     /// hides no offer. The pull waiting behind an outcome records its own Done the same way.
-    #[tokio::test]
+    #[test]
     #[serial_test::serial]
-    async fn a_pull_records_the_install_its_done_reports() {
+    fn a_pull_records_the_install_its_done_reports() {
+        run_with_large_stack(a_pull_records_the_install_its_done_reports_body);
+    }
+
+    async fn a_pull_records_the_install_its_done_reports_body() {
         let _home = crate::session::test_support::isolate_app_dir();
         crate::session::get_profile_dir("test").unwrap();
         let a = image_update();
@@ -5798,9 +5825,13 @@ mod tests {
 
     /// A key a retained reader, an embedded view, or a view still mounting takes ends the cancel
     /// prompt as any key does, so a `y` after it doesn't cancel, and acknowledges a drawn Done.
-    #[tokio::test]
+    #[test]
     #[serial_test::serial]
-    async fn a_key_routed_past_the_pull_ends_its_cancel_prompt() {
+    fn a_key_routed_past_the_pull_ends_its_cancel_prompt() {
+        run_with_large_stack(a_key_routed_past_the_pull_ends_its_cancel_prompt_body);
+    }
+
+    async fn a_key_routed_past_the_pull_ends_its_cancel_prompt_body() {
         use crate::tui::structured_view::embedded::EmbeddedView;
         let ctrl_e = bindings::key_event(bindings::ActionId::CancelImagePull, false).unwrap();
         let confirm = KeyEvent::new(CONFIRM_CANCEL_PULL, KeyModifiers::NONE);

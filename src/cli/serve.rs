@@ -4823,6 +4823,7 @@ mod tests {
         let home = tempfile::tempdir()?;
         let _home = crate::session::test_support::isolate_app_dir_at(home.path());
         let app = crate::session::get_app_dir()?;
+        crate::session::test_support::mark_fork_lineage(&app);
         std::fs::write(app.join(".schema_version"), "20")?;
         std::fs::write(
             app.join("config.toml"),

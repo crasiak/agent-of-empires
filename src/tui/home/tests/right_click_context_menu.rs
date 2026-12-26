@@ -133,7 +133,8 @@ fn right_click_unarchive_action_restores_session() {
     // (`right_click_fork_requires_provenance_not_a_tool_label`). Manual
     // grouping adds "Move to group" after Rename; the row is ungrouped, so no
     // "Remove from group". Menu is New Session / Rename / Move to group /
-    // Unarchive / Mark unread / Add project / Highlight › / Delete.
+    // Unarchive / Mark unread / Add project / Highlight › / Delete, then upstream's
+    // session-level AoE tools reach row, which every session row gets.
     assert_eq!(
         labels,
         vec![
@@ -146,6 +147,7 @@ fn right_click_unarchive_action_restores_session() {
             "Add project",
             "Highlight ›",
             "Delete",
+            "AoE tools reach: set to own tree",
         ]
     );
 

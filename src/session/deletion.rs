@@ -3551,6 +3551,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let root = crate::session::get_app_dir().unwrap();
         super::super::purge_owners::initialize(&root).unwrap();
+        crate::session::test_support::mark_fork_lineage(&root);
         crate::tmux::tool_retirement::initialize(&root).unwrap();
         let profile = "purge-lost-commit-owner";
         let storage = Storage::new_unwatched(profile).unwrap();

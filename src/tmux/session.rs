@@ -724,8 +724,27 @@ impl Session {
         );
 
         super::refresh_session_cache();
-        let created = super::agent_pane::Newborn::from_output(&output.stdout, creation_nonce)
-            .with_context(|| format!("Cannot establish newborn ownership for session '{}'; cleanup refused (tmux status {}, stderr: {})", self.name, output.status, String::from_utf8_lossy(&output.stderr)))?;
+        let created = match super::agent_pane::Newborn::from_output(&output.stdout, creation_nonce)
+        {
+            Ok(created) => created,
+            // tmux created the pane but its receipt is unreadable: the launch stays unproven
+            // and unbound, so guarded writes refuse it, and the pane is never cleaned up by
+            // name. Upstream reports this as indeterminate (`None`), not as a failed start.
+            Err(error) if output.status.success() => {
+                tracing::warn!(target: "tmux.command", session = %self.name, error = %format_args!("{error:#}"), "created pane identity is unproven");
+                anyhow::ensure!(
+                    env_file.wait_until_consumed(Duration::from_secs(5)),
+                    "Pane did not consume its protected launch script; cleanup refused for unproven session '{}'",
+                    self.name
+                );
+                env_file.disarm();
+                super::refresh_session_cache();
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("Cannot establish newborn ownership for session '{}'; cleanup refused (tmux status {}, stderr: {})", self.name, output.status, String::from_utf8_lossy(&output.stderr)));
+            }
+        };
         let result = (|| {
             if !output.status.success() {
                 bail!(
@@ -2266,13 +2285,27 @@ impl Session {
         text: &str,
         enter_delay_ms: u64,
     ) -> Result<()> {
-        let deadline = crate::tmux::TmuxCommandDeadline::new();
-        anyhow::ensure!(
-            self.matches_agent_pane(pane, &deadline)?,
-            "The confirmed agent process changed before input could be delivered"
+        // Every write, Enter included, re-checks the confirmed foreground process, so a
+        // handoff after the text was typed leaves it unsubmitted.
+        let input = InputPane::Agent(self, pane);
+        let delivery = submit_text(text);
+        tracing::debug!(target: "tmux.command",
+            "send_keys_to_agent_pane: bytes={} lines={} paste={} target={}",
+            text.len(),
+            text.lines().count(),
+            matches!(delivery, SubmitText::Paste(_)),
+            pane.pane_id
         );
-        let target = self.pane_target(Some(pane.pane_id.as_str()), &deadline)?;
-        Self::send_keys_to(&target, text, enter_delay_ms)
+        match delivery {
+            SubmitText::Paste(text) => input.paste(text)?,
+            SubmitText::Literal(payload) => input.send_literal(&payload)?,
+        }
+        if enter_delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(enter_delay_ms));
+        }
+        #[cfg(test)]
+        crate::tmux::test_helpers::after_text_typed(&pane.pane_id);
+        input.send_keys(&["Enter"])
     }
 
     fn send_keys_to(

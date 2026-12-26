@@ -2974,7 +2974,9 @@ esac
         let _tmux = crate::session::test_support::install_login_shell_path_command(
             root.path(),
             "tmux",
-            "#!/bin/sh\nexit 1\n",
+            // Upstream reads a bare tmux failure as unknown, not absent; report no server so
+            // the start path, and its qualification, runs as it does with tmux stopped.
+            "#!/bin/sh\necho 'no server running on /tmp/aoe-test-tmux' >&2\nexit 1\n",
         );
         let _ledger = crate::session::test_support::install_login_shell_path_command(
             root.path(),

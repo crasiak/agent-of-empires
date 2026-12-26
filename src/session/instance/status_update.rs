@@ -1655,13 +1655,20 @@ contains = "working"
                 manifest_hash: String::new(),
                 granted: true,
             }]);
-        let cache = crate::tmux::SessionCacheGuard::capture();
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
         let mut inst = Instance::new("aoe_test_declared_hook_wins", "/tmp");
         inst.tool = "hookedhelper".into();
         inst.view = crate::session::View::Terminal;
         inst.status = Status::Running;
         let name = tmux::Session::generate_name(&inst.id, &inst.title);
-        cache.force_present(&[name.as_str()]);
+        // A bound, readable pane: the fork keeps the last verdict when the guarded capture
+        // cannot read the pane (CRA-2085), so only a real pane lets the hook write decide.
+        let _guard = spawn_pane(&name, "echo declared-hook-fixture; sleep 300");
+        assert!(wait_for_pane(&name, "declared-hook-fixture"));
+        crate::tmux::refresh_session_cache();
         write_hook_status(&inst.id, "waiting");
 
         inst.update_status_with_metadata_inner(None, Some(&name));

@@ -2013,7 +2013,10 @@ mod tests {
             inst.with_hook_agent(|this, agent| {
                 let agent = agent.expect("claude resolves");
                 this.ensure_host_folder_trust(Some(agent));
-                (crate::agents::is_native(agent), agent.trust.is_some())
+                // Fork main's `declared_trust`: a trust table that came from a plugin
+                // declaration. Upstream's bundled Claude fallback carries a native table.
+                let native = crate::agents::is_native(agent);
+                (native, agent.trust.filter(|_| !native).is_some())
             })
         };
 

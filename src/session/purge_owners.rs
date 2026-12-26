@@ -1270,6 +1270,7 @@ mod tests {
         worker_registry::save(&replacement)?;
         let record_path = worker_registry::record_path(&row.id)?;
         let replacement_bytes = std::fs::read(&record_path)?;
+        super::super::test_support::mark_fork_lineage(&app);
         std::fs::write(app.join(".schema_version"), "45")?;
         crate::migrations::run_migrations()?;
         let migrated_bytes = std::fs::read(&journal_path)?;

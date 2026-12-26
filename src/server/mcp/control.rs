@@ -1605,6 +1605,8 @@ blocked_markers = ["reached the concurrent session limit"]
             .success());
         let _cleanup = TmuxTestSession::from_name(session.name());
         let pane = only_pane_id(session.name());
+        // Guarded captures read only a bound agent pane (CRA-2085).
+        crate::tmux::test_helpers::bind_agent_pane(session.name(), &pane);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !session
             .try_capture_pane_in(&pane, 0)

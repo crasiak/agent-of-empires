@@ -3591,6 +3591,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let root = crate::session::get_app_dir()?;
         crate::session::purge_owners::initialize(&root)?;
+        crate::session::test_support::mark_fork_lineage(&root);
         let storage = crate::session::Storage::new_unwatched("source")?;
         let mut row = crate::session::Instance::new("rename producer", "/tmp");
         row.source_profile = "source".into();
@@ -3732,6 +3733,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let root = crate::session::get_app_dir()?;
         crate::session::purge_owners::initialize(&root)?;
+        crate::session::test_support::mark_fork_lineage(&root);
         let storage = crate::session::Storage::new_unwatched("source")?;
         crate::session::Storage::new_unwatched("keep")?;
         let mut row = crate::session::Instance::new("retained owner", "/tmp");
@@ -3803,6 +3805,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
         crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
+        crate::session::test_support::mark_fork_lineage(&crate::session::get_app_dir()?);
         let state = crate::server::test_support::build_test_app_state(Vec::new());
         crate::session::Storage::new("alpha", state.file_watch.clone())?;
         crate::session::save_profile_config(
@@ -4662,6 +4665,7 @@ mod tests {
             let _home = crate::session::test_support::isolate_app_dir();
             let root = crate::session::get_app_dir()?;
             crate::session::purge_owners::initialize(&root)?;
+            crate::session::test_support::mark_fork_lineage(&root);
             let state = crate::server::test_support::build_test_app_state(Vec::new());
             let tab = format!("namespace-race-{row}");
             // A delete must leave a profile behind.
@@ -4742,6 +4746,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let root = crate::session::get_app_dir()?;
         crate::session::purge_owners::initialize(&root)?;
+        crate::session::test_support::mark_fork_lineage(&root);
         let state = crate::server::test_support::build_test_app_state(Vec::new());
         crate::session::create_profile("work")?;
         let served = state.served_profile().to_string();

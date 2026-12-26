@@ -3578,6 +3578,11 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        // Guarded captures read only a bound agent pane (CRA-2085).
+        crate::tmux::test_helpers::bind_agent_pane(
+            &session_name,
+            &crate::tmux::test_helpers::only_pane_id(&session_name),
+        );
         let cache = crate::tmux::SessionCacheGuard::capture();
         let pane = crate::tmux::Session::from_name(&session_name);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

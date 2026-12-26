@@ -349,6 +349,9 @@ fn recovered_live_send_previews_and_types_into_the_same_pane() {
         .unwrap()
         .success());
     let first = only_pane_id(name);
+    // Fork PR 99 previews only a bound agent pane; bind the default pane as a launch would.
+    wait_for_pane_command(&first, "cat");
+    crate::tmux::test_helpers::bind_agent_pane(name, &first);
     let receipt = split_pane(
         name,
         "stty -echo; printf '%s\\n' '❯ receipt-question' 'RECEIPT_PANEL'; exec cat",

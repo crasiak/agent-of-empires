@@ -497,7 +497,8 @@ mod tests {
         use crossterm::event::{KeyEvent, KeyModifiers};
         let (km, warnings) = build(
             &entries(&[
-                ("delete", &["C-f"]),
+                // Free here: Ctrl+F is the fork's session-search, Ctrl+E cancels an image pull.
+                ("delete", &["C-v"]),
                 ("restart", &[]),
                 ("activate", &["C-Enter"]),
             ]),
@@ -515,7 +516,7 @@ mod tests {
         };
         for (key, want) in [
             (
-                KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+                KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
                 Some(ActionId::Delete),
             ),
             (KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), None),
@@ -528,7 +529,7 @@ mod tests {
         ] {
             assert_eq!(resolve_in(&km, &key, false, &ctx), want, "{key:?}");
         }
-        assert_eq!(label_in(&km, ActionId::Delete, true), "Ctrl+F");
+        assert_eq!(label_in(&km, ActionId::Delete, true), "Ctrl+V");
         assert_eq!(label_in(&km, ActionId::Restart, false), "");
     }
 }
