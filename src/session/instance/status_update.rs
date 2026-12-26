@@ -635,9 +635,14 @@ impl Instance {
         let metadata = match metadata {
             Some(metadata) => Some(metadata),
             None => {
+                // The live metadata read refuses an ended original, so ask separately whether
+                // the recorded original is retained dead before calling the pane unreadable.
                 fetched_metadata = match session.status_metadata_in(None) {
                     Ok(metadata) => metadata,
-                    Err(_) => return self.keep_unreadable_capture(),
+                    Err(_) => match session.retained_dead_metadata() {
+                        Some(metadata) => metadata,
+                        None => return self.keep_unreadable_capture(),
+                    },
                 };
                 Some(&fetched_metadata)
             }
@@ -709,6 +714,17 @@ impl Instance {
         // reported hooks at all: a hookless agent's pane is allowed to end.
         if is_dead && hook.is_some() {
             self.status = Status::Error;
+            self.explain_error_from_pane(&session, metadata, true);
+            return ModeEvidence::Unread;
+        }
+
+        // A confirmed-ended original has ended, hook or not. Its retained screen is not live
+        // evidence, so the capture paths below could only keep the status it had while alive.
+        // An unconfirmed dead pane falls through and stays fail-closed.
+        if is_dead && metadata.is_some_and(|metadata| session.confirms_retained_dead_pane(metadata))
+        {
+            self.status = Status::Error;
+            self.detection.pending = None;
             self.explain_error_from_pane(&session, metadata, true);
             return ModeEvidence::Unread;
         }

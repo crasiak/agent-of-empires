@@ -305,6 +305,53 @@ pub(super) fn confirms_retained_dead_pane(
     }) && original_server_matches(&identity, deadline)?)
 }
 
+/// Status metadata for an original agent pane that tmux retains dead, built only from the binding
+/// AoE recorded while the pane was alive. `None` when the binding names no dead pane in this session
+/// on its original server. This is never a live target: callers still confirm it with
+/// [`confirms_retained_dead_pane`] and must not read the pane's output as live evidence.
+pub(super) fn retained_dead_metadata(
+    name: &str,
+    deadline: &TmuxCommandDeadline,
+) -> Result<Option<super::PaneMetadata>> {
+    let output = snapshot_output(name, OPTION, deadline)?;
+    anyhow::ensure!(
+        output.stderr.is_empty(),
+        "cannot inspect retained dead pane"
+    );
+    let (panes, encoded) = parse_diagnostic_snapshot(&String::from_utf8_lossy(&output.stdout))?;
+    if encoded.is_empty() {
+        return Ok(None);
+    }
+    let identity = Identity::decode(&encoded)?;
+    let Some(pane) = panes.iter().find(|pane| {
+        pane.dead
+            && pane.session_id == identity.session_id
+            && pane.pane_id == identity.pane_id
+            && pane.reported_pid.is_none_or(|pid| pid == identity.pid)
+    }) else {
+        return Ok(None);
+    };
+    if !original_server_matches(&identity, deadline)? {
+        return Ok(None);
+    }
+    Ok(Some(super::PaneMetadata {
+        launch_report: None,
+        server: Some(std::sync::Arc::new(identity.server.clone())),
+        session_id: identity.session_id,
+        pane_id: identity.pane_id,
+        session_kind: None,
+        tool_owner: super::ToolPaneOwner::Unmarked,
+        pane_dead: true,
+        pane_current_command: None,
+        pane_start_command_is_protected: false,
+        pane_pid: pane.reported_pid,
+        first_window: false,
+        pane_title: None,
+        window_activity: None,
+        window_size: None,
+    }))
+}
+
 pub(crate) fn is_refusal(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<Unavailable>()

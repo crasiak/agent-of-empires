@@ -1901,6 +1901,17 @@ impl Session {
         .unwrap_or(false)
     }
 
+    /// Dead-pane status metadata for this session's original agent, for a poll that has no
+    /// prefetched inventory. `None` when no retained original can be identified.
+    pub(crate) fn retained_dead_metadata(&self) -> Option<super::PaneMetadata> {
+        super::agent_pane::retained_dead_metadata(
+            &self.name,
+            &crate::tmux::TmuxCommandDeadline::new(),
+        )
+        .ok()
+        .flatten()
+    }
+
     pub(crate) fn ended_diagnostic_receipt(&self) -> Result<super::EndedPaneReceipt> {
         super::agent_pane::ended_receipt(&self.name, super::agent_pane::OPTION)
     }
