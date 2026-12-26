@@ -118,7 +118,7 @@ impl Fixture {
         let app_dir = home
             .join(".config")
             .join(agent_of_empires::session::APP_DIR_NAME_XDG);
-        std::fs::create_dir_all(&app_dir).expect("app dir");
+        crate::common::mark_fork_lineage(&app_dir);
         let profile_dir = app_dir.join("profiles").join(PROFILE);
         std::fs::create_dir_all(&profile_dir).expect("profile dir");
         let sessions = fixture_sessions(&home);

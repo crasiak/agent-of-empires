@@ -119,6 +119,8 @@ fn an_empty_profile_variable_writes_where_it_wrote_before_and_reads_as_the_defau
             Ok(())
         })
         .expect("seed other");
+    // The library calls above populated the app dir without migrating it.
+    crate::common::mark_fork_lineage(&app_dir(&home));
 
     let repo = home.join("repo");
     std::fs::create_dir_all(&repo).expect("the directory to register");

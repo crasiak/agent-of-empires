@@ -322,6 +322,7 @@ impl ServeDaemon {
             Some(slice) => format!("[systemd]\nenabled = true\nslice = '{slice}'\n"),
             None => "[systemd]\nenabled = false\n".to_string(),
         };
+        crate::common::mark_fork_lineage(&app);
         std::fs::write(app.join("config.toml"), scope_config).unwrap();
 
         let mut cmd = manager_command(aoe, daemon._runtime.path(), daemon.scope_slice.is_some());

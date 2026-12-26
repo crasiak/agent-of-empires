@@ -131,6 +131,7 @@ fn opt_in_lifecycle_and_do_not_track() {
 fn telemetry_toggle_migrates_before_rewriting_config() {
     let _tmp = isolate();
     let app = agent_of_empires::session::get_app_dir().expect("app dir");
+    crate::common::mark_fork_lineage(&app);
     std::fs::write(app.join(".schema_version"), "33").expect("write version");
     std::fs::write(
         app.join("config.toml"),

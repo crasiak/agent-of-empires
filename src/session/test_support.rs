@@ -498,6 +498,14 @@ fn install_env_vars(path: PathBuf, temp: Option<TempDir>) -> AppDirGuard {
     }
 }
 
+/// Name a fixture's pre-seeded app dir as fork history. Migration admission refuses a
+/// non-empty unversioned dir, or a cursor below the published fork range, without this marker.
+pub(crate) fn mark_fork_lineage(app_dir: &Path) {
+    std::fs::create_dir_all(app_dir).expect("create app dir");
+    std::fs::write(app_dir.join(".schema_lineage"), "lineage = \"crasiak-fork\"\n")
+        .expect("write schema lineage marker");
+}
+
 pub(crate) type HomeGuard = EnvGuard;
 
 pub(crate) fn isolate_home(temp: &Path) -> HomeGuard {

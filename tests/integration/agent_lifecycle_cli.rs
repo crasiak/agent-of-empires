@@ -42,7 +42,7 @@ fn write_config(xdg: &Path, session_toml: &str) {
     } else {
         "agent-of-empires"
     });
-    std::fs::create_dir_all(&app).expect("create app dir");
+    crate::common::mark_fork_lineage(&app);
     let config = format!(
         r#"[updates]
 update_check_mode = "off"

@@ -12,6 +12,8 @@ use crate::common::hermetic_home;
 const ROW: &str = "2929292929292929";
 
 fn seed(app: &Path, profile: &Path) -> Result<()> {
+    // Schema 29 predates the published fork range, so name the fixture as fork history.
+    crate::common::mark_fork_lineage(app);
     fs::write(app.join(".schema_version"), "29")?;
     fs::write(app.join("config.toml"), "default_profile = 'work'\n")?;
     fs::write(profile.join("config.toml"), "[theme]\nname = 'dracula'\n")?;

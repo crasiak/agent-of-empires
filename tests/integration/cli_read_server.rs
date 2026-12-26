@@ -219,7 +219,7 @@ async fn a_served_read_still_runs_the_shared_preflight() {
     let home = std::path::PathBuf::from(base._dir.path());
     let xdg = home.join(".config");
     let app_dir = xdg.join(APP_DIR_NAME_XDG);
-    std::fs::create_dir_all(&app_dir).expect("app dir");
+    crate::common::mark_fork_lineage(&app_dir);
     std::fs::write(
         app_dir.join("config.toml"),
         // Disable update checks while exercising unknown-key diagnostics.
@@ -448,6 +448,7 @@ fn set_base_no_autostart_leaves_pending_local_migration_untouched() -> anyhow::R
     let app = xdg.join(APP_DIR_NAME_XDG);
     let profile = app.join("profiles/main");
     std::fs::create_dir_all(&profile)?;
+    crate::common::mark_fork_lineage(&app);
     std::fs::write(app.join(".schema_version"), "69")?;
     let sessions = br#"[{"id":"s1","title":"old","favorited_at":null}]"#;
     let file = profile.join("sessions.json");

@@ -2632,6 +2632,7 @@ mod tests {
              [sandbox]\ncontainer_runtime = \"docker\"\ndefault_image = \"grok:latest\"\n",
         )
         .unwrap();
+        crate::session::test_support::mark_fork_lineage(&app);
         std::fs::write(app.join(".schema_version"), "80").unwrap();
         crate::migrations::run_migrations().unwrap();
 

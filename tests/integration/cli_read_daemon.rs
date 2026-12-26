@@ -17,6 +17,7 @@ impl Fixture {
         let app = home.path().join(".config").join(APP_DIR_NAME_XDG);
         let profile = app.join("profiles/main");
         std::fs::create_dir_all(&profile).unwrap();
+        crate::common::mark_fork_lineage(&app);
         std::fs::write(
             app.join("config.toml"),
             "default_profile = \"main\"\n[updates]\nupdate_check_mode = \"off\"\n[systemd]\nenabled = false\n",
