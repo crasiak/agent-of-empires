@@ -2013,10 +2013,7 @@ mod tests {
             inst.with_hook_agent(|this, agent| {
                 let agent = agent.expect("claude resolves");
                 this.ensure_host_folder_trust(Some(agent));
-                (
-                    crate::agents::is_native(agent),
-                    agent.trust.is_some(),
-                )
+                (crate::agents::is_native(agent), agent.trust.is_some())
             })
         };
 

@@ -480,10 +480,9 @@ mod tests {
         // Fail before creating guards or sessions if an inherited override points elsewhere.
         assert_eq!(
             crate::tmux::tmux_socket(),
-            Some(crate::tmux::TmuxSocket::Path(
-                std::env::temp_dir()
-                    .join(format!("aoe-unit-test-tmux-{}.sock", std::process::id()))
-            ))
+            Some(crate::tmux::TmuxSocket::Path(std::env::temp_dir().join(
+                format!("aoe-unit-test-tmux-{}.sock", std::process::id())
+            )))
         );
         let dir = tempfile::tempdir().unwrap();
         let session = crate::tmux::test_helpers::TmuxTestSession::new("status-profile");
