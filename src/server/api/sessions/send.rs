@@ -1303,7 +1303,10 @@ mod send_output_tests {
             }
             if admitted {
                 let mut observed = row.clone();
-                assert_eq!(verified_idle_pane(&mut observed).unwrap().1.pane_id, pane_id);
+                assert_eq!(
+                    verified_idle_pane(&mut observed).unwrap().1.pane_id,
+                    pane_id
+                );
                 assert!(super::super::ensure::ready_agent_session(&row)
                     .unwrap()
                     .is_some());

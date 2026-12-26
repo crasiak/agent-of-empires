@@ -2,7 +2,6 @@
 
 pub(crate) mod account_pool;
 pub mod afk;
-pub mod repo_appearance;
 pub(crate) mod anchored_fs;
 pub mod artifacts;
 pub mod attach_project;
@@ -11,6 +10,7 @@ pub(crate) mod capture;
 pub mod cityhall_bundle;
 pub mod civilizations;
 pub(crate) mod claim;
+pub mod repo_appearance;
 // Discovery of on-disk Claude Code sessions. Lives here rather than under
 // `acp` because terminal/tmux import via the CLI does not involve ACP.
 pub mod claude_import;
@@ -129,10 +129,10 @@ pub(crate) use instance::{
     host_hook_agent, host_hook_declared_agent, host_hook_disclosure,
     host_hook_disclosure_config_with_repo, host_hook_post_install_notes, HostHookDisclosure,
 };
-pub use instance::{is_valid_session_color, SESSION_COLORS};
 pub(crate) use instance::{
     is_terminated, reports_tmux_session_gone, resolved_agent_for, UNBOUND_STORE_HINT,
 };
+pub use instance::{is_valid_session_color, SESSION_COLORS};
 pub(crate) use instance::{
     ConversationState, LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused,
     ResumeAttemptPolicy, ResumeLaunchOptions, ResumeProfileConfig,

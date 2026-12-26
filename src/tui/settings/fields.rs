@@ -1655,7 +1655,8 @@ mod tests {
             let descriptor =
                 crate::session::config::settings_schema::descriptor("session", name).unwrap();
             SettingsCategory(
-                crate::session::config::settings_schema::tui_page_for_descriptor(descriptor).unwrap(),
+                crate::session::config::settings_schema::tui_page_for_descriptor(descriptor)
+                    .unwrap(),
             )
         };
         for name in ["hide_empty_groups", "show_session_colors"] {

@@ -992,7 +992,8 @@ impl ListRowLayout {
         if item_row >= self.content_height {
             return None;
         }
-        let window = self.scroll.scroll_offset..self.scroll.scroll_offset + self.scroll.list_visible;
+        let window =
+            self.scroll.scroll_offset..self.scroll.scroll_offset + self.scroll.list_visible;
         for idx in window {
             if item_row < self.heights[idx] {
                 return Some(idx);
@@ -2890,7 +2891,8 @@ impl HomeView {
                     .saturating_sub(usize::from(scroll.has_more_below));
                 let window = scroll.scroll_offset..scroll.scroll_offset + scroll.list_visible;
                 if window.contains(&idx)
-                    && heights[scroll.scroll_offset..idx].iter().sum::<usize>() + 3 <= content_height
+                    && heights[scroll.scroll_offset..idx].iter().sum::<usize>() + 3
+                        <= content_height
                 {
                     return ListRowLayout {
                         scroll,

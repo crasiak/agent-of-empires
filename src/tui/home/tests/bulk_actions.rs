@@ -824,12 +824,21 @@ fn the_bulk_menu_offers_close_wherever_breakout_works() {
         env.view.handle_key(shift_k(), None);
         let menu = env.view.context_menu.as_ref().unwrap();
         assert!(menu.is_marks_menu());
-        assert!(!menu.items_for_test().iter().any(|(action, _)| *action == ContextMenuAction::CloseBreakout));
+        assert!(!menu
+            .items_for_test()
+            .iter()
+            .any(|(action, _)| *action == ContextMenuAction::CloseBreakout));
         assert!(
-            !menu.items_for_test().iter().any(|(action, _)| *action == ContextMenuAction::BulkBreakout),
+            !menu
+                .items_for_test()
+                .iter()
+                .any(|(action, _)| *action == ContextMenuAction::BulkBreakout),
             "Break Out is hidden where Breakout is unsupported and no agent applies"
         );
-        assert!(menu.items_for_test().iter().any(|(action, _)| *action == ContextMenuAction::BulkSend));
+        assert!(menu
+            .items_for_test()
+            .iter()
+            .any(|(action, _)| *action == ContextMenuAction::BulkSend));
     }
 
     env.view.context_menu = None;
@@ -842,7 +851,9 @@ fn the_bulk_menu_offers_close_wherever_breakout_works() {
         "still a bulk menu with the close entry"
     );
     assert!(
-        menu.items_for_test().iter().any(|(action, _)| *action == ContextMenuAction::CloseBreakout),
+        menu.items_for_test()
+            .iter()
+            .any(|(action, _)| *action == ContextMenuAction::CloseBreakout),
         "offered with no tracked windows, since the sweep finds untracked ones"
     );
 }
@@ -1551,7 +1562,9 @@ fn over_ssh_closing_clears_the_markers_without_a_close_job() {
     env.view.handle_key(shift_k(), None);
     let menu = env.view.context_menu.as_ref().unwrap();
     assert!(
-        menu.items_for_test().iter().any(|(action, _)| *action == ContextMenuAction::CloseBreakout),
+        menu.items_for_test()
+            .iter()
+            .any(|(action, _)| *action == ContextMenuAction::CloseBreakout),
         "offered over ssh, where it clears the markers"
     );
     env.view.context_menu = None;

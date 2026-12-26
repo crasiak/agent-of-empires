@@ -1225,7 +1225,9 @@ mod tests {
         fs::create_dir_all(&app).unwrap();
         synthetic_fork_fixture(&app).unwrap();
         fs::write(app.join(VERSION_FILE), "1").unwrap();
-        let _held = crate::daemon::serve_lock::try_lock_serve().unwrap().unwrap();
+        let _held = crate::daemon::serve_lock::try_lock_serve()
+            .unwrap()
+            .unwrap();
 
         let error = run_migrations().unwrap_err();
 

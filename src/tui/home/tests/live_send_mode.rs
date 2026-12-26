@@ -591,7 +591,8 @@ fn live_row_is_boxed_and_neighbors_resolve_around_the_box() {
         }
         if !live_last {
             assert_eq!(
-                env.view.resolve_row_to_index(col, box_top + 3 + child_lines as u16),
+                env.view
+                    .resolve_row_to_index(col, box_top + 3 + child_lines as u16),
                 Some(live_idx + 1),
                 "{count}: row below the box"
             );

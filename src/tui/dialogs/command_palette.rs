@@ -463,8 +463,8 @@ fn sort_indices_by_group(entries: &[PaletteCommand]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
     use crate::tui::dialogs::test_keys::{ctrl_key, key};
+    use std::collections::HashSet;
 
     fn command<'a>(cmds: &'a [PaletteCommand], id: &str) -> &'a PaletteCommand {
         cmds.iter()

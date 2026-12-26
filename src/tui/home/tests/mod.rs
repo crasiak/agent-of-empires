@@ -135,12 +135,18 @@ fn publish_fixture_row(
     let mut snapshot = (*view.session_feed.applied_snapshot().unwrap()).clone();
     snapshot.cursor.revision = view.session_feed.next_revision_for_test();
     update(
-        snapshot.contents.sessions.iter_mut().find(|row| row.id == id).unwrap(),
+        snapshot
+            .contents
+            .sessions
+            .iter_mut()
+            .find(|row| row.id == id)
+            .unwrap(),
     );
     let cursor = snapshot.cursor.clone();
-    view.session_feed.publish_for_test(
-        crate::tui::session_feed::SessionFeedResult::Snapshot(Arc::new(snapshot)),
-    );
+    view.session_feed
+        .publish_for_test(crate::tui::session_feed::SessionFeedResult::Snapshot(
+            Arc::new(snapshot),
+        ));
     assert!(view.apply_session_feed());
     assert!(view.session_feed.receipt_applied(&cursor));
 }
