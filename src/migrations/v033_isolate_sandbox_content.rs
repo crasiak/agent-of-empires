@@ -3914,7 +3914,8 @@ mod tests {
         assert_eq!(receipt.roots.len(), 1);
         let part = &receipt.roots[0];
         assert_eq!(part.root, roots[0]);
-        assert_eq!(part.carried_tools, BTreeSet::from(["claude".into()]));
+        // Claude is carried outside this set (upstream #3981).
+        assert_eq!(part.carried_tools, BTreeSet::new());
         assert_eq!(identity(&part.recovery).unwrap(), part.original);
         for (path, bytes) in [
             ("projects/proj/session.jsonl", b"RESUME_STATE".as_slice()),
