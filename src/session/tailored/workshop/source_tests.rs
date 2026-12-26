@@ -46,8 +46,36 @@ fn review_captures_deleted_files_and_refuses_drift_without_staging_unrelated_fil
     let path = dir.path().join("repo");
     let repo = repository(&path);
     add_commit(&repo, ".agents/skills/example/obsolete.txt", "delete me\n");
+    let selected = std::fs::File::options()
+        .write(true)
+        .open(path.join(".agents/skills/example/obsolete.txt"))
+        .unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
+    let source_index = || std::fs::read(repo.path().join("index")).unwrap();
+    selected.set_modified(old).unwrap();
+    let stale = source_index();
+    let mut options = git2::StatusOptions::new();
+    options.pathspec(".agents/skills/example").unwrap();
+    assert!(repo
+        .statuses(Some(options.update_index(true)))
+        .unwrap()
+        .is_empty());
+    assert_ne!(
+        source_index(),
+        stale,
+        "explicit update must refresh the stale entry"
+    );
+    selected
+        .set_modified(old - std::time::Duration::from_secs(100))
+        .unwrap();
+    let before_review = source_index();
     let store = Store::at(dir.path().join("workshop.json"));
     let request = reviewed(&store, &path);
+    assert_eq!(
+        source_index(),
+        before_review,
+        "Review must not refresh the source index"
+    );
     let review = request.review.as_ref().unwrap();
     assert!(review.diff.contains("deleted file mode"));
     assert_eq!(review.previous_files["obsolete.txt"], "delete me\n");
@@ -65,17 +93,26 @@ fn review_captures_deleted_files_and_refuses_drift_without_staging_unrelated_fil
     assert!(repo
         .find_reference(&format!("refs/heads/workshop/{}", request.id))
         .is_err());
+    let before_rereview = source_index();
     let next = store
         .operate(Operation::Review {
             id: request.id.clone(),
             revision: request.revision,
         })
         .unwrap();
+    assert_eq!(
+        source_index(),
+        before_rereview,
+        "re-review must preserve the source index"
+    );
     let mut index = repo.index().unwrap();
     std::fs::write(path.join("unrelated.txt"), "staged edit preserved").unwrap();
     index.add_path(Path::new("unrelated.txt")).unwrap();
     index.write().unwrap();
-    let before = std::fs::read(repo.path().join("index")).unwrap();
+    selected
+        .set_modified(old - std::time::Duration::from_secs(200))
+        .unwrap();
+    let before = source_index();
     let result = store
         .operate(Operation::Commit {
             id: next.id,
@@ -84,7 +121,15 @@ fn review_captures_deleted_files_and_refuses_drift_without_staging_unrelated_fil
         })
         .unwrap();
     assert_eq!(result.state, State::Committed);
-    assert_eq!(std::fs::read(repo.path().join("index")).unwrap(), before);
+    assert_eq!(
+        source_index(),
+        before,
+        "Commit must preserve stale stat entries and unrelated staging"
+    );
+    assert_eq!(
+        std::fs::read_to_string(path.join(".agents/skills/example/obsolete.txt")).unwrap(),
+        "delete me\n"
+    );
     assert!(!result
         .commit
         .unwrap()
