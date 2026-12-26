@@ -567,6 +567,22 @@ impl TailoredWindow {
         self.error = None;
     }
 
+    fn poll_terminal_exit(&mut self) -> bool {
+        if !self
+            .terminal
+            .as_ref()
+            .is_some_and(|terminal| terminal.send.shell_took_over())
+        {
+            return false;
+        }
+        self.show_picker();
+        self.error = Some(
+            "The agent is gone and its pane now runs a shell. Select the Session in history to re-enter."
+                .into(),
+        );
+        true
+    }
+
     fn show_picker(&mut self) {
         self.terminal = None;
         self.starting_document_foreground = false;
@@ -1167,7 +1183,10 @@ impl HomeView {
     }
 
     fn tick_tailored_operations(&mut self) -> bool {
-        let mut workshop_changed = false;
+        let mut workshop_changed = self
+            .tailored_window
+            .as_mut()
+            .is_some_and(TailoredWindow::poll_terminal_exit);
         if let Some(window) = &mut self.tailored_window {
             for form in &mut window.workshop_drafts {
                 workshop_changed |= form.tick();
@@ -1659,6 +1678,27 @@ mod tests {
     use super::*;
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn a_replacement_shell_ends_the_tailored_terminal_without_automatic_reentry() {
+        let mut window = TailoredWindow::new(CaptureAccount::Personal);
+        window.terminal = Some(CaptureTerminal {
+            session_id: "existing-session".into(),
+            title: "Capture".into(),
+            resize_retry_at: None,
+            send: live_send::LiveSendWorker::stopped_for_shell_for_test(),
+            capture: live_send::LiveCaptureWorker::spawn(Default::default()),
+            text: Text::default(),
+            cursor: None,
+            size: (0, 0),
+        });
+        assert!(window.poll_terminal_exit());
+        assert!(window.terminal.is_none());
+        assert!(window.suspended_terminal.is_none());
+        let message = window.error.as_deref().unwrap();
+        assert!(message.contains("shell") && message.contains("history"));
+        assert!(!window.poll_terminal_exit());
     }
 
     #[test]

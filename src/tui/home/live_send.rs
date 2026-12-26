@@ -801,6 +801,18 @@ impl LiveSendWorker {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    #[cfg(test)]
+    pub(super) fn stopped_for_shell_for_test() -> Self {
+        let (tx, _) = channel();
+        Self {
+            tx,
+            pinned_pane: None,
+            lock_lost: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            shell_took_over: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            resize_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
     /// Enqueue a translated key. Returns immediately: the fork happens on the worker
     /// thread, so the UI never blocks on tmux latency.
     pub(super) fn send(&self, key: TmuxKey) {
