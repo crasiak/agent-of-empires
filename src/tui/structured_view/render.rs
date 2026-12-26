@@ -3267,7 +3267,8 @@ mod tests {
 
     fn live_state() -> StructuredViewState {
         let mut state = test_state();
-        state.ws = Some(crate::acp::client::WsHandle::for_test());
+        let (_frame_tx, frame_rx) = tokio::sync::mpsc::channel(1);
+        state.ws = Some(crate::acp::client::WsHandle::for_test_with(frame_rx));
         state
     }
 

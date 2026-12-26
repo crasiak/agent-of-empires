@@ -3360,7 +3360,14 @@ fn unknown_set_base_outcome(error: anyhow::Error) -> anyhow::Error {
 
 #[cfg(test)]
 mod restart_args_tests {
-    use super::supervise_attach_capture;
+    use super::{supervise_attach_capture, SessionCommands};
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        cmd: SessionCommands,
+    }
 
     #[test]
     #[serial_test::serial]

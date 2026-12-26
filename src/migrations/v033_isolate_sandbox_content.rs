@@ -3973,6 +3973,24 @@ mod tests {
         .unwrap();
         assert_eq!(fs::read(&registry).unwrap(), persisted);
         assert_eq!(fs::read(&completed[0]).unwrap(), archived);
+        let mut normalized_reset = resets[0].clone();
+        normalized_reset["slot"] = "<slot>".into();
+        normalized_reset["transaction"] = "<transaction>".into();
+        normalized_reset["roots"] = serde_json::json!(["<active-root>"]);
+        normalized_reset["recovery"] = serde_json::json!(["<recovery-root>"]);
+        println!(
+            "V033_SUCCESS_OUTPUT {}",
+            serde_json::json!({
+                "policy": rows[0]["sandbox_content_policy"],
+                "reset": normalized_reset,
+                "agent_session_id": rows[0]["agent_session_id"],
+                "acp_session_id": rows[0]["acp_session_id"],
+                "active_resume": fs::read(root.join("projects/proj/session.jsonl")).unwrap(),
+                "active_settings": fs::read(root.join("settings.json")).unwrap(),
+                "recovery_history": fs::read(part.recovery.join("history.jsonl")).unwrap(),
+                "recovery_symlink": fs::read_link(part.recovery.join("projects/leak")).unwrap(),
+            })
+        );
         assert_eq!(
             rows[0].get("agent_session_id").and_then(Value::as_str),
             Some("kept-native-context"),

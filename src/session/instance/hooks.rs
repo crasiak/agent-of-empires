@@ -2015,7 +2015,7 @@ mod tests {
                 this.ensure_host_folder_trust(Some(agent));
                 (
                     crate::agents::is_native(agent),
-                    crate::agents::declared_trust(agent).is_some(),
+                    agent.trust.is_some(),
                 )
             })
         };

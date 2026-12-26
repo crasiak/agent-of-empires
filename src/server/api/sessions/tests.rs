@@ -14477,6 +14477,7 @@ async fn restart_with(
     let response = restart_session(
         State(state.clone()),
         Path(id.to_owned()),
+        None,
         Ok(Some(Json(body))),
     )
     .await;

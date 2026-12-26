@@ -9169,6 +9169,7 @@ impl RepoTrustDecision {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::config::ToolSessionConfig;
 
     fn cursor_for(
         alternate_on: bool,

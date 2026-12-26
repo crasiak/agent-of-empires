@@ -885,14 +885,14 @@ mod tests {
                 ),
                 (
                     "gated_ask",
-                    status_command_with_base("running", &tools, false, base_str, target),
+                    status_command_with_base("running", &tools, None, base_str, target),
                     ask,
                     "waiting",
                     true,
                 ),
                 (
                     "gated_other",
-                    status_command_with_base("running", &tools, false, base_str, target),
+                    status_command_with_base("running", &tools, None, base_str, target),
                     bash,
                     "running",
                     false,

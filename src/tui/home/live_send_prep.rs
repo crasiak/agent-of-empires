@@ -78,6 +78,18 @@ impl HomeView {
         }
     }
 
+    #[cfg(test)]
+    pub(in crate::tui) fn enter_live_send_for_test(&mut self) {
+        self.live_send = Some(live_send::LiveSendState {
+            session_id: "live-send-test".into(),
+            title: "live send".into(),
+            tmux_name: "aoe_test_live_send".into(),
+            target: live_send::LiveSendTarget::Agent,
+            exit_chords: live_send::parse_chord_list(live_send::DEFAULT_EXIT_CHORD),
+            leader: None,
+        });
+    }
+
     /// Take the target the next live-send entry should prepare.
     pub(in crate::tui) fn take_live_send_target(
         &mut self,

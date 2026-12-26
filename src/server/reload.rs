@@ -2524,7 +2524,7 @@ mod tests {
         );
 
         // A stamp whose second is already past.
-        let settled = Timestamp::now().as_unix_secs() - 60;
+        let settled = crate::time::Timestamp::now().as_unix_secs() - 60;
         assert_eq!(tick(Some(settled)), Status::Idle);
         assert_eq!(
             tick(Some(settled)),

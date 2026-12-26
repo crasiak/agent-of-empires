@@ -481,7 +481,8 @@ mod tests {
         assert_eq!(
             crate::tmux::tmux_socket(),
             Some(crate::tmux::TmuxSocket::Path(
-                crate::tmux::build_isolation_socket().unwrap()
+                std::env::temp_dir()
+                    .join(format!("aoe-unit-test-tmux-{}.sock", std::process::id()))
             ))
         );
         let dir = tempfile::tempdir().unwrap();

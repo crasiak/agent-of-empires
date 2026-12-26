@@ -2875,6 +2875,12 @@ impl SessionFeed {
     }
 
     #[cfg(test)]
+    pub(crate) fn forget_applied_for_test(&mut self) {
+        (self.sender, self.receiver) = tokio::sync::watch::channel(None);
+        self.applied = None;
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_mutation_permission_for_test(&self, allowed: bool) {
         set_grant(&self.grant, allowed);
     }
