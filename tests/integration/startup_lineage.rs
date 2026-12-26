@@ -136,7 +136,8 @@ fn fresh_foreground_serve_admits_before_default_file_logging() {
 #[parallel]
 fn unmarked_entrypoints_refuse_without_creating_or_appending_logs() {
     // Synthetic ambiguous inputs are not evidence of either published lineage.
-    for cursor in [None, Some(0), Some(72), Some(79), Some(81)] {
+    // A dir with no cursor at all is fresh even with seeded files; see lineage::admit.
+    for cursor in [Some(0), Some(72), Some(79), Some(81)] {
         for serve in [false, true] {
             let home = tempfile::tempdir().unwrap();
             let app = app(home.path());

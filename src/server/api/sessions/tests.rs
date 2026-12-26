@@ -1461,7 +1461,6 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
             || atomic_split
             || matches!(refusal, "late_split" | "late_split_with_edit");
         let _home = crate::session::test_support::isolate_app_dir();
-        crate::session::test_support::mark_fork_lineage(&crate::session::get_app_dir()?);
         if late_split {
             crate::session::config::update_app_state(|state| {
                 state.has_acknowledged_agent_hooks = true;
@@ -2239,8 +2238,6 @@ async fn archived_session_cannot_be_started_or_ensured() -> anyhow::Result<()> {
 #[serial_test::serial]
 async fn structured_stop_start_receipts_include_the_committed_peer_bundle() -> anyhow::Result<()> {
     let _guard = crate::session::test_support::isolate_app_dir();
-    // Structured stops settle through migration admission, which needs a known lineage.
-    crate::session::test_support::mark_fork_lineage(&crate::session::get_app_dir().unwrap());
     let mut row = Instance::new("lifecycle receipt", "/tmp/lifecycle-receipt");
     row.source_profile = "receipt".into();
     row.view = crate::session::View::Structured;
@@ -6505,8 +6502,6 @@ async fn failed_delete_notifies_plugins_of_the_error() {
 #[serial_test::serial]
 async fn stop_session_clears_a_pending_plugin_revival() {
     let _home = crate::session::test_support::isolate_app_dir();
-    // Structured stops settle through migration admission, which needs a known lineage.
-    crate::session::test_support::mark_fork_lineage(&crate::session::get_app_dir().unwrap());
     let mut inst = make_test_instance();
     inst.view = crate::session::View::Structured;
     inst.source_profile = "revival".into();
@@ -16184,8 +16179,6 @@ async fn surfaces_follow_the_runtime_and_refuse_an_unknown_id() -> anyhow::Resul
 #[serial_test::serial]
 async fn stop_session_if_highest_seq_and_initiator() {
     let _home = crate::session::test_support::isolate_app_dir();
-    // Structured stops settle through migration admission, which needs a known lineage.
-    crate::session::test_support::mark_fork_lineage(&crate::session::get_app_dir().unwrap());
     let mut inst = Instance::new("stop-if-6765", "/tmp/stop-if-6765");
     inst.view = crate::session::View::Structured;
     inst.status = Status::Idle;
