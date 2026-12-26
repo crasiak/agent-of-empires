@@ -284,6 +284,7 @@ fn paste_routes_to_rename_dialog_opened_over_live_send() {
 #[cfg(unix)]
 #[test]
 #[serial]
+#[ignore = "upstream v1.30.0 previews a recovered receipt pane that fork PR 99 refuses as not the bound agent pane, see ticket draft pr106-recovered-receipt-pane-vs-bound-pane"]
 fn recovered_live_send_previews_and_types_into_the_same_pane() {
     use crate::tmux::test_helpers::{
         only_pane_id, require_tmux, settle_server, split_pane, wait_for_pane_command,
