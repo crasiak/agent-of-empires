@@ -36,6 +36,7 @@ fn migrations_advance_to_current_version_once() -> Result<()> {
     Ok(())
 }
 
+/// Runs the whole pipeline with a `docker` on the ambient PATH that records any call.
 #[cfg(unix)]
 #[test]
 #[serial]
@@ -130,6 +131,8 @@ fn schema_v30_runs_pr_conversation_migrations() -> Result<()> {
     Ok(())
 }
 
+/// Copies `from` into `to` with the modes v1.26.0 wrote, which git does not keep:
+/// owner-only files and an owner-only `daemon` directory.
 #[cfg(unix)]
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;

@@ -27,6 +27,13 @@ use crate::tui::components::{
 use crate::tui::responsive;
 use crate::tui::styles::{has_min_contrast, Theme};
 
+/// The working subagents to list (the daemon sends the newest, oldest first) and how many are left out.
+fn subagent_window(
+    (subagents, total): &(Vec<crate::daemon::SubagentSummary>, usize),
+) -> (&[crate::daemon::SubagentSummary], usize) {
+    (subagents, total.saturating_sub(subagents.len()))
+}
+
 /// Derive a frame offset from a session's creation timestamp so that
 /// sessions started at different times show visually distinct spinner positions.
 fn session_offset(created_at: &Timestamp) -> usize {
@@ -975,25 +982,24 @@ fn box_sidebar_row(line: Line<'static>, list_width: u16, color: Color) -> [Line<
 pub(super) struct ListRowLayout {
     pub(super) scroll: crate::tui::components::scroll::ScrollLayout,
     pub(super) boxed: Option<usize>,
+    heights: Vec<usize>,
+    content_height: usize,
 }
 
 impl ListRowLayout {
-    /// The `flat_items` index drawn on `item_row`, counted from the first item line.
-    pub(super) fn index_at(&self, item_row: usize) -> Option<usize> {
-        let extra = if self.boxed.is_some() {
-            BOXED_ROW_BORDER_LINES
-        } else {
-            0
-        };
-        if item_row >= self.scroll.list_visible + extra {
+    /// Child lines and live-frame borders belong to their parent Session.
+    pub(super) fn index_at(&self, mut item_row: usize) -> Option<usize> {
+        if item_row >= self.content_height {
             return None;
         }
-        let offset = match self.boxed.map(|idx| idx - self.scroll.scroll_offset) {
-            Some(top) if item_row > top + BOXED_ROW_BORDER_LINES => item_row - extra,
-            Some(top) if item_row >= top => top,
-            _ => item_row,
-        };
-        Some(self.scroll.scroll_offset + offset)
+        let window = self.scroll.scroll_offset..self.scroll.scroll_offset + self.scroll.list_visible;
+        for idx in window {
+            if item_row < self.heights[idx] {
+                return Some(idx);
+            }
+            item_row -= self.heights[idx];
+        }
+        None
     }
 }
 
@@ -1944,6 +1950,7 @@ impl HomeView {
                 Style::default().fg(theme.dimmed),
             )));
         }
+        let content_start = lines.len();
         for (i, item) in self.flat_items[..list_len]
             .iter()
             .skip(scroll.scroll_offset)
@@ -1978,7 +1985,11 @@ impl HomeView {
             } else {
                 lines.push(line);
             }
+            if let Item::Session { id, depth } = item {
+                lines.extend(self.subagent_lines(id, *depth, theme, inner.width, pin_gutter));
+            }
         }
+        lines.truncate(content_start + rows.content_height);
         if scroll.has_more_below {
             let remaining = list_len - scroll.scroll_offset - scroll.list_visible;
             lines.push(Line::from(Span::styled(
@@ -2185,6 +2196,68 @@ impl HomeView {
             pin_gutter,
             &needs_you,
         )
+    }
+
+    /// Line count of each list row: a session row plus its display-only subagent lines.
+    pub(super) fn list_row_heights(&self, list_len: usize) -> Vec<usize> {
+        self.flat_items[..list_len]
+            .iter()
+            .map(|item| match item {
+                Item::Session { id, .. } => {
+                    1 + self.structured_subagents.get(id).map_or(0, |s| {
+                        let (shown, hidden) = subagent_window(s);
+                        shown.len() + usize::from(hidden > 0)
+                    })
+                }
+                _ => 1,
+            })
+            .collect()
+    }
+
+    /// The working subagents under a session row, then "+N more". Display-only.
+    fn subagent_lines(
+        &self,
+        id: &str,
+        depth: usize,
+        theme: &Theme,
+        width: u16,
+        pin_gutter: bool,
+    ) -> Vec<Line<'static>> {
+        let Some(subagents) = self.structured_subagents.get(id) else {
+            return Vec::new();
+        };
+        let (shown, hidden) = subagent_window(subagents);
+        let prefix = format!(
+            "{}{}  ",
+            if pin_gutter { "  " } else { "" },
+            get_indent(depth)
+        );
+        let budget = (width as usize).saturating_sub(rendered_width(&prefix) + 2);
+        let style = Style::default().fg(theme.dimmed);
+        let mut lines: Vec<Line<'static>> = shown
+            .iter()
+            .map(|child| {
+                let glyph = if child.state == "requires_action" {
+                    "!"
+                } else {
+                    "●"
+                };
+                Line::from(Span::styled(
+                    format!(
+                        "{prefix}{glyph} {}",
+                        truncate_to_width(&child.title, budget)
+                    ),
+                    style,
+                ))
+            })
+            .collect();
+        if hidden > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("{prefix}+{hidden} more"),
+                style,
+            )));
+        }
+        lines
     }
 
     /// One list row, with `attention` counted once for the frame.
@@ -2794,13 +2867,11 @@ impl HomeView {
         }
     }
 
-    /// Lay out the first `list_len` items in `visible_height` lines. The live-send row is
-    /// boxed when the box fits on screen; otherwise it keeps the plain highlight.
+    /// Share weighted row geometry between painting and mouse routing.
     pub(super) fn list_row_layout(&self, list_len: usize, visible_height: usize) -> ListRowLayout {
-        use crate::tui::components::scroll::calculate_scroll;
-        // A cursor parked in the shelf scrolls the list as if on its last row; no list
-        // row is selected then because `self.cursor` matches no list index.
+        use crate::tui::components::scroll::calculate_weighted_scroll;
         let cursor = self.cursor.min(list_len.saturating_sub(1));
+        let mut heights = self.list_row_heights(list_len);
         let live_idx = self
             .live_send
             .as_ref()
@@ -2812,26 +2883,44 @@ impl HomeView {
             });
         if let Some(idx) = live_idx {
             if visible_height > BOXED_ROW_BORDER_LINES {
-                let scroll =
-                    calculate_scroll(list_len, cursor, visible_height - BOXED_ROW_BORDER_LINES);
-                if (scroll.scroll_offset..scroll.scroll_offset + scroll.list_visible).contains(&idx)
+                heights[idx] += BOXED_ROW_BORDER_LINES;
+                let scroll = calculate_weighted_scroll(&heights, cursor, visible_height);
+                let content_height = visible_height
+                    .saturating_sub(usize::from(scroll.has_more_above))
+                    .saturating_sub(usize::from(scroll.has_more_below));
+                let window = scroll.scroll_offset..scroll.scroll_offset + scroll.list_visible;
+                if window.contains(&idx)
+                    && heights[scroll.scroll_offset..idx].iter().sum::<usize>() + 3 <= content_height
                 {
                     return ListRowLayout {
                         scroll,
                         boxed: Some(idx),
+                        heights,
+                        content_height,
                     };
                 }
+                heights[idx] -= BOXED_ROW_BORDER_LINES;
             }
         }
+        let scroll = calculate_weighted_scroll(&heights, cursor, visible_height);
+        let content_height = visible_height
+            .saturating_sub(usize::from(scroll.has_more_above))
+            .saturating_sub(usize::from(scroll.has_more_below));
         ListRowLayout {
-            scroll: calculate_scroll(list_len, cursor, visible_height),
+            scroll,
             boxed: None,
+            heights,
+            content_height,
         }
     }
 
-    /// The tmux session name backing the pane the preview shows, from the selection and
-    /// view mode (and, for Terminal, the host/container sub-mode). Live-send pins the
-    /// pane captured at entry. Drives `sync_preview_capture_worker`.
+    pub(super) fn live_pinned_pane(&self) -> Option<&str> {
+        self.live_send.as_ref()?;
+        self.live_send_worker.as_ref()?.pinned_pane()
+    }
+
+    /// The displayed tmux session, accounting for view mode, sub-mode and live entry.
+    /// A recovered live session also has a physical pane pin.
     pub(super) fn displayed_pane_tmux_name(&self) -> Option<String> {
         if let Some(state) = &self.live_send {
             return Some(state.tmux_name.clone());
@@ -2924,13 +3013,23 @@ impl HomeView {
             return;
         };
         let forward_empty = !matches!(self.view_mode, ViewMode::Terminal);
+        // A formerly focused recovery pane is not the passive agent window's capture.
+        if !forward_empty
+            && self
+                .preview_cache
+                .capture_target
+                .as_ref()
+                .is_some_and(|old| old != &target)
+        {
+            self.preview_cache = super::PreviewCache::default();
+        }
         let worker = self.split_capture_worker.get_or_insert_with(|| {
             let worker = live_send::LiveCaptureWorker::spawn(self.preview_wake.clone());
             worker.set_vt_enabled(false);
             worker
         });
         if self.split_capture_target.as_deref() != Some(target.as_str()) {
-            worker.set_target(target.clone());
+            worker.set_target(&target, None);
             self.split_capture_target = Some(target);
         }
         worker.set_forward_empty(forward_empty);
@@ -3126,6 +3225,10 @@ impl HomeView {
     /// and retargeted in place; an empty target idles it. Idempotent and cheap when the
     /// target is unchanged, so render calls it every frame.
     pub(super) fn sync_preview_capture_worker(&mut self, desired: Option<String>) {
+        let live = self
+            .live_send
+            .as_ref()
+            .is_some_and(|s| Some(s.tmux_name.as_str()) == desired.as_deref());
         if self.preview_capture_target != desired {
             self.preview_explicit_tail = false;
         }
@@ -3151,10 +3254,15 @@ impl HomeView {
         if let Some(worker) = self.preview_capture_worker.as_ref() {
             worker.set_native_input_lease(self.session_feed.native_input_lease());
         }
-        if self.preview_capture_target != desired {
-            if let Some(worker) = self.preview_capture_worker.as_ref() {
-                worker.set_target(desired.clone().unwrap_or_default());
-            }
+        let pinned = self
+            .live_send_worker
+            .as_ref()
+            .and_then(live_send::LiveSendWorker::pinned_identity)
+            .filter(|_| live);
+        let retargeted = self.preview_capture_worker.as_mut().is_some_and(|worker| {
+            worker.set_target(desired.as_deref().unwrap_or_default(), pinned)
+        });
+        if retargeted || self.preview_capture_target != desired {
             let terminal_mode = if matches!(&self.view_mode, ViewMode::Terminal) {
                 self.selected_session
                     .as_ref()
@@ -3178,7 +3286,11 @@ impl HomeView {
                     TerminalMode::Host => &mut self.terminal_preview_cache,
                 },
             };
-            if cache.capture_target.as_deref() != desired.as_deref() {
+            if cache.capture_target.as_deref()
+                != pinned
+                    .map(|pane| pane.pane_id.as_str())
+                    .or(desired.as_deref())
+            {
                 *cache = super::PreviewCache::default();
             } else {
                 cache.cursor = None;
@@ -3192,15 +3304,7 @@ impl HomeView {
             self.hover_forward_cell = None;
             self.mouse_forward_btn = None;
         }
-        // Fast cadence only when the displayed pane is the live-send target; a preview
-        // of some other pane stays on the idle interval instead of forking every 25ms.
-        let live = self
-            .live_send
-            .as_ref()
-            .is_some_and(|s| self.preview_capture_target.as_deref() == Some(s.tmux_name.as_str()));
-        // Terminal / container panes forward empty captures so a cleared shell drops its
-        // stale text; agent / tool panes preserve the last-good frame (the #1501 kill
-        // switch). The policy follows the displayed pane, not the live-send target.
+        // Shells forward clears; the worker handles a missing receipt pane independently.
         let forward_empty = matches!(self.view_mode, ViewMode::Terminal);
         if let Some(worker) = self.preview_capture_worker.as_ref() {
             worker.set_live(live);
@@ -3265,7 +3369,7 @@ impl HomeView {
             worker.restore_latest(frame);
             return;
         }
-        if frozen {
+        if frozen && !(self.live_pinned_pane().is_some() && frame.content.is_empty()) {
             // While frozen, a routine fresh frame would shift the held content out from
             // under the reader, so apply only when the held snapshot cannot cover the read
             // and this frame extends coverage, or was captured at the full budget and
@@ -3675,7 +3779,11 @@ impl HomeView {
     pub(super) fn active_preview_cursor(&self) -> Option<crate::tmux::PaneCursor> {
         let cache = self.active_preview_cache();
         let target = cache.capture_target.as_deref()?;
-        if self.preview_capture_target.as_deref() != Some(target) {
+        if self
+            .live_pinned_pane()
+            .or(self.preview_capture_target.as_deref())
+            != Some(target)
+        {
             return None;
         }
         let worker = self.preview_capture_worker.as_ref()?;
@@ -5082,7 +5190,19 @@ impl HomeView {
             let fixed_width = kept_width
                 + unicode_width::UnicodeWidthStr::width(leader_hint.as_str())
                 + unicode_width::UnicodeWidthStr::width(scroll.as_str());
-            let title_budget = (area.width as usize).saturating_sub(fixed_width);
+            // A recovered LIVE session stays pinned even after the row leaves Error.
+            // The pinned capture path doesn't observe the agent's clipboard writes.
+            let mut title_budget = (area.width as usize).saturating_sub(fixed_width);
+            let pin_notice = if self.live_pinned_pane().is_some() {
+                [" · Pinned: no agent clipboard", " · Pinned"]
+                    .into_iter()
+                    .find(|notice| unicode_width::UnicodeWidthStr::width(*notice) <= title_budget)
+            } else {
+                None
+            };
+            if let Some(notice) = pin_notice {
+                title_budget -= unicode_width::UnicodeWidthStr::width(notice);
+            }
             let title = truncate_to_width(&raw_title, title_budget);
             let mut spans: Vec<Span<'static>> = vec![
                 Span::styled(chip, chip_style),
@@ -5112,6 +5232,9 @@ impl HomeView {
                     leader_hint,
                     Style::default().fg(theme.dimmed).italic(),
                 ));
+            }
+            if let Some(notice) = pin_notice {
+                spans.push(Span::styled(notice, Style::default().fg(theme.dimmed)));
             }
             if let Some(badge) = badge {
                 spans.push(Span::raw("  "));

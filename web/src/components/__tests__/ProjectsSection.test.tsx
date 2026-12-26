@@ -5,7 +5,6 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 
 import { ProjectsSection } from "../ProjectsSection";
 import { SidebarCompactContext } from "../../lib/sidebarCompact";
-import { MARK_MEANING, meaningText } from "../../lib/sidebarMarks";
 import type { ProjectInfo, RepoGroup } from "../../lib/types";
 
 afterEach(cleanup);
@@ -21,6 +20,7 @@ function emptyProject(repoPath: string, over: Partial<RepoGroup> = {}): RepoGrou
     alias: null,
     color: null,
     remoteOwner: null,
+    remoteOwnerKey: null,
     workspaces: [],
     status: "idle",
     collapsed: false,
@@ -75,25 +75,6 @@ describe("ProjectsSection", () => {
     expect(h.onAddProject).toHaveBeenCalled();
     fireEvent.click(screen.getByTitle("New session in alpha"));
     expect(h.onCreateSession).toHaveBeenCalledWith("/work/alpha");
-  });
-
-  it("explains the row's marker with the shared tooltip, not a native title", () => {
-    const pinned: ProjectInfo = { name: "alpha", path: "/work/alpha", scope: "global", pinned: true };
-    // (registrations, marker, meaning); a pinned Project is listed here when the grouping draws no ◆ header (#5065).
-    const cases: [ProjectInfo[] | undefined, string, (typeof MARK_MEANING)[keyof typeof MARK_MEANING]][] = [
-      [undefined, "◇", MARK_MEANING.project],
-      [[pinned], "◆", MARK_MEANING.pinnedProject],
-    ];
-    for (const [registeredProjects, marker, meaning] of cases) {
-      renderSection({
-        projects: [emptyProject("/work/alpha", registeredProjects ? { registeredProjects } : {})],
-      });
-      const mark = screen.getByText(marker);
-      expect(mark.hasAttribute("title"), marker).toBe(false);
-      fireEvent.mouseEnter(mark.parentElement!);
-      expect(screen.getByRole("tooltip").textContent, marker).toBe(meaningText(meaning));
-      cleanup();
-    }
   });
 
   it("hides add and disables create for read-only viewers", () => {

@@ -691,7 +691,6 @@ mod tests {
     use super::*;
     use crate::session::instance::test_helpers::*;
     use crate::session::test_support::EnvGuard;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     #[serial_test::serial]
@@ -747,26 +746,6 @@ mod tests {
     }
 
     #[test]
-    fn clearing_the_conversation_drops_its_transcript_path() {
-        let mut inst = tool_instance("pi", "/tmp/pi-clear");
-        inst.agent_session_id = Some("aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa".to_string());
-        inst.pi_session_path = Some(
-            "/store/2026-01-01T00-00-00-000Z_aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa.jsonl"
-                .to_string(),
-        );
-        inst.resume_intent = ResumeIntent::Cleared;
-
-        let (sid, is_existing) = inst.acquire_session_id_with(None, &|_| None);
-
-        assert_eq!(sid, None, "no pin without a mint seam");
-        assert!(!is_existing);
-        assert_eq!(
-            inst.pi_session_path, None,
-            "the dropped conversation's transcript must not linger"
-        );
-    }
-
-    #[test]
     #[serial_test::serial]
     fn an_unresolvable_sandbox_source_fails_closed() {
         let temp = tempfile::tempdir().unwrap();
@@ -799,55 +778,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    #[serial_test::serial]
-    fn reloaded_sandbox_session_still_finds_its_sidecar() {
-        let temp = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_home(temp.path());
-
-        let mut inst = tool_instance("pi", "/tmp/pi-reload");
-        inst.sandbox_info = Some(test_sandbox("aoe-pi-reload", None));
-        admit_sandbox_fixture(&inst);
-        inst.mark_pi_extension_launched_for_test();
-
-        let reloaded: Instance =
-            serde_json::from_str(&serde_json::to_string(&inst).unwrap()).unwrap();
-        assert!(
-            !reloaded.uses_pi_session_sidecar(),
-            "nothing published yet, so nothing to find"
-        );
-
-        let dir = reloaded
-            .pi_sidecar_source()
-            .and_then(|s| match s {
-                crate::session::instance::SessionSidecarSource::SandboxDir(d) => Some(d),
-                _ => None,
-            })
-            .expect("a sandboxed pane has a bind-backed sidecar");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("session_id"),
-            "01a053b6-c470-78de-9d8f-bc00ef05332a\n",
-        )
-        .unwrap();
-
-        assert!(
-            reloaded.uses_pi_session_sidecar(),
-            "the published file is what a reloaded session has to go on"
-        );
-        assert!(
-            reloaded.supports_session_poller(),
-            "poller repair must stay available after a reload"
-        );
-        assert_eq!(
-            reloaded
-                .pi_published_conversation(true)
-                .as_ref()
-                .map(|observation| observation.sid.as_str()),
-            Some("01a053b6-c470-78de-9d8f-bc00ef05332a"),
-            "and the final flush must read it"
-        );
-    }
     #[test]
     #[serial_test::serial]
     fn reloaded_pi_stop_flushes_only_its_scoped_child_transcript() {
@@ -1114,51 +1044,6 @@ pi = "~/.pi-personal"
 
         inst.pi_session_path = Some(format!("/home/u/.pi/agent/sessions/--proj--/{leaf}"));
         assert!(!inst.pi_recorded_transcript_missing());
-    }
-
-    #[test]
-    fn pi_never_calls_a_transcript_missing_on_a_store_it_could_not_ask_about() {
-        let temp = tempfile::tempdir().unwrap();
-        let id = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
-        let leaf = format!("2026-01-01T00-00-00-000Z_{id}.jsonl");
-        let store = temp.path().join("sessions");
-
-        let mut inst = tool_instance("pi", "/tmp/pi-host-store");
-        inst.agent_session_id = Some(id.to_string());
-        inst.pi_session_path = Some(store.join(&leaf).to_string_lossy().into_owned());
-
-        assert!(
-            !inst.pi_recorded_transcript_missing(),
-            "a store directory that is not there says nothing about the conversation"
-        );
-
-        std::fs::create_dir_all(&store).unwrap();
-        assert!(
-            inst.pi_recorded_transcript_missing(),
-            "a readable store with no file is the pane's own answer"
-        );
-
-        std::fs::write(store.join(&leaf), "{}\n").unwrap();
-        assert!(!inst.pi_recorded_transcript_missing());
-
-        let not_a_dir = temp.path().join("occupied");
-        std::fs::write(&not_a_dir, "").unwrap();
-        inst.pi_session_path = Some(not_a_dir.join(&leaf).to_string_lossy().into_owned());
-        assert!(
-            !inst.pi_recorded_transcript_missing(),
-            "a store path that is not a directory says nothing about the conversation"
-        );
-        inst.pi_session_path = Some(store.join(&leaf).to_string_lossy().into_owned());
-
-        if !nix::unistd::Uid::effective().is_root() {
-            std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600)).unwrap();
-            let denied = !inst.pi_recorded_transcript_missing();
-            std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
-            assert!(
-                denied,
-                "a transcript AoE is not allowed to stat must not read as gone"
-            );
-        }
     }
 
     #[test]

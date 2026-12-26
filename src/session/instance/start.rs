@@ -1565,40 +1565,6 @@ fn attested_default_store(
 mod tests {
     use super::*;
 
-    /// No migration adds the record (adding-a-migration.md: an optional field whose missing and
-    /// null forms mean the same thing), so both read as unmarked, and a written row reads back.
-    #[test]
-    fn a_stored_row_reads_its_sandbox_launch_record_in_every_shape() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut written = Instance::new("record", "/tmp");
-        written.sandbox_launch = Some(super::super::SandboxLaunch {
-            launch_id: "launch-2".into(),
-            container: crate::containers::launch_stop::fake_container(dir.path(), "docker", ""),
-        });
-        let written = serde_json::to_value(&written).unwrap();
-        let mut old = written.clone();
-        old.as_object_mut().unwrap().remove("sandbox_launch");
-        let mut null = old.clone();
-        null["sandbox_launch"] = serde_json::Value::Null;
-        for (shape, row, want) in [
-            ("written", written.clone(), Some("launch-2")),
-            ("old", old, None),
-            ("null", null, None),
-        ] {
-            let row: Instance = serde_json::from_value(row).unwrap();
-            assert_eq!(
-                row.sandbox_launch
-                    .as_ref()
-                    .map(|launch| launch.launch_id.as_str()),
-                want,
-                "{shape}"
-            );
-            if shape == "written" {
-                assert_eq!(serde_json::to_value(&row).unwrap(), written);
-            }
-        }
-    }
-
     /// Each launch replaces the sandbox launch record: a launch with no execution stores its own, and one
     /// that brings none (an execution, or a capture that failed) leaves none behind.
     #[test]

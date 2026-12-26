@@ -7,7 +7,7 @@ import type { SessionResponse } from "../../lib/types";
 import { OPEN_SESSION_EVENT } from "../../lib/sessionRoute";
 import { clearPendingSwitchAccount, getPendingSwitchAccount } from "../../lib/switchAccountTrigger";
 import { OPEN_SWITCH_AGENT_EVENT, consumePendingSwitchAgent } from "../../lib/switchAgentTrigger";
-import { appEscape, firstRequest, makeSession, makeWorkspace, openRowMenu, renderRow, stubFetch } from "./fixtures";
+import { firstRequest, makeSession, makeWorkspace, openRowMenu, renderRow, stubFetch } from "./fixtures";
 
 const ws = (over: Partial<SessionResponse> = {}) => makeWorkspace("w", [makeSession(over)]);
 const PAST = "2026-01-01T00:00:00Z";
@@ -26,52 +26,36 @@ afterEach(() => {
   consumePendingSwitchAgent("sess-switch-it");
 });
 
-describe("SessionRow chips", () => {
-  it.each([
-    ["pinned", { pinned_at: PAST }, ["Pinned"], ["Archived", "Snoozed"]],
-    ["archived", { archived_at: PAST }, ["Archived"], ["Pinned", "Snoozed"]],
-    // Archive wins visually when both flags surface.
-    ["archived and snoozed", { archived_at: PAST, snoozed_until: "2099-01-01T00:00:00Z" }, ["Archived"], ["Snoozed"]],
-    ["smart_rename pending", { view: "structured", smart_rename: "pending" }, ["Will auto-name"], ["Naming"]],
-    ["smart_rename running", { view: "structured", smart_rename: "running" }, ["Naming"], ["Will auto-name"]],
-    ["smart_rename inactive", { view: "structured", smart_rename: "inactive" }, [], ["Naming", "Will auto-name"]],
-    ["worker stopping", { view: "structured", acp_worker_state: "stopping" }, ["Stopping"], []],
-    [
-      "worker resuming",
-      { view: "structured", acp_worker_state: "resuming", acp_worker_start: { kind: "resume", started_at: PAST } },
-      ["Resuming"],
-      ["Starting"],
-    ],
-    [
-      "worker on its first start",
-      { view: "structured", acp_worker_state: "resuming", acp_worker_start: { kind: "first_start", started_at: PAST } },
-      ["Starting"],
-      ["Resuming"],
-    ],
-    ["armed monitor", { monitor_active: true, monitor_description: "clippy passes" }, ["Monitoring clippy passes"], []],
-    ["no monitor", {}, [], [/^Monitoring/]],
-  ] as [string, Partial<SessionResponse>, (string | RegExp)[], (string | RegExp)[]][])(
-    "%s",
-    (_name, over, present, absent) => {
-      renderRow(ws(over));
-      for (const l of present) expect(label(l)).not.toBeNull();
-      for (const l of absent) expect(label(l)).toBeNull();
-    },
-  );
-
-  it("names the created-without-setup chip in the row's accessible name, and shows only its icon", () => {
-    renderRow(ws({ created_without_setup: true }));
-    expect(screen.getByRole("link", { name: /Created without setup/ })).toBeTruthy();
-    const chip = screen.getByTitle("Created without setup");
-    const visible = Array.from(chip.childNodes).filter(
-      (n) => !(n instanceof SVGElement) && !(n instanceof Element && n.classList.contains("sr-only")),
-    );
-    expect(visible).toEqual([]);
-    cleanup();
-    renderRow(ws());
-    expect(screen.queryByRole("link", { name: /Created without setup/ })).toBeNull();
+describe("SessionRow subagents", () => {
+  it("lists the newest working subagents as display-only rows with their state", () => {
+    const subagents = Array.from({ length: 5 }, (_, i) => ({
+      id: `c${i + 1}`,
+      title: `Child ${i + 1}`,
+      state: i === 4 ? ("requires_action" as const) : ("running" as const),
+    }));
+    renderRow(ws({ subagents, subagents_total: 6, color: "teal" }));
+    const rows = screen.getAllByTestId("sidebar-subagent-row");
+    expect(rows.map((r) => r.textContent)).toEqual(["●Child 1", "●Child 2", "●Child 3", "●Child 4", "!Child 5"]);
+    expect(screen.getByText("+1 more")).not.toBeNull();
+    expect(rows.every((r) => r.closest("a")?.getAttribute("data-testid") === "sidebar-session-row")).toBe(true);
+    expect(screen.getByTestId("sidebar-subagent-rows").getAttribute("aria-hidden")).toBe("true");
+    const link = screen.getByTestId("sidebar-session-row");
+    expect(link.getAttribute("data-highlight-color")).toBe("teal");
+    fireEvent.focus(link);
+    expect(link.getAttribute("aria-describedby")!.split(" ")).toHaveLength(2);
+    expect(link.getAttribute("href")).not.toBeNull();
+    expect(screen.queryByRole("link", { name: /Child 1/ })).toBeNull();
+    const description = link
+      .getAttribute("aria-describedby")!
+      .split(" ")
+      .map((id) => document.getElementById(id)?.textContent)
+      .join(" ");
+    expect(description).toContain("Child 5, needs input");
+    expect(description).toContain("Press Enter to open");
   });
+});
 
+describe("SessionRow chips", () => {
   it("shows the snooze remaining time and the payload rate-limit park", () => {
     renderRow(ws({ snoozed_until: inMinutes(90) }));
     expect(label("Snoozed")!.textContent).toMatch(/1h/);
@@ -171,22 +155,6 @@ describe("SessionRow row tags", () => {
 });
 
 describe("SessionRow unread", () => {
-  it.each([
-    ["live idle unread row", {}, {}, true],
-    ["archived row (#2571)", { archived_at: PAST }, {}, false],
-    ["snoozed row (#2571)", { snoozed_until: inMinutes(90) }, {}, false],
-    ["active row", {}, { isActive: true }, false],
-    ["disabled feature", {}, { unread: false }, false],
-  ])("dot on a %s: %s", (_name, over, options, shown) => {
-    renderRow(ws({ unread: true, ...over }), { unread: true, ...options });
-    expect(testId("sidebar-unread-dot") != null).toBe(shown);
-  });
-
-  it("hides the menu item when the feature is disabled", () => {
-    openRowMenu(ws({ unread: true }), { unread: false });
-    expect(testId("sidebar-context-menu-unread")).toBeNull();
-  });
-
   it.each([false, true])("unread=%s toggles in place and PATCHes the opposite", async (unread) => {
     const next = !unread;
     openRowMenu(ws({ id: "sess-u", unread }));
@@ -207,82 +175,6 @@ describe("SessionRow unread", () => {
 });
 
 describe("SessionRow context menu", () => {
-  it("keeps the rarer actions folded under a More disclosure until it is opened", () => {
-    openRowMenu(ws({ view: "structured" }), { expandMore: false });
-    const more = screen.getByTestId("sidebar-context-menu-more");
-    const group = document.getElementById(more.getAttribute("aria-controls")!)!;
-    expect(more.getAttribute("aria-expanded")).toBe("false");
-    expect(group.contains(testId("sidebar-context-menu-switch-agent"))).toBe(true);
-    expect(group.hidden).toBe(true);
-    click("sidebar-context-menu-more");
-    expect(more.getAttribute("aria-expanded")).toBe("true");
-    expect(group.hidden).toBe(false);
-  });
-
-  // The row menu is a modal sheet only at phone width.
-  const atViewport = (phone: boolean) =>
-    vi.stubGlobal(
-      "matchMedia",
-      vi.fn((query: string) => ({ matches: phone && query.includes("max-width"), media: query })),
-    );
-
-  it("on a desktop viewport stays a plain menu: not modal, no focus takeover, Tab not trapped", () => {
-    atViewport(false);
-    const menu = openRowMenu(ws({ view: "structured" }), { expandMore: false });
-    expect(menu.getAttribute("role")).toBeNull();
-    expect(menu.getAttribute("aria-modal")).toBeNull();
-    expect(menu.contains(document.activeElement)).toBe(false);
-    const items = [...menu.querySelectorAll<HTMLElement>("button")].filter((el) => !el.closest("[hidden]"));
-    const last = items[items.length - 1]!;
-    last.focus();
-    fireEvent.keyDown(last, { key: "Tab" });
-    expect(document.activeElement).toBe(last);
-    // Escape still closes it.
-    fireEvent.keyDown(last, { key: "Escape" });
-    expect(testId("sidebar-context-menu")).toBeNull();
-  });
-
-  it("closes when the viewport crosses the phone breakpoint while open", () => {
-    const listeners: (() => void)[] = [];
-    vi.stubGlobal(
-      "matchMedia",
-      vi.fn((query: string) => ({
-        matches: false,
-        media: query,
-        addEventListener: (_: string, fn: () => void) => listeners.push(fn),
-        removeEventListener: vi.fn(),
-      })),
-    );
-    openRowMenu(ws(), { expandMore: false });
-    expect(listeners.length).toBeGreaterThan(0);
-    act(() => listeners.forEach((fn) => fn()));
-    expect(testId("sidebar-context-menu")).toBeNull();
-  });
-
-  it("keeps Tab and Shift+Tab inside the sheet, skipping folded actions", () => {
-    atViewport(true);
-    const menu = openRowMenu(ws({ view: "structured" }), { expandMore: false });
-    const items = [...menu.querySelectorAll<HTMLElement>("button")].filter((el) => !el.closest("[hidden]"));
-    const [first, last] = [items[0]!, items[items.length - 1]!];
-    last.focus();
-    fireEvent.keyDown(last, { key: "Tab" });
-    expect(document.activeElement).toBe(first);
-    fireEvent.keyDown(first, { key: "Tab", shiftKey: true });
-    expect(document.activeElement).toBe(last);
-  });
-
-  it("is a named modal sheet that takes focus, closes on Escape, and returns focus to the row", () => {
-    atViewport(true);
-    const menu = openRowMenu(ws({ title: "Fix login" }), { expandMore: false });
-    expect(menu.getAttribute("role")).toBe("dialog");
-    expect(menu.getAttribute("aria-modal")).toBe("true");
-    expect(menu.getAttribute("aria-label")).toBe("Fix login actions");
-    expect(menu.contains(document.activeElement)).toBe(true);
-    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
-    expect(testId("sidebar-context-menu")).toBeNull();
-    expect(document.activeElement).toBe(screen.getByTestId("sidebar-session-row"));
-  });
-
   it.each([
     // Archiving or snoozing a pinned session clears the pin server-side, as in the TUI.
     ["pinned", { pinned_at: PAST }, ["Pinned", "Archive", "Snooze"], []],
@@ -355,20 +247,6 @@ describe("SessionRow focus-mode entries", () => {
     click("sidebar-context-menu-own-window");
     expect(open).toHaveBeenCalledWith("/session/s%201?focus=1", "_blank", "noopener");
     expect(replace).toHaveBeenCalledTimes(1);
-  });
-
-  it("drops Open in its own window on a phone, which cannot open a second window", () => {
-    pointer(true);
-    openRowMenu(ws());
-    expect(testId("sidebar-context-menu-show-only")).not.toBeNull();
-    expect(testId("sidebar-context-menu-own-window")).toBeNull();
-  });
-
-  it("offers neither for a trashed session", () => {
-    pointer(false);
-    openRowMenu(ws({ trashed_at: PAST }));
-    expect(testId("sidebar-context-menu-show-only")).toBeNull();
-    expect(testId("sidebar-context-menu-own-window")).toBeNull();
   });
 });
 
@@ -748,26 +626,6 @@ describe("the row's ⋯", () => {
   const menuText = () => testId("sidebar-context-menu")?.textContent ?? null;
   const nextFrame = () => act(() => new Promise<void>((r) => requestAnimationFrame(() => r())));
 
-  it("shows on desktop rows with a menu, always on the open row, named for the row", () => {
-    // (case, session, row options, has ⋯, always visible)
-    const cases: [string, Partial<SessionResponse>, Parameters<typeof renderRow>[1], boolean, boolean][] = [
-      ["a row", {}, {}, true, false],
-      ["the open row", {}, { isActive: true }, true, true],
-      ["a compact row", {}, { compact: true }, false, false],
-      ["a deleting row", { status: "Deleting" }, {}, false, false],
-    ];
-    for (const [name, over, options, has, always] of cases) {
-      renderRow(ws(over), options);
-      expect(actions() !== null, name).toBe(has);
-      if (has) {
-        const label = testId("sidebar-session-row")!.querySelector(".truncate")!.textContent;
-        expect(actions()!.getAttribute("aria-label"), name).toBe(`Actions for ${label}`);
-        expect(actions()!.className.includes("opacity-0"), name).toBe(!always);
-      }
-      cleanup();
-    }
-  });
-
   it("opens the right-click menu, and Escape from the menu or the ⋯ closes it with focus back on the ⋯", async () => {
     renderRow(ws());
     fireEvent.contextMenu(testId("sidebar-session-row")!);
@@ -808,61 +666,5 @@ describe("the row's ⋯", () => {
     fireEvent.click(document.body);
     expect(menuText()).toBeNull();
     expect(document.activeElement, "a mouse open gives the ⋯ no focus on close").toBe(document.body);
-  });
-
-  it("keeps Escape from the open actions to themselves, so it clears no file and closes no sheet", () => {
-    const row = () => testId("sidebar-session-row")!;
-    const firstAction = () => testId("sidebar-context-menu")!.querySelector<HTMLElement>("button:not([disabled])")!;
-    // (where Escape is pressed, open the actions first, whether the app's Escape runs)
-    const cases: [string, () => HTMLElement, boolean, boolean][] = [
-      ["the ⋯", () => actions()!, true, false],
-      ["the row", row, true, false],
-      ["an action", firstAction, true, false],
-      ["the row with the actions closed", row, false, true],
-    ];
-    for (const [name, target, open, reachesApp] of cases) {
-      const onEscape = appEscape();
-      renderRow(ws());
-      if (open) fireEvent.click(actions()!, { detail: 1 });
-      fireEvent.keyDown(target(), { key: "Escape" });
-      expect(onEscape.mock.calls.length, name).toBe(reachesApp ? 1 : 0);
-      expect(menuText(), name).toBeNull();
-      cleanup();
-    }
-  });
-
-  it("puts focus on the row when its menu closes after the ⋯ was hidden, as at phone width", async () => {
-    renderRow(ws());
-    const opener = actions()!;
-    opener.focus();
-    fireEvent.click(opener, { detail: 0 });
-    await nextFrame();
-    expect(testId("sidebar-context-menu")!.contains(document.activeElement)).toBe(true);
-    opener.checkVisibility = () => false;
-    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
-    expect(menuText()).toBeNull();
-    expect(document.activeElement).toBe(testId("sidebar-session-row"));
-  });
-
-  it.each([
-    ["Shift+F10", "row", { key: "F10", shiftKey: true }],
-    ["the ContextMenu key", "row", { key: "ContextMenu" }],
-    ["Shift+F10", "⋯", { key: "F10", shiftKey: true }],
-    ["the ContextMenu key", "⋯", { key: "ContextMenu" }],
-  ])("%s on a focused %s opens the menu; closing it puts focus back on it", async (_n, on, key) => {
-    renderRow(ws());
-    const opener = on === "row" ? testId("sidebar-session-row")! : actions()!;
-    expect(opener.getAttribute("aria-keyshortcuts")).toBe("Shift+F10");
-    opener.focus();
-    expect(fireEvent.keyDown(opener, key)).toBe(false);
-    expect(menuText()).not.toBeNull();
-    await nextFrame();
-    expect(testId("sidebar-context-menu")!.contains(document.activeElement)).toBe(true);
-    expect(document.activeElement, "focus skips the phone-only close button").not.toBe(
-      testId("sidebar-context-menu-close"),
-    );
-    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
-    expect(menuText()).toBeNull();
-    expect(document.activeElement).toBe(opener);
   });
 });

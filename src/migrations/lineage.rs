@@ -38,11 +38,11 @@ fn marked(app: &AnchoredDir) -> Result<bool> {
     Ok(true)
 }
 
-/// Bound to the published fork and upstream v1.29 histories. Version compatibility
+/// Bound to the published fork and upstream v1.30 histories. Version compatibility
 /// must be checked first; later upstream releases need a fresh collision review.
 pub(super) fn admit(app: &Path, cursor: u32, runner_held: bool) -> Result<()> {
     let app = AnchoredDir::open(app)?;
-    if marked(&app)? || cursor >= 82 {
+    if marked(&app)? || cursor >= 83 {
         return Ok(());
     }
     let no_cursor = app.entry_stat(Path::new(".schema_version"))?.is_none();
@@ -94,10 +94,10 @@ mod tests {
 
     #[test]
     fn admission_requires_published_range_or_explicit_safe_lineage() {
-        for cursor in [0, 40, 72, 79, 81, 82, 86, 87, 95] {
+        for cursor in [0, 40, 72, 79, 81, 82, 83, 86, 87, 95, 96] {
             let app = tempfile::tempdir().unwrap();
             fs::write(app.path().join(".schema_version"), cursor.to_string()).unwrap();
-            assert_eq!(admit(app.path(), cursor, false).is_ok(), cursor >= 82);
+            assert_eq!(admit(app.path(), cursor, false).is_ok(), cursor >= 83);
             publish(app.path()).unwrap();
             admit(app.path(), cursor, false).unwrap();
             let before = fs::read(app.path().join(MARKER)).unwrap();

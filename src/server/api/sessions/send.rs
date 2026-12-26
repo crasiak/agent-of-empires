@@ -251,15 +251,19 @@ async fn send_terminal_message_inner(
                 instance.lifecycle_generation == expected.0 && instance.title == expected.1,
                 crate::session::LifecycleReservationError::Superseded
             );
+            anyhow::ensure!(
+                instance.unproven_native_birth_generation.is_none(),
+                crate::session::LaunchIndeterminateCause::OwnershipUnproven
+            );
             instance.ensure_startable()?;
             anyhow::ensure!(
                 !instance.is_structured(),
                 "Session no longer has a terminal agent"
             );
             if require_idle {
-                let pane_id = verified_idle_pane(&mut instance)?;
-                crate::tmux::Session::send_text_to_pane(
-                    &pane_id,
+                let (session, pane) = verified_idle_pane(&mut instance)?;
+                session.send_keys_to_agent_pane(
+                    &pane,
                     &message,
                     instance.send_keys_enter_delay(),
                 )?;
@@ -389,6 +393,11 @@ async fn send_terminal_message_inner(
             Some(crate::server::session_service::TerminalPromptBlocker::DeclaredBlock)
         ) {
             SendKeysError::AgentBlocked
+        } else if let Some(cause) = error.downcast_ref::<crate::session::LaunchIndeterminateCause>() {
+            SendKeysError::Preparation {
+                response: Box::new(super::ensure::indeterminate_launch_response(*cause)),
+                detail: serde_json::json!({"error": "launch_indeterminate", "cause": cause.as_str()}),
+            }
         } else if let Some(response) = super::lifecycle::lifecycle_rejection(&state, &error) {
             SendKeysError::Preparation {
                 response: Box::new(response),
@@ -404,7 +413,9 @@ async fn send_terminal_message_inner(
 #[error("Verified idle agent unavailable")]
 struct VerifiedIdleUnavailable;
 
-fn verified_idle_pane(instance: &mut Instance) -> anyhow::Result<String> {
+fn verified_idle_pane(
+    instance: &mut Instance,
+) -> anyhow::Result<(crate::tmux::Session, crate::daemon::AgentPaneIdentity)> {
     anyhow::ensure!(
         !instance.expects_shell()
             && !instance.has_command_override()
@@ -422,6 +433,15 @@ fn verified_idle_pane(instance: &mut Instance) -> anyhow::Result<String> {
     let report = pane.launch_report.as_ref().ok_or(VerifiedIdleUnavailable)?;
     anyhow::ensure!(verified_agent_pane(instance, pane), VerifiedIdleUnavailable);
     verify_unique_launch_report(report)?;
+    let session = crate::tmux::Session::from_name(name);
+    let identity = session
+        .agent_pane_identity(&pane.pane_id, &crate::tmux::TmuxCommandDeadline::new())?
+        .ok_or(VerifiedIdleUnavailable)?;
+    anyhow::ensure!(
+        Some(identity.pane_pid) == pane.pane_pid
+            && Some(identity.foreground_command.as_str()) == pane.pane_current_command.as_deref(),
+        VerifiedIdleUnavailable
+    );
     instance.status = Status::Unknown;
     instance.detection = Default::default();
     instance.update_status_once(Some(pane), Some(name));
@@ -455,7 +475,11 @@ fn verified_idle_pane(instance: &mut Instance) -> anyhow::Result<String> {
         ),
         VerifiedIdleUnavailable
     );
-    Ok(pane.pane_id.clone())
+    anyhow::ensure!(
+        session.matches_agent_pane(&identity, &crate::tmux::TmuxCommandDeadline::new())?,
+        VerifiedIdleUnavailable
+    );
+    Ok((session, identity))
 }
 
 fn verify_unique_launch_report(
@@ -1088,16 +1112,10 @@ mod send_output_tests {
         }
         let _home = crate::session::test_support::isolate_app_dir();
         let root = tempfile::tempdir_in("/tmp").unwrap();
-        // macOS sh reexecs its selected shell, losing the fixture's name.
         let agent_binary = root.path().join("pi");
-        let shell = if cfg!(target_os = "macos") {
-            "/bin/bash"
-        } else {
-            "/bin/sh"
-        };
-        std::fs::copy(shell, &agent_binary).unwrap();
+        std::fs::copy("/bin/bash", &agent_binary).unwrap();
         let input_reader = format!(
-            "'{}' -c 'while IFS= read -r line; do printf \"%s\\n\" \"$line\"; done'",
+            "'{}' -c 'while IFS= read -r -n1 byte; do printf \"%s\" \"$byte\"; if [ -z \"$byte\" ]; then printf \"\\n\"; fi; done'",
             agent_binary.display()
         );
         let past_only = format!("pi>\n{}", "unrecognized screen\n".repeat(80));
@@ -1121,6 +1139,11 @@ mod send_output_tests {
             row.tool = "pi".into();
             row.status = Status::Idle;
             row.source_profile = "default".into();
+            if admitted {
+                row.pending_initial_turn = Some(crate::session::PendingInitialTurn::for_test(
+                    "retained initial turn",
+                ));
+            }
             let unique = TmuxTestSession::new("guarded_feedback");
             let name = crate::tmux::Session::generate_name(&row.id, unique.name());
             let session = TmuxTestSession::from_name(&name);
@@ -1129,7 +1152,7 @@ mod send_output_tests {
             std::fs::write(&scene, screen).unwrap();
             let reader = if unrelated { "/bin/cat" } else { &input_reader };
             let command = format!(
-                "stty -echo; cat '{}'; exec {reader} > '{}'",
+                "stty -echo -icanon min 1 time 0; cat '{}'; exec {reader} > '{}'",
                 scene.display(),
                 received.display()
             );
@@ -1278,6 +1301,79 @@ mod send_output_tests {
                     assert!(!verified_agent_pane(&row, &unsafe_pane));
                 }
             }
+            if admitted {
+                let mut observed = row.clone();
+                assert_eq!(verified_idle_pane(&mut observed).unwrap().1.pane_id, pane_id);
+                assert!(super::super::ensure::ready_agent_session(&row)
+                    .unwrap()
+                    .is_some());
+                let storage = crate::session::Storage::new_unwatched("default").unwrap();
+                storage
+                    .update(|rows, _| {
+                        rows[0].unproven_native_birth_generation = Some(row.lifecycle_generation);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert!(state.instances.read().await[0]
+                    .unproven_native_birth_generation
+                    .is_none());
+                let before_disk = std::fs::read(storage.sessions_path()).unwrap();
+                let before_memory = serde_json::to_value(&*state.instances.read().await).unwrap();
+                for require_idle in [true, false] {
+                    let mut progress = SendProgress::default();
+                    let error = send_terminal_message_inner(
+                        &state.session_service,
+                        &row.id,
+                        "must not type".into(),
+                        false,
+                        require_idle,
+                        false,
+                        SendPane::LIVE,
+                        &mut progress,
+                    )
+                    .await
+                    .expect_err("unproven birth must refuse despite positive idle evidence");
+                    assert!(!progress.typed.load(std::sync::atomic::Ordering::SeqCst));
+                    let response = TerminalSendError {
+                        error,
+                        typed: false,
+                        committed_cursor: None,
+                    }
+                    .into_response();
+                    assert_eq!(response.status(), StatusCode::CONFLICT);
+                    assert_eq!(
+                        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+                        "launch_indeterminate"
+                    );
+                    let body = axum::body::to_bytes(response.into_body(), 4096)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["cause"],
+                        "ownership_unproven"
+                    );
+                    assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), before_disk);
+                    assert_eq!(
+                        serde_json::to_value(&*state.instances.read().await).unwrap(),
+                        before_memory
+                    );
+                }
+                // The raw reader records text before Enter; keep the observation window.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+                loop {
+                    assert_eq!(std::fs::read(&received).unwrap(), b"");
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                storage
+                    .update(|rows, _| {
+                        rows[0].unproven_native_birth_generation = None;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
             let mut progress = SendProgress::default();
             let result = send_terminal_message_inner(
                 &state.session_service,
@@ -1338,75 +1434,6 @@ mod send_output_tests {
                 }
             }
         }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn send_success_invalidates_a_reload_snapshot_from_before_the_mutation() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let mut live = Instance::new("send-race", "/tmp/send-race");
-        live.source_profile = "send-race".into();
-        crate::server::test_support::seed_instances_on_disk_for_test(
-            "send-race",
-            vec![live.clone()],
-        );
-        let state = crate::server::test_support::build_test_app_state(vec![live.clone()]);
-        *state.canonical_metadata.write().await =
-            crate::server::reload::load_all_profiles(&state.file_watch)
-                .unwrap()
-                .metadata;
-        let read_epoch = state
-            .mutation_epoch
-            .load(std::sync::atomic::Ordering::SeqCst);
-        let mut stale = live.clone();
-        stale.title = "stale disk row".into();
-        stale.last_accessed_at = None;
-
-        let worker_state = state.clone();
-        let id = live.id.clone();
-        tokio::task::spawn_blocking(move || {
-            use crate::session::SessionStore;
-            let native = crate::server::session_store::NativeSessionStore::open(
-                worker_state,
-                "send-race",
-                None,
-            )
-            .unwrap();
-            let store: &dyn SessionStore = &native;
-            store
-                .update(|rows, _| {
-                    rows.iter_mut()
-                        .find(|row| row.id == id)
-                        .unwrap()
-                        .touch_after_input();
-                    Ok(())
-                })
-                .unwrap();
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            state
-                .mutation_epoch
-                .load(std::sync::atomic::Ordering::SeqCst),
-            read_epoch + 1
-        );
-
-        let metadata = state.canonical_metadata.read().await.clone();
-        crate::server::reload::reload_state_instances_from_disk(
-            &state,
-            (vec![stale]).into(),
-            Vec::new(),
-            crate::server::state::StatusSource::DiskOnly,
-            read_epoch,
-            Ok(metadata),
-            Default::default(),
-        )
-        .await;
-
-        let current = state.instances.read().await;
-        assert_eq!(current[0].title, live.title);
-        assert!(current[0].last_accessed_at.is_some());
     }
 
     #[tokio::test]

@@ -169,11 +169,6 @@ impl CommandPaletteDialog {
         dialog
     }
 
-    #[cfg(test)]
-    pub fn entry_ids(&self) -> Vec<&'static str> {
-        self.entries.iter().map(|e| e.id).collect()
-    }
-
     pub fn handle_click(&mut self, col: u16, row: u16) -> DialogResult<PaletteAction> {
         if !self
             .dialog_area
@@ -468,8 +463,14 @@ fn sort_indices_by_group(entries: &[PaletteCommand]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::dialogs::test_keys::{ctrl_key, key};
     use std::collections::HashSet;
+    use crate::tui::dialogs::test_keys::{ctrl_key, key};
+
+    fn command<'a>(cmds: &'a [PaletteCommand], id: &str) -> &'a PaletteCommand {
+        cmds.iter()
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("builtin commands must include {id:?}"))
+    }
 
     fn make_dialog() -> CommandPaletteDialog {
         CommandPaletteDialog::new(builtin_commands(false))
@@ -479,43 +480,6 @@ mod tests {
         for c in text.chars() {
             dialog.handle_key(key(KeyCode::Char(c)));
         }
-    }
-
-    fn command<'a>(cmds: &'a [PaletteCommand], id: &str) -> &'a PaletteCommand {
-        cmds.iter()
-            .find(|c| c.id == id)
-            .unwrap_or_else(|| panic!("builtin commands must include {id:?}"))
-    }
-
-    #[test]
-    fn a_query_ranks_the_entry_it_names_first() {
-        // No query lists everything, led by the lowest-order group.
-        let dialog = make_dialog();
-        assert_eq!(dialog.matches.len(), dialog.entries.len());
-        assert_eq!(
-            dialog.entries[dialog.matches[0]].group,
-            PaletteGroup::Actions
-        );
-
-        // (query, id of the entry it should surface). "move" reaches the row-move
-        // entries by title and the rename entry ("Rename or move to group") mid-title,
-        // so the prefix match wins.
-        for (query, id) in [("ren", "rename"), ("move", "move-row-up")] {
-            let mut dialog = make_dialog();
-            type_query(&mut dialog, query);
-            assert!(!dialog.matches.is_empty(), "{query} matched nothing");
-            assert_eq!(dialog.entries[dialog.matches[0]].id, id, "{query}");
-        }
-
-        // A query that matches nothing leaves the list empty, and Enter on it
-        // cancels rather than panicking.
-        let mut dialog = make_dialog();
-        type_query(&mut dialog, "zzzqxqxq");
-        assert!(dialog.matches.is_empty());
-        assert!(matches!(
-            dialog.handle_key(key(KeyCode::Enter)),
-            DialogResult::Cancel
-        ));
     }
 
     #[test]

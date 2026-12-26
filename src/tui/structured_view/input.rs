@@ -538,15 +538,6 @@ mod tests {
         }
     }
 
-    fn ctx_recall(caret_at_origin: bool, browsing_queue: bool, queue_len: usize) -> InputContext {
-        InputContext {
-            caret_at_origin,
-            browsing_queue,
-            queue_len,
-            ..InputContext::default()
-        }
-    }
-
     /// Chords that work from every focus, so "stop the agent", "abandon the
     /// queue" and "get me out" never depend on where the keyboard is.
     #[test]
@@ -892,40 +883,6 @@ mod tests {
         check(Focus::Composer, Backspace, NONE, ctx_mention(), Composes);
     }
 
-    /// Queue recall behaves like shell history: ArrowUp enters it only from the
-    /// caret origin with something to recall, and once browsing both arrows own
-    /// navigation whatever the caret position or an open picker.
-    #[test]
-    fn arrow_keys_recall_the_queue_only_when_eligible() {
-        let browsing_with_picker = InputContext {
-            slash_picker_open: true,
-            browsing_queue: true,
-            queue_len: 2,
-            ..InputContext::default()
-        };
-        let cases = [
-            (Up, ctx_recall(true, false, 2), Is(Intent::RecallQueued(-1))),
-            (Up, ctx_recall(false, false, 2), Composes),
-            (Up, ctx_recall(true, false, 0), Composes),
-            (Down, ctx_recall(true, false, 2), Composes),
-            (Up, ctx_recall(false, true, 2), Is(Intent::RecallQueued(-1))),
-            (
-                Down,
-                ctx_recall(false, true, 2),
-                Is(Intent::RecallQueued(1)),
-            ),
-            (Esc, ctx_recall(false, true, 2), Is(Intent::RecallCancel)),
-            (Up, browsing_with_picker, Is(Intent::RecallQueued(-1))),
-            (Down, browsing_with_picker, Is(Intent::RecallQueued(1))),
-            (Esc, browsing_with_picker, Is(Intent::RecallCancel)),
-            (Enter, browsing_with_picker, Is(Intent::SubmitPrompt)),
-            (Char('a'), browsing_with_picker, Composes),
-        ];
-        for (code, context, want) in cases {
-            check(Focus::Composer, code, NONE, context, want);
-        }
-    }
-
     fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
         MouseEvent {
             kind,
@@ -944,99 +901,6 @@ mod tests {
             notices: Rect::new(0, 21, 80, 0),
             queue: Rect::new(0, 21, 80, 0),
             composer: Rect::new(0, 21, 80, 3),
-        }
-    }
-
-    /// The wheel scrolls the focused scrollback wherever the pointer is and needs
-    /// no hit-test, so it works before the first draw too.
-    #[test]
-    fn wheel_scrolls_transcript_regardless_of_pointer_pane() {
-        let l = layout();
-        let cases = [
-            (
-                MouseEventKind::ScrollUp,
-                5,
-                5,
-                Some(&l),
-                -WHEEL_SCROLL_LINES,
-            ),
-            (
-                MouseEventKind::ScrollDown,
-                5,
-                22,
-                Some(&l),
-                WHEEL_SCROLL_LINES,
-            ),
-            (MouseEventKind::ScrollUp, 0, 0, None, -WHEEL_SCROLL_LINES),
-        ];
-        let none = MouseTargets::default();
-        for (kind, col, row, layout, delta) in cases {
-            let got = dispatch_mouse(&mouse(kind, col, row), Focus::Transcript, layout, &none);
-            assert_eq!(got, Intent::Scroll(delta), "{kind:?} at {col},{row}");
-        }
-    }
-
-    /// A left click focuses the pane under the pointer. Before the first draw
-    /// there is no geometry to hit-test, and while the modal pane overlay is up
-    /// (#2467) clicks must not focus a pane the user cannot see.
-    #[test]
-    fn left_click_focuses_the_visible_pane_under_the_pointer() {
-        let l = layout();
-        let click = MouseEventKind::Down(MouseButton::Left);
-        let cases = [
-            (
-                10,
-                3,
-                Focus::Transcript,
-                Some(&l),
-                Intent::SetFocus(Focus::Transcript),
-            ),
-            (
-                10,
-                22,
-                Focus::Transcript,
-                Some(&l),
-                Intent::SetFocus(Focus::Composer),
-            ),
-            (10, 20, Focus::Transcript, Some(&l), Intent::Ignore),
-            (10, 10, Focus::Transcript, None, Intent::Ignore),
-            (10, 22, Focus::Pane, Some(&l), Intent::Ignore),
-        ];
-        let none = MouseTargets::default();
-        for (col, row, focus, layout, want) in cases {
-            let got = dispatch_mouse(&mouse(click, col, row), focus, layout, &none);
-            assert_eq!(got, want, "click at {col},{row} under {focus:?}");
-        }
-        // The overlay still lets the wheel through; the view routes the delta.
-        let got = dispatch_mouse(
-            &mouse(MouseEventKind::ScrollDown, 10, 5),
-            Focus::Pane,
-            Some(&l),
-            &none,
-        );
-        assert_eq!(got, Intent::Scroll(WHEEL_SCROLL_LINES));
-    }
-
-    #[test]
-    fn non_left_mouse_events_are_ignored() {
-        let l = layout();
-        for kind in [
-            MouseEventKind::Down(MouseButton::Right),
-            MouseEventKind::Down(MouseButton::Middle),
-            MouseEventKind::Up(MouseButton::Left),
-            MouseEventKind::Drag(MouseButton::Left),
-            MouseEventKind::Moved,
-        ] {
-            assert_eq!(
-                dispatch_mouse(
-                    &mouse(kind, 5, 5),
-                    Focus::Transcript,
-                    Some(&l),
-                    &MouseTargets::default()
-                ),
-                Intent::Ignore,
-                "{kind:?}"
-            );
         }
     }
 

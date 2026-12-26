@@ -17,7 +17,8 @@ use crate::daemon::{
     CleanupDefaults, ContextResumeAvailability, ContextResumeIndeterminateReason,
     ContextResumeUnavailableReason, CreateSessionBody, DeleteSessionBody, ListSessionsQuery,
     PendingApproval, PlanSummary, PurgeOutcome, ReclaimOwnershipBody, SessionResponse,
-    TrashSessionBody, Tristate, UpdateArchiveBody, UpdateColorBody, UpdateDiffBaseBody,
+    SubagentSummary, TrashSessionBody, Tristate, UpdateArchiveBody, UpdateColorBody,
+    UpdateDiffBaseBody,
     UpdateGroupBody, UpdateIgnoredBody, UpdateMcpAccessBody, UpdateNotificationsBody,
     UpdatePinBody, UpdateSnoozeBody, UpdateUnreadBody, WorkspaceRepoSummary,
 };

@@ -17,15 +17,6 @@ use crate::harness::{app_dir_in, require_tmux, TuiTestHarness};
 
 const LINK_TEXT: &str = "OPENME-LINK";
 const LINK_URL: &str = "https://example.com/aoe-e2e";
-/// Custom agent name, so the Agent-view pane runs a script we control instead
-/// of a real agent.
-const LINK_AGENT: &str = "linkagent";
-
-/// The `printf` that emits one OSC 8 hyperlink whose visible text hides its
-/// target, as a `/bin/sh` line.
-fn emit_link_sh() -> String {
-    format!("printf 'before \\033]8;;{LINK_URL}\\033\\\\{LINK_TEXT}\\033]8;;\\033\\\\ after\\n'")
-}
 
 /// Assert the link row is underlined, then click it and wait for the URL to
 /// reach the browser seam. Shared by both transports.
@@ -77,6 +68,10 @@ fn assert_link_underlined_and_opens(h: &TuiTestHarness, opened: &std::path::Path
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+fn emit_link_sh() -> String {
+    format!("printf 'before \\033]8;;{LINK_URL}\\033\\\\{LINK_TEXT}\\033]8;;\\033\\\\ after\\n'")
 }
 
 /// Route activation straight into live-send so the preview paints the pane,

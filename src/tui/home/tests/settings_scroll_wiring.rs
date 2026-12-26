@@ -23,7 +23,23 @@ fn render_short(env: &mut TestEnv) {
 
 fn open_overflowing_settings(env: &mut TestEnv) {
     env.view.settings_view = Some(SettingsView::new("test", None).unwrap());
-    render_short(env);
+    let pages = crate::session::config::settings_schema::SETTINGS_GROUPS
+        .iter()
+        .flat_map(|group| group.pages)
+        .filter(|page| page.tui)
+        .count();
+    for _ in 0..pages {
+        render_short(env);
+        if scrollbar_hit(env).is_some() {
+            return;
+        }
+        env.view
+            .settings_view
+            .as_mut()
+            .unwrap()
+            .handle_key(key(KeyCode::Down));
+    }
+    panic!("a settings page must overflow the short fields panel");
 }
 
 /// Locate a cell the settings scrollbar hit test accepts, so the drag

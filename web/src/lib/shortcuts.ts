@@ -6,8 +6,6 @@ export interface ShortcutActions {
   onNew: () => void;
   /** Focus the active session row in the sidebar. */
   onFocusSidebar: () => void;
-  /** Select the next session that needs attention, in sidebar order. */
-  onJumpToAttention: () => void;
   /** Opens the wizard on the Review step for a scratch session. */
   onNewScratch: () => void;
   onTailored: () => void;
@@ -32,7 +30,6 @@ export type ShortcutId =
   | "new"
   | "newScratch"
   | "tailored"
-  | "jumpAttention"
   | "diff"
   | "settings"
   | "escape"
@@ -214,18 +211,6 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
       code: "KeyN",
       preventDefault: true,
       stopPropagation: true,
-    },
-  },
-  {
-    id: "jumpAttention",
-    action: "onJumpToAttention",
-    description: "Jump to next session needing attention",
-    chord: { base: "a" },
-    trigger: {
-      scope: "textless",
-      key: "a",
-      preventDefault: true,
-      stopPropagation: false,
     },
   },
   {

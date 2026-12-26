@@ -26,6 +26,7 @@ pub mod migrations;
 pub mod plugin;
 pub mod process;
 mod public_network;
+pub(crate) mod runtime_work;
 pub mod server;
 pub mod session;
 pub mod session_search;
@@ -42,6 +43,7 @@ pub(crate) mod test_diag;
 pub(crate) mod test_env_lock;
 #[doc(hidden)]
 pub mod test_require;
+pub(crate) mod theme;
 pub use aoe_daemon_client::time;
 pub mod tips;
 pub mod tmux;

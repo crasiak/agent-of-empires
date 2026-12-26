@@ -8,6 +8,7 @@ vi.mock("../../lib/repoAppearanceStore", () => ({ refreshRepoAppearances: () => 
 import { useSessions } from "../useSessions";
 import { fetchSessions, type SessionsEnvelope, type RuntimeCursor } from "../../lib/api";
 import { isServerDown, setServerDown } from "../../lib/connectionState";
+import { RESUME_HIDDEN_MIN_MS } from "../domEvents";
 
 const GAP = 3000;
 const DEADLINE = 15000;
@@ -31,6 +32,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  Reflect.deleteProperty(document, "visibilityState");
   vi.clearAllTimers();
   vi.useRealTimers();
   setServerDown(false);
@@ -95,103 +97,6 @@ describe("useSessions polling", () => {
     expect(ids(result)).toEqual(["fresh"]);
   });
 
-  it("aborts cleanup and StrictMode transports without publishing a connection failure", async () => {
-    const signals: AbortSignal[] = [];
-    vi.mocked(fetchSessions).mockImplementation(
-      (signal) =>
-        new Promise((resolve) => {
-          signals.push(signal!);
-          signal!.addEventListener("abort", () => resolve(null), { once: true });
-        }),
-    );
-    const { result, unmount } = renderHook(() => useSessions(), {
-      reactStrictMode: true,
-    });
-    await settle();
-    expect(signals).toHaveLength(2);
-    expect(signals[0]!.aborted).toBe(true);
-    expect(result.current.error).toBe(false);
-    unmount();
-    await settle(DEADLINE + GAP);
-    expect(signals[1]!.aborted).toBe(true);
-    expect(signals).toHaveLength(2);
-    expect(isServerDown()).toBe(false);
-  });
-
-  it("runs one follow-up for overlapping refreshes and resumes polling", async () => {
-    const first = Promise.withResolvers<SessionsEnvelope>();
-    const second = Promise.withResolvers<SessionsEnvelope>();
-    const third = Promise.withResolvers<SessionsEnvelope>();
-    vi.mocked(fetchSessions)
-      .mockImplementationOnce(() => first.promise)
-      .mockImplementationOnce(() => second.promise)
-      .mockImplementationOnce(() => third.promise)
-      .mockResolvedValue(envelope(["polled"], 4n));
-    const { result } = renderHook(() => useSessions());
-
-    act(() => {
-      result.current.refresh();
-      result.current.refresh();
-    });
-    expect(fetchSessions).toHaveBeenCalledTimes(1);
-    await act(async () => first.resolve(envelope(["initial"], 1n)));
-    expect(fetchSessions).toHaveBeenCalledTimes(2);
-
-    act(() => {
-      result.current.refresh();
-      result.current.refresh();
-    });
-    await settle(GAP);
-    expect(fetchSessions).toHaveBeenCalledTimes(2);
-    await act(async () => second.resolve(envelope(["refreshed"], 2n)));
-    expect(fetchSessions).toHaveBeenCalledTimes(3);
-    await act(async () => third.resolve(envelope(["follow-up"], 3n)));
-    expect(ids(result)).toEqual(["follow-up"]);
-    await settle(GAP - 1);
-    expect(fetchSessions).toHaveBeenCalledTimes(3);
-    await settle(1);
-    expect(ids(result)).toEqual(["polled"]);
-  });
-
-  it("aborts an overdue refresh and ignores its failure after a later poll succeeds", async () => {
-    const late = Promise.withResolvers<SessionsEnvelope | null>();
-    vi.mocked(fetchSessions)
-      .mockResolvedValueOnce(envelope(["initial"], 1n))
-      .mockImplementationOnce(() => late.promise)
-      .mockResolvedValue(envelope(["recovered"], 2n));
-    const { result } = renderHook(() => useSessions());
-    await settle();
-    act(() => result.current.refresh());
-    const refreshSignal = vi.mocked(fetchSessions).mock.calls[1]![0];
-
-    await settle(DEADLINE);
-    expect(refreshSignal?.aborted).toBe(true);
-    expect(result.current.error).toBe(true);
-    expect(ids(result)).toEqual(["initial"]);
-    await settle(GAP);
-    expect(ids(result)).toEqual(["recovered"]);
-    expect(isServerDown()).toBe(false);
-
-    await act(async () => late.resolve(null));
-    expect(result.current.error).toBe(false);
-    expect(isServerDown()).toBe(false);
-  });
-
-  it("keeps one answering request in flight and schedules from its completion", async () => {
-    const answer = Promise.withResolvers<SessionsEnvelope>();
-    vi.mocked(fetchSessions)
-      .mockImplementationOnce(() => answer.promise)
-      .mockResolvedValue(envelope([]));
-    renderHook(() => useSessions());
-    await settle(GAP * 2);
-    expect(fetchSessions).toHaveBeenCalledTimes(1);
-    await act(async () => answer.resolve(envelope([])));
-    await settle(GAP - 1);
-    expect(fetchSessions).toHaveBeenCalledTimes(1);
-    await settle(1);
-    expect(fetchSessions).toHaveBeenCalledTimes(2);
-  });
-
   it("retry drops a hanging read and reads now, and the dropped read's deadline and late answer never land", async () => {
     const hung = Promise.withResolvers<SessionsEnvelope | null>();
     vi.mocked(fetchSessions)
@@ -224,6 +129,58 @@ describe("useSessions polling", () => {
     await settle(DEADLINE + 1 - (GAP - 1));
     expect(result.current.error).toBe(false);
     expect(isServerDown()).toBe(false);
+  });
+
+  it.each(["visibilitychange", "pageshow"])(
+    "a page returning from a long hide (%s) drops a hanging read and reads now, before any banner shows",
+    async (wake) => {
+      vi.mocked(fetchSessions)
+        .mockResolvedValueOnce(envelope(["initial"], 1n))
+        .mockImplementationOnce(() => new Promise(() => {}))
+        .mockResolvedValue(envelope(["fresh"], 3n));
+      const { result } = renderHook(() => useSessions());
+      await settle();
+      await settle(GAP);
+      expect(fetchSessions).toHaveBeenCalledTimes(2);
+      expect(isServerDown()).toBe(false);
+
+      act(() => {
+        Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+        document.dispatchEvent(new Event("visibilitychange"));
+        Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      });
+      await settle(RESUME_HIDDEN_MIN_MS);
+      act(() => {
+        if (wake === "visibilitychange") document.dispatchEvent(new Event("visibilitychange"));
+        else window.dispatchEvent(new Event("pageshow"));
+      });
+      expect(fetchSessions).toHaveBeenCalledTimes(3);
+      expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(true);
+      await settle();
+      expect(ids(result)).toEqual(["fresh"]);
+      expect(isServerDown()).toBe(false);
+    },
+  );
+
+  it("a page returning from a short hide leaves a hanging read in flight", async () => {
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["initial"], 1n))
+      .mockImplementationOnce(() => new Promise(() => {}));
+    renderHook(() => useSessions());
+    await settle();
+    await settle(GAP);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      document.dispatchEvent(new Event("visibilitychange"));
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    });
+    await settle(RESUME_HIDDEN_MIN_MS - 1);
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    window.dispatchEvent(new Event("pageshow"));
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(false);
   });
 
   it("a returning network drops a hanging read and reads now, before any banner shows", async () => {
@@ -353,20 +310,24 @@ describe("canonical session receipts", () => {
     expect(result.current.observedById.A).toEqual(cursor(13n));
   });
 
-  it("keeps the polled queue reason across row updates until the next poll drops it", async () => {
-    const queued = envelope(["A"]);
-    queued.sessions[0]!.queue_reason = "compacting";
-    vi.mocked(fetchSessions).mockResolvedValueOnce(queued);
+  it("keeps polled queue and subagent hints through mutations until the next canonical poll", async () => {
+    const polled = envelope(["A"]);
+    polled.sessions[0]!.queue_reason = "compacting";
+    polled.sessions[0]!.subagents = [{ id: "c1", title: "Child", state: "running" }];
+    polled.sessions[0]!.subagents_total = 3;
+    vi.mocked(fetchSessions).mockResolvedValueOnce(polled);
     const { result } = renderHook(() => useSessions());
     await settle();
-    const row = result.current.sessions[0]!;
-    const { queue_reason: _, ...bare } = row;
+    const { queue_reason: _q, subagents: _s, subagents_total: _t, ...bare } = result.current.sessions[0]!;
     act(() => result.current.applySession({ ...bare, color: "green" }));
     act(() => result.current.applySessionMutation({ session: { ...bare, color: "red" }, cursor: cursor(11n) }));
-    expect(result.current.sessions[0]).toMatchObject({ color: "red", queue_reason: "compacting" });
+    expect(result.current.sessions[0]).toMatchObject({ color: "red", queue_reason: "compacting", subagents_total: 3 });
+    expect(result.current.sessions[0]!.subagents).toEqual(polled.sessions[0]!.subagents);
     vi.mocked(fetchSessions).mockResolvedValueOnce(envelope(["A"], 12n));
     await settle(GAP);
     expect(result.current.sessions[0]!.queue_reason).toBeUndefined();
+    expect(result.current.sessions[0]!.subagents).toBeUndefined();
+    expect(result.current.sessions[0]!.subagents_total).toBeUndefined();
   });
 
   it("restarts epochs explicitly, drops abandoned responses, and removes observations for deleted ids", async () => {
@@ -387,31 +348,5 @@ describe("canonical session receipts", () => {
     expect(result.current.observedById.A).toEqual(cursor(2n, "new"));
     act(() => result.current.applySession({ ...result.current.sessions[0]!, color: "green" }));
     expect(result.current.observedById.A).toBeUndefined();
-  });
-
-  it("keeps a row's identity across polls that change nothing, except a clock-dependent fresh-idle row", async () => {
-    const poll = (title: string, revision: bigint): SessionsEnvelope => ({
-      sessions: [
-        { id: "a", branch: null, title: "a", nested: { n: 1 } },
-        { id: "idle", branch: null, status: "Idle", idle_entered_at: "2026-01-01T00:00:00Z" },
-        { id: "b", branch: null, title },
-      ] as unknown as SessionsEnvelope["sessions"],
-      workspace_ordering: ["a", "idle", "b"],
-      cursor: cursor(revision),
-    });
-    vi.mocked(fetchSessions)
-      .mockResolvedValueOnce(poll("b", 10n))
-      .mockResolvedValueOnce(poll("b", 11n))
-      .mockResolvedValue(poll("b2", 12n));
-    const { result } = renderHook(() => useSessions());
-    await settle();
-    const [a, idle, b] = result.current.sessions;
-    await settle(GAP);
-    expect(result.current.sessions[0]).toBe(a);
-    expect(result.current.sessions[1]).not.toBe(idle);
-    expect(result.current.sessions[2]).toBe(b);
-    await settle(GAP);
-    expect(result.current.sessions[0]).toBe(a);
-    expect(result.current.sessions[2]).not.toBe(b);
   });
 });

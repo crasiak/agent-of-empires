@@ -4,7 +4,7 @@ What to do when an upgrade stops at a schema or Daemon check, how to back up bef
 
 ## Supported fork histories
 
-This maintained-fork build does not import raw upstream application data. The two projects used the same schema numbers for different transformations. A supported cursor of 82 or above identifies the fork through this release; newer-than-supported cursors still refuse. An existing cursor of 81 or below, or existing data without a cursor, requires an explicit `crasiak-fork` lineage marker. AFK directories, settings and the installed binary do not prove an individual data directory's history.
+This maintained-fork build does not import raw upstream application data. The two projects used the same schema numbers for different transformations. This release supports fork schema 96: upstream migrations 73–81 are fork migrations 87–95, and upstream migration 82 is fork migration 96. Unmarked cursors 83–96 identify fork history through this release; newer-than-supported cursors still refuse. Cursor 82 is now ambiguous because upstream also reached it. An explicitly marked fork 82 remains supported, but every existing cursor of 82 or below, or existing data without a cursor, requires an explicit `crasiak-fork` lineage marker. AFK directories, settings and the installed binary do not prove an individual data directory's history.
 
 The marker lives beside the schema cursor, normally at `~/.agent-of-empires/.schema_lineage` on macOS or `~/.config/agent-of-empires/.schema_lineage` on Linux. It contains `lineage = "crasiak-fork"`. Migration records proven lineage under the runner lock before transformations, so an interrupted upgrade can resume. The cursor records progress; the lineage marker is not a completion or process-ownership receipt.
 

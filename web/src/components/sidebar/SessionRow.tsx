@@ -26,6 +26,7 @@ import { StatusGlyph } from "../StatusGlyph";
 import { Tooltip } from "../Tooltip";
 import { useContextMenu } from "../useContextMenu";
 import { GroupExpandToggle, RowSubRows, RowTrailingBadges } from "./RowBadges";
+import { subagentSummaryId } from "./format";
 import { NAV_ITEM, onSidebarArrowKey } from "./keyboardNav";
 import { SessionActionsMenu, type SessionActionHandlers, type SessionMenuState } from "./SessionActions";
 import { sessionColorStyle } from "./rowModel";
@@ -239,7 +240,14 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
           data-testid="sidebar-session-row"
           data-highlight-color={sessionColorsEnabled && model.sessionColorDot ? model.sessionColor : undefined}
           style={sessionHighlightStyle}
-          aria-describedby={glyphTip ? glyphTipId : undefined}
+          aria-describedby={
+            [
+              glyphTip ? glyphTipId : null,
+              !compact && model.firstSession?.subagents?.length ? subagentSummaryId(model.firstSession.id) : null,
+            ]
+              .filter(Boolean)
+              .join(" ") || undefined
+          }
           draggable={false}
           {...{ [NAV_ITEM]: "" }}
           onKeyDown={onRowKeyDown}

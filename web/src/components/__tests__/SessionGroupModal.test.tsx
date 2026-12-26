@@ -24,6 +24,7 @@ function setup(currentGroup = "work", onSave: (group: string) => Promise<boolean
 }
 
 const errorText = () => screen.queryByTestId("session-group-modal-error")?.textContent;
+
 const pending = () => {
   let resolve: (ok: boolean) => void = () => {};
   const onSave = vi.fn(() => new Promise<boolean>((r) => (resolve = r)));
@@ -42,14 +43,17 @@ afterEach(() => {
 });
 
 describe("SessionGroupModal", () => {
-  it("is a modal named by its title with the current group focused", () => {
-    const { input, container } = setup("work/projects");
-    expect(screen.getByRole("dialog", { name: "Edit group" }).getAttribute("aria-modal")).toBe("true");
-    expect(container.textContent).toContain("alpha");
-    expect(input.value).toBe("work/projects");
-    expect(document.activeElement).toBe(input);
-    // The prompt, not the input or hint, describes the dialog.
-    screen.getByRole("dialog", { description: "Move alpha to a group." });
+  it.each([" team /api ", "team  space/api"])("saves the existing path %j without normalizing it", async (path) => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify([{ path, session_count: 1 }]))));
+    const { saveBtn, onSave } = setup("current/not-listed");
+    const select = screen.getByRole("combobox", { name: "Existing group" });
+    await waitFor(() =>
+      expect(screen.getAllByRole("option").map((option) => (option as HTMLOptionElement).value)).toContain(`group:${path}`),
+    );
+    expect(screen.getByRole("option", { name: '"current/not-listed"' })).not.toBeNull();
+    fireEvent.change(select, { target: { value: `group:${path}` } });
+    fireEvent.click(saveBtn);
+    await waitFor(() => expect(onSave).toHaveBeenCalledExactlyOnceWith(path));
   });
 
   it.each([
@@ -63,7 +67,10 @@ describe("SessionGroupModal", () => {
     if (via === "enter") fireEvent.keyDown(input, { key: "Enter" });
     else fireEvent.click(saveBtn);
     if (saved == null) expect(onSave).not.toHaveBeenCalled();
-    else expect(onSave).toHaveBeenCalledWith(saved);
+    else {
+      expect(onSave).toHaveBeenCalledTimes(1);
+      expect(onSave).toHaveBeenCalledWith(saved);
+    }
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
   });
 
@@ -171,6 +178,29 @@ describe("SessionGroupModal", () => {
     await screen.findByRole("option", { name: '"from-b"' });
     expect(requested).toEqual(["/api/groups?profile=a", "/api/groups?profile=b"]);
     expect(screen.queryByRole("option", { name: '"from-a"' })).toBeNull();
+  });
+
+  it("ignores a previous profile's response that arrives after the new list", async () => {
+    const old = Promise.withResolvers<Response>();
+    const started = Promise.withResolvers<void>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url.endsWith("profile=a")) {
+          started.resolve();
+          return old.promise;
+        }
+        return Promise.resolve(new Response(JSON.stringify([{ path: "from-b", session_count: 1 }])));
+      }),
+    );
+    const props = { sessionTitle: "alpha", currentGroup: "work", onSave: vi.fn(), onClose: vi.fn() };
+    const { rerender } = render(<SessionGroupModal {...props} profile="a" />);
+    await started.promise;
+    rerender(<SessionGroupModal {...props} profile="b" />);
+    await screen.findByRole("option", { name: '"from-b"' });
+    await act(async () => old.resolve(new Response(JSON.stringify([{ path: "from-a", session_count: 1 }]))));
+    expect(screen.queryByRole("option", { name: '"from-a"' })).toBeNull();
+    expect(screen.getByRole("option", { name: '"from-b"' })).not.toBeNull();
   });
 
   it("restores focus on unmount", () => {

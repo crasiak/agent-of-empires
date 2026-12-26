@@ -23,14 +23,14 @@ const descriptor = (section: string, field: string, label: string, widget: Recor
 
 const SESSION_SCHEMA = [
   descriptor("acp", "acp_defaults", "Structured View Defaults", { kind: "custom", id: "acp-defaults" }),
-  descriptor("session", "show_diagnostics_pane", "Show system health strip", { kind: "toggle" }),
+  descriptor("session", "show_diagnostics_pane", "System health strip", { kind: "toggle" }),
   {
     ...descriptor("session", "hide_empty_groups", "Hide empty groups", { kind: "toggle" }),
     profile_overridable: false,
   },
-  descriptor("session", "smart_rename", "Smart Session Rename", { kind: "toggle" }),
+  descriptor("session", "smart_rename", "Smart rename", { kind: "toggle" }),
   descriptor("session", "delete_to_trash", "Delete to Trash", { kind: "toggle" }),
-  descriptor("session", "row_tag", "Row Tag", {
+  descriptor("session", "row_tag", "Label next to the title", {
     kind: "select",
     options: ["none", "auto", "profile", "sandbox", "agent", "branch"].map((value) => ({ value, label: value })),
   }),
@@ -98,8 +98,8 @@ describe("Session tab", () => {
   });
 
   it("persists smart_rename", async () => {
-    const { container } = await renderTab("defaults", { smart_rename: true }, "Smart Session Rename");
-    fireEvent.click(toggleByLabel(container, "Smart Session Rename"));
+    const { container } = await renderTab("defaults", { smart_rename: true }, "Smart rename");
+    fireEvent.click(toggleByLabel(container, "Smart rename"));
     await expectSaved({ session: { smart_rename: false } });
   });
 
@@ -113,7 +113,7 @@ describe("Session tab", () => {
   });
 
   it("persists row_tag", async () => {
-    const { container } = await renderTab("defaults", { row_tag: "branch" }, "Row Tag");
+    const { container } = await renderTab("defaults", { row_tag: "branch" }, "Label next to the title");
     const select = Array.from(container.querySelectorAll("select")).find((s) =>
       Array.from(s.options).some((o) => o.value === "sandbox"),
     )!;

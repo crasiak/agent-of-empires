@@ -1,5 +1,5 @@
 {
-  "current_version": 95,
+  "current_version": 96,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -75,6 +75,7 @@
         "auto_stop_idle_secs": "number",
         "compaction_reminder": "boolean",
         "compaction_reminder_percent": "number",
+        "default_agent": "string",
         "max_concurrent_workers": "number",
         "node_path": "string",
         "notice_display": "string",
@@ -84,6 +85,7 @@
         "rate_limit_failover_accounts": [
           "string"
         ],
+        "rate_limit_prefer_first_account": "boolean",
         "replay_events": "number",
         "restrict_agents": "boolean",
         "show_tool_durations": "boolean",
@@ -267,6 +269,7 @@
           "mine": "string"
         },
         "default_attach_mode": "string",
+        "default_instructions": "string",
         "default_tool": "string",
         "delete_to_trash": "boolean",
         "hide_empty_groups": "boolean",
@@ -398,6 +401,9 @@
         "auto_open_terminal_pane": "boolean",
         "mobile_key_bar": "string",
         "notifications_enabled": "boolean",
+        "notify_muted_plugins": [
+          "string"
+        ],
         "notify_on_error": "boolean",
         "notify_on_idle": "boolean",
         "notify_on_waiting": "boolean",
@@ -417,6 +423,7 @@
       }
     },
     "Instance": {
+      "account_pinned": "boolean",
       "acp_effort": "string",
       "acp_mode_id": "string",
       "acp_model_config": {
@@ -523,6 +530,7 @@
       "created_at": "string",
       "created_by_plugin": "string",
       "created_without_setup": "boolean",
+      "default_instructions_sent": "boolean",
       "detect_as": "string",
       "diff_base_generation": "number",
       "extra_args": "string",

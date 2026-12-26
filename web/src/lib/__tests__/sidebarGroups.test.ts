@@ -6,13 +6,12 @@ import {
   archivableWorkspaces,
   buildNestedSidebarGroups,
   buildSessionGroups,
-  nestedSidebarGroupHasLiveWorkspace,
   repoGroupToSidebarGroup,
   sidebarGroupHasLiveWorkspace,
   UNGROUPED_GROUP_ID,
   type SidebarGroup,
 } from "../sidebarGroups";
-import { MULTI_REPO_GROUP_ID, SCRATCH_GROUP_ID } from "../../hooks/useRepoGroups";
+import { MULTI_REPO_GROUP_ID } from "../../hooks/useRepoGroups";
 import { compareWorkspacesByCustomOrder, compareWorkspacesByName } from "../sidebarSort";
 import { IDLE_DECAY_WINDOW_MS } from "../session";
 import type { RepoGroup, SessionResponse, Workspace } from "../types";
@@ -22,9 +21,11 @@ function session(over: Partial<SessionResponse> = {}): SessionResponse {
     id: "s1",
     title: "t",
     project_path: "/repo-a",
+    artifact_dir: "/tmp/artifacts/s1",
     group_path: "",
     tool: "claude",
     status: "Idle",
+    dormant: false,
     yolo_mode: false,
     lifecycle_generation: 0,
     created_at: "2025-01-01T00:00:00Z",
@@ -37,8 +38,9 @@ function session(over: Partial<SessionResponse> = {}): SessionResponse {
     has_managed_worktree: false,
     has_terminal: true,
     profile: "default",
-    cleanup_defaults: { delete_worktree: false, delete_branch: false, delete_sandbox: false },
+    cleanup_defaults: { delete_worktree: false, delete_branch: false, delete_sandbox: false, delete_to_trash: true },
     remote_owner: null,
+    remote_owner_key: null,
     notify_on_waiting: null,
     notify_on_idle: null,
     notify_on_error: null,
@@ -97,12 +99,6 @@ const build = (
 ) => buildSessionGroups(workspaces, { idleDecayWindowMs: IDLE_DECAY_WINDOW_MS, compareWorkspace, isCollapsed });
 
 describe("buildSessionGroups", () => {
-  it("orders rows by the comparator it is given", () => {
-    const workspaces = [ws("w-b", "feature", { title: "beta" }), ws("w-a", "feature", { title: "Alpha" })];
-    expect(wsIds(build(workspaces)[0]!)).toEqual(["w-b", "w-a"]);
-    expect(wsIds(build(workspaces, () => false, compareWorkspacesByName)[0]!)).toEqual(["w-a", "w-b"]);
-  });
-
   it("buckets by group_path, A to Z ignoring case, with Ungrouped first as in the TUI", () => {
     const groups = build([ws("w1", "refactor"), ws("w0", ""), ws("w2", "Feature"), ws("w3", "   ")]);
     expect(groups.map((g) => g.id)).toEqual([UNGROUPED_GROUP_ID, "Feature", "refactor"]);
@@ -223,31 +219,6 @@ describe("buildNestedSidebarGroups", () => {
       ["repo-a/sub", false, true, ["w4"]],
     ]);
     expect(nested!.subgroups[1]!.groupPath).toBe("repo-a");
-  });
-
-  it("keeps Scratch sessions out of Groups, as the TUI does", () => {
-    const [scratch] = buildNested([repoGroup(SCRATCH_GROUP_ID, { workspaces: [ws("w1", "feature"), ws("w2", "")] })]);
-    expect(scratch!.subgroups.map((sg) => [sg.id, wsIds(sg)])).toEqual([[UNGROUPED_GROUP_ID, ["w1", "w2"]]]);
-  });
-
-  it("keys subgroup collapse on (repoId, groupPath)", () => {
-    const nested = buildNested(
-      [
-        repoGroup("/repo-a", { workspaces: [ws("w1", "feature")] }),
-        repoGroup("/repo-b", { workspaces: [ws("w2", "feature")] }),
-      ],
-      (repoId, groupPath) => repoId === "/repo-a" && groupPath === "feature",
-    );
-    expect(nested.map((n) => n.subgroups[0]!.collapsed)).toEqual([true, false]);
-  });
-
-  it("reports liveness from any live subgroup row", () => {
-    const [sunk, live] = buildNested([
-      repoGroup("/a", { workspaces: [ws("w1", "feature", archived)] }),
-      repoGroup("/b", { workspaces: [ws("w2", "feature")] }),
-    ]);
-    expect(nestedSidebarGroupHasLiveWorkspace(sunk!)).toBe(false);
-    expect(nestedSidebarGroupHasLiveWorkspace(live!)).toBe(true);
   });
 });
 

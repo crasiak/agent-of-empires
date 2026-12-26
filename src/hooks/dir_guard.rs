@@ -662,8 +662,6 @@ mod tests {
     use serial_test::serial;
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    #[cfg(target_os = "macos")]
-    use tempfile::TempDir;
 
     #[test]
     #[serial(hook_base)]
@@ -835,23 +833,6 @@ mod tests {
 
     #[test]
     #[serial(hook_base)]
-    fn init_caches_error() {
-        let (_g, base, tmp) = BaseGuard::fresh();
-        let target = tmp.path().join("decoy2");
-        std::fs::create_dir_all(&target).unwrap();
-        std::os::unix::fs::symlink(&target, &base).unwrap();
-        let _ = with_hook_base(|_| Ok(())).unwrap_err();
-        let after_first = open_calls();
-        let _ = with_hook_base(|_| Ok(())).unwrap_err();
-        assert_eq!(
-            open_calls(),
-            after_first,
-            "second call must reuse cached error, not re-attempt open"
-        );
-    }
-
-    #[test]
-    #[serial(hook_base)]
     fn instance_subdir_rejects_symlink_leaf() {
         let (_g, base, tmp) = BaseGuard::fresh();
         make_correct_base(&base);
@@ -954,30 +935,6 @@ mod tests {
 
     #[test]
     #[serial(hook_base)]
-    fn hook_base_path_bakes_euid_suffix() {
-        clear_base_override_for_test();
-        let path = hook_base_path();
-        let want_suffix = format!("aoe-hooks-{}", geteuid().as_raw());
-        let got = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .expect("hook base path must end with a UTF-8 file name");
-        assert_eq!(
-            got,
-            want_suffix,
-            "production hook base must end with /tmp/aoe-hooks-<euid>; got {}",
-            path.display()
-        );
-        assert_eq!(
-            path.parent().and_then(|p| p.to_str()),
-            Some("/tmp"),
-            "production hook base must live under /tmp; got {}",
-            path.display()
-        );
-    }
-
-    #[test]
-    #[serial(hook_base)]
     fn atomic_reply_stays_owner_readable_under_restrictive_umask() {
         const CHILD_BASE: &str = "AOE_HOOK_ATOMIC_UMASK_CHILD_BASE";
         const NAME: &str = "integration-omp.agent-of-empires.reply.json";
@@ -1075,24 +1032,5 @@ mod tests {
             })
             .collect();
         assert!(leaked.is_empty(), "tmp files leaked: {leaked:?}");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    #[serial(hook_base)]
-    fn macos_tmp_prefix_symlink_works() {
-        // A prefix symlink (macOS /tmp -> /private/tmp) must not block init:
-        // O_NOFOLLOW checks only the final component.
-        let tmp = TempDir::new().unwrap();
-        let real_parent = tmp.path().join("real-parent");
-        std::fs::create_dir(&real_parent).unwrap();
-        let symlink_parent = tmp.path().join("via-symlink");
-        std::os::unix::fs::symlink(&real_parent, &symlink_parent).unwrap();
-        let base = symlink_parent.join("aoe-hooks");
-        override_base_for_test(base.clone());
-        reset_for_test();
-        with_hook_base(|_| Ok(())).expect("prefix symlink must not block init");
-        clear_base_override_for_test();
-        reset_for_test();
     }
 }

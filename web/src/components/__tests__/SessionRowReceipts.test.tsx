@@ -2,8 +2,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useEffect } from "react";
-import { useSessions } from "../../hooks/useSessions";
 import { useSettingsCommands } from "../../hooks/useSettingsCommands";
+import { useSessions } from "../../hooks/useSessions";
 import { setServerDown } from "../../lib/connectionState";
 import { EMPTY_OPTIMISTIC } from "../../lib/sidebarOptimistic";
 import { toastBus } from "../../lib/toastBus";
@@ -49,6 +49,7 @@ function Harness({
             observedById={current.observedById}
             runtimeEpoch={current.runtimeEpoch}
             onSessionMutation={current.applySessionMutation}
+            hasInputFocus={false}
             isActive={false}
             isSelected={false}
             onActivate={() => {}}

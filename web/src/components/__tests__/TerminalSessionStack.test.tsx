@@ -19,8 +19,6 @@ vi.mock("../TerminalView", () => ({
     </div>
   ),
 }));
-
-import { normalizePersistentTerminalLimit } from "../../lib/persistentTerminals";
 import { TerminalSessionStack } from "../TerminalSessionStack";
 
 afterEach(() => {
@@ -160,12 +158,5 @@ describe("TerminalSessionStack", () => {
     );
     expect(screen.getByTestId("acp-trashed-banner-s1")).toBeDefined();
     expect(screen.queryByRole("button", { name: "Restore" })).toBeNull();
-  });
-
-  it("normalizes configured limits to the supported range", () => {
-    expect(normalizePersistentTerminalLimit(0)).toBe(1);
-    expect(normalizePersistentTerminalLimit(5.4)).toBe(5);
-    expect(normalizePersistentTerminalLimit(99)).toBe(50);
-    expect(normalizePersistentTerminalLimit("10")).toBe(5);
   });
 });

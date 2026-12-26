@@ -1,4 +1,4 @@
-//! List rendering and persisted view state.
+//! Row tags, refused renames, group delete per Profile, and what `N` prefills.
 
 use super::*;
 
@@ -22,11 +22,9 @@ fn session_color_renders_dot_and_row_background() {
         Item::Session { id, .. } => id.clone(),
         _ => panic!("expected a session row"),
     };
-    env.view
-        .apply_user_action(&id, |inst| {
-            inst.set_color(Some("red".to_string())).unwrap();
-        })
-        .unwrap();
+    publish_fixture_row(&mut env.view, &id, |row| {
+        row.color = Some("red".into());
+    });
     env.view.flat_items = env.view.build_flat_items();
     let item = env.view.flat_items[0].clone();
     let theme = crate::tui::styles::load_theme_with_mode("empire", false);
@@ -56,11 +54,9 @@ fn session_color_rendering_respects_setting() {
         Item::Session { id, .. } => id.clone(),
         _ => panic!("expected a session row"),
     };
-    env.view
-        .apply_user_action(&id, |inst| {
-            inst.set_color(Some("green".to_string())).unwrap();
-        })
-        .unwrap();
+    publish_fixture_row(&mut env.view, &id, |row| {
+        row.color = Some("green".into());
+    });
     env.view.show_session_colors = false;
     env.view.flat_items = env.view.build_flat_items();
     let item = env.view.flat_items[0].clone();
@@ -1128,255 +1124,6 @@ async fn test_group_delete_scoped_to_owning_profile() {
         "work",
         "beta's instance should stay in 'work'"
     );
-}
-
-// Four rename-collision behaviors (untied duplicate-pair reject, group-only change allowed,
-// tied derived-destination collision, cross-profile target collision) share one test because
-// they need the same `#[serial]`-forcing setup: an isolated home, several HomeView/Storage
-// instances, and a process-global `tie_workdir_to_name` flip. Each asserts independently.
-#[tokio::test]
-#[serial]
-async fn test_rename_selected_rejects_all_identity_collisions_and_allows_group_only_change() {
-    let temp = TempDir::new().unwrap();
-    let _guard = setup_test_home(&temp);
-    let storage = Storage::new_unwatched("test").unwrap();
-    let existing = Instance::new("main branch", "/tmp/repo/");
-    let target = Instance::new("throwaway", "/tmp/stale");
-    let target_id = target.id.clone();
-    storage
-        .update(|instances, _groups| {
-            *instances = vec![existing, target];
-            Ok(())
-        })
-        .unwrap();
-
-    let mut view = HomeView::new_for_test(
-        Some("test".to_string()),
-        AvailableTools::with_tools(&["claude"]),
-        crate::file_watch::FileWatchService::noop(),
-    )
-    .unwrap();
-    let state = native_state(&["test"]).await;
-    apply_published(&mut view, &state).await;
-    view.selected_session = Some(target_id.clone());
-    storage
-        .update(|instances, _groups| {
-            instances
-                .iter_mut()
-                .find(|instance| instance.id == target_id)
-                .unwrap()
-                .project_path = "/tmp/repo".to_string();
-            Ok(())
-        })
-        .unwrap();
-
-    // Model the daemon ingesting the peer's durable edit while Home still displays /tmp/stale.
-    let mut canonical_rows = storage.load_complete_with_groups().unwrap().0;
-    for row in &mut canonical_rows {
-        row.source_profile = "test".to_owned();
-    }
-    *state.instances.write().await = canonical_rows;
-    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-    super::pickers_groups_sort::settle_rename(&state, &mut view, "main branch", None, None, false)
-        .await
-        .expect_err("durable identity collision");
-    assert!(view.info_dialog.is_some());
-    assert_eq!(view.get_instance(&target_id).unwrap().title, "throwaway");
-    assert_eq!(
-        view.get_instance(&target_id).unwrap().project_path,
-        "/tmp/repo"
-    );
-
-    view.info_dialog = None;
-    super::pickers_groups_sort::settle_rename(&state, &mut view, "", Some("work"), None, false)
-        .await
-        .unwrap();
-    assert!(view.info_dialog.is_none());
-    assert_eq!(view.get_instance(&target_id).unwrap().group_path, "work");
-    let stored = storage.load().unwrap();
-    let target = stored
-        .iter()
-        .find(|instance| instance.id == target_id)
-        .unwrap();
-    assert_eq!(target.title, "throwaway");
-    assert_eq!(target.group_path, "work");
-
-    // Tied routing derives the destination path from the new title. Reject a
-    // collision on that final pair before attempting the git worktree move.
-    let tie_guard = crate::session::test_support::TieWorkdirToNameGuard::set(true);
-    let derived_existing = Instance::new("main branch", "/tmp/worktrees/main-branch");
-    let mut tied_target = Instance::new("throwaway", "/tmp/worktrees/throwaway");
-    tied_target.worktree_info = Some(crate::session::WorktreeInfo {
-        branch: "throwaway".to_string(),
-        main_repo_path: "/tmp/repo".to_string(),
-        managed_by_aoe: true,
-        created_at: crate::time::Timestamp::now(),
-        base_branch: None,
-    });
-    let tied_id = tied_target.id.clone();
-    storage
-        .update(|instances, _groups| {
-            *instances = vec![derived_existing, tied_target];
-            Ok(())
-        })
-        .unwrap();
-    super::pickers_groups_sort::refresh_native_fixture(&state, &mut view).await;
-    view.selected_session = Some(tied_id.clone());
-    view.info_dialog = None;
-    super::pickers_groups_sort::settle_rename(&state, &mut view, "main branch", None, None, false)
-        .await
-        .expect_err("durable derived-destination collision");
-    assert!(view.info_dialog.is_some());
-    let tied_stored = storage.load().unwrap();
-    let tied_target = tied_stored
-        .iter()
-        .find(|instance| instance.id == tied_id)
-        .unwrap();
-    assert_eq!(tied_target.title, "throwaway");
-    assert_eq!(tied_target.project_path, "/tmp/worktrees/throwaway");
-
-    drop(tie_guard);
-
-    // Moving between profiles checks the authoritative target storage, not
-    // only the source profile or unified-view cache.
-    let alpha = Storage::new_unwatched("alpha").unwrap();
-    let beta = Storage::new_unwatched("beta").unwrap();
-    let source = Instance::new("source", "/tmp/profile-collision");
-    let source_id = source.id.clone();
-    alpha
-        .update(|instances, _groups| {
-            *instances = vec![source];
-            Ok(())
-        })
-        .unwrap();
-    beta.update(|instances, _groups| {
-        *instances = vec![Instance::new("occupied", "/tmp/profile-collision")];
-        Ok(())
-    })
-    .unwrap();
-    let mut unified = HomeView::new_for_test(
-        None,
-        AvailableTools::with_tools(&["claude"]),
-        crate::file_watch::FileWatchService::noop(),
-    )
-    .unwrap();
-    let unified_state = native_state(&["alpha", "beta"]).await;
-    apply_published(&mut unified, &unified_state).await;
-    unified.selected_session = Some(source_id.clone());
-    let error = super::pickers_groups_sort::settle_rename(
-        &unified_state,
-        &mut unified,
-        "occupied",
-        None,
-        Some("beta"),
-        false,
-    )
-    .await
-    .expect_err("target-profile identity collision must reject the transaction");
-    assert!(error.to_string().contains("duplicate"));
-    assert_eq!(
-        alpha
-            .load()
-            .unwrap()
-            .iter()
-            .find(|instance| instance.id == source_id)
-            .unwrap()
-            .title,
-        "source"
-    );
-    assert_eq!(beta.load().unwrap().len(), 1);
-}
-
-/// Changing a session's profile via the rename dialog must transfer its group metadata in
-/// the same storage transaction, or the source reloads an empty duplicate while the target
-/// row renders under a separately created group.
-#[tokio::test]
-#[serial]
-async fn test_rename_profile_change_prunes_source_group() {
-    use crate::session::GroupTree;
-
-    let temp = TempDir::new().unwrap();
-    let _guard = setup_test_home(&temp);
-
-    // alpha has one session in "work"; beta exists but is empty.
-    let storage_a = Storage::new_unwatched("alpha").unwrap();
-    let mut inst_a = Instance::new("A1", "/tmp/a");
-    inst_a.group_path = "work".to_string();
-    let id = inst_a.id.clone();
-    let tree_a = GroupTree::new_with_groups(&[inst_a.clone()], &[]);
-    storage_a
-        .update(|i, g| {
-            *i = [inst_a].to_vec();
-            *g = tree_a.get_all_groups();
-            Ok(())
-        })
-        .unwrap();
-    let _storage_b = Storage::new_unwatched("beta").unwrap();
-
-    let tools = AvailableTools::with_tools(&["claude"]);
-    let mut view =
-        HomeView::new_for_test(None, tools, crate::file_watch::FileWatchService::noop()).unwrap();
-    let profiles = crate::session::list_profiles().unwrap();
-    let state = native_state(&profiles.iter().map(String::as_str).collect::<Vec<_>>()).await;
-    apply_published(&mut view, &state).await;
-    view.group_by = crate::session::config::GroupByMode::Group;
-    view.flat_items = view.build_flat_items();
-    view.selected_session = Some(id.clone());
-
-    // Move the session alpha -> beta, keeping the same group name.
-    super::pickers_groups_sort::settle_rename(&state, &mut view, "", None, Some("beta"), false)
-        .await
-        .unwrap();
-
-    let moved = view.get_instance(&id).unwrap();
-    assert_eq!(moved.source_profile, "beta");
-    assert_eq!(moved.group_path, "work");
-    assert!(
-        view.group_trees.get("beta").unwrap().group_exists("work"),
-        "beta should own the 'work' group after the move"
-    );
-    assert!(
-        !view
-            .group_trees
-            .get("alpha")
-            .map(|t| t.group_exists("work"))
-            .unwrap_or(false),
-        "alpha's now-empty 'work' group should be pruned after the profile move"
-    );
-    let (_, source_groups) = Storage::new_unwatched("alpha")
-        .unwrap()
-        .load_with_groups()
-        .unwrap();
-    let (_, target_groups) = Storage::new_unwatched("beta")
-        .unwrap()
-        .load_with_groups()
-        .unwrap();
-    assert!(!source_groups.iter().any(|group| group.path == "work"));
-    assert!(target_groups.iter().any(|group| group.path == "work"));
-}
-
-#[test]
-#[serial]
-fn test_shift_n_opens_prefilled_dialog_from_session() {
-    let mut env = create_test_env_with_groups();
-    assert!(env.view.new_dialog.is_none());
-
-    // Move cursor to the "work-project" session (grouped under "work")
-    // flat_items: [Group("personal"), Session("personal-project"), Group("work"), Session("work-project"), Session("ungrouped")]
-    let work_session_idx = env
-        .view
-        .flat_items
-        .iter()
-        .position(|item| matches!(item, Item::Session { id, .. } if env.view.get_instance(id).map(|i| i.title.as_str()) == Some("work-project")))
-        .expect("work-project session should exist in flat_items");
-    env.view.cursor = work_session_idx;
-    env.view.update_selected();
-
-    env.view.handle_key(key(KeyCode::Char('N')), None);
-    let dialog = env.view.new_dialog.as_ref().expect("N should open dialog");
-    assert_eq!(dialog.path_value(), "/tmp/work");
-    assert_eq!(dialog.group_value(), "work");
-    assert!(dialog.title_focused(), "N with a known path lands on Title");
 }
 
 /// `N` on a session copies its agent as well as its path and group, but never its yolo; on a

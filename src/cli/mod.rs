@@ -7,6 +7,7 @@ pub mod afk;
 pub mod agents;
 pub mod breakout_agent;
 pub mod cityhall;
+pub mod daemon_start;
 pub mod definition;
 pub mod extract_session_id;
 pub mod graft;
@@ -49,7 +50,7 @@ pub mod usage;
 pub mod usage_event;
 pub mod worktree;
 
-pub use definition::{command_name, Cli, Commands, DaemonCommands, CLI_COMMAND_NAMES};
+pub use definition::{command_name, Cli, Commands, DaemonCommands};
 
 /// Ends the process with this status; the command already printed its output.
 #[derive(Debug, thiserror::Error)]
@@ -71,11 +72,12 @@ pub(crate) fn lifecycle_notice_line(indent: &str, notice: &str) -> String {
 
 use crate::daemon::{lookup_session, SessionRef};
 use crate::session::Instance;
+pub(crate) use crate::util::truncate_id;
 use anyhow::Result;
 
 /// A client for the Daemon, auto-started when none runs (ADR 0004).
 pub(crate) async fn daemon_client() -> Result<crate::acp::client::HttpClient> {
-    let endpoint = crate::acp::client::require_daemon().await?;
+    let endpoint = crate::cli::daemon_start::require_daemon().await?;
     Ok(crate::acp::client::HttpClient::new(endpoint)?)
 }
 
@@ -87,7 +89,7 @@ pub(crate) async fn runtime_write(
     path: &str,
     body: Option<serde_json::Value>,
 ) -> Result<serde_json::Value> {
-    let endpoint = crate::acp::client::daemon_manager::require_config_daemon().await?;
+    let endpoint = crate::cli::daemon_start::require_config_daemon().await?;
     let client = crate::acp::client::HttpClient::new(endpoint)?;
     // Its client carries the passphrase session, which a bare endpoint's does not.
     let info = client.daemon_client().await?.runtime_info().await?;
@@ -166,13 +168,6 @@ pub fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-pub fn truncate_id(id: &str, max_len: usize) -> &str {
-    match id.char_indices().nth(max_len) {
-        Some((byte_pos, _)) => &id[..byte_pos],
-        None => id,
-    }
-}
-
 pub(crate) fn patch_instance<F, R>(instances: &mut [Instance], identifier: &str, f: F) -> Result<R>
 where
     F: FnOnce(&mut Instance) -> Result<R>,
@@ -214,23 +209,6 @@ mod tests {
         let ambiguous = resolve_session("abc", &rows).unwrap_err().to_string();
         assert!(ambiguous.contains("matches 2 sessions"), "{ambiguous}");
         assert!(resolve_session("nope", &rows).is_err());
-    }
-
-    #[test]
-    fn truncate_id_clamps_to_char_boundaries() {
-        let cases = [
-            ("abc", 8, "abc"),
-            ("abcdefgh", 8, "abcdefgh"),
-            ("abcdefghij", 8, "abcdefgh"),
-            ("café", 3, "caf"),
-            ("café", 4, "café"),
-            ("café", 10, "café"),
-            ("abc", 0, ""),
-            ("café", 0, ""),
-        ];
-        for (input, max, expected) in cases {
-            assert_eq!(truncate_id(input, max), expected, "{input:?}/{max}");
-        }
     }
 
     #[test]

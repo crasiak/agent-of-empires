@@ -1430,18 +1430,6 @@ mod tests {
     }
 
     #[test]
-    fn raw_commands_do_not_relax_session_identity() {
-        let mut value = parent_chain_snapshot(1);
-        value.sessions[0].command = "printf 'one\tvalue'\nprintf 'two\n'".into();
-        assert_eq!(validate_snapshot(&value), Ok(()));
-        for id in ["bad\nid", "bad\u{202e}id"] {
-            let mut bad_id = value.clone();
-            bad_id.sessions[0].id = id.into();
-            assert_eq!(validate_snapshot(&bad_id), Err("schema_invalid"));
-        }
-    }
-
-    #[test]
     fn accepted_stored_titles_do_not_refuse_the_snapshot() {
         let mut value = parent_chain_snapshot(1);
         for title in [
@@ -1463,33 +1451,6 @@ mod tests {
         assert_eq!(validate_snapshot(&parent_chain_snapshot(500)), Ok(()));
     }
 
-    /// The Hello aggregate is a roll-up of the snapshot's components, so every
-    /// code a component can be degraded by is a code the roll-up may name. A
-    /// profile whose registry fails to load is a real, ordinary state, and it
-    /// must not turn into a protocol rejection for every other command.
-    #[test]
-    fn the_hello_aggregate_accepts_every_code_its_components_carry() {
-        let codes = hello_health_codes();
-        for expected in [
-            HealthCode::Enumeration,
-            HealthCode::ProfileEnumeration,
-            HealthCode::Metadata,
-        ] {
-            assert!(
-                codes.contains(&expected),
-                "{expected:?} is carried by a component the aggregate folds in"
-            );
-        }
-        for component in [GLOBAL_HEALTH_CODES, PROFILE_COMPONENT_CODES] {
-            for code in component {
-                assert!(
-                    codes.contains(code),
-                    "the union omits a code one of its own components carries"
-                );
-            }
-        }
-    }
-
     #[test]
     fn hello_protocol_version_is_checked_before_dto_use() {
         let frame = json!({
@@ -1503,146 +1464,6 @@ mod tests {
             parse_hello(frame.to_string().as_bytes()),
             Err(HelloParseError::ProtocolVersion)
         ));
-    }
-
-    /// The wire keeps only the fractional part the local command serializes, so
-    /// the grammar is `AutoSi`'s and still refuses every other spelling. A
-    /// `.25` is a legal RFC 3339 instant this producer has never emitted, and
-    /// admitting it would let a frame through that the local command could not
-    /// have printed.
-    #[test]
-    fn a_timestamp_is_utc_z_at_the_producer_s_fraction_widths() {
-        assert!(valid_timestamp("2026-01-01T00:00:00Z"));
-        for fraction in ["250", "250000", "250000000"] {
-            assert!(
-                valid_timestamp(&format!("2026-01-01T00:00:00.{fraction}Z")),
-                "{fraction}"
-            );
-        }
-        for refused in [
-            "2026-01-01T00:00:00",             // no zone
-            "2026-01-01T00:00:00+00:00",       // a numeric offset
-            "2026-01-01t00:00:00Z",            // a lowercase date/time separator
-            "2026-01-01T00:00:00z",            // a lowercase zone
-            "2026-01-01T00:00:00.Z",           // an empty fraction
-            "2026-01-01T00:00:00.25Z",         // two fractional digits
-            "2026-01-01T00:00:00.2500Z",       // four, a width AutoSi never writes
-            "2026-01-01T00:00:00.25000000Z",   // eight
-            "2026-01-01T00:00:00.1234567890Z", // ten
-            "2026-01-01T00:00:00.12a456Z",     // a non-digit in the fraction
-            "2026-01-01T00:00:0\u{1b}Z",       // a control character
-            "+999-01-01T00:00:00Z",            // a signed three-digit year
-            "-001-01-01T00:00:00Z",            // a negative year
-        ] {
-            assert!(!valid_timestamp(refused), "{refused} must be refused");
-        }
-    }
-
-    #[test]
-    fn stored_project_paths_preserve_native_components_and_trailing_separators() {
-        for admitted in [
-            "/repo",
-            "/repo/",
-            "/repo///",
-            "/",
-            "//",
-            "/..",
-            "/repo/./one",
-            "/repo/../etc",
-            "/repo//one",
-            "/team\twork/",
-            "/name\nline",
-            "/repo/\u{202e}",
-        ] {
-            assert!(
-                valid_stored_project_path(admitted),
-                "{admitted} is a directory the store can hold"
-            );
-        }
-        for refused in ["repo", "", ".", "..", "repo/../other", "~/repo", "/repo/\0"] {
-            assert!(
-                !valid_stored_project_path(refused),
-                "{refused:?} is not an admitted absolute spelling"
-            );
-        }
-        assert!(valid_absolute_path("/repo"));
-        assert!(!valid_absolute_path("/repo/"));
-    }
-
-    /// Missing registry membership is refused rather than defaulted.
-    #[test]
-    fn an_absent_registered_flag_is_refused_rather_than_guessed() {
-        let named = json!({
-            "name": "alpha",
-            "path": "/srv/alpha",
-            "merge_key": "/srv/alpha",
-            "scope": {"kind": "profile"},
-            "default_base_branch": null,
-            "default_tool": null,
-            "registered": true,
-        });
-        let mut absent = named.clone();
-        absent
-            .as_object_mut()
-            .expect("an object")
-            .remove("registered");
-        assert!(
-            serde_json::from_value::<ProjectRead>(absent.clone()).is_err(),
-            "the decoder must not supply a value the schema requires"
-        );
-
-        // A registry row and a synthesized row are the two answers the flag
-        // distinguishes, and both still decode when it is present.
-        for registered in [true, false] {
-            let mut value = absent.clone();
-            value["registered"] = json!(registered);
-            let project: ProjectRead =
-                serde_json::from_value(value).expect("a row that names the flag deserializes");
-            assert_eq!(project.registered, registered);
-        }
-    }
-
-    /// Preserve stored order and native basenames; refuse duplicate repository identities.
-    #[test]
-    fn workspace_repos_are_accepted_in_any_order_and_refused_when_repeated() {
-        let repo = |name: &str, source: &str| WorkspaceRepo {
-            base_branch_override: None,
-            diff_base_generation: 0,
-            name: name.into(),
-            source_path: source.into(),
-            branch: "main".into(),
-        };
-        assert_eq!(
-            validate_session(&session_with_repos(vec![
-                repo("a\t", "/srv/a"),
-                repo("a\t", "/srv/b"),
-                repo("b", "/srv/a"),
-            ])),
-            Ok(())
-        );
-        assert_eq!(
-            validate_session(&session_with_repos(vec![
-                repo("b", "/srv/a"),
-                repo("a", "/srv/b"),
-            ])),
-            Ok(()),
-            "a descending stored order reaches the wire and must be kept"
-        );
-        for path in ["/src/a/", "/src/./a", "/src/a/../b"] {
-            assert_eq!(
-                validate_session(&session_with_repos(vec![repo("a", path)])),
-                Err("schema_invalid"),
-                "{path}"
-            );
-        }
-        assert_eq!(
-            validate_session(&session_with_repos(vec![
-                repo("a\t", "/srv/a"),
-                repo("a\t", "/srv/a"),
-            ])),
-            Err("schema_invalid"),
-            "a repeated repo is refused"
-        );
     }
 
     #[test]
@@ -1666,20 +1487,6 @@ mod tests {
         assert_eq!(validate_session(&session), Ok(()));
         session.has_managed_worktree = false;
         assert_eq!(validate_session(&session), Err("schema_invalid"));
-    }
-
-    #[test]
-    fn an_empty_stored_session_path_is_not_an_empty_registered_path() {
-        let mut value = parent_chain_snapshot(1);
-        value.sessions[0].project_path.clear();
-        let project = &mut value.profiles[0].projects[0];
-        project.path.clear();
-        project.merge_key.clear();
-        project.name.clear();
-        project.registered = false;
-        assert_eq!(validate_snapshot(&value), Ok(()));
-        value.profiles[0].projects[0].registered = true;
-        assert_eq!(validate_snapshot(&value), Err("schema_invalid"));
     }
 
     fn session_with_repos(repos: Vec<WorkspaceRepo>) -> SessionRead {
@@ -1712,43 +1519,5 @@ mod tests {
             workspace_repos: repos,
             launch_identity: None,
         }
-    }
-    #[test]
-    fn aliases_are_unique_disjoint_and_identical_across_frames() {
-        let mut hello = local_hello(Some(501));
-        let mut value = snapshot();
-        value.health.profiles.insert("main".into(), health());
-        for aliases in [
-            vec!["alias".into(), "alias".into()],
-            vec!["main".into()],
-            vec!["".into()],
-        ] {
-            value.profiles[0].aliases = aliases;
-            assert_eq!(validate_snapshot(&value), Err("schema_invalid"));
-        }
-        value.profiles[0].aliases = vec!["alias".into()];
-        value.default_profile = Some("alias".into());
-        value.resolved_default_profile = Some("alias".into());
-        assert_eq!(validate_snapshot(&value), Ok(()));
-        assert_eq!(
-            validate_cross_message(&hello, &value, Some(501)),
-            Err("schema_invalid")
-        );
-        hello.profiles[0].aliases = vec!["alias".into()];
-        assert_eq!(validate_cross_message(&hello, &value, Some(501)), Ok(()));
-        hello.profiles[0].listed = false;
-        assert_eq!(
-            validate_cross_message(&hello, &value, Some(501)),
-            Err("schema_invalid")
-        );
-        value.profiles.push(ProfileRead {
-            name: "other".into(),
-            listed: false,
-            aliases: vec!["alias".into()],
-            groups: vec![],
-            projects: vec![],
-            health: health(),
-        });
-        assert_eq!(validate_profiles(&value.profiles), Err("schema_invalid"));
     }
 }

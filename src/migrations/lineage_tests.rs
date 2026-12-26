@@ -25,7 +25,7 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 #[test]
 #[serial_test::serial]
 fn ambiguous_histories_refuse_before_any_store_or_lock_write() {
-    for cursor in [0, 72, 79, 81] {
+    for cursor in [0, 72, 79, 81, 82] {
         let _home = crate::session::test_support::isolate_app_dir();
         let app = crate::session::get_app_dir().unwrap();
         fs::write(app.join(VERSION_FILE), cursor.to_string()).unwrap();
@@ -91,8 +91,8 @@ fn fork86_upgrades_preserving_policy_and_a_second_run_changes_nothing() {
     fs::write(&retained, b"native history stays byte-identical").unwrap();
 
     run_migrations().unwrap();
-    assert_eq!(get_current_version(), 95);
-    lineage::admit(&app, 95, false).unwrap();
+    assert_eq!(get_current_version(), CURRENT_VERSION);
+    lineage::admit(&app, CURRENT_VERSION, false).unwrap();
     let config: toml::Table = fs::read_to_string(app.join("config.toml"))
         .unwrap()
         .parse()
@@ -148,29 +148,95 @@ fn fork86_upgrades_preserving_policy_and_a_second_run_changes_nothing() {
 
 #[test]
 #[serial_test::serial]
-fn interrupted_fork88_and_fresh_before82_resume_with_proven_lineage() {
-    for cursor in [1, 88] {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let app = crate::session::get_app_dir().unwrap();
-        if cursor == 1 {
-            // A fresh run records its history before its first transformation.
-            lineage::admit(&app, 0, false).unwrap();
-            let _runner = runner_lock::acquire(std::time::Duration::from_secs(1)).unwrap();
-            lineage::publish(&app).unwrap();
-        }
-        fs::write(app.join(VERSION_FILE), cursor.to_string()).unwrap();
-        fs::write(
-            app.join("config.toml"),
-            "[session]\nagent_status_hooks = false\n",
-        )
-        .unwrap();
-        run_migrations().unwrap();
-        assert_eq!(get_current_version(), CURRENT_VERSION);
-        lineage::admit(&app, CURRENT_VERSION, false).unwrap();
-        let before = snapshot(&app);
-        run_migrations().unwrap();
-        assert_eq!(snapshot(&app), before);
+fn explicitly_marked_fork82_upgrades_retained_history() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let app = crate::session::get_app_dir().unwrap();
+    synthetic_fork_fixture(&app).unwrap();
+    fs::write(app.join(VERSION_FILE), "82").unwrap();
+    let marker = fs::read(app.join(".schema_lineage")).unwrap();
+    let database = app.join("acp_events.db");
+    let schema = crate::events::Schema::new("acp").unwrap();
+    let conn = crate::events::open(&database, &schema).unwrap();
+    let event = serde_json::to_string(&crate::acp::state::Event::ThinkingStarted).unwrap();
+    crate::events::insert_event(&conn, &schema, "retained", 7, &event, 1).unwrap();
+    drop(conn);
+
+    run_migrations().unwrap();
+
+    assert_eq!(get_current_version(), CURRENT_VERSION);
+    assert_eq!(fs::read(app.join(".schema_lineage")).unwrap(), marker);
+    let conn = rusqlite::Connection::open(database).unwrap();
+    let (retained, grouping): (String, Option<String>) = conn.query_row(
+        "SELECT event_json, transcript_grouping FROM acp_events WHERE session_id = 'retained' AND seq = 7",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(retained, event);
+    assert_eq!(grouping, None);
+    drop(conn);
+    let before = snapshot(&app);
+    run_migrations().unwrap();
+    assert_eq!(snapshot(&app), before);
+}
+
+#[test]
+#[serial_test::serial]
+fn interrupted_fork88_resumes_with_proven_lineage() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let app = crate::session::get_app_dir().unwrap();
+    fs::write(app.join(VERSION_FILE), "88").unwrap();
+    fs::write(
+        app.join("config.toml"),
+        "[session]\nagent_status_hooks = false\n",
+    )
+    .unwrap();
+    run_migrations().unwrap();
+    assert_eq!(get_current_version(), CURRENT_VERSION);
+    lineage::admit(&app, CURRENT_VERSION, false).unwrap();
+    let before = snapshot(&app);
+    run_migrations().unwrap();
+    assert_eq!(snapshot(&app), before);
+}
+
+#[test]
+#[serial_test::serial]
+fn interrupted_fresh_production_run_resumes_before82() {
+    const CHILD: &str = "AOE_TEST_INTERRUPT_FRESH_MIGRATION";
+    if std::env::var_os(CHILD).is_some() {
+        let reporter: progress::Reporter = std::sync::Arc::new(|event| {
+            if matches!(event, progress::Event::Finished { version: 1, .. }) {
+                // Exit without unwinding the runner's exclusions or reporter guard.
+                std::process::exit(73);
+            }
+        });
+        run_migrations_with(Some(reporter)).unwrap();
+        panic!("production runner did not reach the interruption checkpoint");
     }
+    let temp = tempfile::tempdir().unwrap();
+    let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+    let app = crate::session::get_app_dir().unwrap();
+    assert!(fs::read_dir(&app).unwrap().next().is_none());
+    let output = crate::process::run_with_timeout(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "migrations::lineage_tests::interrupted_fresh_production_run_resumes_before82",
+                "--nocapture",
+            ])
+            .env(CHILD, "1"),
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap()
+    .expect("interrupted migration child exceeded its deadline");
+    assert_eq!(output.status.code(), Some(73), "{output:?}");
+    assert_eq!(fs::read_to_string(app.join(VERSION_FILE)).unwrap(), "1");
+    let marker = fs::read(app.join(".schema_lineage")).unwrap();
+    lineage::admit(&app, 1, false).unwrap();
+    run_migrations().unwrap();
+    assert_eq!(get_current_version(), CURRENT_VERSION);
+    assert_eq!(fs::read(app.join(".schema_lineage")).unwrap(), marker);
+    let before = snapshot(&app);
+    run_migrations().unwrap();
+    assert_eq!(snapshot(&app), before);
 }
 
 #[test]
