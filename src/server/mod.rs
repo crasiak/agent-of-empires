@@ -2,6 +2,8 @@
 
 pub(crate) mod access;
 pub(crate) mod access_requests;
+#[cfg(test)]
+mod acp_client_tests;
 pub(crate) mod acp_events;
 pub mod acp_reconciler;
 pub(crate) mod acp_sandbox;
@@ -12,9 +14,11 @@ pub mod api;
 pub(crate) mod assets;
 pub(crate) mod attach_project;
 pub mod auth;
+mod body_drain;
 pub mod callback;
 pub(crate) mod conversation_summary;
 pub(crate) mod create_progress;
+pub(crate) mod device_code;
 pub(crate) mod disk_watch;
 pub mod exposure_auth;
 pub(crate) mod idle_reap;
@@ -28,6 +32,7 @@ pub mod mcp_auth;
 pub(crate) mod mcp_oauth_proxy;
 mod mcp_plugins;
 pub mod mcp_probe;
+mod orphan_session_cleanup;
 mod pane;
 pub mod passkeys;
 pub(crate) mod peer;
@@ -37,7 +42,10 @@ pub(crate) mod plugin_push;
 pub mod plugin_session_api;
 pub mod plugin_status;
 pub mod principal;
+#[cfg(test)]
+mod publication_recovery_tests;
 pub mod push;
+pub mod push_expo;
 pub mod push_send;
 pub mod rate_limit;
 pub(crate) mod reload;
@@ -54,6 +62,7 @@ pub(crate) mod session_store;
 pub(crate) mod sleep_inhibit;
 pub(crate) mod smart_rename;
 pub(crate) mod sound_cues;
+pub(crate) mod speech;
 pub(crate) mod startup;
 pub(crate) mod startup_recovery;
 pub(crate) mod state;
@@ -66,6 +75,7 @@ mod test_helpers;
 #[doc(hidden)]
 pub mod test_support;
 pub mod tunnel;
+pub(crate) mod unused;
 
 /// Re-export of the broadcast frame defined in `crate::acp::protocol`, kept under
 /// `crate::server::` so existing supervisor/WS call sites keep resolving without churn.
@@ -86,7 +96,7 @@ use crate::daemon::access_token as token;
 pub(crate) use disk_watch::{
     add_profile_disk_watch, remove_profile_disk_watch, rename_profile_disk_watch,
 };
-pub use ip_discovery::{discover_tagged_ips, local_published_hosts, IpKind};
+pub use ip_discovery::{classify_host, discover_tagged_ips, local_published_hosts, IpKind};
 pub use serve_snapshot::{FormFactorCounters, StructuredTelemetryCounters};
 pub(crate) use sleep_inhibit::{
     SLEEP_INHIBIT_SNAPSHOT_ENABLED, SLEEP_INHIBIT_SNAPSHOT_SLOT_PRESENT,

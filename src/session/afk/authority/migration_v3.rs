@@ -639,7 +639,7 @@ pub(crate) fn run_at(app: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn initialize_test(app: &Path) {
     if !started(app).unwrap() {
         previous::initialize_test(app);

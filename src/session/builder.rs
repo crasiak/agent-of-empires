@@ -22,7 +22,7 @@ use super::{civilizations, Instance, SandboxInfo, WorkspaceInfo, WorkspaceRepo, 
 /// `instance.tool`. Empty strings and `None` count as unset. Command priority:
 /// per-session > `agent_command_override` > `custom_agents` > the value already
 /// on `instance`.
-pub(crate) fn apply_agent_launch_config(
+pub fn apply_agent_launch_config(
     instance: &mut Instance,
     session: &super::config::SessionConfig,
     extra_args: &str,
@@ -122,9 +122,13 @@ pub struct BuildResult {
     pub warnings: Vec<String>,
 }
 
-pub(crate) struct InstancePlan {
+pub struct InstancePlan {
     pub result: BuildResult,
     provisioning: Provisioning,
+    /// The image of the sandbox a host fork's conversation is copied out of.
+    fork_source_image: Option<String>,
+    /// When the create was requested; a fetch that started earlier is not reused.
+    pub requested: Option<std::time::Instant>,
 }
 
 enum Provisioning {
@@ -139,7 +143,14 @@ enum Provisioning {
 
 impl InstancePlan {
     pub fn provision(mut self) -> std::result::Result<BuildResult, Box<BuildFailure>> {
+        let requested = self.requested;
         let outcome = (|| -> Result<()> {
+            if let Some(image) = &self.fork_source_image {
+                super::conversation_carry::copy_sandboxed_fork_parent(
+                    &mut self.result.instance,
+                    image,
+                )?;
+            }
             match self.provisioning {
                 Provisioning::None => {}
                 Provisioning::Scratch => {
@@ -165,14 +176,15 @@ impl InstancePlan {
                         create_new_branch,
                         info.base_branch.as_deref(),
                         &mut created,
+                        requested,
                     );
-                    if created.checkout_created || created.branch_created {
+                    if created.checkout_created || created.branch_created.is_some() {
                         info.managed_by_aoe = true;
                         self.result.created_worktree = Some(CreatedWorktree {
                             path,
                             main_repo_path,
                             checkout_created: created.checkout_created,
-                            owned_branch: created.branch_created.then(|| info.branch.clone()),
+                            owned_branch: created.branch_created.map(|_| info.branch.clone()),
                         });
                     }
                     self.result.warnings.extend(outcome?);
@@ -186,6 +198,7 @@ impl InstancePlan {
                             .expect("workspace plan metadata"),
                         &mut self.result.created_workspace_worktrees,
                         &mut self.result.warnings,
+                        requested,
                     )?;
                 }
             }
@@ -201,7 +214,7 @@ impl InstancePlan {
     }
 }
 
-pub(crate) struct BuildFailure {
+pub struct BuildFailure {
     pub result: BuildResult,
     pub error: anyhow::Error,
 }
@@ -273,7 +286,7 @@ fn resolve_repo_base_branch(
 /// An unmatched or ambiguous selector is an error rather than a silent
 /// no-op: a typo would otherwise fork the worktree from the wrong base and
 /// only show up as a confusing diff much later. See #3329.
-pub(crate) fn resolve_repo_base_selectors(
+pub fn resolve_repo_base_selectors(
     repos: &[PathBuf],
     pairs: &[(String, String)],
 ) -> Result<std::collections::HashMap<PathBuf, String>> {
@@ -433,6 +446,7 @@ pub fn create_workspace(
         &mut result.workspace_info,
         &mut result.created_worktrees,
         &mut result.warnings,
+        None,
     ) {
         cleanup_workspace(
             &result.workspace_info,
@@ -562,6 +576,7 @@ impl WorkspacePlan {
         info: &mut WorkspaceInfo,
         created_worktrees: &mut Vec<CreatedWorktree>,
         warnings: &mut Vec<String>,
+        requested: Option<std::time::Instant>,
     ) -> Result<()> {
         let Self {
             workspace_path,
@@ -591,6 +606,7 @@ impl WorkspacePlan {
                                 create_new_branch,
                                 plan.base_branch.as_deref(),
                                 &mut plan.created,
+                                requested,
                             )
                             .map_err(|error| format!("{}: {error}", plan.repo_name))
                         })
@@ -607,13 +623,13 @@ impl WorkspacePlan {
         let mut errors = Vec::new();
         for ((plan, result), repo) in plans.iter().zip(parallel_results).zip(&mut info.repos) {
             repo.managed_by_aoe = plan.created.checkout_created;
-            repo.branch_preexisting = !plan.created.branch_created;
-            if plan.created.checkout_created || plan.created.branch_created {
+            repo.branch_preexisting = plan.created.branch_created.is_none();
+            if plan.created.checkout_created || plan.created.branch_created.is_some() {
                 created_worktrees.push(CreatedWorktree {
                     path: plan.worktree_subdir.clone(),
                     main_repo_path: plan.main_repo_path.clone(),
                     checkout_created: plan.created.checkout_created,
-                    owned_branch: plan.created.branch_created.then(|| branch.to_string()),
+                    owned_branch: plan.created.branch_created.map(|_| branch.to_string()),
                 });
             }
             match result {
@@ -683,14 +699,14 @@ pub fn build_instance(
 }
 
 /// A checkout marked for purging is about to be removed, so no new session may take it.
-pub(crate) fn ensure_not_purging(path: &std::path::Path) -> Result<()> {
+pub fn ensure_not_purging(path: &std::path::Path) -> Result<()> {
     if crate::git::GitWorktree::is_within_purging(path) {
         bail!("Project path is being purged: {}", path.display());
     }
     Ok(())
 }
 
-pub(crate) fn generated_worktree_title(
+pub fn generated_worktree_title(
     path: &Path,
     branch: &str,
     create_new_branch: bool,
@@ -725,12 +741,12 @@ pub(crate) fn generated_worktree_title(
     })
 }
 
-pub(crate) enum SandboxReadiness {
+pub enum SandboxReadiness {
     RequireRunning,
     InstalledOnly,
 }
 
-pub(crate) fn plan_instance(
+pub fn plan_instance(
     params: InstanceParams,
     sandbox_readiness: SandboxReadiness,
     existing_titles: &[&str],
@@ -764,6 +780,7 @@ pub(crate) fn plan_instance(
         bail!("Workspace mode requires worktree mode");
     }
 
+    super::config::enforce_sandbox(params.sandbox)?;
     if params.sandbox {
         let runtime = containers::get_container_runtime();
         if !runtime.is_available() {
@@ -1114,10 +1131,7 @@ pub(crate) fn plan_instance(
         &params.command_override,
         Some(params.yolo_mode),
     );
-    if instance.command.trim().is_empty()
-        && crate::agents::get_agent(&params.tool).is_none()
-        && params.tool != crate::acp::quickstart::BUNDLED_AGENT
-    {
+    if instance.command.trim().is_empty() && crate::agents::get_agent(&params.tool).is_none() {
         bail!(
             "No launch command resolved for custom agent '{}'. Config may have changed since validation.",
             params.tool
@@ -1157,28 +1171,36 @@ pub(crate) fn plan_instance(
         });
     }
 
+    let mut fork_source_image = None;
     if let Some(seed) = params.fork_seed {
         match seed {
             crate::session::ForkSeed::Terminal {
                 parent,
                 child_session_id,
                 unattributed_parent_agent,
-            } => crate::session::fork::apply_terminal_fork_seed(
-                &mut instance,
-                &config.session,
-                profile,
-                *parent,
-                child_session_id,
-                unattributed_parent_agent.as_deref(),
-            )?,
+                source_image,
+            } => {
+                crate::session::fork::apply_terminal_fork_seed(
+                    &mut instance,
+                    &config.session,
+                    profile,
+                    *parent,
+                    child_session_id,
+                    unattributed_parent_agent.as_deref(),
+                    source_image.as_deref(),
+                )?;
+                fork_source_image = source_image.filter(|_| !instance.is_sandboxed());
+            }
             crate::session::ForkSeed::Structured {
                 parent_acp_session_id,
+                source_store,
             } => {
                 // Structured fork: force the structured view, seed the parent for the ACP
                 // session/fork handshake, and replay history into the (empty) event store on first
                 // connect.
                 instance.view = crate::session::View::Structured;
                 instance.fork_pending = Some(parent_acp_session_id);
+                instance.fork_source_store = source_store;
                 instance.import_pending = Some(true);
             }
         }
@@ -1194,6 +1216,8 @@ pub(crate) fn plan_instance(
             warnings,
         },
         provisioning,
+        fork_source_image,
+        requested: None,
     })
 }
 
@@ -1460,9 +1484,10 @@ pub mod structured {
         if choice.sandboxed {
             return Ok(());
         }
-        let command = launched_adapter(choice, agent, config)?;
+        let spec = launched_adapter(choice, agent, config)?;
+        let command = spec.command.as_str();
         if adapter_reachable_with(
-            &command,
+            &spec,
             choice.project_path,
             config,
             host_environment,
@@ -1471,15 +1496,15 @@ pub mod structured {
         {
             return Ok(());
         }
-        if let Some(reason) = pinned_block(&command, config, host_environment) {
+        if let Some(reason) = pinned_block(&spec, config, host_environment, choice.project_path) {
             return Err(StructuredChoiceError::AdapterMissing(format!(
                 "{reason}. Or turn Structured off for a terminal session."
             )));
         }
-        let hint = crate::acp::install_hints::install_hint_for(&command)
+        let hint = crate::acp::install_hints::install_hint_for(command)
             .unwrap_or("install via your package manager and retry");
         Err(StructuredChoiceError::AdapterMissing(format!(
-            "ACP adapter `{command}` is not installed or not on $PATH. Install: {hint}. \
+            "Connector `{command}` is not installed or not on $PATH. Install: {hint}. \
              Or run `aoe acp doctor --fix`, or turn Structured off for a terminal session."
         )))
     }
@@ -1489,7 +1514,7 @@ pub mod structured {
         choice: &StructuredChoice<'_>,
         agent: &str,
         config: &crate::session::Config,
-    ) -> Result<String, StructuredChoiceError> {
+    ) -> Result<crate::acp::AgentSpec, StructuredChoiceError> {
         // Check the adapter a spawn runs: the picker's key, which `agent_acp_cmd` and
         // `agent_detect_as` can resolve to a different row than the tool's own name.
         let registry = crate::acp::agent_registry::AgentRegistry::with_defaults();
@@ -1530,7 +1555,7 @@ pub mod structured {
                 StructuredChoiceError::NotCapable(format!("invalid command for `{agent}`: {e}"))
             })?;
         }
-        Ok(spec.command)
+        Ok(spec)
     }
 
     /// Whether `agent` is ACP-capable and its adapter passes the create check, for the agent
@@ -1564,12 +1589,12 @@ pub mod structured {
     /// when that can't be known yet: any `before_session` hook may install it or set PATH at
     /// spawn, and a relative PATH entry resolves in a directory that hooks may still fill.
     pub fn adapter_reachable(
-        command: &str,
+        spec: &crate::acp::AgentSpec,
         project_path: Option<&std::path::Path>,
         config: &crate::session::Config,
     ) -> bool {
         adapter_reachable_with(
-            command,
+            spec,
             project_path,
             config,
             &crate::session::environment::resolve_host_environment_pairs(&config.environment),
@@ -1577,25 +1602,28 @@ pub mod structured {
         )
     }
 
-    /// Why a pinned adapter can't start here, `None` for one that can or isn't pinned.
+    /// Why an adapter aoe installs can't start here, `None` for one that can or that aoe
+    /// doesn't install.
     fn pinned_block(
-        command: &str,
+        spec: &crate::acp::AgentSpec,
         config: &crate::session::Config,
         host_environment: &[(String, String)],
+        cwd: Option<&std::path::Path>,
     ) -> Option<String> {
-        crate::acp::adapters::is_bundled(command).then_some(())?;
+        let adapter = spec.adapter_ref()?;
         // As at spawn: an inherited CLI override counts, and the configured pairs win.
         let mut environment = crate::session::environment::inherited_host_env_for(config);
         environment.extend_from_slice(host_environment);
         crate::acp::adapters::pinned_launch_block(
-            command,
+            &adapter,
             &environment,
+            cwd,
             config.acp.auto_install_adapters,
         )
     }
 
     fn adapter_reachable_with(
-        command: &str,
+        spec: &crate::acp::AgentSpec,
         project_path: Option<&std::path::Path>,
         config: &crate::session::Config,
         host_environment: &[(String, String)],
@@ -1605,21 +1633,22 @@ pub mod structured {
         if !config.host_hooks.before_session.is_empty() {
             return true;
         }
+        let command = spec.command.as_str();
         if !is_bare_command(command) {
             let path = std::path::Path::new(command);
             if command.contains("${aoe_data_dir}") || path.is_absolute() {
-                return crate::acp::command_lookup::command_present(command);
+                return crate::acp::command_lookup::command_present(spec);
             }
             // Spawned from the project, so a relative path resolves there; a launch
             // directory that doesn't exist yet may still gain it.
             return command.contains("${")
                 || project_path.is_none_or(|cwd| !cwd.is_dir() || cwd.join(path).exists());
         }
-        if crate::acp::adapters::is_bundled(command) {
-            return pinned_block(command, config, host_environment).is_none();
+        if spec.adapter_ref().is_some() {
+            return pinned_block(spec, config, host_environment, project_path).is_none();
         }
         let app_dir = crate::session::get_app_dir().ok();
-        if resolve_agent_command(command, app_dir.as_deref()).is_ok() {
+        if resolve_agent_command(spec, app_dir.as_deref()).is_ok() {
             return true;
         }
         match project_path {
@@ -1681,7 +1710,7 @@ const PROMPT_TITLE_MAX_CHARS: usize = 50;
 /// The title an untitled session takes from its first message. A name the
 /// create already has wins: a generated one, or an explicit worktree branch,
 /// which `resolve_title` uses as the title.
-pub(crate) fn untitled_prompt_title(
+pub fn untitled_prompt_title(
     params: &InstanceParams,
     prompt: &str,
     existing_titles: &[&str],
@@ -1741,7 +1770,7 @@ pub(crate) fn title_from_prompt(prompt: &str, existing_titles: &[&str]) -> Optio
 
 /// Resolve the session title: use the provided title, then an explicit worktree
 /// branch name, then fall back to a random civilization name.
-pub(crate) fn resolve_title(
+pub fn resolve_title(
     title: &str,
     worktree_branch: Option<&str>,
     worktree_enabled: bool,
@@ -1773,7 +1802,7 @@ pub(crate) fn resolve_title(
     Ok(resolved)
 }
 
-pub(crate) fn collect_taken_branches_for_derived_dedupe(
+pub fn collect_taken_branches_for_derived_dedupe(
     existing_branches: &[&str],
     path: &str,
     extra_repo_paths: &[String],
@@ -1837,7 +1866,7 @@ fn resolve_worktree_branch(
 /// `git-check-ref-format(1)`) with '-'. Unlike `branch_name_from_title`
 /// this keeps the user's casing and preserves '/' so `feat/auth`-style
 /// branches survive when the user types them explicitly.
-pub(crate) fn git_sanitize_branch_name(s: &str) -> String {
+pub fn git_sanitize_branch_name(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut last_was_dash = false;
     for ch in s.trim().chars() {
@@ -1941,7 +1970,7 @@ fn expand_ligature(c: char) -> Option<&'static str> {
     })
 }
 
-pub(crate) fn branch_name_from_title(title: &str) -> String {
+pub fn branch_name_from_title(title: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
 
     let mut branch = String::new();
@@ -2802,15 +2831,6 @@ mod tests {
         assert_eq!(unmapped.instance.command, "ssh -t host opencode");
         assert_eq!(unmapped.instance.detect_as, "");
 
-        // The bundled agent launches its ACP adapter, so it needs no terminal command.
-        build_instance(
-            custom_agent_params(project.path(), "aoe-agent"),
-            &[],
-            &[],
-            "default",
-        )
-        .expect("the bundled agent builds");
-
         for tool in ["remote-missing", "whitespace-agent"] {
             let Err(err) = build_instance(
                 custom_agent_params(project.path(), tool),
@@ -2909,6 +2929,7 @@ mod tests {
             scratch: false,
             fork_seed: Some(ForkSeed::Structured {
                 parent_acp_session_id: "parent-acp-id".into(),
+                source_store: None,
             }),
             generated_name: false,
             no_submodules: false,
@@ -2991,6 +3012,7 @@ mod tests {
                 parent: Box::new(parent.clone()),
                 child_session_id: "child-conversation".into(),
                 unattributed_parent_agent: None,
+                source_image: None,
             }),
             generated_name: false,
             no_submodules: false,
@@ -3117,6 +3139,7 @@ mod tests {
             parent: Box::new(parent),
             child_session_id: "child-conversation".into(),
             unattributed_parent_agent: None,
+            source_image: None,
         });
 
         let child = build_instance(params, &[], &[], "work").unwrap().instance;
@@ -3149,7 +3172,7 @@ mod tests {
         let seed = crate::session::fork::terminal_fork_seed(
             parent.fork_parent_ref().unwrap(),
             "child-uuid".into(),
-            false,
+            &parent,
         )
         .expect("an unattributed parent is admitted");
 

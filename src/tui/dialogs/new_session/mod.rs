@@ -263,6 +263,7 @@ pub struct NewSessionDialog {
     /// repo default.
     pub(super) base_branch: Input,
     pub(super) sandbox_enabled: bool,
+    pub(super) sandbox_required: bool,
     pub(super) sandbox_image: Input,
     pub(super) docker_available: bool,
     pub(super) yolo_mode: bool,
@@ -348,6 +349,12 @@ pub struct NewSessionDialog {
     /// Inline confirm for creating a missing directory; the bool is the
     /// Yes/No selection.
     pub(super) confirm_create_dir: Option<bool>,
+    /// A Structured view fork runs on the host although this path's sessions start sandboxed.
+    fork_leaves_sandbox: bool,
+    /// The agent of the sandboxed session this fork copies, whose sandbox it keeps.
+    fork_source_sandboxed: Option<String>,
+    /// Inline confirm for that, with the Yes/No selection.
+    pub(super) confirm_host_fork: Option<bool>,
     /// Skips the path canonicalize/exists checks on submit: the server
     /// provisions the scratch directory. Mutually exclusive with worktree mode.
     pub(super) scratch: bool,
@@ -375,7 +382,7 @@ pub struct NewSessionDialog {
     /// Entry rows of the expanded, idle editable list in the open overlay,
     /// keyed by entry index.
     pub(super) list_entry_rects: Vec<(usize, ratatui::layout::Rect)>,
-    /// `[y]es` / `[N]o` of the create-directory prompt, keyed by the choice.
+    /// `[y]es` / `[N]o` of the open inline confirm, keyed by the choice.
     pub(super) confirm_create_rects: Vec<(bool, ratatui::layout::Rect)>,
     /// Rows the pointer can highlight on the visible panel, rebuilt per frame.
     pub(super) hover_rects: Vec<ratatui::layout::Rect>,
@@ -688,11 +695,12 @@ impl NewSessionDialog {
             ],
         );
 
-        let sandbox_enabled = docker_available
-            && initial_overrides
-                .as_ref()
-                .and_then(|o| o.sandbox_enabled)
-                .unwrap_or(config.sandbox.enabled_by_default);
+        let sandbox_enabled = config.sandbox.required
+            || docker_available
+                && initial_overrides
+                    .as_ref()
+                    .and_then(|o| o.sandbox_enabled)
+                    .unwrap_or(config.sandbox.enabled_by_default);
         let worktree_enabled = initial_overrides
             .and_then(|o| o.worktree_enabled)
             .unwrap_or(config.worktree.enabled);
@@ -781,6 +789,7 @@ impl NewSessionDialog {
             worktree_config_mode: false,
             worktree_config_focused_field: 0,
             sandbox_enabled,
+            sandbox_required: config.sandbox.required,
             sandbox_image: Input::new(config.sandbox.effective_image()),
             docker_available,
             yolo_mode,
@@ -818,6 +827,9 @@ impl NewSessionDialog {
             path_ghost: None,
             group_ghost: None,
             confirm_create_dir: None,
+            fork_leaves_sandbox: false,
+            fork_source_sandboxed: None,
+            confirm_host_fork: None,
             scratch: false,
             fork_seed: None,
             suggested_title: String::new(),
@@ -838,7 +850,6 @@ impl NewSessionDialog {
             dialog.set_sandbox_enabled(false);
             dialog.worktree_enabled = false;
         }
-        // The bundled adapter has no terminal command, so it opens Structured.
         dialog.apply_structured_default();
         dialog
     }
@@ -951,8 +962,42 @@ impl NewSessionDialog {
         self.fork_seed = Some(seed);
         if self.terminal_fork() {
             self.structured_capable = false;
+        } else {
+            self.fork_leaves_sandbox = self.sandbox_enabled && !self.sandbox_required;
+            self.set_sandbox_enabled(false);
+            self.seed_defaults_for_path();
         }
         self.apply_structured_default();
+    }
+
+    /// Call after [`Self::set_fork_from`] for a sandboxed source whose sandbox the fork keeps.
+    pub fn keep_fork_sandboxed(&mut self) {
+        self.fork_source_sandboxed = Some(self.selected_tool().to_string());
+        self.leave_worktree_off_for_terminal_fork();
+        // Without a runtime the Sandbox row is hidden, so a Terminal view fork could never
+        // be turned back to the host.
+        if self.terminal_fork() && !self.docker_available {
+            return;
+        }
+        self.fork_leaves_sandbox = false;
+        self.sandbox_dirty = true;
+        self.set_sandbox_enabled(true);
+    }
+
+    /// The conversation belongs to the source's folder, so the Daemon refuses this fork in a
+    /// worktree, which the config may turn on.
+    fn leave_worktree_off_for_terminal_fork(&mut self) {
+        if self.terminal_fork() {
+            self.worktree_enabled = false;
+            self.worktree_dirty = true;
+        }
+    }
+
+    /// The Daemon fills in the source's image and env here, and refuses a request with its own.
+    fn takes_source_sandbox(&self) -> bool {
+        self.terminal_fork()
+            && self.sandbox_enabled
+            && self.fork_source_sandboxed.as_deref() == Some(self.selected_tool())
     }
 
     /// A terminal fork resumes through the agent CLI; a structured child would
@@ -967,7 +1012,7 @@ impl NewSessionDialog {
     /// A structured fork seeds the child through the ACP `session/fork` handshake; a
     /// terminal child would carry the parent's ACP id without that handshake, so the
     /// view follows the seed whatever the configured default.
-    fn structured_fork(&self) -> bool {
+    pub(super) fn structured_fork(&self) -> bool {
         matches!(
             self.fork_seed,
             Some(crate::session::ForkSeed::Structured { .. })
@@ -1005,7 +1050,7 @@ impl NewSessionDialog {
         }
         self.tool_index = index;
         if self.selected_tool_host_only() {
-            self.sandbox_enabled = false;
+            self.sandbox_enabled = self.sandbox_required;
             self.worktree_enabled = false;
             self.worktree_branch.reset();
         }
@@ -1046,7 +1091,7 @@ impl NewSessionDialog {
     /// The Yolo choice resets only when the view moves the session onto or off an
     /// always-Yolo agent.
     fn set_structured(&mut self, enabled: bool) {
-        if !enabled && (self.structured_fork() || self.structured_is_forced()) {
+        if !enabled && self.structured_fork() {
             return;
         }
         let was_locked = self.selected_tool_always_yolo();
@@ -1077,8 +1122,18 @@ impl NewSessionDialog {
         }
     }
 
+    fn toggle_sandbox(&mut self) {
+        if self.sandbox_required {
+            self.error_message = Some("Required by sandbox.required in config.toml.".into());
+            return;
+        }
+        self.set_sandbox_enabled(!self.sandbox_enabled);
+        self.sandbox_dirty = true;
+    }
+
     /// Switch the sandbox, loading or dropping the environment that goes with it.
     fn set_sandbox_enabled(&mut self, enabled: bool) {
+        let enabled = enabled || (self.sandbox_required && !self.structured_fork());
         self.sandbox_enabled = enabled;
         if enabled {
             let config = self.resolve_config_for_path(&self.profile);
@@ -1149,16 +1204,7 @@ impl NewSessionDialog {
         self.structured_enabled = self.structured_capable
             && !self.has_ledger_launch()
             && (self.structured_fork()
-                || self.structured_is_forced()
                 || self.structured_choice.unwrap_or(self.structured_default));
-    }
-
-    /// The bundled adapter is only an ACP agent. Its tool has no terminal
-    /// command behind it, so the session cannot leave the Structured view.
-    fn structured_is_forced(&self) -> bool {
-        self.available_tools
-            .get(self.tool_index)
-            .is_some_and(|tool| tool == crate::acp::quickstart::BUNDLED_AGENT)
     }
 
     /// The test constructors skip config resolution, so capability is opted
@@ -1318,13 +1364,21 @@ impl NewSessionDialog {
     /// Seeds the sandbox toggle unless the user, or an inherited session, already chose it. A scratch
     /// session belongs to no project, so it passes no override and takes the resolved default.
     fn seed_sandbox(&mut self, config: &crate::session::Config, overridden: Option<bool>) {
-        if self.sandbox_dirty {
+        self.sandbox_required = config.sandbox.required;
+        if self.sandbox_dirty && !self.sandbox_required {
             return;
         }
-        let on = overridden.unwrap_or(config.sandbox.enabled_by_default)
-            && !self.has_ledger_launch()
-            && self.docker_available
-            && !self.selected_tool_host_only();
+        let on = self.sandbox_required
+            || overridden.unwrap_or(config.sandbox.enabled_by_default)
+                && !self.has_ledger_launch()
+                && self.docker_available
+                && !self.selected_tool_host_only();
+        if self.structured_fork() {
+            // With the sandbox required, the Daemon refuses a host fork and names the setting.
+            self.fork_leaves_sandbox =
+                on && !self.sandbox_required && self.fork_source_sandboxed.is_none();
+            return;
+        }
         if on != self.sandbox_enabled {
             self.set_sandbox_enabled(on);
         }
@@ -1392,22 +1446,11 @@ impl NewSessionDialog {
         } else {
             crate::session::View::Terminal
         };
-        if view == crate::session::View::Terminal {
-            if let Some(agent) = self.selected_declared_agent() {
-                return agent
-                    .contribution()
-                    .launch
-                    .as_ref()
-                    .and_then(|launch| launch.yolo.as_ref())
-                    .is_some_and(|mode| {
-                        matches!(
-                            mode,
-                            aoe_plugin_api::agent_integration::AgentYoloDeclaration::Always
-                        )
-                    });
-            }
-        }
-        crate::acp::runs_always_yolo(
+        let agent = self.selected_declared_agent();
+        crate::plugin::agent_integration::runs_always_yolo(
+            agent
+                .as_ref()
+                .and_then(|agent| agent.contribution().launch.as_ref()),
             self.selected_tool(),
             view,
             &self.agent_acp_cmd,
@@ -1476,7 +1519,10 @@ impl NewSessionDialog {
             yolo: take(open && !self.selected_tool_always_yolo()),
             mcp_access: take(open),
             worktree: take(open && !is_host_only),
-            sandbox: take(open && self.docker_available && !is_host_only),
+            sandbox: take(
+                open && !self.structured_fork()
+                    && (self.sandbox_required || (self.docker_available && !is_host_only)),
+            ),
             group: take(open),
             count: next,
         }
@@ -1606,13 +1652,15 @@ impl NewSessionDialog {
         self.yolo_mode_default = config.session.yolo_mode_default;
         self.yolo_mode = self.yolo_mode_default;
         self.yolo_choice = None;
-        self.sandbox_enabled = self.docker_available
-            && !self.has_ledger_launch()
-            && overrides
-                .as_ref()
-                .and_then(|o| o.sandbox_enabled)
-                .unwrap_or(config.sandbox.enabled_by_default)
-            && !self.selected_tool_host_only();
+        self.sandbox_required = config.sandbox.required;
+        self.sandbox_enabled = self.sandbox_required
+            || self.docker_available
+                && !self.has_ledger_launch()
+                && overrides
+                    .as_ref()
+                    .and_then(|o| o.sandbox_enabled)
+                    .unwrap_or(config.sandbox.enabled_by_default)
+                && !self.selected_tool_host_only();
         self.worktree_enabled = overrides
             .and_then(|o| o.worktree_enabled)
             .unwrap_or(config.worktree.enabled)
@@ -1621,6 +1669,13 @@ impl NewSessionDialog {
         self.tool_dirty = false;
         self.worktree_dirty = false;
         self.sandbox_dirty = false;
+        if self.fork_source_sandboxed.is_some() && !self.selected_tool_host_only() {
+            if self.docker_available || !self.terminal_fork() {
+                self.sandbox_enabled = true;
+                self.sandbox_dirty = true;
+            }
+            self.leave_worktree_off_for_terminal_fork();
+        }
 
         self.sandbox_image = Input::new(config.sandbox.effective_image());
 
@@ -1717,7 +1772,8 @@ impl NewSessionDialog {
             workspace_repo_dir_picker_active: false,
             worktree_config_mode: false,
             worktree_config_focused_field: 0,
-            sandbox_enabled: false,
+            sandbox_enabled: config.sandbox.required,
+            sandbox_required: config.sandbox.required,
             sandbox_image: Input::new(config.sandbox.effective_image()),
             docker_available: false,
             yolo_mode: false,
@@ -1755,6 +1811,9 @@ impl NewSessionDialog {
             path_ghost: None,
             group_ghost: None,
             confirm_create_dir: None,
+            fork_leaves_sandbox: false,
+            fork_source_sandboxed: None,
+            confirm_host_fork: None,
             scratch: false,
             fork_seed: None,
             suggested_title: String::new(),
@@ -1821,6 +1880,7 @@ impl NewSessionDialog {
             worktree_config_mode: false,
             worktree_config_focused_field: 0,
             sandbox_enabled: false,
+            sandbox_required: false,
             sandbox_image: Input::new(SandboxConfig::default().effective_image()),
             docker_available: false,
             yolo_mode: false,
@@ -1858,6 +1918,9 @@ impl NewSessionDialog {
             path_ghost: None,
             group_ghost: None,
             confirm_create_dir: None,
+            fork_leaves_sandbox: false,
+            fork_source_sandboxed: None,
+            confirm_host_fork: None,
             scratch: false,
             fork_seed: None,
             suggested_title: String::new(),
@@ -1949,7 +2012,7 @@ impl NewSessionDialog {
         // The prompt's answers act like their `y` / `n` keys.
         if let Some(yes) = super::hit(&self.confirm_create_rects, col, row) {
             let key = if yes { 'y' } else { 'n' };
-            return Some(self.handle_confirm_create_dir_key(KeyEvent::from(KeyCode::Char(key))));
+            return Some(self.handle_key(KeyEvent::from(KeyCode::Char(key))));
         }
 
         let mut hit_field = super::hit(&self.focusable_rects, col, row)?;
@@ -2082,8 +2145,7 @@ impl NewSessionDialog {
                 }
             }
         } else if self.focused_field == fields.sandbox {
-            self.set_sandbox_enabled(!self.sandbox_enabled);
-            self.sandbox_dirty = true;
+            self.toggle_sandbox();
         }
     }
 
@@ -2134,6 +2196,12 @@ impl NewSessionDialog {
 
         if self.confirm_create_dir.is_some() {
             return self.handle_confirm_create_dir_key(key);
+        }
+        if self.confirm_host_fork.is_some() {
+            return match confirm_answer(&mut self.confirm_host_fork, key) {
+                Some(true) => self.check_path_and_submit(),
+                _ => DialogResult::Continue,
+            };
         }
 
         if self.group_picker.is_active() {
@@ -2209,7 +2277,10 @@ impl NewSessionDialog {
                 self.error_message = None;
                 return DialogResult::Continue;
             }
-            if self.focused_field == fields.sandbox && self.sandbox_enabled {
+            if self.focused_field == fields.sandbox
+                && self.sandbox_enabled
+                && !self.takes_source_sandbox()
+            {
                 self.refresh_inherited_sandbox_settings();
                 self.sandbox_config_mode = true;
                 self.sandbox_focused_field = 0;
@@ -2268,20 +2339,16 @@ impl NewSessionDialog {
                     self.focused_field = self.path_field();
                     return DialogResult::Continue;
                 }
-                // The server provisions the scratch dir, so no path check.
-                if !self.scratch {
-                    let path_str = self.path.value().trim().to_string();
-                    let resolved = path_input::expand_tilde(&path_str);
-                    if !std::path::Path::new(&resolved).exists() {
-                        self.confirm_create_dir = Some(false);
+                if self.structured_fork() {
+                    if self.submission_blocked_by_unresolved_overrides() {
+                        return DialogResult::Continue;
+                    }
+                    if self.fork_leaves_sandbox {
+                        self.confirm_host_fork = Some(false);
                         return DialogResult::Continue;
                     }
                 }
-                if !self.validate_structured() || self.submission_blocked_by_unresolved_overrides()
-                {
-                    return DialogResult::Continue;
-                }
-                self.build_submit_result()
+                self.check_path_and_submit()
             }
             KeyCode::Tab | KeyCode::Down => {
                 if self.focused_field == self.path_field() {
@@ -2381,8 +2448,7 @@ impl NewSessionDialog {
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
                 if self.focused_field == fields.sandbox =>
             {
-                self.set_sandbox_enabled(!self.sandbox_enabled);
-                self.sandbox_dirty = true;
+                self.toggle_sandbox();
                 DialogResult::Continue
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
@@ -2990,6 +3056,9 @@ impl NewSessionDialog {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
+        if self.confirm_create_dir.is_some() || self.confirm_host_fork.is_some() {
+            return;
+        }
         // An open picker is on top and owns typing, so it owns a paste too.
         for picker in [
             &mut self.group_picker,
@@ -3135,6 +3204,8 @@ impl NewSessionDialog {
             } else {
                 None
             };
+        let takes_source_sandbox = self.takes_source_sandbox();
+        let own_sandbox = self.sandbox_enabled && !takes_source_sandbox;
         DialogResult::Submit(NewSessionData {
             profile: self.selected_profile().to_string(),
             title: final_title,
@@ -3158,15 +3229,19 @@ impl NewSessionDialog {
             },
             workspace: !self.scratch && self.worktree_enabled && self.workspace_effective(),
             sandbox: self.sandbox_enabled,
-            sandbox_image: self.sandbox_image.value().trim().to_string(),
+            sandbox_image: if takes_source_sandbox {
+                String::new()
+            } else {
+                self.sandbox_image.value().trim().to_string()
+            },
             yolo_mode: self.effective_yolo(),
             mcp_access: self.mcp_access,
-            extra_env: if self.sandbox_enabled && self.extra_env_overridden {
+            extra_env: if own_sandbox && self.extra_env_overridden {
                 self.extra_env.clone()
             } else {
                 Vec::new()
             },
-            hook_env: if self.sandbox_enabled {
+            hook_env: if own_sandbox {
                 self.hook_env.entries.clone()
             } else {
                 Vec::new()
@@ -3200,41 +3275,30 @@ impl NewSessionDialog {
         })
     }
 
+    fn check_path_and_submit(&mut self) -> DialogResult<NewSessionData> {
+        // The server provisions the scratch dir, so no path check.
+        if !self.scratch {
+            let path_str = self.path.value().trim().to_string();
+            let resolved = path_input::expand_tilde(&path_str);
+            if !std::path::Path::new(&resolved).exists() {
+                self.confirm_create_dir = Some(false);
+                return DialogResult::Continue;
+            }
+        }
+        if !self.validate_structured() || self.submission_blocked_by_unresolved_overrides() {
+            return DialogResult::Continue;
+        }
+        self.build_submit_result()
+    }
+
     fn handle_confirm_create_dir_key(&mut self, key: KeyEvent) -> DialogResult<NewSessionData> {
-        let selected = self.confirm_create_dir.as_mut().unwrap();
-        match key.code {
-            KeyCode::Left | KeyCode::Char('h') => {
-                *selected = true;
-                DialogResult::Continue
-            }
-            KeyCode::Right | KeyCode::Char('l') => {
-                *selected = false;
-                DialogResult::Continue
-            }
-            KeyCode::Tab => {
-                *selected = !*selected;
-                DialogResult::Continue
-            }
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                self.confirm_create_dir = None;
-                self.try_create_dir_and_submit()
-            }
-            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
-                self.confirm_create_dir = None;
+        match confirm_answer(&mut self.confirm_create_dir, key) {
+            Some(true) => self.try_create_dir_and_submit(),
+            Some(false) => {
                 self.focused_field = self.path_field();
                 DialogResult::Continue
             }
-            KeyCode::Enter => {
-                let yes = *selected;
-                self.confirm_create_dir = None;
-                if yes {
-                    self.try_create_dir_and_submit()
-                } else {
-                    self.focused_field = self.path_field();
-                    DialogResult::Continue
-                }
-            }
-            _ => DialogResult::Continue,
+            None => DialogResult::Continue,
         }
     }
 
@@ -3253,6 +3317,31 @@ impl NewSessionDialog {
             }
         }
     }
+}
+
+/// Feeds `key` to an open inline confirm, closing it once answered.
+fn confirm_answer(confirm: &mut Option<bool>, key: KeyEvent) -> Option<bool> {
+    let selected = confirm.as_mut()?;
+    let answer = match key.code {
+        KeyCode::Char('y') | KeyCode::Char('Y') => true,
+        KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => false,
+        KeyCode::Enter => *selected,
+        KeyCode::Left | KeyCode::Char('h') => {
+            *selected = true;
+            return None;
+        }
+        KeyCode::Right | KeyCode::Char('l') => {
+            *selected = false;
+            return None;
+        }
+        KeyCode::Tab => {
+            *selected = !*selected;
+            return None;
+        }
+        _ => return None,
+    };
+    *confirm = None;
+    Some(answer)
 }
 
 fn recent_picker() -> ListPicker {

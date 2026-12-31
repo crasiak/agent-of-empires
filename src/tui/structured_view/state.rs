@@ -8,16 +8,17 @@ use std::time::Instant;
 
 use ratatui::layout::Rect;
 use ratatui_textarea::TextArea;
+use tokio::task::JoinSet;
 
 use super::input::{Focus, Intent};
 use super::queue::QueueMirror;
 use super::reducer::AcpTranscript;
 use super::{slash, PromptDraft};
-use crate::acp::client::{HttpClient, PluginCommandView, WsHandle};
+use crate::acp::client::{HttpClient, HttpError, PluginCommandView, WsHandle};
 use crate::acp::session_paths::SessionPathRoots;
 use crate::acp::state::{AvailableCommand, SessionNotice};
-use crate::daemon::DaemonEndpoint;
 use crate::daemon::QueuedPromptView;
+use crate::daemon::{DaemonEndpoint, WsError};
 use crate::plugin::ui_state::{Notification, UiSnapshot};
 use crate::session::config::NoticePolicy;
 use crate::tui::components::hover::HoverState;
@@ -52,6 +53,15 @@ pub struct StructuredViewState {
     /// make the highlighted request diverge from the request the keys resolve.
     pub selected_approval: Option<String>,
     pub ws: Option<WsHandle>,
+    /// The user has this view open; it began as the preview of a row.
+    pub opened: bool,
+    /// The view was opened while no stream could say so.
+    pub opened_offline: bool,
+    /// The reconnect running off the UI loop, if any.
+    pub reconnect: JoinSet<Result<WsHandle, WsError>>,
+    /// The queue refresh running off the UI loop. A newer queue change replaces it, so
+    /// its older answer is never applied.
+    pub queue_refresh: JoinSet<Result<Vec<QueuedPromptView>, HttpError>>,
     /// True once a reduced state has arrived since the socket last dropped or
     /// lagged. Gates actions with side effects the Daemon may have outdated.
     pub snapshot_fresh: bool,
@@ -65,6 +75,8 @@ pub struct StructuredViewState {
     /// The daemon's notice display policy. Read from `/api/about`, so a
     /// remote-attached view honours that daemon's config.
     pub notice_policy: NoticePolicy,
+    /// Where message times are read while they are on.
+    pub message_times: Option<crate::tui::message_time::MessageClock>,
     /// When each notice was first rendered here, which the auto-dismiss timeout
     /// counts from. Interior-mutable: the render borrows the state immutably.
     notice_first_seen: RefCell<HashMap<String, Instant>>,
@@ -142,6 +154,9 @@ pub struct StructuredViewState {
     pub last_scroll_max: std::cell::Cell<u16>,
     /// Width and height of the transcript text area from the last render.
     pub last_text_size: std::cell::Cell<(u16, u16)>,
+    /// First line of the prompt that the last frame kept in a row at the top, if any.
+    /// Interior-mutable for the same reason.
+    pub prompt_above: Cell<Option<u16>>,
     /// Whether thoughts render in full instead of as one preview line
     /// (transcript `e`). Reasoning is often the part that explains a turn, so
     /// collapsing is a choice rather than the only option.
@@ -176,6 +191,7 @@ pub struct StructuredViewState {
     /// frames repaint identical rows. Interior-mutable: the render borrows the
     /// state immutably.
     pub transcript_cache: RefCell<Option<TranscriptTextCache>>,
+    pub(super) tool_diffs: RefCell<super::render::DiffMemo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,12 +209,15 @@ pub struct TranscriptTextCache {
     pub roots: Option<SessionPathRoots>,
     pub full_thinking: bool,
     pub tool_fold: Option<ToolFold>,
+    /// The zone and day message times were labelled in; `None` while they are off.
+    pub message_day: Option<(jiff::tz::TimeZone, jiff::civil::Date)>,
     pub text: ratatui::text::Text<'static>,
     /// Row identity per visual row, so a cached projection can still anchor.
     pub groups: Vec<Option<String>>,
 }
 
 impl TranscriptTextCache {
+    #[allow(clippy::too_many_arguments)]
     pub fn matches(
         &self,
         revision: u64,
@@ -207,8 +226,10 @@ impl TranscriptTextCache {
         roots: Option<&SessionPathRoots>,
         full_thinking: bool,
         tool_fold: Option<ToolFold>,
+        message_day: &Option<(jiff::tz::TimeZone, jiff::civil::Date)>,
     ) -> bool {
         self.revision == revision
+            && &self.message_day == message_day
             && self.width == width
             && &self.theme == theme
             && self.roots.as_ref() == roots
@@ -445,6 +466,18 @@ impl StructuredViewState {
         })
     }
 
+    /// Show or hide message times, keeping a reader scrolled into history on
+    /// the row they had, since the time lines move rows.
+    pub fn set_message_times(&mut self, show: bool) {
+        if show == self.message_times.is_some() {
+            return;
+        }
+        if self.scroll_offset.get() != u16::MAX {
+            self.anchor_scroll_to_top_line();
+        }
+        self.message_times = show.then(crate::tui::message_time::MessageClock::default);
+    }
+
     /// The next instant the policy will hide a notice now on screen, if any.
     /// Errors, dismissed notices and policies that never hide later give none.
     pub fn next_notice_deadline(&self) -> Option<Instant> {
@@ -498,10 +531,15 @@ impl StructuredViewState {
             scroll_anchor: RefCell::new(None),
             selected_approval: None,
             ws,
+            opened: false,
+            opened_offline: false,
+            reconnect: JoinSet::new(),
+            queue_refresh: JoinSet::new(),
             snapshot_fresh: false,
             toast: None,
             dismissed_notices: HashSet::new(),
             notice_policy: NoticePolicy::default(),
+            message_times: None,
             notice_first_seen: RefCell::new(HashMap::new()),
             queue: QueueMirror::default(),
             in_flight: false,
@@ -512,11 +550,7 @@ impl StructuredViewState {
             mention: None,
             dismissed_mention: None,
             recall: None,
-            plugin_ui: UiSnapshot {
-                entries: Vec::new(),
-                notifications: Vec::new(),
-                revisions: Default::default(),
-            },
+            plugin_ui: UiSnapshot::default(),
             plugin_commands: Vec::new(),
             plugin_notify: PluginNotifyState::default(),
             pane_scroll: 0,
@@ -530,6 +564,7 @@ impl StructuredViewState {
             auto_presented_elicitation: None,
             last_scroll_max: std::cell::Cell::new(0),
             last_text_size: std::cell::Cell::new((0, 0)),
+            prompt_above: Cell::new(None),
             compaction_reminder_percent: None,
             tool_fold: None,
             accepted_submits: 0,
@@ -541,7 +576,24 @@ impl StructuredViewState {
             submitted_prompts: Vec::new(),
             show_full_thinking: false,
             transcript_cache: RefCell::new(None),
+            tool_diffs: RefCell::default(),
         }
+    }
+
+    pub fn set_opened(&mut self, opened: bool) {
+        self.opened = opened;
+        match &self.ws {
+            Some(ws) => ws.set_opened(opened),
+            None => self.opened_offline |= opened,
+        }
+    }
+
+    /// Forget the socket. Turn edges are unobservable without one, so the
+    /// submit lock goes too.
+    pub fn drop_socket(&mut self) {
+        self.ws = None;
+        self.snapshot_fresh = false;
+        self.in_flight = false;
     }
 
     /// Drop the plugin pane overlay if up, returning focus to the transcript

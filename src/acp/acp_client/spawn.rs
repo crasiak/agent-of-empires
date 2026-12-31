@@ -23,7 +23,7 @@ pub enum ProxyFailurePolicy {
 /// A plugin-supplied process that sits between the runner and the adapter.
 /// The runner launches `command args... <adapter argv>`; `SpawnConfig::spec`
 /// stays the adapter.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProxySpec {
     pub plugin_id: String,
     pub command: String,
@@ -35,6 +35,10 @@ pub struct ProxySpec {
     /// `ExpectedAgent` policy; `None` keeps that policy.
     #[serde(default)]
     pub adapter: Option<DeclaredCompat>,
+    /// The spec of the bundled agent a takeover replaced, which its neutral boot launches in
+    /// place of the plugin's; `None` boots the plugin's adapter without the proxy.
+    #[serde(skip)]
+    pub bundled: Option<AgentSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +90,8 @@ pub struct SpawnConfig {
     /// Seed an empty event store from the load replay instead of suppressing
     /// it (first spawn of an imported session, #2276).
     pub seed_history_replay: bool,
+    /// The stored conversation must load; a failure fails the launch instead of starting over.
+    pub require_load: bool,
     /// A conversation existed before this launch, so replacing it must be announced.
     pub prior_conversation: bool,
     /// Subagents the event log holds, read before each launch: a
@@ -115,12 +121,21 @@ pub struct SpawnConfig {
     pub mcp_credentials: crate::acp::mcp_rewrite::McpCredentialEnv,
     /// Runner launches only; the in-proc stdio spawn never uses a proxy.
     pub proxy: Option<ProxySpec>,
-    /// The compat the plugin declared for the adapter. It outlives a `NeutralBoot` fallback
-    /// that drops `proxy`, so a raw relaunch is still held to the declared floors.
+    /// The operator's command override preparation applied, which a `NeutralBoot` fallback
+    /// applies again to the bundled spec it swaps in.
+    pub command_override: Option<crate::acp::supervisor::AgentCommandOverride>,
+    /// The compat the plugin declared for the adapter. A `NeutralBoot` fallback that keeps the
+    /// plugin's adapter keeps it, so a raw relaunch is still held to the declared floors.
     pub adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
     /// Display name of the proxy a `NeutralBoot` fallback dropped: the adapter
     /// runs raw under the neutral profile.
     pub degraded: Option<String>,
+    /// The execution the worker is pinned with, which the runner writes into its first
+    /// record so a reattach restores it.
+    pub execution: Option<crate::acp::agent_profiles::Execution>,
+    /// The plugin registry row this launch was prepared from, which it runs only while that
+    /// row stands unchanged. `None` for a built-in or custom agent.
+    pub admitted: Option<Box<crate::acp::resolved_agent::ResolvedAcpAgent>>,
 }
 
 impl SpawnConfig {
@@ -223,8 +238,8 @@ pub(super) fn allowlisted_env_pairs(config: &SpawnConfig) -> Vec<(String, String
     allowlisted_env_pairs_for(config.spec.env_allowlist.as_deref())
 }
 
-/// [`allowlisted_env_pairs`] for the allowlist of an adapter spec.
-pub(super) fn allowlisted_env_pairs_for(allowlist: Option<&[String]>) -> Vec<(String, String)> {
+/// The live env pairs an adapter spec's allowlist lets through, denied keys dropped.
+pub(crate) fn allowlisted_env_pairs_for(allowlist: Option<&[String]>) -> Vec<(String, String)> {
     let Some(allowlist) = allowlist else {
         return Vec::new();
     };
@@ -315,7 +330,10 @@ pub(super) fn apply_env_filter(
 
 /// Applies the pin after ambient, inherited, allowlist, and provider layers.
 pub(super) fn apply_claude_store_route(cmd: &mut std::process::Command, config: &SpawnConfig) {
-    let Some(pin) = config.claude_store_pin.as_ref() else {
+    let (Some(pin), Some(store)) = (
+        config.claude_store_pin.as_ref(),
+        crate::session::capture::store::declared_store("claude"),
+    ) else {
         return;
     };
     let home = config
@@ -327,11 +345,10 @@ pub(super) fn apply_claude_store_route(cmd: &mut std::process::Command, config: 
         .or_else(|| effective_env_value(cmd, "HOME").filter(|value| !value.is_empty()))
         .or_else(|| std::env::var("HOME").ok().filter(|value| !value.is_empty()))
         .map(PathBuf::from);
-    let should_export = crate::session::capture::exports_claude_store(pin, home.as_deref());
-    if should_export {
-        cmd.env("CLAUDE_CONFIG_DIR", &pin.store);
+    if pin.exports(store, home.as_deref()) {
+        cmd.env(&store.config_dir_env, &pin.store);
     } else {
-        cmd.env_remove("CLAUDE_CONFIG_DIR");
+        cmd.env_remove(&store.config_dir_env);
     }
 }
 
@@ -347,7 +364,7 @@ fn effective_env_value(cmd: &std::process::Command, key: &str) -> Option<String>
 
 /// `dirs` first, then `path`, dropping any already present.
 /// `dirs` first, moved ahead of any later copy, so they win the lookup.
-pub(super) fn prepend_path_dirs(path: &std::ffi::OsStr, dirs: &[PathBuf]) -> std::ffi::OsString {
+pub(crate) fn prepend_path_dirs(path: &std::ffi::OsStr, dirs: &[PathBuf]) -> std::ffi::OsString {
     let mut chain: Vec<PathBuf> = Vec::new();
     for dir in dirs.iter().cloned().chain(std::env::split_paths(path)) {
         if !chain.contains(&dir) {
@@ -406,11 +423,10 @@ pub(super) fn native_store_snapshot(
     command: &std::process::Command,
     overrides: &[(String, String)],
 ) -> Option<crate::session::ExecutionBinding> {
-    if config.sandbox_info.is_some()
-        || !matches!(config.agent_key.as_str(), "claude" | "claude-code")
-    {
+    if config.sandbox_info.is_some() {
         return None;
     }
+    let store = crate::session::capture::store::declared_store(&config.agent_key)?;
     let value = |name: &str| {
         overrides
             .iter()
@@ -421,26 +437,29 @@ pub(super) fn native_store_snapshot(
             .filter(|value| !value.is_empty())
     };
     let cwd = crate::session::capture::canonicalize_allowing_missing_leaf(&config.cwd)?;
-    let exported = value("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+    let exported = value(&store.config_dir_env).map(PathBuf::from);
     let home = value("HOME").map(PathBuf::from);
     let root = exported
         .clone()
-        .or_else(|| home.as_ref().map(|home| home.join(".claude")))?;
+        .or_else(|| home.as_ref().map(|home| home.join(&store.default_dir)))?;
     let root = if root.is_absolute() {
         root
     } else {
         cwd.join(root)
     };
-    let store = crate::session::capture::canonicalize_allowing_missing_leaf(&root)?;
+    let dir = crate::session::capture::canonicalize_allowing_missing_leaf(&root)?;
     let exported_default_store = Some(
         exported.is_some()
             && home
                 .as_ref()
-                .is_some_and(|home| crate::session::capture::is_default_claude_store(&store, home)),
+                .is_some_and(|home| crate::session::capture::store::is_default(store, &dir, home)),
     );
     Some(crate::session::ExecutionBinding {
-        agent: "claude".into(),
-        stores: vec![store],
+        agent: crate::acp::agent_profiles::resolve(&config.agent_key)
+            .native_config_agent
+            .unwrap_or(&config.agent_key)
+            .into(),
+        stores: vec![dir],
         configuration: Vec::new(),
         cwd,
         cwd_filesystem: "host".into(),
@@ -558,7 +577,7 @@ pub(super) fn spawn_subprocess(
     // The daemon's PATH is frozen at launch, so resolve against known
     // node-manager dirs too (#1048).
     let app_dir = crate::session::get_app_dir().ok();
-    let resolved = resolve_agent_command(&config.spec.command, app_dir.as_deref());
+    let resolved = resolve_agent_command(&config.spec, app_dir.as_deref());
     let (spawn_command, extra_path_dirs) = match &resolved {
         Ok(r) => (
             r.path.to_string_lossy().into_owned(),
@@ -585,16 +604,22 @@ pub(super) fn spawn_subprocess(
     };
 
     // Keeps another aoe sharing the app dir from removing this version while it runs.
-    let adapter_lease = match &app_dir {
-        Some(dir) => crate::acp::adapters::hold_version_lease(
-            dir,
-            &std::iter::once(spawn_command.clone())
-                .chain(config.spec.args.iter().cloned())
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|e| AcpError::Spawn(format!("lease the adapter version: {e}")))?,
-        None => None,
-    };
+    let version_dir = resolved
+        .as_ref()
+        .ok()
+        .and_then(|r| r.version_dir.clone())
+        .or_else(|| {
+            crate::acp::adapters::explicit_version_dir(
+                app_dir.as_deref()?,
+                std::iter::once(config.spec.command.as_str())
+                    .chain(config.spec.args.iter().map(String::as_str)),
+            )
+        });
+    let adapter_lease = version_dir
+        .as_deref()
+        .map(crate::acp::adapters::hold_version_lease)
+        .transpose()
+        .map_err(|e| AcpError::Spawn(format!("lease the adapter version: {e}")))?;
 
     let mut cmd = tokio::process::Command::new(&spawn_command);
     cmd.args(&config.spec.args)
@@ -602,6 +627,9 @@ pub(super) fn spawn_subprocess(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Its own group, so `kill_agent` reaches what it started and never the Daemon.
+    #[cfg(unix)]
+    cmd.process_group(0);
     let keys = apply_stdio_env(&mut cmd, config, &extra_path_dirs);
 
     info!(
@@ -689,27 +717,49 @@ pub(super) fn spawn_subprocess(
     ))
 }
 
-/// An in-process adapter's version lease, released only once the adapter has exited:
-/// dropping it kills the child and lets the lease go after the child is reaped.
-pub(super) struct AdapterLease {
+/// Signals the agent's process group. Nothing once the agent is reaped, as its pid can be reused.
+fn signal_group(agent: &tokio::process::Child) {
+    if let Some(pid) = agent.id() {
+        crate::process::worker::kill_process_group(pid);
+    }
+}
+
+/// Kills an in-process agent with everything in its group, and reaps it. Do not reap the agent
+/// before: one that has exited can have a helper left, and keeps its own status here.
+pub(super) async fn kill_agent(
+    agent: &mut tokio::process::Child,
+) -> Option<std::process::ExitStatus> {
+    signal_group(agent);
+    let _ = agent.kill().await;
+    agent.try_wait().ok().flatten()
+}
+
+/// Owns an in-process agent: dropping it, as a cancelled start does, kills the agent's group.
+/// The adapter's version lease goes only once the agent is reaped.
+pub(super) struct InProcAgent {
     lease: Option<std::fs::File>,
     child: std::sync::Arc<tokio::sync::Mutex<tokio::process::Child>>,
 }
 
-impl AdapterLease {
+impl InProcAgent {
     pub(super) fn hold(
         lease: Option<std::fs::File>,
         child: &std::sync::Arc<tokio::sync::Mutex<tokio::process::Child>>,
-    ) -> Option<Self> {
-        Some(Self {
-            lease: Some(lease?),
+    ) -> Self {
+        Self {
+            lease,
             child: child.clone(),
-        })
+        }
     }
 }
 
-impl Drop for AdapterLease {
+impl Drop for InProcAgent {
     fn drop(&mut self) {
+        // Here and not in a task, which a runtime that is shutting down never runs. Whoever
+        // holds the lock is killing the agent already.
+        if let Ok(child) = self.child.try_lock() {
+            signal_group(&child);
+        }
         let Some(lease) = self.lease.take() else {
             return;
         };
@@ -717,7 +767,7 @@ impl Drop for AdapterLease {
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
                 runtime.spawn(async move {
-                    let _ = child.lock().await.kill().await;
+                    kill_agent(&mut *child.lock().await).await;
                     drop(lease);
                 });
             }
@@ -907,21 +957,11 @@ mod tests {
             ..config.spec.clone()
         };
         let custom = crate::acp::AgentSpec::from_acp_cmd("custom", "/bin/true").unwrap();
-        let cases: [(AgentSpec, &[(&str, &str)], &[&str]); 6] = [
+        let cases: [(AgentSpec, &[(&str, &str)], &[&str]); 5] = [
             (
                 reg.get("claude-code").unwrap().clone(),
                 &[("CLAUDE_CONFIG_DIR", "/operator/claude")],
                 &["OPENAI_API_KEY"],
-            ),
-            (
-                reg.get("aoe-agent").unwrap().clone(),
-                &[
-                    ("ANTHROPIC_API_KEY", "sk-anthropic"),
-                    ("OPENAI_API_KEY", "sk-openai"),
-                    ("GOOGLE_GENERATIVE_AI_API_KEY", "ai-google"),
-                    ("AOE_AGENT_SKILLS_DIR", "/host/skills"),
-                ],
-                &["GEMINI_API_KEY"],
             ),
             (
                 reg.get("codex").unwrap().clone(),
@@ -1104,6 +1144,19 @@ mod tests {
         replies: &[(&str, &str)],
         stored: Option<&str>,
     ) -> AcpClient {
+        let config = scripted_config(dir, load_session, replies, stored);
+        AcpClient::spawn(config, AcpSessionId("scripted".into()))
+            .await
+            .expect("spawn fake agent")
+    }
+
+    #[cfg(unix)]
+    fn scripted_config(
+        dir: &std::path::Path,
+        load_session: bool,
+        replies: &[(&str, &str)],
+        stored: Option<&str>,
+    ) -> SpawnConfig {
         let mut cases = format!(
             "    *'\"method\":\"initialize\"'*)\n      printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"protocolVersion\":1,\"agentCapabilities\":{{\"loadSession\":{load_session}}}}}}}\\n' \"$id\" ;;\n"
         );
@@ -1121,9 +1174,107 @@ mod tests {
         std::fs::create_dir_all(&cwd).unwrap();
         let mut config = reset_fake_spawn_config(&path, &cwd);
         config.stored_acp_session_id = stored.map(Into::into);
-        AcpClient::spawn(config, AcpSessionId("scripted".into()))
-            .await
-            .expect("spawn fake agent")
+        config
+    }
+
+    /// A reload keeps the conversation even where a new one would succeed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_required_load_that_fails_never_starts_a_new_conversation() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        for (load_session, require_load, starts) in [
+            (true, false, true),
+            (true, true, false),
+            (false, true, false),
+        ] {
+            let mut config = scripted_config(
+                dir.path(),
+                load_session,
+                &[
+                    (
+                        "session/load",
+                        r#""error":{"code":-32603,"message":"gone"}"#,
+                    ),
+                    ("session/new", r#""result":{"sessionId":"sid-1"}"#),
+                ],
+                Some("sid-stored"),
+            );
+            config.require_load = require_load;
+            let mut client = AcpClient::spawn(config, AcpSessionId("required".into()))
+                .await
+                .expect("spawn fake agent");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            let assigned = loop {
+                match tokio::time::timeout_at(deadline, client.next_event())
+                    .await
+                    .expect("timed out waiting for the session")
+                {
+                    Some(Event::AcpSessionAssigned { acp_session_id }) => {
+                        break Some(acp_session_id)
+                    }
+                    Some(Event::AgentStartupError { .. }) | None => break None,
+                    Some(_) => {}
+                }
+            };
+            assert_eq!(
+                assigned,
+                starts.then(|| "sid-1".to_string()),
+                "load_session={load_session} require_load={require_load}"
+            );
+            let _ = client.shutdown().await;
+        }
+    }
+
+    /// An agent that ignores its closed input goes with the start that launched it, and so does
+    /// its helper: when the start is dropped, as a probe's time limit does, when it fails, and
+    /// when the agent exits by itself.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unfinished_start_leaves_no_agent_behind() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let refuse = r#"read -r line; id=$(printf '%s' "$line" | sed -En 's/.*"id":("[^"]*"|[0-9]+).*/\1/p')
+printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"no"}}\n' "$id""#;
+        for (case, reply) in [("dropped", ""), ("refused", refuse), ("exited", "exit 1")] {
+            let dir = tempfile::tempdir().unwrap();
+            let (script, pids) = (dir.path().join("agent.sh"), dir.path().join("pids"));
+            let body = format!(
+                "sleep 600 >/dev/null 2>&1 &\necho \"$$ $!\" > '{}'\n{reply}\nwait\n",
+                pids.display()
+            );
+            std::fs::write(&script, body).unwrap();
+            let config = reset_fake_spawn_config(&script, dir.path());
+            let mut start = Box::pin(AcpClient::spawn(config, AcpSessionId(case.into())));
+            let running = async {
+                while !std::fs::read_to_string(&pids).is_ok_and(|pids| pids.ends_with('\n')) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                result = &mut start => assert!(result.is_err() && !reply.is_empty(), "{case}"),
+                () = running, if reply.is_empty() => {}
+            }
+            drop(start);
+
+            let pids = std::fs::read_to_string(&pids).unwrap();
+            let pids: Vec<u32> = pids
+                .split_whitespace()
+                .map(|p| p.parse().unwrap())
+                .collect();
+            let executing = |pid: &u32| crate::process::process_executing(*pid).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while pids.iter().any(executing) && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let left: Vec<u32> = pids.iter().copied().filter(executing).collect();
+            for pid in &left {
+                crate::process::worker::kill_process_group(*pid);
+            }
+            assert!(
+                left.is_empty(),
+                "{case}: {left:?} of {pids:?} stayed behind"
+            );
+        }
     }
 
     /// A plugin adapter that serves ACP only under its declared arguments, as `grok agent
@@ -1170,7 +1321,7 @@ mod tests {
             let acp: aoe_plugin_api::agent_integration::AcpDeclaration = toml::from_str(&format!(
                 "id = \"zzgrok\"\ndisplay_name = \"Grok\"\nfailure_policy = \"refuse\"\n\
                  adapter_args = {adapter_args}\n\
-                 [proxy]\ncommand = \"bin/proxy\"\nprotocol_version = 1\nprimitive_schema_version = 3\n"
+                 [proxy]\ncommand = \"bin/proxy\"\nprotocol_version = 2\nprimitive_schema_version = 4\n"
             ))
             .unwrap();
             let resolved = crate::acp::resolved_agent::ResolvedAcpAgent::from_plugin(

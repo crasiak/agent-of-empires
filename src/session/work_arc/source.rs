@@ -139,7 +139,7 @@ fn read_with_open_hook(
         return Err(SourceError::Unavailable);
     }
     let mut opened = open_source(path)?;
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     super::test_support::observe_read(path);
     let original = opened
         .file

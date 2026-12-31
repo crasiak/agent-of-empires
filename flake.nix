@@ -51,12 +51,9 @@
             # every other compile-time embedded asset has to be unioned in
             # explicitly: the acp-worker/adapters manifests that
             # src/acp/adapters.rs reads with include_bytes! (#3204), and
-            # assets/session, the identity and bounded AFK extensions,
-            # embedded Docker and test fixtures, and acp-worker/aoe-agent (manifest, lock and
-            # sources), which src/acp/adapters.rs embeds to install the
-            # in-tree agent and the acp::node test reads to pin `engines.node`
-            # to the Node floor, and src/session/afk/answer/testdata, the Pi
-            # permission-gate dialog fixture the AFK answer tests embed (the
+            # assets/session, the identity and bounded AFK extensions, embedded
+            # Docker and test fixtures, and src/session/afk/answer/testdata, the
+            # Pi permission-gate dialog fixture the AFK answer tests embed (the
             # aoe-test and aoe-clippy checks compile test code, so they need
             # these even though the packages do not).
             # bundled_sounds holds the built-in sounds src/sound embeds.
@@ -67,13 +64,11 @@
               fileset = pkgs.lib.fileset.unions [
                 (craneLib.fileset.commonCargoSources ./.)
                 ./acp-worker/adapters
-                ./acp-worker/aoe-agent/package.json
-                ./acp-worker/aoe-agent/package-lock.json
-                ./acp-worker/aoe-agent/src
                 ./acp-worker/test-shim/shim.mjs
                 ./assets
                 ./bundled_sounds
                 ./docker
+                ./scripts/install.sh
                 ./src/session/afk/answer/testdata
                 ./src/session_search/testdata
                 ./tests/fixtures/acp-events.jsonl
@@ -93,6 +88,10 @@
 
           # Build only workspace dependencies first (for caching)
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+
+          # For the lint and test checks: a release build has no shared test helpers.
+          commonArgsDev = commonArgs // { CARGO_PROFILE = "dev"; };
+          cargoArtifactsDev = craneLib.buildDepsOnly commonArgsDev;
 
           aoe = craneLib.buildPackage (commonArgs // {
             inherit cargoArtifacts;
@@ -137,7 +136,7 @@
             pname = "agent-of-empires-web";
             version = "0";
             src = ./web;
-            npmDepsHash = "sha256-a7h0NtVPuqSXs50uI5CDTw7yupOVp6WMCMJVrG2S0B0=";
+            npmDepsHash = "sha256-3bRT5xXJ5Iu21S4i1+NDjmKyf3FRVrH+QuBmr/hjMwc=";
             # tsc -b && vite build; output goes to web/dist
             installPhase = ''
               mkdir $out
@@ -223,21 +222,19 @@
               touch "$out"
             '';
 
-            aoe-clippy = craneLib.cargoClippy (commonArgs // {
-              inherit cargoArtifacts;
-              # e2e-tests keeps the gated e2e target inside the --all-targets
-              # sweep; without it the required-features gate would silently drop
-              # e2e from clippy's --deny warnings coverage.
-              cargoClippyExtraArgs = "--package agent-of-empires --package aoe-daemon-client --all-targets --features e2e-tests -- --deny warnings";
+            aoe-clippy = craneLib.cargoClippy (commonArgsDev // {
+              cargoArtifacts = cargoArtifactsDev;
+              # --all-targets skips e2e (`test = false`); ci.yml lints it.
+              cargoClippyExtraArgs = "--package agent-of-empires --package aoe-core --package aoe-daemon-client --all-targets -- --deny warnings";
             });
 
             aoe-fmt = craneLib.cargoFmt {
               inherit (commonArgs) src;
             };
 
-            aoe-test = craneLib.cargoTest (commonArgs // {
-              inherit cargoArtifacts;
-              cargoTestExtraArgs = "--package agent-of-empires --package aoe-daemon-client";
+            aoe-test = craneLib.cargoTest (commonArgsDev // {
+              cargoArtifacts = cargoArtifactsDev;
+              cargoTestExtraArgs = "--package agent-of-empires --package aoe-core --package aoe-daemon-client";
               nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.git pkgs.curl ];
             });
           };

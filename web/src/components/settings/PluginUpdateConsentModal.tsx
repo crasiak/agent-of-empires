@@ -1,7 +1,6 @@
 import type { PluginUpdateChangelog, PluginUpdateConsent } from "../../lib/api";
 import { agentIntegrationDetails, displayAgentText } from "./agentIntegrationDetails";
-import { BuildSteps, ModalActions, ModalSection, PluginModal } from "./PluginModal";
-import { uniqueSlots } from "./uniqueSlots";
+import { BuildSteps, CapabilityList, ModalActions, ModalSection, PluginModal, PluginUiDisclosure } from "./PluginModal";
 
 interface Props {
   /** The access disclosure, or null for a safe version bump (changelog only). */
@@ -68,13 +67,22 @@ export function PluginUpdateConsentModal({
 
       {needsConsent && (
         <p className="mb-3 text-meta text-text-secondary">
-          This update changes plugin access or agent declarations. Review the changes before approving.
+          {consent.replaced_files.length > 0
+            ? "Files this plugin runs were changed on disk. Updating replaces them from the source."
+            : "This update changes plugin access or agent declarations. Review the changes before approving."}
         </p>
       )}
-      {consent && consent.added_capabilities.length > 0 && (
-        <ModalSection label="New capabilities" warn testId="plugin-update-added-caps">
-          {consent.added_capabilities.join(", ")}
+      {consent && consent.replaced_files.length > 0 && (
+        <ModalSection label="Changed files to replace" warn testId="plugin-update-replaced-files">
+          {consent.replaced_files.join(", ")}
         </ModalSection>
+      )}
+      {consent && (
+        <CapabilityList
+          label="New capabilities"
+          capabilities={consent.added_capabilities}
+          testId="plugin-update-added-caps"
+        />
       )}
 
       {consent && consent.removed_capabilities.length > 0 && (
@@ -82,13 +90,13 @@ export function PluginUpdateConsentModal({
       )}
 
       {consent?.runtime_change && (
-        <p className="mb-3 text-xs md:text-meta text-status-warning" data-testid="plugin-update-runtime-change">
+        <p className="mb-3 text-xs md:text-meta text-status-warning-text" data-testid="plugin-update-runtime-change">
           Runtime change: {consent.runtime_change}
         </p>
       )}
 
       {consent?.trust_downgrade && (
-        <p className="mb-3 text-xs md:text-meta text-status-warning" data-testid="plugin-update-trust-downgrade">
+        <p className="mb-3 text-xs md:text-meta text-status-warning-text" data-testid="plugin-update-trust-downgrade">
           This version is no longer a verified featured plugin (community trust).
         </p>
       )}
@@ -113,9 +121,7 @@ export function PluginUpdateConsentModal({
         </ModalSection>
       )}
 
-      {consent && consent.ui.length > 0 && (
-        <ModalSection label="Dashboard UI slots">{uniqueSlots(consent.ui)}</ModalSection>
-      )}
+      {consent && <PluginUiDisclosure ui={consent.ui} />}
 
       {needsConsent && (
         <p className="mb-3 text-meta text-text-secondary">

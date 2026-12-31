@@ -203,12 +203,15 @@ pub(super) async fn daemon_startup_recovery_mark(
         }
     };
 
-    crate::session::recovery::warm_tmux_server();
-    crate::tmux::refresh_session_cache();
+    let probe = tokio::task::spawn_blocking(|| {
+        crate::session::recovery::warm_tmux_server(crate::tmux::TMUX_COMMAND_TIMEOUT);
+        crate::tmux::refresh_session_cache();
+        crate::tmux::batch_pane_inventory()
+    });
     // On probe failure we cannot distinguish "all panes dead" from "tmux unreachable", and
     // treating the latter as the former would trigger spurious recovery cascades that kill
     // possibly-alive panes.
-    let pane_meta = match crate::tmux::batch_pane_inventory() {
+    let pane_meta = match probe.await.unwrap_or_else(|error| Err(error.into())) {
         Ok(map) => map,
         Err(e) => {
             tracing::warn!(
@@ -473,6 +476,7 @@ mod migrated_tui_ownership_tests {
                     group_move_source_path: "work".to_string(),
                     group_move_target_path: "moved".to_string(),
                     group_move_subtree: false,
+                    target_hidden_groups: Vec::new(),
                     created_at_epoch_ms: std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis() as u64)
@@ -569,6 +573,7 @@ mod migrated_tui_ownership_tests {
                 op: LifecycleOperation::Launch,
                 generation: 1,
                 at,
+                owner: None,
             });
             source
                 .update(|rows, _| {
@@ -811,6 +816,7 @@ mod tests {
                     axum::extract::State(state),
                     axum::extract::Path(row.id),
                     None,
+                    axum::http::HeaderMap::new(),
                     Ok(Some(axum::Json(
                         crate::daemon::RestartSessionBody::default(),
                     ))),
@@ -963,13 +969,13 @@ mod tests {
             "precondition: inst_b must be a recovery candidate",
         );
 
-        // The sid rides as `$0` of a compound-list `sh` so it stays alive with
-        // the sid in argv (visible via plain `ps`, no `-E` needed).
+        // The sid rides as `$0`, visible via plain `ps` with no `-E` needed. sh
+        // waits in its own `read`, so killing it leaves no child.
         let mut decoy = std::process::Command::new("sh")
             .arg("-c")
-            .arg("sleep 60; true")
+            .arg("read line")
             .arg(&sid_b)
-            .stdin(std::process::Stdio::null())
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()

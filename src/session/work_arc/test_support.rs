@@ -5,8 +5,7 @@ use crate::session::{
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
-pub(crate) static SOURCE_READS: std::sync::Mutex<Option<(PathBuf, usize)>> =
-    std::sync::Mutex::new(None);
+pub static SOURCE_READS: std::sync::Mutex<Option<(PathBuf, usize)>> = std::sync::Mutex::new(None);
 
 pub(super) fn observe_read(path: &Path) {
     let mut reads = SOURCE_READS.lock().unwrap();
@@ -21,7 +20,7 @@ pub(crate) type WriteGate = (
     std::sync::mpsc::Receiver<()>,
     std::sync::mpsc::Sender<()>,
 );
-pub(crate) static WRITE_GATE: std::sync::Mutex<Option<WriteGate>> = std::sync::Mutex::new(None);
+pub static WRITE_GATE: std::sync::Mutex<Option<WriteGate>> = std::sync::Mutex::new(None);
 
 pub(crate) struct WriteFinished(std::sync::mpsc::Sender<()>);
 impl Drop for WriteFinished {
@@ -83,7 +82,7 @@ pub(super) fn before_peer_birth(bound: &super::BoundArcInput) -> Option<WriteFin
     })
 }
 
-pub(crate) struct Fixture {
+pub struct Fixture {
     pub session: Instance,
     pub transcript: PathBuf,
     pub hooks: PathBuf,
@@ -93,7 +92,7 @@ pub(crate) struct Fixture {
 }
 
 impl Fixture {
-    pub(crate) fn new(root: &Path) -> Self {
+    pub fn new(root: &Path) -> Self {
         Self::new_with_ids(
             root,
             "11111111-1111-4111-8111-111111111111",
@@ -101,7 +100,7 @@ impl Fixture {
         )
     }
 
-    pub(crate) fn new_with_ids(root: &Path, sid: &str, launch: &str) -> Self {
+    pub fn new_with_ids(root: &Path, sid: &str, launch: &str) -> Self {
         let root = root.canonicalize().unwrap().join("synthetic-pi");
         std::fs::create_dir_all(&root).unwrap();
         let mut session = Instance::new("Synthetic work arc", root.to_str().unwrap());
@@ -121,6 +120,7 @@ impl Fixture {
             exported_default_store: None,
         };
         session.active_execution = Some(ActiveExecution {
+            capture_plugin: None,
             container_cwd: None,
             launch_id: launch.into(),
             binding: binding.clone(),
@@ -179,7 +179,7 @@ impl Fixture {
         fixture
     }
 
-    pub(crate) fn handoff(&mut self, sid: &str) {
+    pub fn handoff(&mut self, sid: &str) {
         let mut binding = self.session.agent_session_binding.clone().unwrap();
         binding.session_id = sid.into();
         self.session
@@ -207,7 +207,7 @@ impl Fixture {
                 "leaf_id":leaf,"settled":settled,"updated_at":chrono::Utc::now()}).to_string()).unwrap();
     }
 
-    pub(crate) fn append(&self, id: &str, parent: &str, text: &str) {
+    pub fn append(&self, id: &str, parent: &str, text: &str) {
         use std::io::Write;
         writeln!(std::fs::OpenOptions::new().append(true).open(&self.transcript).unwrap(), "{}",
             json!({"type":"message","id":id,"parentId":parent,"message":{"role":"assistant","content":text}})).unwrap();

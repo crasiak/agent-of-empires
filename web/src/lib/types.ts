@@ -15,6 +15,11 @@ export interface LaunchIdentity {
   profile: string;
 }
 
+/** No other failover pool account is free. `next_free` is absent when no reset is known. */
+export interface PoolExhausted {
+  next_free?: { account: string; free_at: string };
+}
+
 export interface AuxiliaryObservation {
   target: { kind: "host"; index: number } | { kind: "container"; index: number } | { kind: "tool"; tool_name: string };
   state: "absent" | "alive" | "dead" | "unknown";
@@ -31,9 +36,36 @@ export type AgentLifecycleInfo =
       replacement: string | null;
     };
 
+/** Mirrors `PendingApproval` in aoe-daemon-client: what a Session row says is pending. */
+export interface PendingApprovalSummary {
+  nonce: string;
+  tool_name: string;
+  /** The tool call or action, as the Daemon summarized it. */
+  target: string;
+  destructive: boolean;
+  /** The options are answers rather than allow and deny, so a card must not answer them. */
+  choice: boolean;
+  /** The accepted decision when the pane could not be woken; absent otherwise. */
+  accepted_decision?: "Allow" | "AllowAlways" | "Deny";
+  /** True when only the accepted decision may be retried to wake the pane. */
+  retry?: boolean;
+}
+
+/** Published suggestion that started a Session, with its provider's display name. */
+export interface SessionSuggestion {
+  provider_id: string;
+  /** The provider's manifest name; `provider_id` when the provider is gone. */
+  provider_name?: string;
+  id: string;
+  profile?: string | null;
+  source_url?: string | null;
+}
+
 export interface SessionResponse {
   id: string;
   idempotency_key?: string | null;
+  /** Suggestion this Session was started from, when any. */
+  suggestion?: SessionSuggestion | null;
   parent_session_id?: string | null;
   title: string;
   project_path: string;
@@ -64,7 +96,8 @@ export interface SessionResponse {
   last_error_evidence?: OperationErrorEvidence | null;
   /** Why the initial prompt was not typed into this terminal session. */
   initial_prompt_error?: string | null;
-  /** `agent_folder_not_trusted`, `agent_bypass_not_accepted`, or absent for other causes. */
+  /** `agent_folder_not_trusted`, `agent_folder_trust_refused`, `agent_bypass_not_accepted`, or absent for other
+   *  causes. */
   initial_prompt_error_code?: string | null;
   branch: string | null;
   main_repo_path: string | null;
@@ -107,8 +140,16 @@ export interface SessionResponse {
   archived_at?: string | null;
   /** Ignored because another session manages it; distinct from archive and trash. */
   ignored_at?: string | null;
+  /** When the Session itself was hidden. */
+  hidden_at?: string | null;
+  /** Listed in the Hidden section, by `hidden_at` or by `hidden_group`; such a Session needs you nowhere and stays quiet. */
+  hidden?: boolean;
+  /** The topmost hidden Group above the Session, which hides it with the Group. */
+  hidden_group?: string | null;
   /** Null once the snooze expires, so any non-null value is an active snooze. */
   snoozed_until?: string | null;
+  /** Set on a Session the Daemon marks as unused: when its count of unused days started. */
+  unused_since?: string;
   trashed_at?: string | null;
   trash_lifecycle_id?: string | null;
   /** Needs attention (unreviewed finished turn or manual flag). */
@@ -133,8 +174,12 @@ export interface SessionResponse {
   notify_on_idle: boolean | null;
   notify_on_error: boolean | null;
   view?: "structured" | "terminal";
-  /** Absent on older daemons. */
-  context_resume?: ContextResumeAvailability;
+  /**
+   * Approvals the Daemon published for this Session: a running worker's, or a pane
+   * Session's plugin approval, which `POST /api/sessions/{id}/acp/approvals/{nonce}`
+   * answers through the plugin.
+   */
+  pending_approvals?: PendingApprovalSummary[];
   acp_worker_state?: AcpWorkerState;
   /** How the worker is coming up; present only while `acp_worker_state` is `resuming`. */
   acp_worker_start?: { kind: "first_start" | "resume"; started_at: string };
@@ -143,6 +188,8 @@ export interface SessionResponse {
   rate_limit_auto_resume?: boolean;
   /** Account tool name the daemon is about to fail this parked session over to; absent when none. */
   rate_limit_failover_to?: string;
+  /** Set while no other pool account is free. */
+  rate_limit_pool_exhausted?: PoolExhausted;
   /** Messages on the Daemon's queue; absent when none. */
   queued_count?: number;
   /** What the Daemon's queue waits on, as a prompt sent now would be told. Only the list sets it. */
@@ -163,12 +210,10 @@ export interface SessionResponse {
   keeps_context?: boolean;
   /** The agent's capabilities and classifier data; absent from an older daemon. */
   agent_profile?: AgentProfile;
-  /** The agent implements ACP `session/fork` (resume-only agents do not). */
+  /** The agent implements ACP `session/fork` (resume-only agents do not) and, for a sandboxed session, AoE can copy its conversation. */
   acp_can_fork?: boolean;
   /** `acp.structured_view = off` for this session: a terminal session cannot switch to structured. */
   structured_view_off?: boolean;
-  /** @deprecated Read `agent_profile.fullscreen`. */
-  claude_fullscreen: boolean;
   workspace_repos: WorkspaceRepoSummary[];
   /** Non-fatal notes: on create, rename, trash and restore responses. */
   warnings?: string[];
@@ -227,23 +272,6 @@ export type SessionStatus =
   | "Unknown"
   | "Deleting"
   | "Creating";
-
-export type ContextResumeUnavailableReason =
-  | "agent_unsupported"
-  | "sandbox_unsupported"
-  | "command_unsupported"
-  | "forced_fresh"
-  | "invalid_target"
-  | "fork_pending"
-  | "previous_failure"
-  | "no_target";
-
-export type ContextResumeIndeterminateReason = "runtime_check_required" | "agent_handshake_required";
-
-export type ContextResumeAvailability =
-  | { state: "available" }
-  | { state: "indeterminate"; reason: ContextResumeIndeterminateReason }
-  | { state: "unavailable"; reason: ContextResumeUnavailableReason };
 
 export interface ResizeMessage {
   type: "resize";
@@ -378,6 +406,11 @@ export interface Workspace {
   sessions: SessionResponse[];
 }
 
+export interface AgentUnavailable {
+  plugin_id: string;
+  install_hint: string;
+}
+
 export interface AgentInfo {
   name: string;
   /** How copy names the agent; the registry id for custom agents. */
@@ -393,6 +426,10 @@ export interface AgentInfo {
   install_hint: string;
   /** A dev plugin's agent the remote Daemon keeps inactive; `install_hint` says why. Never selectable. */
   held_by_remote?: boolean;
+  /** A featured plugin provides this agent and is not installed. Never selectable. */
+  unavailable?: AgentUnavailable;
+  /** The agent a new session launches when none is named, set only when it is selectable; the wizard preselects it. */
+  default?: boolean;
   /** Has a one-shot mode for smart rename. Always false for custom agents. */
   oneshot_capable?: boolean;
   acp_capable: boolean;
@@ -410,8 +447,6 @@ export interface AgentInfo {
   lifecycle?: AgentLifecycleInfo;
   /** Installs the missing ACP adapter, when known. */
   acp_install_command?: string;
-  /** No terminal UI: runs only in Structured view (the bundled `aoe-agent`). */
-  structured_only?: boolean;
 }
 
 export interface ProfileInfo {
@@ -504,6 +539,8 @@ export interface ProjectInfo {
 }
 
 export interface DockerStatusResponse {
+  /** Whether the runtime's command is there; null when the check could not tell, absent from an older Daemon. */
+  installed?: boolean | null;
   available: boolean;
   runtime: string | null;
   /** The configured runtime's display name ("Apple Container"), also when it is down. */
@@ -655,17 +692,43 @@ export type QueueReasonWire = "turn_active" | "cancelling" | "compacting" | "wor
 
 // Settings schema mirrors `crate::session::config::settings_schema` (`GET /api/settings/schema`).
 
-/** `value` is written to disk; `label` is shown. */
+/** `value` is written to disk; `label` is shown; `description` says what the option does. */
 export interface SettingsSelectOption {
   value: string;
   label: string;
+  description?: string;
 }
+
+/** What a number setting is stored in. */
+export type NumberUnit =
+  | "seconds"
+  | "minutes"
+  | "mib"
+  | "percent"
+  | "columns"
+  | "rows"
+  | "events"
+  | "tasks"
+  | "sessions"
+  | "files"
+  | "lines";
+
+/** What a stored 0 means when it is not an amount. */
+export type ZeroMeaning = "off" | "unlimited" | "forever" | "default";
 
 export type SettingsWidget =
   | { kind: "toggle" }
   | { kind: "text"; multiline?: boolean; mono?: boolean }
   | { kind: "optional_text"; mono?: boolean }
-  | { kind: "number"; min?: number; max?: number }
+  | {
+      kind: "number";
+      min?: number;
+      max?: number;
+      unit?: NumberUnit;
+      zero?: ZeroMeaning;
+      /** What leaving `zero` fills in, in the stored unit; unset uses the default. */
+      on_default?: number;
+    }
   | { kind: "slider"; min: number; max: number; step: number }
   | { kind: "select"; options: SettingsSelectOption[] }
   | { kind: "list" }
@@ -724,6 +787,7 @@ export type SettingsValidation =
   | { rule: "volume_list" }
   | { rule: "env_list" }
   | { rule: "port_mapping_list" }
+  | { rule: "server_list" }
   | { rule: "volume_ignore_list" }
   | { rule: "capability_list" }
   | { rule: "security_opt_list" }
@@ -737,6 +801,8 @@ export type SettingsValidation =
       min_items?: number;
       max_items?: number;
     };
+
+export type Platform = "macos" | "linux";
 
 /** The dotted `${section}.${field}` is its stable id. */
 export interface SettingsFieldDescriptor {
@@ -759,6 +825,8 @@ export interface SettingsFieldDescriptor {
   web_only?: boolean;
   /** Read once when an AoE process starts; sent only when set. */
   restart?: boolean;
+  /** The OSes it works on; sent only when it doesn't work on all. */
+  platforms?: Platform[];
   /** Dashboard tab id overriding the section's tab; sent only when set. */
   web_tab?: string;
   /** The value when unset: the manifest default for plugin fields, the `Default` value for core fields. */

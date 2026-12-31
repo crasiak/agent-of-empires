@@ -10,11 +10,51 @@ impl HomeView {
     }
 
     pub fn request_plugin_ui_refresh(&mut self) {
-        self.plugin_ui.request_refresh(!self.instances.is_empty());
+        self.plugin_ui.request_refresh();
     }
 
     pub fn apply_plugin_ui_updates(&mut self) -> bool {
-        self.plugin_ui.apply_pending()
+        let changed = self.plugin_ui.apply_pending();
+        // At once: a key that comes next must not open a result of a worker that is gone.
+        let changed = self.update_palette_pages() || changed;
+        let mut invoke_changed = false;
+        if let Some(result) = self.plugin_ui.poll_invoke() {
+            invoke_changed = true;
+            match result {
+                Ok(()) => {}
+                Err(crate::acp::client::HttpError::Transport) => {
+                    self.flash_status("Plugin command outcome unknown");
+                }
+                Err(crate::acp::client::HttpError::Daemon(error)) => {
+                    // A dropped Unix socket / TCP connection propagates as a
+                    // DaemonClientError, not HttpError::Transport, so the reply
+                    // outcome is unknown rather than a definite failure.
+                    if matches!(
+                        error,
+                        crate::daemon::DaemonClientError::UnixTransport
+                            | crate::daemon::DaemonClientError::Transport
+                            | crate::daemon::DaemonClientError::Timeout
+                    ) {
+                        self.flash_status("Plugin command outcome unknown");
+                    } else {
+                        self.flash_status(format!("command failed: {error}"));
+                    }
+                }
+                Err(crate::acp::client::HttpError::NotSent) => {
+                    self.flash_status("Plugin command not sent");
+                }
+                Err(crate::acp::client::HttpError::PluginJobActive) => {
+                    self.flash_status("A plugin command is still running");
+                }
+                Err(error) => {
+                    self.flash_status(format!("command failed: {error}"));
+                }
+            }
+        }
+        if changed {
+            self.refresh_projection_presentation();
+        }
+        changed || invoke_changed
     }
 
     /// Sample in the background for health views and the session info panel.
@@ -316,7 +356,7 @@ impl HomeView {
 
     /// What the footer used to call "Runtime ready": connected, nothing applying, and native
     /// interaction granted. The footer no longer says so, so e2e tests read it from a file.
-    #[cfg(feature = "e2e-tests")]
+    #[cfg(debug_assertions)]
     pub(in crate::tui) fn runtime_settled(&self) -> bool {
         self.sidebar_source == crate::tui::session_feed::SidebarSource::Daemon
             && self.daemon_attention().is_none()
@@ -678,6 +718,7 @@ impl HomeView {
             .into_iter()
             .map(|(name, rows)| (name, Self::build_instances_map(rows)))
             .collect();
+        let mut suggestion_names = Vec::new();
         for row in &snapshot.contents.sessions {
             if self
                 .active_profile
@@ -721,6 +762,15 @@ impl HomeView {
                     })?
             };
             instance.title.clone_from(&row.title);
+            if let Some(suggestion) = row.suggestion.as_ref() {
+                instance.suggestion = Some(crate::session::SuggestionOrigin {
+                    provider_id: suggestion.provider_id.clone(),
+                    id: suggestion.id.clone(),
+                    profile: suggestion.profile.clone(),
+                    source_url: suggestion.source_url.clone(),
+                });
+                suggestion_names.push((row.id.clone(), suggestion.provider_name.clone()));
+            }
             instance.project_path.clone_from(&row.project_path);
             instance.source_profile.clone_from(&row.profile);
             instance.group_path.clone_from(&row.group_path);
@@ -772,6 +822,7 @@ impl HomeView {
                 (row.archived_at.as_deref(), &mut instance.archived_at),
                 (row.snoozed_until.as_deref(), &mut instance.snoozed_until),
                 (row.pinned_at.as_deref(), &mut instance.pinned_at),
+                (row.hidden_at.as_deref(), &mut instance.hidden_at),
                 (
                     row.last_accessed_at.as_deref(),
                     &mut instance.last_accessed_at,
@@ -794,6 +845,9 @@ impl HomeView {
                 .transpose()?;
             instance.last_idle_at = instance.last_idle_at.max(last_idle_at);
             next.insert(row.id.clone(), instance);
+        }
+        for (id, name) in suggestion_names {
+            self.suggestion_provider_names.insert(id, name);
         }
         if let Some(stub) = self
             .creating_stub_id
@@ -1053,8 +1107,12 @@ impl HomeView {
                                 self.reload_failure_state.record_canonical(&Ok(()));
                                 self.observed_workspace_ordering = persisted_ordering;
                                 self.adopt_sidebar_view(snapshot.contents.sidebar_view.clone());
+                                let profile_was_missing = self.active_profile_missing();
                                 metadata_changed |=
                                     self.session_feed.mark_snapshot_applied(snapshot);
+                                if !profile_was_missing && self.active_profile_missing() {
+                                    self.flash_status("The active profile is no longer available. Choose another profile.");
+                                }
                                 snapshot_applied = true;
                                 self.enforce_trash_read_only();
                             }
@@ -1108,12 +1166,12 @@ impl HomeView {
             if let Some(id) = self
                 .live_send
                 .as_ref()
-                .filter(|live| {
-                    self.get_instance(&live.session_id)
+                .and_then(|live| live.session_id.clone())
+                .filter(|id| {
+                    self.get_instance(id)
                         .is_some_and(|instance| instance.is_unread())
-                        && self.session_feed.can_submit(&live.session_id)
+                        && self.session_feed.can_submit(id)
                 })
-                .map(|live| live.session_id.clone())
             {
                 self.clear_unread_on_view(&id);
             }
@@ -1231,6 +1289,16 @@ impl HomeView {
                 .insert(row.id.clone(), row.pending_approvals.clone());
             changed = true;
         }
+        if row.view == crate::session::View::Structured
+            || row.archived_at.is_some()
+            || row.trashed_at.is_some()
+            || row.pending_approvals.is_empty()
+        {
+            self.integration_pending_approvals.remove(&row.id);
+        } else if self.integration_pending_approvals.get(&row.id) != Some(&row.pending_approvals) {
+            self.integration_pending_approvals
+                .insert(row.id.clone(), row.pending_approvals.clone());
+        }
         if row.view != crate::session::View::Structured
             || row.archived_at.is_some()
             || row.trashed_at.is_some()
@@ -1253,7 +1321,15 @@ impl HomeView {
         nonce: String,
         choice: crate::tui::dialogs::PermissionResponseChoice,
     ) {
-        if self.get_instance(&session_id).is_none() || self.start_blocked(&session_id).is_some() {
+        if let Some(blocked) = self.start_blocked(&session_id) {
+            self.info_dialog = Some(InfoDialog::new("Respond Failed", &blocked.to_string()));
+            return;
+        }
+        if self.get_instance(&session_id).is_none() {
+            self.info_dialog = Some(InfoDialog::new(
+                "Respond Failed",
+                "The session is no longer available. The response was not sent.",
+            ));
             return;
         }
         let decision = Self::approval_decision_wire(choice);
@@ -1641,6 +1717,7 @@ impl HomeView {
                             let _ = self.refresh_after_stale_move();
                         }
                     },
+                    NamespaceOutcome::ArchivedUnused(outcome) => self.unused_archived(outcome),
                 },
             }
         }

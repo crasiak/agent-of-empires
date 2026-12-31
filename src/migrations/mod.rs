@@ -13,7 +13,7 @@ mod lineage_tests;
 #[cfg(test)]
 mod persisted_shapes;
 pub mod progress;
-pub(crate) mod recovery;
+pub mod recovery;
 mod runner_lock;
 mod sessions_file;
 pub(crate) mod setting_notices;
@@ -46,13 +46,13 @@ mod v023_clear_structured_container_error;
 mod v024_backfill_detect_as;
 mod v025_reenable_confirm_delete;
 mod v026_repoint_acp_default_agent;
-pub(crate) mod v027_isolate_sandbox_stores;
+pub mod v027_isolate_sandbox_stores;
 mod v028_clear_archived_live_status;
 mod v029_fold_pending_initial_turn;
 mod v030_global_only_profile_settings;
 mod v031_conversation_provenance;
 mod v032_bound_capture_exclusions;
-pub(crate) mod v033_isolate_sandbox_content;
+pub mod v033_isolate_sandbox_content;
 mod v034_trash_retention_minutes;
 mod v035_custom_sort_order;
 mod v036_session_creation_count;
@@ -116,6 +116,15 @@ mod v093_agent_hooks_setting;
 mod v094_projects_more_options;
 mod v095_cursor_agent_command;
 mod v096_transcript_grouping_column;
+mod v097_acp_waits;
+mod v098_fixed_session_opening;
+mod v099_runtime_filter_core_target;
+mod v100_retire_bundled_acp_agent;
+mod v101_plugin_grant_run_files;
+mod v102_suggestion_link_displaced;
+mod v103_push_login_ids;
+mod v104_drop_event_sequence_index;
+mod v105_mcp_drift_stores;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -127,13 +136,7 @@ mod hook_fixtures {
     use tempfile::TempDir;
 
     pub(super) fn unset_agent_home_env() -> EnvGuard {
-        EnvGuard::unset(&[
-            "CODEX_HOME",
-            "CLAUDE_CONFIG_DIR",
-            "CURSOR_CONFIG_DIR",
-            "GEMINI_CONFIG_DIR",
-            "QWEN_CONFIG_DIR",
-        ])
+        EnvGuard::unset(crate::session::test_support::AGENT_CONFIG_DIR_VARS)
     }
 
     pub(super) fn setup_dirs() -> (TempDir, PathBuf, PathBuf) {
@@ -158,7 +161,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 96;
+const CURRENT_VERSION: u32 = 105;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -461,6 +464,35 @@ const MIGRATIONS: &[Migration] = &[
         "transcript_grouping_column",
         v096_transcript_grouping_column::run,
     ),
+    (97, "acp_waits", v097_acp_waits::run),
+    (98, "fixed_session_opening", v098_fixed_session_opening::run),
+    (
+        99,
+        "runtime_filter_core_target",
+        v099_runtime_filter_core_target::run,
+    ),
+    (
+        100,
+        "retire_bundled_acp_agent",
+        v100_retire_bundled_acp_agent::run,
+    ),
+    (
+        101,
+        "plugin_grant_run_files",
+        v101_plugin_grant_run_files::run,
+    ),
+    (
+        102,
+        "suggestion_link_displaced",
+        v102_suggestion_link_displaced::run,
+    ),
+    (103, "push_login_ids", v103_push_login_ids::run),
+    (
+        104,
+        "drop_event_sequence_index",
+        v104_drop_event_sequence_index::run,
+    ),
+    (105, "mcp_drift_stores", v105_mcp_drift_stores::run),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
@@ -477,7 +509,7 @@ pub fn has_pending_migrations() -> bool {
 }
 
 /// Check compatibility before changing or stopping a managed daemon.
-pub(crate) fn ensure_schema_supported() -> Result<u32> {
+pub fn ensure_schema_supported() -> Result<u32> {
     let app = crate::session::get_app_dir_path()?;
     if !app.try_exists()? {
         return Ok(0);
@@ -500,7 +532,7 @@ pub fn assert_schema_current() -> Result<()> {
 }
 
 #[derive(Debug, Clone, Copy, thiserror::Error)]
-pub(crate) enum SandboxMigrationError {
+pub enum SandboxMigrationError {
     #[error("sandbox migration is pending")]
     Deferred,
     #[error("sandbox migration failed")]
@@ -508,7 +540,7 @@ pub(crate) enum SandboxMigrationError {
 }
 
 impl SandboxMigrationError {
-    pub(crate) fn api_code(self) -> crate::daemon::ApiErrorCode {
+    pub fn api_code(self) -> crate::daemon::ApiErrorCode {
         match self {
             Self::Deferred => crate::daemon::ApiErrorCode::SandboxMigrationDeferred,
             Self::Failed => crate::daemon::ApiErrorCode::SandboxMigrationFailed,
@@ -518,7 +550,7 @@ impl SandboxMigrationError {
 
 /// Move this session's shared sandbox store and isolate its native content,
 /// reporting copy progress to the caller. Unproven content remains pending.
-pub(crate) fn migrate_sandbox_store_for_with(
+pub fn migrate_sandbox_store_for_with(
     id: &str,
     reporter: Option<progress::Reporter>,
     store: &dyn crate::session::SessionStore,
@@ -536,7 +568,7 @@ pub(crate) fn migrate_sandbox_store_for_with(
 /// downcast to offer a restart.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}; schema migration refused. Run `aoe serve --restart` with the new binary, or stop the daemon through its manager")]
-pub struct DaemonBlocksMigration(pub(crate) &'static str);
+pub struct DaemonBlocksMigration(pub &'static str);
 
 pub fn run_migrations() -> Result<()> {
     run_migrations_with(None)
@@ -559,20 +591,20 @@ pub fn run_migrations_announced(reporter: Option<progress::Reporter>) -> Result<
     run_migrations_inner(reporter, true, None, None)
 }
 
-pub(crate) fn reconcile_serve_launch_under_transaction(
+pub fn reconcile_serve_launch_under_transaction(
     transaction: &crate::daemon::lifecycle::Transaction,
 ) -> Result<()> {
     v059_reconcile_serve_passphrase_policy::run_with_transaction(transaction)
 }
 
 /// Whether reconciliation accepts this `serve.launch` schema and shape.
-pub(crate) fn validate_serve_launch_schema(
+pub fn validate_serve_launch_schema(
     record: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<()> {
     v059_reconcile_serve_passphrase_policy::validate_record_schema(record)
 }
 
-pub(crate) fn run_migrations_under_exclusion(
+pub fn run_migrations_under_exclusion(
     reporter: Option<progress::Reporter>,
     announce: bool,
     transaction: &crate::daemon::lifecycle::Transaction,
@@ -668,11 +700,13 @@ fn run_migrations_inner(
             });
             match (*version, transaction) {
                 (59, Some(transaction)) => {
-                    v059_reconcile_serve_passphrase_policy::run_with_exclusion(transaction, serve)?
+                    v059_reconcile_serve_passphrase_policy::run_with_exclusion(transaction, serve)
                 }
-                _ => run()?,
+                _ => run(),
             }
-            set_version(*version)?;
+            .and_then(|()| set_version(*version))
+            // Names the step a user must look at; the cause stays in the chain.
+            .with_context(|| format!("migration v{version:03} ({name}) failed"))?;
             progress::report(progress::Event::Finished {
                 version: *version,
                 elapsed: start.elapsed(),
@@ -687,7 +721,7 @@ fn run_migrations_inner(
     }
     // A run that just executed v002 already probed Docker.
     if current >= 2 {
-        retry_v002_import(announce, transaction, serve)?;
+        retry_unfinished(announce, transaction, serve)?;
     }
     if announce {
         run_explicit_recovery(transaction, serve)?;
@@ -717,11 +751,11 @@ fn ensure_supported_version(current: u32, supported: u32) -> Result<()> {
     Ok(())
 }
 
-/// Retry v002's deferred import under the exclusion a migration needs:
-/// serve.lock, which also serializes its marker, and no live daemon. Ordinary
-/// TUI and CLI starts hold neither, so only daemon starts and `aoe migrate`
-/// retry.
-fn retry_v002_import(
+/// Rerun v103 (upstream v089) and retry v002's deferred import under the
+/// exclusion a migration needs: serve.lock, which also serializes v002's
+/// marker, and no live daemon. Ordinary TUI and CLI starts hold neither, so
+/// only daemon starts and `aoe migrate` retry.
+fn retry_unfinished(
     explicit: bool,
     transaction: Option<&crate::daemon::lifecycle::Transaction>,
     serve: Option<&crate::daemon::serve_lock::ServeLock>,
@@ -734,6 +768,7 @@ fn retry_v002_import(
     {
         return Ok(());
     }
+    v103_push_login_ids::run()?;
     v002_seed_sandbox_from_volumes::retry(explicit)
 }
 
@@ -794,7 +829,7 @@ fn set_version(version: u32) -> Result<()> {
 
 /// Explicit provenance for hand-built fork fixtures, never release captures or runtime inference.
 #[cfg(any(test, debug_assertions))]
-pub(crate) fn synthetic_fork_fixture(app: &std::path::Path) -> Result<()> {
+pub fn synthetic_fork_fixture(app: &std::path::Path) -> Result<()> {
     lineage::publish(app)
 }
 

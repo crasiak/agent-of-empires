@@ -26,7 +26,10 @@ impl HomeView {
         let selected_session = self.selected_session.clone();
         let selected_group = self.selected_group.clone();
         let selected_profile = self.selected_group_profile.clone();
-        let on_suggested = self.on_suggested_row();
+        let left = self.flat_items.get(self.cursor).cloned();
+        let page_in_use = self.live_send.is_some() || self.pending_plugin_page.is_some();
+        let starting = !page_in_use
+            && (self.flat_items.iter()).all(|row| matches!(row, Item::PluginPage { .. }));
         self.rebuild_flat_items();
         if self.flat_items.is_empty() {
             self.cursor = 0;
@@ -35,12 +38,13 @@ impl HomeView {
             self.selected_group_profile = None;
             self.needs_you_kept = None;
             self.sessions_filter_kept = None;
+            if left.is_some() {
+                // Only a row's menu goes; the empty list has one of its own.
+                self.context_menu = None;
+            }
             return;
         }
         let restored = match (&selected_session, &selected_group) {
-            // The Suggested row carries neither selection; once it is gone the cursor
-            // stays on the index, which now holds its neighbour.
-            _ if on_suggested => self.suggested_row(),
             (Some(sid), _) => self.session_row(sid),
             (None, Some(gpath)) => self
                 .flat_items
@@ -54,7 +58,21 @@ impl HomeView {
                         .iter()
                         .position(|item| matches!(item, Item::Group { path, .. } if path == gpath))
                 }),
-            (None, None) => None,
+            // A row that is neither, such as Suggested; once it is gone the cursor stays on the
+            // index, which now holds its neighbour.
+            (None, None) => {
+                // The first sessions to arrive take the cursor from an unused plugin row above them.
+                let first = self
+                    .flat_items
+                    .iter()
+                    .position(|item| starting && !matches!(item, Item::PluginPage { .. }));
+                let left = left.as_ref();
+                first.or_else(|| {
+                    self.flat_items.iter().position(|item| {
+                        left.is_some_and(|left| super::input::same_row(item, left))
+                    })
+                })
+            }
         };
         let hidden_header = restored
             .is_none()
@@ -76,6 +94,11 @@ impl HomeView {
         }
         if self.live_send.is_none() {
             self.update_selected();
+        }
+        let left = left.filter(|left| matches!(left, Item::PluginPage { .. }));
+        if left.is_some_and(|left| !super::input::same_row(&self.flat_items[self.cursor], &left)) {
+            // The page's menu would act on this other row.
+            self.context_menu = None;
         }
     }
 
@@ -201,6 +224,12 @@ impl HomeView {
                     return Ok(false);
                 }
             }
+        }
+        if self
+            .get_instance(id)
+            .is_some_and(|inst| self.in_hidden_section(inst))
+        {
+            self.reveal_hidden_section();
         }
         // A session asked for by name must show, so the needs-you filter and the Filter
         // dialog's picks step aside.

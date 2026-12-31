@@ -95,7 +95,9 @@ export function RejectedPromptsStrip({
               <p className="mt-0.5 text-[10px] md:text-meta text-amber-400/80">
                 {r.reason === "prompt_failed"
                   ? "The agent rejected the prompt."
-                  : "Agent was busy; prompt was not sent."}
+                  : r.reason === "mode_not_applied"
+                    ? "The agent did not accept the session's mode; prompt was not sent."
+                    : "Agent was busy; prompt was not sent."}
               </p>
             </div>
             <button
@@ -311,6 +313,8 @@ interface QueuedPromptsStripProps {
   onEdit: (id: string, text: string) => Promise<boolean>;
   onClear: (ids: string[]) => void;
   clearing?: boolean;
+  /** Rows whose removal is unanswered: shown, not editable. */
+  unresolvedRemovals?: readonly string[];
   /** Send now when the agent is free, or interrupt a running non-steerable turn. */
   onSendNow: (prompt: QueuedPrompt) => void;
   canSendNow: boolean;
@@ -331,6 +335,7 @@ interface QueuedPromptsStripProps {
 }
 
 const REMOVE = '[data-queue-focus="remove"]';
+const REMOVAL_UNRESOLVED = "Waiting to hear whether this message was removed";
 
 /** A × control's row among the strip's, or 0 for Clear and the header. */
 const rowOf = (strip: Element, el: Element) =>
@@ -342,6 +347,7 @@ export function QueuedPromptsStrip({
   onEdit,
   onClear,
   clearing = false,
+  unresolvedRemovals,
   onSendNow,
   canSendNow,
   reason,
@@ -471,6 +477,7 @@ export function QueuedPromptsStrip({
               <QueuedPromptRow
                 prompt={q}
                 clearing={clearing}
+                removing={unresolvedRemovals?.includes(q.id) ?? false}
                 onRemove={() => onRemove(q.id)}
                 onEdit={(text) => onEdit(q.id, text)}
                 onSendNow={() => onSendNow(q)}
@@ -499,7 +506,7 @@ export function QueuedPromptsStrip({
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
-          className="mt-1.5 w-full rounded-md border border-dashed border-status-unread/40 px-2 py-1 text-[11px] md:text-meta font-medium uppercase tracking-wider text-text-subtle hover:bg-surface-800/60 hover:text-text-primary"
+          className="mt-1.5 w-full rounded-md border border-dashed border-surface-600 px-2 py-1 text-[11px] md:text-meta font-medium uppercase tracking-wider text-text-subtle hover:bg-surface-800/60 hover:text-text-primary"
         >
           {layout.toggleLabel}
         </button>
@@ -513,7 +520,7 @@ const NO_ALIASES: readonly string[] = [];
 /** Every queued-row control is at least 32px square, the banner's size, around an unchanged icon or label. */
 const DESKTOP_EDIT_HINT =
   "Click a queued prompt to edit it, or press ↑ in an empty composer. Enter saves, Esc cancels.";
-const TOUCH_EDIT_HINT = "Tap a queued prompt to edit it, then tap ✓ to save.";
+const TOUCH_EDIT_HINT = "Tap a queued prompt to edit it, then tap ✓ to save or Cancel to keep it as it was.";
 
 const ROW_CONTROL = "inline-flex min-h-8 min-w-8 shrink-0 items-center justify-center rounded";
 
@@ -526,6 +533,7 @@ const ACTION_TEXT: Partial<Record<QueuedAction, string>> = {
 function QueuedPromptRow({
   prompt,
   clearing,
+  removing,
   onRemove,
   onEdit,
   onSendNow,
@@ -537,6 +545,7 @@ function QueuedPromptRow({
 }: {
   prompt: QueuedPrompt;
   clearing: boolean;
+  removing: boolean;
   onRemove: () => void;
   onEdit: (text: string) => Promise<boolean>;
   onSendNow: () => void;
@@ -551,8 +560,8 @@ function QueuedPromptRow({
   const isLong = isQueuedPromptLong(prompt.text);
 
   return (
-    <li className="group flex items-start gap-2 rounded-lg border border-dashed border-status-unread/60 bg-transparent px-2.5 py-1.5">
-      <span className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-status-unread/15 text-[10px] md:text-meta font-semibold text-status-unread">
+    <li className="group flex items-start gap-2 rounded-lg border border-dashed border-surface-600 bg-transparent px-2.5 py-1.5">
+      <span className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-surface-700 text-[10px] md:text-meta font-semibold text-text-secondary">
         ⏱
       </span>
       {editing ? (
@@ -572,9 +581,9 @@ function QueuedPromptRow({
           <div className={isLong && rowExpanded ? "max-h-48 overflow-y-auto" : ""}>
             <button
               type="button"
-              disabled={clearing || prompt.held}
+              disabled={clearing || prompt.held || removing}
               onClick={() => setEditing(true)}
-              title={clearing || prompt.held ? undefined : "Click to edit"}
+              title={clearing || prompt.held || removing ? undefined : "Click to edit"}
               className={[
                 "w-full text-left text-xs md:text-meta leading-5 text-text-secondary whitespace-pre-wrap break-words hover:text-text-primary",
                 // `block` overrides line-clamp's -webkit-box display, so the two must stay exclusive.
@@ -584,7 +593,7 @@ function QueuedPromptRow({
               {prompt.text}
             </button>
           </div>
-          {prompt.held && <p className="mt-0.5 text-[11px] text-status-warning">Delivery unconfirmed</p>}
+          {prompt.held && <p className="mt-0.5 text-[11px] text-status-warning-text">Delivery unconfirmed</p>}
           {isLong && (
             <button
               type="button"
@@ -592,7 +601,7 @@ function QueuedPromptRow({
                 e.stopPropagation();
                 setRowExpanded((v) => !v);
               }}
-              className={`${ROW_CONTROL} text-[11px] md:text-meta font-medium text-status-unread hover:text-text-primary`}
+              className={`${ROW_CONTROL} text-[11px] md:text-meta font-medium text-text-secondary hover:text-text-primary`}
               aria-label={rowExpanded ? "Collapse queued message" : "Show full queued message"}
             >
               {rowExpanded ? "Show less" : "…"}
@@ -606,7 +615,7 @@ function QueuedPromptRow({
               {prompt.attachments.map((att, i) => (
                 <span
                   key={`${att.name ?? att.kind}-${i}`}
-                  className="flex items-center gap-1 rounded border border-status-unread/40 py-0.5 pl-0.5 pr-1.5 text-[10px] md:text-meta text-text-secondary"
+                  className="flex items-center gap-1 rounded border border-surface-600 py-0.5 pl-0.5 pr-1.5 text-[10px] md:text-meta text-text-secondary"
                   title={att.name ?? att.kind}
                 >
                   {att.kind === "image" && att.dataB64 ? (
@@ -628,8 +637,9 @@ function QueuedPromptRow({
       )}
       {!editing && !clearing && !prompt.clearPending && action !== "dropOnly" && (
         <QueuedRowAction
-          action={action}
-          disabledReason={disabledReason}
+          // The row may already be gone from the Daemon, so it offers nothing to send or stop for.
+          action={removing ? "disabled" : action}
+          disabledReason={removing ? REMOVAL_UNRESOLVED : disabledReason}
           canSendNow={canSendNow}
           onSendNow={onSendNow}
           onStartAndSend={onStartAndSend}
@@ -706,7 +716,7 @@ function QueuedRowAction({
       title="Send this message now"
       aria-label="Send this queued message now"
       data-testid="queued-send-now"
-      className={`${ROW_CONTROL} text-status-unread hover:bg-surface-800 hover:text-text-primary`}
+      className={`${ROW_CONTROL} text-text-secondary hover:bg-surface-800 hover:text-text-primary`}
     >
       <SendHorizontal className="h-3.5 w-3.5" />
     </button>
@@ -736,21 +746,28 @@ function QueuedPromptEditor({
     });
   };
   return (
-    <>
+    // Leaving the editor saves; moving between its own controls does not.
+    <div
+      className="contents"
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) save();
+      }}
+      onKeyDown={(e) => {
+        if (e.key !== "Escape") return;
+        e.preventDefault();
+        onCancel();
+      }}
+    >
       <textarea
         ref={textarea}
         autoFocus
         value={draft}
         readOnly={held}
         onChange={(e) => setDraft(e.target.value)}
-        onBlur={save}
         onKeyDown={(e) => {
           if (e.key === "Enter" && !isImeComposing(e) && !e.shiftKey) {
             e.preventDefault();
             save();
-          } else if (e.key === "Escape") {
-            e.preventDefault();
-            onCancel();
           }
         }}
         rows={Math.min(6, Math.max(1, draft.split("\n").length))}
@@ -758,14 +775,25 @@ function QueuedPromptEditor({
       />
       <button
         type="button"
+        // Keeps the focus: Safari gives a tapped button none, which would read as leaving.
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={onCancel}
+        title="Cancel (Esc)"
+        className={`${ROW_CONTROL} px-1.5 text-[11px] md:text-meta font-medium text-text-secondary hover:bg-surface-800 hover:text-text-primary`}
+      >
+        Cancel
+      </button>
+      <button
+        type="button"
         disabled={held}
         onMouseDown={(e) => e.preventDefault()}
         onClick={save}
+        aria-label="Save"
         title={held ? "Delivery unconfirmed" : "Save (Enter)"}
         className={`${ROW_CONTROL} text-text-dim hover:bg-surface-800 hover:text-emerald-300`}
       >
         <Check className="h-3.5 w-3.5" />
       </button>
-    </>
+    </div>
   );
 }

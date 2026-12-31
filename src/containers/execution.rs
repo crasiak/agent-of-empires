@@ -6,11 +6,11 @@ use super::runtime::RuntimeKind;
 use super::ContainerRuntime;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct RuntimeExecutionSnapshot {
-    pub(crate) kind: crate::session::ContainerRuntimeName,
-    pub(crate) program: std::path::PathBuf,
+pub struct RuntimeExecutionSnapshot {
+    pub kind: crate::session::ContainerRuntimeName,
+    pub program: std::path::PathBuf,
     pub(crate) cwd: std::path::PathBuf,
-    pub(crate) endpoint: String,
+    pub endpoint: String,
     pub(crate) local_mounts: bool,
     pub(crate) routing: Vec<(String, Option<String>)>,
     /// Frozen transport flags for the inspected Docker endpoint.
@@ -116,7 +116,7 @@ impl RuntimeExecutionSnapshot {
         Ok(())
     }
 
-    pub(crate) fn release_stopped_slot(
+    pub fn release_stopped_slot(
         &self,
         name: &str,
         id: &str,
@@ -159,16 +159,19 @@ impl RuntimeExecutionSnapshot {
     }
 
     fn probe(&self, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+        const PROBE_LIMIT: usize = 2 * 1024 * 1024;
         let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-        let output = self.runtime().base.probe_output(&mut self.command(&args))?;
+        let mut command = self.command(&args);
+        let output = self.runtime().base.probe_output(&mut command)?;
         anyhow::ensure!(
             output.status.success(),
             "runtime context probe failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
         anyhow::ensure!(
-            output.stdout.len() <= 2 * 1024 * 1024,
-            "runtime context probe exceeded its size limit"
+            output.stdout.len() <= PROBE_LIMIT,
+            "{}, so AoE did not use its output",
+            crate::process::printed_too_much(command.get_program(), PROBE_LIMIT)
         );
         Ok(output.stdout)
     }
@@ -191,7 +194,7 @@ impl RuntimeExecutionSnapshot {
         Ok(())
     }
 
-    pub(crate) fn capture(runtime: &ContainerRuntime) -> anyhow::Result<Self> {
+    pub fn capture(runtime: &ContainerRuntime) -> anyhow::Result<Self> {
         Self::capture_with(runtime, &[])
     }
 
@@ -533,7 +536,7 @@ exit 3"#;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ContainerExecutionSnapshot {
+pub struct ContainerExecutionSnapshot {
     pub(crate) runtime: RuntimeExecutionSnapshot,
     pub(crate) name: String,
     pub(crate) id: String,

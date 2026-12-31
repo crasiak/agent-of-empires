@@ -3,17 +3,15 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::SessionScope;
+use crate::{SessionScope, View};
 
 /// Current `AgentProfileWire` shape version. Bump when a field is renamed, removed or retyped.
-pub const WIRE_VERSION: u32 = 1;
+pub const WIRE_VERSION: u32 = 2;
 
 /// `SpecialTitles` as sent to clients.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpecialTitlesWire {
     pub skill_names: Vec<String>,
-    pub schedule_names: Vec<String>,
-    pub harness_names: Vec<String>,
     pub workflow_names: Vec<String>,
 }
 
@@ -24,6 +22,26 @@ pub struct FreeTextOptionsWire {
     /// The marker drawn before the highlighted option.
     pub selected: String,
     pub labels: Vec<String>,
+}
+
+/// How a user signs the agent in.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SignInWire {
+    pub command: String,
+    pub api_key_env: String,
+    /// Replaces `command` in a sandboxed session.
+    pub sandbox_command: Option<String>,
+}
+
+/// A hint shown for a startup error whose message contains `match`, ignoring case.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StartupErrorHintWire {
+    #[serde(rename = "match")]
+    pub pattern: String,
+    pub title: String,
+    /// Plain text.
+    pub body: String,
+    pub docs_url: Option<String>,
 }
 
 /// The client-facing agent profile, sent on each session as `agent_profile`.
@@ -60,6 +78,10 @@ pub struct AgentProfileWire {
     pub free_text_options: Option<FreeTextOptionsWire>,
     /// Result of the profile's fullscreen probe, evaluated by the daemon.
     pub fullscreen: bool,
+    /// Without a reset time, the usage-limit banner quotes the agent's own status.
+    pub use_agent_wording: bool,
+    pub sign_in: Option<SignInWire>,
+    pub startup_error_hints: Vec<StartupErrorHintWire>,
 }
 
 impl Default for AgentProfileWire {
@@ -89,6 +111,9 @@ impl Default for AgentProfileWire {
             mobile_monitor_only: Default::default(),
             free_text_options: Default::default(),
             fullscreen: Default::default(),
+            use_agent_wording: true,
+            sign_in: Default::default(),
+            startup_error_hints: Default::default(),
         }
     }
 }
@@ -245,6 +270,22 @@ pub struct SuggestionOrigin {
     pub source_url: Option<String>,
 }
 
+/// Suggestion that started a session, with the provider's display name
+/// resolved by the Daemon for a readable link label.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+pub struct SessionSuggestion {
+    pub provider_id: String,
+    /// The provider's manifest name, falling back to `provider_id` when the
+    /// provider is no longer installed.
+    #[serde(default)]
+    pub provider_name: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct CreateSessionBody {
     pub title: Option<String>,
@@ -266,8 +307,9 @@ pub struct CreateSessionBody {
     /// Used only for new branches; empty selects the repository default.
     #[serde(default)]
     pub base_branch: Option<String>,
-    #[serde(default)]
-    pub sandbox: bool,
+    /// Omitted is off, except that a Structured fork follows its source session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<bool>,
     #[serde(default)]
     pub extra_args: String,
     #[serde(default)]
@@ -372,11 +414,34 @@ pub struct RenameSessionBody {
     pub profile: Option<String>,
     #[serde(default)]
     pub rename_branch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<CliRenameOptions>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CliRenameOptions {
+    pub expected_profile: String,
+    /// Exact branch name, independent of the title and worktree directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RenameOutcome {
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<CliRenameOutcome>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CliRenameOutcome {
+    pub old_title: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_branch: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -403,6 +468,139 @@ pub struct StopTerminalBody {
     pub expected_profile: String,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetSessionIdBody {
+    pub expected_profile: String,
+    pub expected_title: String,
+    pub expected_created_at: String,
+    pub expected_generation: u64,
+    pub expected_view: View,
+    pub session_id: String,
+    pub store: Option<std::path::PathBuf>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionImportPlanBody {
+    pub profile: Option<String>,
+    /// Absolute roots on the Daemon host; None means all projects.
+    pub roots: Option<Vec<std::path::PathBuf>>,
+    /// Absolute Claude store selected by the local Unix peer.
+    pub claude_config_dir: std::path::PathBuf,
+    pub structured: bool,
+    pub group: Option<String>,
+    pub prepare_apply: bool,
+    pub launch: bool,
+    pub size: Option<TerminalSize>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SessionImportCandidate {
+    pub session_id: String,
+    pub title: Option<String>,
+    pub cwd: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SessionImportPlan {
+    pub plan_id: Option<String>,
+    pub candidates: Vec<SessionImportCandidate>,
+    pub already_imported: usize,
+    pub missing_cwd: usize,
+    pub limit: Option<usize>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyMaintenancePlanBody {
+    pub plan_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SessionImportOutcome<T = serde_json::Value> {
+    pub created_ids: Vec<String>,
+    pub skipped_paths: Vec<String>,
+    pub launch_selection: Option<ImportLaunchSelection<T>>,
+    #[serde(default)]
+    pub reconciliation_required: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ImportLaunchSelection<T = serde_json::Value> {
+    pub epoch: String,
+    pub profile: String,
+    pub targets: Vec<(String, T)>,
+    pub size: Option<TerminalSize>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ImportedSessionLaunch {
+    #[serde(default)]
+    pub id: String,
+    pub title: String,
+    pub failure: Option<String>,
+    #[serde(default)]
+    pub unconfirmed: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeCleanupPlanBody {
+    pub profile: Option<String>,
+    pub directory: std::path::PathBuf,
+    pub prepare_apply: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CleanupCheckout {
+    pub path: String,
+    pub branch: Option<String>,
+    pub changed: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct WorktreeCleanupPlan {
+    pub plan_id: Option<String>,
+    pub sessions: Vec<OrphanSessionCandidate>,
+    #[serde(default)]
+    pub unchecked_sessions: Vec<UncheckedOrphanSession>,
+    #[serde(default)]
+    pub more_unchecked_sessions: usize,
+    pub worktrees: Vec<CleanupCheckout>,
+    pub protected: Vec<CleanupCheckout>,
+    pub worktrees_unchecked: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct WorktreeCleanupOutcome {
+    pub removed_sessions: usize,
+    pub busy_sessions: Vec<String>,
+    #[serde(default)]
+    pub kept_sessions: Vec<KeptOrphanSession>,
+    pub removed_worktrees: usize,
+    pub worktrees: Vec<CleanupCheckoutResult>,
+    pub worktrees_unchecked: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CleanupCheckoutResult {
+    pub path: String,
+    pub status: CleanupCheckoutStatus,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CleanupCheckoutStatus {
+    Removed,
+    InUse,
+    Changed { repo: String },
+    PurgeUnavailable,
+    PurgeInProgress,
+    Replaced,
+    Failed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopTerminalOutcome {
@@ -415,6 +613,8 @@ pub struct AttachProjectBody {
     pub project: String,
     #[serde(default)]
     pub attach_existing_branch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_profile: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -463,6 +663,10 @@ pub struct CreateGroupBody {
 pub struct MoveGroupBody {
     pub source: GroupLocation,
     pub target: GroupLocation,
+    /// Every Session in the source profile whose group path is `source` or under it, trashed, archived and hidden
+    /// ones included; a different set is refused with `group_membership_changed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_session_ids: Option<Vec<String>>,
 }
 /// Replace the shared Custom order of rows (workspace ids), of Repository headers
 /// (repository paths), or both; an absent list keeps its value.
@@ -550,6 +754,12 @@ pub struct CollapseGroupBody {
     pub collapsed: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct HideGroupBody {
+    pub group: GroupLocation,
+    pub hidden: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeleteGroupMode {
@@ -590,6 +800,72 @@ pub struct GroupSessionFailure {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct OrphanSessionPlanBody {
+    pub profile: Option<String>,
+    pub prepare_apply: bool,
+    #[serde(default)]
+    pub offset: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct OrphanSessionPlan {
+    pub profile: String,
+    pub sessions: Vec<OrphanSessionCandidate>,
+    pub plan_id: Option<String>,
+    pub total_candidates: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<UncheckedOrphanSession>,
+    #[serde(default)]
+    pub more_unchecked: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct UncheckedOrphanSession {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct OrphanSessionCandidate {
+    pub id: String,
+    pub title: String,
+    pub missing_path: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrphanSessionApplyBody {
+    pub plan_id: String,
+    #[serde(default)]
+    pub discard: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct OrphanSessionOutcome {
+    pub removed: Vec<String>,
+    pub kept: Vec<KeptOrphanSession>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct KeptOrphanSession {
+    pub id: String,
+    pub reason: OrphanSessionKeepReason,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrphanSessionKeepReason {
+    Busy,
+    Changed,
+    WorkerUnretired,
+    TerminalUnretired,
+    SandboxUnretired,
+    HistoryRetained,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 pub struct EmptyTrashBody {
     pub profile: String,
 }
@@ -598,6 +874,22 @@ pub struct EmptyTrashBody {
 pub struct EmptyTrashOutcome {
     pub sessions: Vec<GroupSessionOutcome>,
     pub failures: Vec<GroupSessionFailure>,
+}
+
+/// The unused sessions a client shows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveUnusedBody {
+    pub ids: Vec<String>,
+}
+
+/// A session used in the meantime is left alone and is in neither list.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArchiveUnusedOutcome {
+    pub archived: Vec<String>,
+    /// Not archived, or not known to be.
+    pub failed: Vec<String>,
+    /// The daemon already archives unused sessions by itself, so a client need not offer it.
+    pub automatic: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -837,6 +1129,47 @@ pub enum McpRedirectMode {
     Paste,
 }
 
+/// A one-time code that signs in a new device, as answered to the device that made it.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct NewDeviceCode {
+    pub id: String,
+    pub code: String,
+    /// Where the new device can open the dashboard.
+    pub address: String,
+    /// `address` with the code after `#`.
+    pub link: String,
+    /// None from a Daemon built without the dashboard.
+    pub qr_svg: Option<String>,
+    pub expires_in_secs: u64,
+}
+
+impl std::fmt::Debug for NewDeviceCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewDeviceCode")
+            .field("address", &self.address)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the device that made a code sees of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DeviceCodeStatus {
+    Open {
+        expires_in_secs: u64,
+    },
+    Claimed {
+        number: u8,
+        user_agent: String,
+        ip: String,
+        expires_in_secs: u64,
+    },
+    Allowed,
+    SignedIn,
+    /// Too many wrong codes ended it.
+    TooManyGuesses,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct McpLoginStarted {
     pub attempt_id: String,
@@ -939,6 +1272,31 @@ pub struct TerminalSize {
 pub struct StartSessionBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<TerminalSize>,
+    /// Refuses a pane whose program ended instead of starting it. `/start` ignores it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_if_running: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct StartSessionRequest {
+    #[serde(flatten)]
+    pub start: StartSessionBody,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_terminal_profile: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TerminalStartOutcome {
+    AlreadyReady,
+    Resumed,
+    Started,
+    AssociationReplaced {
+        prior_session_id: String,
+        after_failed_resume: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_command: Option<String>,
+    },
 }
 
 /// Explicit relaunch; omitted launch settings preserve the authoritative values.
@@ -946,6 +1304,9 @@ pub struct StartSessionBody {
 #[serde(deny_unknown_fields)]
 pub struct RestartSessionBody {
     pub size: Option<TerminalSize>,
+    /// Require a Terminal session in this source profile without moving it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_terminal_profile: Option<String>,
     pub profile: Option<String>,
     pub tool: Option<String>,
     pub command_override: Option<String>,
@@ -973,6 +1334,60 @@ pub struct RestartOutcome {
     pub lifecycle_generation: u64,
     pub profile: String,
     pub target: Option<TerminalTarget>,
+    /// A guarded Terminal restart started fresh after a prior failed resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_session_id: Option<String>,
+    /// The declared command that reopens `prior_session_id` in the agent, when one is declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_command: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestartAllBody {
+    pub profile: Option<String>,
+    pub parallel: usize,
+    pub size: Option<TerminalSize>,
+    pub caller: Option<RestartAllCaller>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestartAllCaller {
+    pub context: String,
+    pub pane: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RestartAllOutcome {
+    pub profile: String,
+    pub skipped_caller: Option<String>,
+    pub targets: Vec<RestartAllTarget>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RestartAllTarget {
+    pub id: String,
+    pub title: String,
+    pub outcome: RestartAllTargetOutcome,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RestartAllTargetOutcome {
+    Restarted {
+        generation: u64,
+        prior_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_command: Option<String>,
+    },
+    Skipped,
+    Failed {
+        code: String,
+        resume_session_id: Option<String>,
+    },
+    NotAttempted,
+    Unconfirmed,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1021,6 +1436,9 @@ pub struct EnsureToolBody {
     pub size: Option<TerminalSize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adoption: Option<crate::LegacyToolAdoption>,
+    /// See [`StartSessionBody::only_if_running`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_if_running: bool,
 }
 
 #[cfg(test)]
@@ -1121,6 +1539,116 @@ pub struct AgentPaneIdentity {
     pub foreground_command: String,
 }
 
+/// Opens a plugin page's terminal view.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginPageTerminalBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<TerminalSize>,
+    /// Ends a running program first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restart: bool,
+    /// See [`StartSessionBody::only_if_running`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_if_running: bool,
+    /// The page's deep-link value, which the plugin's worker gets once the view is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
+/// The color of a plugin's status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Tone {
+    Neutral,
+    Info,
+    Success,
+    Warn,
+    Danger,
+}
+
+/// What a plugin's page found for a search, checked and cut by the Daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSearchResults {
+    /// How many the plugin has, which can be more than `results`.
+    pub total: usize,
+    pub results: Vec<PluginSearchResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSearchResult {
+    pub title: String,
+    /// The page's deep-link value.
+    pub link: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<PluginSearchStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<crate::time::Timestamp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSearchStatus {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<Tone>,
+    /// A lucide icon name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+}
+
+/// Opens a home terminal shell.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HomeTerminalBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<TerminalSize>,
+    /// See [`StartSessionBody::only_if_running`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_if_running: bool,
+}
+
+/// Ends a home terminal shell.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseHomeTerminalBody {
+    /// The shell that is meant, as [`HomeTerminal::input_pane`] gave it.
+    pub input_pane: crate::LegacyToolObservation,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HomeTerminal {
+    pub tmux_session: String,
+    pub status: TerminalTargetStatus,
+    /// See [`PluginPageTerminal::input_pane`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_pane: Option<crate::LegacyToolObservation>,
+}
+
+/// The home terminal shells that run, by index.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HomeTerminals {
+    pub running: Vec<u32>,
+    /// The tmux session of shell 0 while it runs, on the Daemon's tmux server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmux_session: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PluginPageTerminal {
+    pub tmux_session: String,
+    pub status: TerminalTargetStatus,
+    /// The pane to type into; input is refused once another one replaced it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_pane: Option<crate::LegacyToolObservation>,
+    /// The view is open, but the plugin didn't take the link in time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub link_refused: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TerminalTarget {
     pub tmux_session: String,
@@ -1140,6 +1668,26 @@ pub struct TerminalTarget {
     /// Foreground identity captured for an already-running, process-confirmed agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_pane_identity: Option<AgentPaneIdentity>,
+    /// Physical pane confirmed by Ensure, independent of foreground recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_pane: Option<crate::LegacyToolObservation>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalAttachQuery {
+    pub identifier: String,
+    /// Empty selects the Daemon's default profile.
+    pub profile: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TerminalAttachTarget {
+    pub id: String,
+    pub profile: String,
+    pub lifecycle_generation: u64,
+    pub pane: crate::LegacyToolObservation,
+    pub pane_birth: crate::ProcessBirthIdentity,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1370,6 +1918,11 @@ pub struct UpdateSnoozeBody {
 #[derive(Serialize, Deserialize)]
 pub struct UpdateIgnoredBody {
     pub ignored: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct UpdateHiddenBody {
+    pub hidden: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1709,6 +2262,8 @@ pub enum PromptOrigin {
     Plugin,
     /// AoE itself: a wake-up, continuation or other daemon-generated turn.
     Aoe,
+    /// A past prompt the agent replayed while its conversation was imported or forked.
+    History,
     /// Missing, forged or pre-origin data. Also catches values a newer daemon wrote.
     #[default]
     #[serde(other)]
@@ -1829,6 +2384,24 @@ pub struct AcpWorkerStart {
     pub started_at: String,
 }
 
+/// No other failover pool account is free.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PoolExhausted {
+    /// The one that is free again first. Absent when that is not known: an
+    /// account whose deadline is only an estimate, or whose login failed, has no known reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_free: Option<NextFreeAccount>,
+}
+
+/// When the daemon counts an account as free again: its last reset plus a short grace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NextFreeAccount {
+    /// The account's tool name.
+    pub account: String,
+    /// RFC 3339.
+    pub free_at: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextResumeUnavailableReason {
@@ -1875,6 +2448,18 @@ pub struct PendingApproval {
     /// the pre-#3741 projection.
     #[serde(default)]
     pub choice: bool,
+    /// The decision a pane approval already took while the plugin's report still
+    /// names its prompt (`Allow`, `AllowAlways`, or `Deny`); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_decision: Option<String>,
+    /// True when only `accepted_decision` may be retried; a retry publishes a fresh
+    /// reply and wakes the pane again.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub retry: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1973,8 +2558,8 @@ pub struct SessionResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt_error: Option<String>,
     /// Machine-readable `initial_prompt_error` cause when one applies:
-    /// `agent_folder_not_trusted`, `agent_bypass_not_accepted`, `input_line_busy`
-    /// or `agent_blocked`.
+    /// `agent_folder_not_trusted`, `agent_folder_trust_refused`,
+    /// `agent_bypass_not_accepted`, `input_line_busy` or `agent_blocked`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt_error_code: Option<String>,
     pub branch: Option<String>,
@@ -2053,6 +2638,9 @@ pub struct SessionResponse {
     /// and the response simply omits the field. See #1581.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snoozed_until: Option<String>,
+    /// Set on an unused session, which clients mark: RFC3339 start of its count of unused days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unused_since: Option<String>,
     /// RFC3339 timestamp at which a managed session was ignored, or omitted
     /// when it is not ignored. Ignore is distinct from archive, snooze, and
     /// trash: the row stays present, live, and restorable, and its
@@ -2062,6 +2650,17 @@ pub struct SessionResponse {
     /// #5833.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ignored_at: Option<String>,
+    /// RFC3339 timestamp at which the session itself was hidden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_at: Option<String>,
+    /// Listed in the Hidden section, by `hidden_at` or by a hidden group above it; never set
+    /// on an archived or trashed row.
+    /// Placement only: status, attention, notifications and sends are unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    /// The topmost hidden group above the session, when one hides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_group: Option<String>,
     /// RFC3339 timestamp at which the session was moved to trash, or
     /// omitted when not trashed. Trashed rows are excluded from the
     /// default session list; the web client requests them with
@@ -2180,6 +2779,10 @@ pub struct SessionResponse {
     /// failover off or already tried, or no pool account has headroom. Set by the list handler.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit_failover_to: Option<String>,
+    /// Set while this parked session has no other free pool account to go to. Absent when one is
+    /// free, a failover is running, or failover is off. Set by the list handler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_pool_exhausted: Option<PoolExhausted>,
     /// Messages on the daemon's queue for this session, so a client that never opened it
     /// can still show them.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -2225,8 +2828,9 @@ pub struct SessionResponse {
     /// as reported by the Daemon. Resume-only ACP
     /// agents (e.g. `aoe-agent`) are ACP-capable yet not forkable, so the web
     /// gates "Fork" on this AND `acp_session_id` rather than on a captured id
-    /// alone. Omitted (read as not-forkable) for terminal sessions and
-    /// non-forkable agents.
+    /// alone. Omitted (read as not-forkable) for terminal sessions, non-forkable
+    /// agents, and sandboxed sessions whose sandbox doesn't hold a conversation
+    /// file AoE can copy.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub acp_can_fork: bool,
     /// `acp.structured_view = off` for this session's profile and project: a
@@ -2247,10 +2851,6 @@ pub struct SessionResponse {
     /// mirroring the per-agent tables.
     #[serde(default)]
     pub agent_profile: AgentProfileWire,
-    /// Deprecated: use `agent_profile.fullscreen`. Removed in the next minor release.
-    /// True for a Claude session whose user enabled Claude's fullscreen renderer.
-    #[serde(default)]
-    pub claude_fullscreen: bool,
     /// Repos in the multi-repo workspace (empty for single-repo sessions).
     /// Each entry mirrors `WorkspaceRepo` minus paths the dashboard does
     /// not need to display.
@@ -2301,6 +2901,10 @@ pub struct SessionResponse {
     /// badge tooltip. Only set when `monitor_active` is true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monitor_description: Option<String>,
+    /// Published suggestion this Session started from, so clients can link
+    /// to its associated record. Absent for other Sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<SessionSuggestion>,
     /// The structured session's newest five working subagents, oldest first, for display-only
     /// child rows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2378,9 +2982,15 @@ pub struct SessionsEnvelope {
     /// Each profile's Group paths in the Custom order of its Group headers.
     #[serde(default)]
     pub group_order: std::collections::BTreeMap<String, Vec<String>>,
+    /// Each profile's hidden Groups with no hidden Group above them, empty ones included.
+    #[serde(default)]
+    pub hidden_groups: std::collections::BTreeMap<String, Vec<String>>,
     /// Trashed rows in the whole snapshot, whatever the scope filtered out.
     #[serde(default)]
     pub trashed_count: usize,
+    /// Some stored Sessions may be missing, because a read failed. A missing row is then not a deleted one.
+    #[serde(default)]
+    pub incomplete: bool,
 }
 
 /// The companion extension one active plugin offers a tool, as the Daemon answers it.

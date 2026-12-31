@@ -7,6 +7,7 @@ use sha2::Sha256;
 use std::time::Duration;
 
 use super::push::{base64_url_decode, PushState, Subscription};
+use super::push_expo;
 
 /// Per-send HTTPS timeout.
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -81,8 +82,13 @@ struct VapidClaims {
 /// Payload for status-driven pushes; the service worker reads it via `event.data.json()`.
 #[derive(Serialize)]
 pub struct PushPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub body: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
     pub tag: String,
     pub session_id: String,
@@ -242,6 +248,10 @@ async fn send_one_inner<T: Serialize>(
     payload: &T,
     ttl_secs: u32,
 ) -> Result<SendOutcome> {
+    if let Some(token) = push_expo::token(&subscription.endpoint) {
+        let payload = serde_json::to_value(payload).context("serialize push payload")?;
+        return push_expo::send(client, &state.expo, subscription, token, payload, ttl_secs).await;
+    }
     let plaintext = serde_json::to_vec(payload).context("serialize push payload")?;
     let encrypted = encrypt_aes128gcm(subscription, &plaintext)?;
     let authorization = vapid_auth_header(state, &subscription.endpoint)?;
@@ -351,6 +361,8 @@ mod tests {
             created_at: crate::time::Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".to_string(),
+            login: None,
+            registration: String::new(),
             client: None,
         };
 

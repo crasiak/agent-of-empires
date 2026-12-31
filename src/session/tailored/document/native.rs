@@ -124,7 +124,7 @@ fn validate_description(
 }
 
 pub(crate) fn qualify(account: CaptureAccount, cwd: &Path) -> Result<Runtime> {
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     test_support::qualification_gate(cwd)?;
     let ledger = which::which("ledger").context("Ledger is required for document chat")?;
     let lock = bounded(std::process::Command::new(&ledger).args([
@@ -211,18 +211,21 @@ fn capability_probe(
     probe
 }
 
-#[cfg(test)]
-pub(crate) mod test_support {
+#[cfg(any(test, debug_assertions))]
+pub mod test_support {
     use super::*;
     use std::sync::{mpsc, LazyLock, Mutex};
     type Gate = (mpsc::Sender<std::thread::ThreadId>, mpsc::Receiver<()>);
     static GATES: LazyLock<Mutex<BTreeMap<PathBuf, Gate>>> =
         LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
+    #[cfg(test)]
     static CORE_ROOTS: LazyLock<Mutex<BTreeMap<PathBuf, PathBuf>>> =
         LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
+    #[cfg(test)]
     pub(crate) struct CoreRootFixture(PathBuf);
+    #[cfg(test)]
     impl CoreRootFixture {
         pub fn new(cwd: &Path, store_root: &Path) -> Self {
             let cwd = cwd.canonicalize().unwrap();
@@ -233,11 +236,13 @@ pub(crate) mod test_support {
             Self(cwd)
         }
     }
+    #[cfg(test)]
     impl Drop for CoreRootFixture {
         fn drop(&mut self) {
             CORE_ROOTS.lock().unwrap().remove(&self.0);
         }
     }
+    #[cfg(test)]
     pub(super) fn core_root(cwd: &Path) -> Option<PathBuf> {
         CORE_ROOTS
             .lock()
@@ -246,7 +251,7 @@ pub(crate) mod test_support {
             .cloned()
     }
 
-    pub(crate) struct HoldQualification {
+    pub struct HoldQualification {
         cwd: PathBuf,
         release: Option<mpsc::Sender<()>>,
         pub arrived: mpsc::Receiver<std::thread::ThreadId>,

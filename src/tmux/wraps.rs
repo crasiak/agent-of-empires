@@ -149,7 +149,7 @@ pub(super) fn relink_continuations(
             .to_vec()
         })
         .collect::<Vec<_>>();
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     super::test_helpers::before_continuation_repair(target);
     let read = (|| -> anyhow::Result<Vec<u8>> {
         if let Some(binding) = binding {

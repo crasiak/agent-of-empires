@@ -9,7 +9,7 @@ use crate::daemon::status::daemon_pid;
 use crate::daemon::{DaemonEndpoint, Source};
 
 /// Resolve the local dashboard origin without coupling the transport value to disk.
-pub(crate) fn local_unix_endpoint(path: PathBuf) -> DaemonEndpoint {
+pub fn local_unix_endpoint(path: PathBuf) -> DaemonEndpoint {
     let dashboard_url = crate::daemon::serve_files::read_serve_urls()
         .into_iter()
         .next()
@@ -18,7 +18,7 @@ pub(crate) fn local_unix_endpoint(path: PathBuf) -> DaemonEndpoint {
 }
 
 /// Explicit TCP credentials require HTTPS or a direct loopback transport.
-pub(crate) fn resolved_passphrase(endpoint: &DaemonEndpoint) -> Option<String> {
+pub fn resolved_passphrase(endpoint: &DaemonEndpoint) -> Option<String> {
     if endpoint.unix_path().is_some() || !transport_is_safe_for_passphrase(&endpoint.base_url) {
         return None;
     }
@@ -86,6 +86,12 @@ pub fn discover_env() -> Option<DaemonEndpoint> {
     if url.is_empty() {
         return None;
     }
+    Some(remote_endpoint(url))
+}
+
+/// Select a remote endpoint from a validated URL or environment override.
+pub fn remote_endpoint(url: &str) -> DaemonEndpoint {
+    let url = url.trim();
     let token = env::var("AOE_DAEMON_TOKEN")
         .ok()
         .map(|token| token.trim().to_owned())
@@ -94,17 +100,13 @@ pub fn discover_env() -> Option<DaemonEndpoint> {
         .ok()
         .map(|url| url.trim().trim_end_matches('/').to_owned())
         .filter(|url| !url.is_empty());
-    Some(
-        // A `?token=` in the URL is stripped: the credential belongs in
-        // AOE_DAEMON_TOKEN, and a query would make the base URL unusable as
-        // a request target.
-        DaemonEndpoint::new(
-            trim_query(url).trim_end_matches('/').to_string(),
-            token,
-            Source::Env,
-        )
-        .with_dashboard_url(dashboard_url),
+    // A query would make the base URL unusable; credentials belong in AOE_DAEMON_TOKEN.
+    DaemonEndpoint::new(
+        trim_query(url).trim_end_matches('/').to_string(),
+        token,
+        Source::Env,
     )
+    .with_dashboard_url(dashboard_url)
 }
 
 pub fn discover_local() -> Result<DaemonEndpoint, DiscoveryError> {

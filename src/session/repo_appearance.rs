@@ -103,6 +103,30 @@ pub fn instance_repo_id(instance: &super::Instance) -> &str {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoAppearanceImport {
+    pub appearances: RepoAppearances,
+}
+impl RepoAppearanceImport {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.appearances.keys().all(|id| valid_repo_id(id)),
+            "repository IDs must be absolute paths or synthetic bucket IDs"
+        );
+        Ok(())
+    }
+    pub fn apply(self, map: &mut RepoAppearances) {
+        for (id, mut appearance) in self.appearances {
+            appearance.alias = appearance
+                .alias
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty());
+            map.entry(id).or_insert(appearance);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,29 +152,5 @@ mod tests {
             assert!(serde_json::from_value::<RepoAppearancePatch>(value).is_err());
         }
         assert!(!valid_repo_id("basename"));
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RepoAppearanceImport {
-    pub appearances: RepoAppearances,
-}
-impl RepoAppearanceImport {
-    pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.appearances.keys().all(|id| valid_repo_id(id)),
-            "repository IDs must be absolute paths or synthetic bucket IDs"
-        );
-        Ok(())
-    }
-    pub fn apply(self, map: &mut RepoAppearances) {
-        for (id, mut appearance) in self.appearances {
-            appearance.alias = appearance
-                .alias
-                .map(|a| a.trim().to_string())
-                .filter(|a| !a.is_empty());
-            map.entry(id).or_insert(appearance);
-        }
     }
 }

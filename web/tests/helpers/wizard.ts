@@ -10,20 +10,14 @@ export function wizard(page: Page): Locator {
 }
 
 export async function openWizard(page: Page) {
-  // Navigation/body actionability can precede AppContent mounting past the
-  // login-status gate. Match the scratch-shortcut readiness guard before
-  // sending a one-shot key event that would otherwise be lost during startup.
   // A phone's drawer holds a New session too, hidden until ☰ opens it.
-  await expect(
-    page
-      .getByRole("button", { name: /New session/ })
-      .filter({ visible: true })
-      .first(),
-  ).toBeVisible();
-  // Blur rather than click the body: a centre click lands on the empty dashboard's New session card,
-  // which opens the wizard early and the "n" then types into its autofocused search.
-  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
-  await page.keyboard.press("n");
+  const newSession = page
+    .getByRole("button", { name: /New session/ })
+    .filter({ visible: true })
+    .first();
+  await expect(page.locator("html[data-shortcuts-ready]")).toBeAttached();
+  // Pressed on the button, not the body: a new composer takes focus back from the body, and the "n" with it.
+  await newSession.press("n");
   await expect(page.getByTestId("session-wizard")).toBeVisible();
 }
 
@@ -84,9 +78,10 @@ export async function launch(page: Page) {
     .click();
 }
 
-export const CLAUDE_AGENT = {
-  name: "claude",
-  binary: "claude",
+/** A worktree- and sandbox-capable mock; not the real host-only `fake-agent`. */
+export const MOCK_AGENT = {
+  name: "mock-agent",
+  binary: "mock-agent",
   host_only: false,
   installed: true,
   install_hint: "",
@@ -167,7 +162,7 @@ export async function mockWizardApis(page: Page, opts: WizardMockOptions = {}) {
   await page.route("**/api/groups**", (r) => r.fulfill({ json: opts.groups ?? [] }));
   await page.route(
     (url) => url.pathname === "/api/agents",
-    (r) => r.fulfill({ json: opts.agents ?? [CLAUDE_AGENT] }),
+    (r) => r.fulfill({ json: opts.agents ?? [MOCK_AGENT] }),
   );
   await page.route("**/api/sessions/creation-trust", (r) =>
     r.fulfill({ json: opts.creationTrustReview ?? DEFAULT_CREATION_TRUST_REVIEW }),

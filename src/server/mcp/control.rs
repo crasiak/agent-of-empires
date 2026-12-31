@@ -14,11 +14,11 @@ use crate::acp::dispatch::PromptDispatch;
 use crate::daemon::{CreateSessionBody, SessionResponse};
 use crate::server::api::sessions::{
     capture_terminal_output, create_session_with, send_terminal_message, CaptureError,
-    CreateOrigin, SendKeysError, SendPane,
+    CheckedSendPane, CreateOrigin, SendKeysError, SendPane,
 };
 use crate::server::api::{submit_prompt, PromptSubmission, PromptSubmitError, PromptSubmitted};
 use crate::server::session_service::{SendTurnError, SessionCaller, TerminalPromptBlocker};
-use crate::session::{Instance, Status, View, CAPTURE_FAILED_RULE};
+use crate::session::{Instance, Status, View, CAPTURE_FAILED_RULE, PANE_UNREADABLE_RULE};
 
 /// Transcript events read per `read_output` call; the caller pages on with `next_since`.
 const READ_PAGE: usize = 2000;
@@ -77,6 +77,7 @@ pub(super) struct CreateSessionParams {
     /// Run the agent in a sandbox container. Omit to follow the project's own setting, then the
     /// configured default.
     sandbox: Option<bool>,
+    /// Container image for the sandbox. Implies `sandbox`, so it is refused with `sandbox: false`.
     sandbox_image: Option<String>,
     /// Let the agent act without asking for approval.
     #[serde(default)]
@@ -134,8 +135,7 @@ pub(super) struct CreatedSession {
     /// Why the prompt was not delivered, for `failed`, `blocked_waiting` and `not_ready`.
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_error: Option<String>,
-    /// `input_line_busy` when the prompt was refused because the input box held a person's
-    /// draft, as `send` names it.
+    /// The code of a refusal that has one, as `send` names it, such as `input_line_busy`.
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_error_code: Option<&'static str>,
 }
@@ -318,12 +318,12 @@ impl McpServer {
                 initial_turn,
                 level_elevated,
                 level_check,
-                sandbox_omitted: params.sandbox.is_none(),
+                sandbox_omitted: params.requested_sandbox().is_none(),
                 ..CreateOrigin::wizard(crate::daemon::PromptOrigin::Mcp)
             },
         )
         .await;
-        let (session, fresh) = success_body(response).await.map_err(|e| *e)?;
+        let (mut session, fresh) = success_body(response).await.map_err(|e| *e)?;
         // A retried key answers with the session it created, which for a confined caller must
         // still be in its tree; the check before the create cannot see a concurrent create.
         if !fresh {
@@ -334,6 +334,9 @@ impl McpServer {
                         "out_of_scope",
                         "`idempotency_key` belongs to a session outside this tree.",
                     ));
+                }
+                if reach.level != crate::session::config::McpAccess::Full && session.id != caller {
+                    session.suggestion = None;
                 }
             }
         }
@@ -718,9 +721,9 @@ impl McpServer {
                 terminal_refusal(&id, SendKeysError::Ignored).await,
             ));
         }
-        // Keys sent into a dialog answer it (Enter accepts Claude's folder trust), so MCP refuses a
-        // pane whose status rules detect one; an agent without status rules gets no check. HTTP
-        // `POST /send` is left as is: a person at the dashboard sees the pane.
+        // Keys sent into a dialog answer it, so MCP refuses a pane whose status rules detect one;
+        // an agent without status rules gets no check. HTTP `POST /send` refuses only Claude's
+        // first-run questions and declared dialogs: a person at the dashboard sees the pane.
         let checked_pane = self.terminal_pane_refusal(&id).await?;
         // No revival: a restarted agent can open on a dialog the check above never saw.
         if let Err(e) = send_terminal_message(
@@ -856,7 +859,7 @@ impl McpServer {
         id: &str,
         text: String,
         readiness: PaneReadiness,
-        checked_pane: Option<String>,
+        checked_pane: Option<CheckedSendPane>,
     ) -> PromptOutcome {
         match readiness {
             PaneReadiness::Waiting => (
@@ -866,6 +869,15 @@ impl McpServer {
                     "The agent is waiting on a dialog in its terminal, such as a folder-trust \
                      question. Nothing was typed: a person answers it there, then send the \
                      prompt."
+                        .to_string(),
+                ),
+                None,
+            ),
+            PaneReadiness::OmpUnreadable => (
+                false,
+                PromptDelivery::BlockedWaiting,
+                Some(
+                    "AoE could not read Oh My Pi's screen, so the prompt was not typed. Install the Oh My Pi plugin with `aoe plugin install gh:agent-of-empires/plugin-omp`, or update it to 0.9.1 or later. You can also type the prompt in the session's terminal."
                         .to_string(),
                 ),
                 None,
@@ -934,6 +946,7 @@ impl McpServer {
                         let code = match other {
                             SendKeysError::InputLineBusy => Some(INPUT_LINE_BUSY),
                             SendKeysError::AgentBlocked => Some(AGENT_BLOCKED),
+                            SendKeysError::FirstRunDialog(blocker) => Some(blocker.code().as_str()),
                             _ => None,
                         };
                         let refusal = terminal_refusal(id, other).await;
@@ -957,7 +970,10 @@ impl McpServer {
     /// (`NoPromptRule`) is not refused. A session with no pane to check is refused as not
     /// running, so `send` never types into a pane that appeared after the check. Otherwise
     /// answers the pane it checked, for the send.
-    async fn terminal_pane_refusal(&self, id: &str) -> Result<String, Box<CallToolResult>> {
+    async fn terminal_pane_refusal(
+        &self,
+        id: &str,
+    ) -> Result<CheckedSendPane, Box<CallToolResult>> {
         let instance = self
             .state
             .instances
@@ -983,6 +999,10 @@ impl McpServer {
                 AGENT_BLOCKED,
                 TerminalPromptBlocker::DeclaredBlock.to_string(),
             ))),
+            PaneReadiness::OmpUnreadable => Err(Box::new(tool_error(
+                "waiting",
+                "AoE could not read Oh My Pi's screen, so the prompt was not typed. Install the Oh My Pi plugin with `aoe plugin install gh:agent-of-empires/plugin-omp`, or update it to 0.9.1 or later. You can also type the prompt in the session's terminal.",
+            ))),
             readiness if refuses_send(readiness) => Err(Box::new(tool_error(
                 "waiting",
                 "The agent is waiting on a dialog or question in its terminal, or its pane could \
@@ -1006,7 +1026,23 @@ impl McpServer {
     }
 }
 
+impl CreateSessionParams {
+    /// The caller's choice, which naming an image makes too; `None` leaves it to the default.
+    fn requested_sandbox(&self) -> Option<bool> {
+        self.sandbox.or(self.names_sandbox_image().then_some(true))
+    }
+
+    fn names_sandbox_image(&self) -> bool {
+        self.sandbox_image
+            .as_deref()
+            .is_some_and(|image| !image.trim().is_empty())
+    }
+}
+
 fn create_body(params: &CreateSessionParams) -> Result<CreateSessionBody, String> {
+    if params.sandbox == Some(false) && params.names_sandbox_image() {
+        return Err("`sandbox_image` needs a sandbox, but `sandbox` is false".into());
+    }
     serde_json::from_value(json!({
         "path": params.path,
         "tool": params.tool,
@@ -1020,7 +1056,7 @@ fn create_body(params: &CreateSessionParams) -> Result<CreateSessionBody, String
         "worktree_branch": params.worktree_branch,
         "create_new_branch": params.create_new_branch,
         "base_branch": params.base_branch,
-        "sandbox": params.sandbox.unwrap_or_default(),
+        "sandbox": params.requested_sandbox().unwrap_or_default(),
         "sandbox_image": params.sandbox_image,
         "yolo_mode": params.yolo_mode,
         "profile": params.profile,
@@ -1055,6 +1091,9 @@ enum PaneReadiness {
     AtPrompt,
     /// A rule matched a dialog or question waiting for a person.
     Waiting,
+    /// A bundled fallback without a pane detector could not read its screen, so AoE
+    /// could not rule out a dialog.
+    OmpUnreadable,
     /// The screen matched a blocked marker the agent's plugin integration declares, so the
     /// input box is not what takes input, whatever its status rules say.
     DeclaredBlock,
@@ -1077,7 +1116,7 @@ enum PaneReadiness {
 async fn wait_for_input_prompt(
     state: &std::sync::Arc<crate::server::AppState>,
     id: &str,
-) -> (PaneReadiness, Option<String>) {
+) -> (PaneReadiness, Option<CheckedSendPane>) {
     let deadline = tokio::time::Instant::now() + PROMPT_READY_TIMEOUT;
     loop {
         let instance = state
@@ -1104,7 +1143,7 @@ async fn wait_for_input_prompt(
 /// One fresh capture of the agent's pane, decided by its detection manifest, as `aoe session
 /// show` reads it, and the pane it read, so the send types into that one. A stopped session is
 /// `Gone` before any capture, whose failure would read as `Unreadable`.
-fn pane_readiness(instance: &Instance) -> (PaneReadiness, Option<String>) {
+fn pane_readiness(instance: &Instance) -> (PaneReadiness, Option<CheckedSendPane>) {
     if matches!(
         instance.status,
         Status::Error | Status::Stopped | Status::Deleting
@@ -1129,19 +1168,67 @@ fn readiness_in(
     instance: &Instance,
     session: &crate::tmux::Session,
     pane: Option<String>,
-) -> (PaneReadiness, Option<String>) {
+) -> (PaneReadiness, Option<CheckedSendPane>) {
     let Some(pane) = pane else {
+        return (PaneReadiness::Unreadable, None);
+    };
+    let Ok(receipt) = CheckedSendPane::capture(instance, session, &pane) else {
         return (PaneReadiness::Unreadable, None);
     };
     let (detected, input_line, screen) =
         instance.detect_pane_and_input_line_now(&instance.source_profile, session, &pane);
-    let declared = screen.is_some_and(|screen| {
-        TerminalPromptBlocker::declared(&instance.blocked_markers(), &screen).is_some()
+    // Fork: a pane replaced after the capture is not the one the screen came from.
+    if !receipt.still_observed(session) {
+        return (PaneReadiness::Unreadable, Some(receipt));
+    }
+    let declared = screen.as_deref().is_some_and(|screen| {
+        TerminalPromptBlocker::declared(&instance.blocked_markers(), screen).is_some()
     });
-    let readiness = readiness_of(detected, input_line, declared);
+    let readiness = match detected {
+        Some(detected) => readiness_of(Some(detected), input_line, declared),
+        None => readiness_without_detector(instance, screen.as_deref(), input_line, declared),
+    };
     #[cfg(test)]
     crate::tmux::test_helpers::after_input_check(&pane);
-    (readiness, Some(pane))
+    (readiness, Some(receipt))
+}
+
+/// Readiness when no detection plan existed for the session, using configured
+/// rules and refusing an undecided bundled fallback without a pane detector.
+fn readiness_without_detector(
+    instance: &Instance,
+    screen: Option<&str>,
+    input_line: crate::tmux::InputLine,
+    declared_block: bool,
+) -> PaneReadiness {
+    if declared_block {
+        return PaneReadiness::DeclaredBlock;
+    }
+    let matched_waiting_rule = screen.and_then(|screen| {
+        let rules_tool = crate::tmux::status_rules::detection_tool(
+            &instance.source_profile,
+            &instance.tool,
+            &instance.detect_as,
+        );
+        crate::tmux::status_rules::matched_rule(&instance.source_profile, &rules_tool, screen)
+    }) == Some(crate::session::Status::Waiting);
+    match crate::tmux::no_detector_verdict(
+        &instance.source_profile,
+        &instance.tool,
+        &instance.detect_as,
+        screen,
+    ) {
+        crate::tmux::NoDetectorVerdict::Waiting if matched_waiting_rule => PaneReadiness::Waiting,
+        crate::tmux::NoDetectorVerdict::Waiting => PaneReadiness::OmpUnreadable,
+        crate::tmux::NoDetectorVerdict::Allowed if input_line == crate::tmux::InputLine::Draft => {
+            PaneReadiness::Drafted
+        }
+        // A configured Idle match is not proof of the composer. Nothing here has a
+        // prompt-box rule, so answer at once instead of waiting for a timeout.
+        crate::tmux::NoDetectorVerdict::Allowed => PaneReadiness::NoPromptRule,
+        crate::tmux::NoDetectorVerdict::NotYet => PaneReadiness::NotYet,
+        crate::tmux::NoDetectorVerdict::NoRule => PaneReadiness::NoPromptRule,
+    }
 }
 
 /// MCP `send` refuses a pane whose status rules detect a dialog, one whose screen matches a
@@ -1151,6 +1238,7 @@ fn refuses_send(readiness: PaneReadiness) -> bool {
     matches!(
         readiness,
         PaneReadiness::Waiting
+            | PaneReadiness::OmpUnreadable
             | PaneReadiness::DeclaredBlock
             | PaneReadiness::Drafted
             | PaneReadiness::Unreadable
@@ -1171,7 +1259,7 @@ fn readiness_of(
     }
     match detected {
         None => PaneReadiness::NoPromptRule,
-        Some((_, CAPTURE_FAILED_RULE)) => PaneReadiness::Unreadable,
+        Some((_, CAPTURE_FAILED_RULE | PANE_UNREADABLE_RULE)) => PaneReadiness::Unreadable,
         Some((Some(Status::Waiting), _)) => PaneReadiness::Waiting,
         _ if input_line == crate::tmux::InputLine::Draft => PaneReadiness::Drafted,
         Some((Some(Status::Idle), "ready_prompt" | "live_prompt_box")) => PaneReadiness::AtPrompt,
@@ -1275,8 +1363,8 @@ fn refusal(status: StatusCode, body: &[u8]) -> CallToolResult {
             }))
         }
         Some(
-            code @ ("parent_not_found" | "parent_sandboxed" | "read_only" | "elevation_required"
-            | "out_of_scope"),
+            code @ ("parent_not_found" | "parent_sandboxed" | "sandbox_required" | "read_only"
+            | "elevation_required" | "out_of_scope"),
         ) => tool_error(code, message),
         _ => {
             let code = match status {
@@ -1351,6 +1439,10 @@ fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
             tool_error("busy", message)
         }
         PromptSubmitError::Blocked(blocked) => tool_error("invalid_request", blocked.to_string()),
+        PromptSubmitError::Sandbox(refused)
+        | PromptSubmitError::Turn(SendTurnError::Sandbox(refused)) => {
+            tool_error(refused.code().as_str(), refused.to_string())
+        }
         PromptSubmitError::Ignored => tool_error(
             "ignored",
             "The session is ignored because another session manages it. A person must \
@@ -1438,6 +1530,9 @@ async fn terminal_refusal(id: &str, error: SendKeysError) -> CallToolResult {
             AGENT_BLOCKED,
             "The agent is showing a dialog of its own; answer it in the terminal and send again.",
         ),
+        SendKeysError::FirstRunDialog(blocker) => {
+            tool_error(blocker.code().as_str(), blocker.to_string())
+        }
         SendKeysError::Tmux(error) => {
             tracing::warn!(target: "http.api.sessions", session = %id, %error, "terminal send failed");
             tool_error("send_failed", "Terminal send failed")
@@ -1526,7 +1621,7 @@ mod tests {
                     &instance.id,
                     "typed-by-create".into(),
                     readiness,
-                    Some(pane.clone()),
+                    Some(CheckedSendPane::capture(&instance, &session, &pane).unwrap()),
                 )
                 .await;
             assert!(!sent, "{case}");
@@ -1618,16 +1713,14 @@ blocked_markers = ["reached the concurrent session limit"]
 
         let (readiness, checked) = readiness_in(&instance, &session, Some(pane.clone()));
         assert_eq!(readiness, PaneReadiness::DeclaredBlock);
-        assert_eq!(checked, Some(pane.clone()));
+        assert_eq!(
+            checked.as_ref().map(CheckedSendPane::pane_id),
+            Some(pane.as_str())
+        );
 
         let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
         let (sent, _, error, code) = McpServer::new(state)
-            .deliver_terminal_prompt(
-                &instance.id,
-                "typed-by-create".into(),
-                readiness,
-                Some(pane.clone()),
-            )
+            .deliver_terminal_prompt(&instance.id, "typed-by-create".into(), readiness, checked)
             .await;
         assert!(!sent);
         assert_eq!(code, Some(AGENT_BLOCKED));
@@ -1705,7 +1798,11 @@ blocked_markers = ["reached the concurrent session limit"]
         ] {
             let (readiness, checked) = readiness_in(&instance, &session, looked_up.clone());
             assert_eq!(readiness, want, "{case}");
-            assert_eq!(checked, looked_up, "{case}");
+            assert_eq!(
+                checked.as_ref().map(CheckedSendPane::pane_id),
+                looked_up.as_deref(),
+                "{case}"
+            );
         }
     }
 
@@ -1763,6 +1860,13 @@ blocked_markers = ["reached the concurrent session limit"]
                 2,
                 AfterCapture::Keep,
                 PaneReadiness::NoPromptRule,
+            ),
+            (
+                "omp-no-detector",
+                "omp",
+                0,
+                AfterCapture::Keep,
+                PaneReadiness::OmpUnreadable,
             ),
         ] {
             let mut instance = Instance::new(
@@ -1864,7 +1968,11 @@ blocked_markers = ["reached the concurrent session limit"]
             }
             let (readiness, checked) = readiness_in(&instance, &session, Some(pane.clone()));
             assert_eq!(readiness, want, "{case}");
-            assert_eq!(checked, Some(pane), "{case}");
+            assert_eq!(
+                checked.as_ref().map(CheckedSendPane::pane_id),
+                Some(pane.as_str()),
+                "{case}"
+            );
         }
     }
 
@@ -1950,6 +2058,48 @@ blocked_markers = ["reached the concurrent session limit"]
                 "{detected:?} {input_line:?}"
             );
             assert_eq!(refuses_send(want), refused, "{want:?}");
+        }
+    }
+
+    #[test]
+    fn readiness_without_detector_maps_configured_rules_to_their_own_readiness() {
+        use crate::tmux::InputLine::Empty;
+        const PROFILE: &str = "mcp-no-detector-readiness-test";
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let rule =
+            |status: crate::agents::HookStatus, text: &str| crate::session::config::StatusRule {
+                status,
+                contains: Some(text.to_string()),
+                regex: None,
+            };
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("custom-agent".to_string())
+            .or_default()
+            .status_rules = vec![
+            rule(crate::agents::HookStatus::Idle, "composer ready"),
+            rule(crate::agents::HookStatus::Waiting, "confirm?"),
+            rule(crate::agents::HookStatus::Running, "working"),
+        ];
+        crate::tmux::status_rules::install_from_config(PROFILE, &config);
+        let mut instance = Instance::new("mcp-ready-map", "/tmp/aoe-mcp-ready-map");
+        instance.source_profile = PROFILE.into();
+        instance.tool = "custom-agent".into();
+        // (screen, readiness)
+        let cases = [
+            ("composer ready", PaneReadiness::NoPromptRule),
+            ("confirm?", PaneReadiness::Waiting),
+            ("working", PaneReadiness::NotYet),
+            ("plain output", PaneReadiness::NoPromptRule),
+        ];
+        for (screen, want) in cases {
+            assert_eq!(
+                readiness_without_detector(&instance, Some(screen), Empty, false),
+                want,
+                "{screen}"
+            );
         }
     }
 

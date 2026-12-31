@@ -637,7 +637,7 @@ fn run_locked(app: &Path, state: Store) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn initialize_test(app: &Path) {
     if !started(app).unwrap() {
         migration::run_at(app).unwrap();

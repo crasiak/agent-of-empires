@@ -7,12 +7,16 @@ import { PluginPageView } from "../PluginPageView";
 
 const h = vi.hoisted(() => ({
   pages: null as PluginPage[] | null,
-  mint: vi.fn<(url: string) => Promise<boolean>>(),
+  mint: vi.fn<(url: string) => Promise<string | null>>(),
   openLink: vi.fn(),
 }));
 vi.mock("../../../hooks/useIsWideViewport", () => ({ useIsWideViewport: () => true }));
-vi.mock("../../../lib/sessionRoute", () => ({ requestOpenSession: vi.fn(), openSessionTab: vi.fn() }));
-vi.mock("../../../lib/pluginUiContext", () => ({ usePluginPages: () => h.pages }));
+vi.mock("../../../lib/sessionRoute", () => ({
+  NAVIGATE_EVENT: "aoe-navigate",
+  requestOpenSession: vi.fn(),
+  openSessionTab: vi.fn(),
+}));
+vi.mock("../../../lib/pluginUiContext", () => ({ usePluginPages: () => h.pages, usePluginUiRead: () => vi.fn() }));
 vi.mock("../../../lib/toastBus", () => ({
   reportOpenLink: (message: string, href: string) => h.openLink(message, href),
 }));
@@ -53,7 +57,7 @@ function Host() {
 }
 
 async function readyFrame() {
-  h.mint.mockResolvedValue(true);
+  h.mint.mockResolvedValue(board.url);
   const utils = render(<Host />);
   const frame = (await screen.findByTestId("plugin-page-frame")) as HTMLIFrameElement;
   const port = { postMessage: vi.fn(), close: vi.fn(), onmessage: null as ((e: { data: unknown }) => void) | null };
@@ -70,7 +74,7 @@ async function readyFrame() {
   });
   const request = (id: number, url: string) =>
     act(() => port.onmessage?.({ data: { aoeBridge: 1, id, method: "openUrl", params: { url } } }));
-  return { ...utils, port, request };
+  return { ...utils, frame, port, request };
 }
 
 const lastReply = (port: { postMessage: ReturnType<typeof vi.fn> }) => port.postMessage.mock.calls.at(-1)?.[0];
@@ -85,6 +89,17 @@ beforeEach(() => {
 });
 
 afterEach(() => open.mockRestore());
+
+describe("PluginPageView web links", () => {
+  it("lets a page with browser_open open its own links, and tells it so", async () => {
+    const { frame, port } = await readyFrame();
+    expect(frame.getAttribute("sandbox")).toBe(
+      "allow-scripts allow-downloads allow-popups allow-popups-to-escape-sandbox",
+    );
+    const context = port.postMessage.mock.calls.map(([m]) => m).find((m) => m.event === "context");
+    expect(context.data.webLinks).toBe(true);
+  });
+});
 
 describe("PluginPageView openUrl", () => {
   it("opens the link in a new tab cut off from the dashboard", async () => {

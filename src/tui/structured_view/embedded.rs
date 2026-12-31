@@ -5,12 +5,11 @@
 //! stays visible, the way live-send drives a terminal agent.
 //!
 //! [`EmbeddedView::next_event`] is the cancel-safe await the App's `select!`
-//! races: it only awaits channel receives, so dropping the future loses nothing.
+//! races: dropping the future loses nothing.
 //! [`EmbeddedView::apply_event`] runs in the winning arm's body and may do HTTP
-//! work (replay rehydration, queue drains, reconnect). Terminal input routes
-//! through [`EmbeddedView::handle_event`], sharing the parent module's intent
-//! dispatcher so keybindings cannot drift.
-//!   cannot drift from the full-screen view.
+//! work (replay rehydration, queue drains). Terminal input routes through
+//! [`EmbeddedView::handle_event`], sharing the parent module's intent dispatcher
+//! so keybindings cannot drift from the full-screen view.
 
 use anyhow::Result;
 use crossterm::event::Event as CrosstermEvent;
@@ -20,20 +19,17 @@ use tokio::time::Instant;
 
 use super::state::{StructuredViewState, ToastKind};
 use super::{
-    apply_ws_burst, drain_plugin_toast, handle_terminal_event, render, set_toast, setup_view,
-    PluginPoll, PromptDraft, ViewSetup,
+    apply_reconnect, apply_ws_burst, drain_plugin_toast, handle_terminal_event, next_socket_event,
+    render, set_toast, setup_view, PluginPoll, PromptDraft, SocketEvent, ViewSetup,
 };
-use crate::acp::client::WsMessage;
 use crate::daemon::DaemonEndpoint;
-use crate::daemon::WsError;
 use crate::tui::styles::Theme;
 
 /// One event surfaced by [`EmbeddedView::next_event`], applied by
 /// [`EmbeddedView::apply_event`]. The two-phase shape exists for
 /// cancellation safety; see the module docs.
 pub enum EmbeddedEvent {
-    /// A WebSocket message, or `None` when the ws channel closed.
-    Ws(Option<Result<WsMessage, WsError>>),
+    Socket(SocketEvent),
     Plugin(PluginPoll),
     SessionInfo(super::ViewSideInfo),
 }
@@ -44,6 +40,7 @@ struct RetainedTextCache {
     width: u16,
     theme: Theme,
     roots: Option<crate::acp::session_paths::SessionPathRoots>,
+    message_day: Option<(jiff::tz::TimeZone, jiff::civil::Date)>,
     text: ratatui::text::Text<'static>,
 }
 
@@ -58,8 +55,9 @@ pub struct RetainedView {
     unfinished_outputs: Vec<crate::acp::transcript::UnfinishedToolOutput>,
     text_cache: Option<RetainedTextCache>,
     load: Option<tokio::task::JoinHandle<()>>,
+    /// A changed transcript, with the daemon's message time setting when it was read.
     result: tokio::sync::oneshot::Receiver<
-        Result<Option<crate::acp::client::http::RetainedReplay>, String>,
+        Result<Option<(crate::acp::client::http::RetainedReplay, Option<bool>)>, String>,
     >,
     known_highest: Option<u64>,
     known_identity: Option<String>,
@@ -67,6 +65,9 @@ pub struct RetainedView {
     known_incomplete: bool,
     next_read: Instant,
     message: String,
+    /// The daemon's message time setting, read once with the first transcript, so a
+    /// reconnect never moves times under a reader.
+    show_message_times: Option<bool>,
 }
 
 impl RetainedView {
@@ -114,6 +115,7 @@ impl RetainedView {
             known_incomplete: false,
             next_read: now,
             message: "Daemon unavailable; retained transcript could not be read.".into(),
+            show_message_times: None,
         };
         let Some(endpoint) = endpoint else {
             return view;
@@ -162,6 +164,7 @@ impl RetainedView {
         let http = state.http.clone();
         let id = self.session_id.clone();
         let known_identity = self.known_identity.clone();
+        let read_times = self.show_message_times.is_none();
         let (tx, result) = tokio::sync::oneshot::channel();
         self.result = result;
         self.load = Some(tokio::spawn(async move {
@@ -177,7 +180,17 @@ impl RetainedView {
                         return Ok(None);
                     }
                 }
-                http.replay_retained_paged(&id, 1000).await.map(Some)
+                let times = async {
+                    if !read_times {
+                        return None;
+                    }
+                    Some(http.show_message_times().await.unwrap_or_else(|e| {
+                        tracing::warn!(target: "acp.tui", "message time setting fetch failed; times stay hidden: {e}");
+                        false
+                    }))
+                };
+                let (replay, show_times) = tokio::join!(http.replay_retained_paged(&id, 1000), times);
+                Ok(Some((replay?, show_times)))
             }
             .await
             .map_err(|error: crate::acp::client::HttpError| error.to_string());
@@ -209,7 +222,10 @@ impl RetainedView {
         let now = Instant::now();
         self.next_read = now + RETAINED_REFRESH_INTERVAL;
         match result {
-            Ok(Some(replay)) => {
+            Ok(Some((replay, show_times))) => {
+                if show_times.is_some() {
+                    self.show_message_times = show_times;
+                }
                 let changed = self.known_identity.as_deref()
                     != Some(replay.history_identity.as_str())
                     || self.known_highest != Some(replay.highest_seq)
@@ -238,6 +254,7 @@ impl RetainedView {
                     );
                 }
                 if let Some(state) = self.state.as_mut() {
+                    state.set_message_times(self.show_message_times == Some(true));
                     state.transcript.set_rows(snapshot.rows);
                 }
                 self.unfinished_outputs = snapshot.unfinished_outputs;
@@ -261,8 +278,12 @@ impl RetainedView {
             .state
             .as_ref()
             .and_then(|state| state.path_roots.as_ref());
+        let message_day = self.state.as_ref().and_then(render::message_day);
         if self.text_cache.as_ref().is_some_and(|cache| {
-            cache.width == width && &cache.theme == theme && cache.roots.as_ref() == roots
+            cache.width == width
+                && &cache.theme == theme
+                && cache.roots.as_ref() == roots
+                && cache.message_day == message_day
         }) {
             return false;
         }
@@ -284,6 +305,7 @@ impl RetainedView {
             width,
             theme: theme.clone(),
             roots: roots.cloned(),
+            message_day,
             text,
         });
         true
@@ -434,18 +456,28 @@ impl EmbeddedView {
         );
         let http =
             crate::acp::client::HttpClient::new(endpoint.clone()).expect("fake endpoint client");
+        Self::over(StructuredViewState::new(
+            session_id.into(),
+            endpoint,
+            http,
+            None,
+        ))
+    }
+
+    #[cfg(test)]
+    pub(super) fn over(state: StructuredViewState) -> Self {
         Self {
-            state: crate::tui::structured_view::StructuredViewState::new(
-                session_id.into(),
-                endpoint,
-                http,
-                None,
-            ),
+            state,
             toast_deadline: None,
             plugin_rx: tokio::sync::mpsc::channel(1).1,
             session_info_rx: tokio::sync::mpsc::channel(1).1,
             active: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn state(&self) -> &StructuredViewState {
+        &self.state
     }
 
     /// Toast the view is showing, for the paste handoff's submit assertion.
@@ -572,6 +604,7 @@ impl EmbeddedView {
     /// shows. A pending approval re-grabs focus on the next reconcile.
     pub fn activate(&mut self) {
         self.active = true;
+        self.state.set_opened(true);
         if matches!(self.state.focus, super::input::Focus::Transcript) {
             self.state.focus = super::input::Focus::Composer;
         }
@@ -584,45 +617,42 @@ impl EmbeddedView {
     /// leaving it up would paint an unclosable panel over the home preview.
     pub fn deactivate(&mut self) {
         self.active = false;
+        self.state.set_opened(false);
         self.state.close_plugin_pane();
     }
 
-    /// Await the next daemon-side event. Cancel-safe: only channel receives are
-    /// awaited. With no live WebSocket that arm pends forever and only the side
-    /// channels wake us, mirroring the full-screen loop.
+    /// Await the next daemon-side event. Cancel-safe.
     pub async fn next_event(&mut self) -> EmbeddedEvent {
-        let ws = self.state.ws.as_mut();
         tokio::select! {
-            msg = async {
-                match ws {
-                    Some(handle) => handle.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => EmbeddedEvent::Ws(msg),
+            event = next_socket_event(&mut self.state) => EmbeddedEvent::Socket(event),
             Some(poll) = self.plugin_rx.recv() => EmbeddedEvent::Plugin(poll),
             Some(side) = self.session_info_rx.recv() => EmbeddedEvent::SessionInfo(side),
         }
     }
 
     /// Apply an event from [`Self::next_event`]. May perform HTTP work
-    /// (replay, drain, reconnect); do not race this against other futures.
+    /// (replay, queue refresh); do not race this against other futures.
     pub async fn apply_event(&mut self, event: EmbeddedEvent) {
         match event {
-            EmbeddedEvent::Ws(Some(msg)) => {
+            EmbeddedEvent::Socket(SocketEvent::Message(Some(msg))) => {
                 apply_ws_burst(&mut self.state, &mut self.toast_deadline, msg).await;
             }
-            EmbeddedEvent::Ws(None) => {
+            EmbeddedEvent::Socket(SocketEvent::Message(None)) => {
                 // Channel closed without an error frame: treat as a disconnect so
                 // `next_event` stops polling the dead handle.
-                self.state.ws = None;
-                self.state.snapshot_fresh = false;
-                self.state.in_flight = false;
+                self.state.drop_socket();
                 set_toast(
                     &mut self.state,
                     &mut self.toast_deadline,
                     "ws closed".into(),
                     ToastKind::Error,
                 );
+            }
+            EmbeddedEvent::Socket(SocketEvent::Reconnected(result)) => {
+                apply_reconnect(&mut self.state, &mut self.toast_deadline, result);
+            }
+            EmbeddedEvent::Socket(SocketEvent::Queue(entries)) => {
+                self.state.set_queue_snapshot(entries);
             }
             EmbeddedEvent::Plugin(poll) => {
                 if let Some(commands) = poll.commands {
@@ -770,6 +800,7 @@ mod retained_tests {
                         started_at: at,
                         parent_tool_call_id: None,
                         memory_recall: None,
+                        tool_presentation: None,
                         diffs: vec![DiffPreview {
                             path: original.join("src/test.rs").to_string_lossy().into_owned(),
                             old_text: Some("before".into()),
@@ -792,6 +823,7 @@ mod retained_tests {
                     output: Vec::new(),
                     completed_at: at,
                     async_subagent: false,
+                    output_redacted: false,
                 },
             )
             .unwrap();
@@ -966,6 +998,7 @@ mod retained_tests {
                     started_at: at,
                     parent_tool_call_id: None,
                     memory_recall: None,
+                    tool_presentation: None,
                     diffs: vec![DiffPreview {
                         path: "/repo/src/test.rs".into(),
                         old_text: Some("before".into()),
@@ -984,6 +1017,7 @@ mod retained_tests {
                 output: Vec::new(),
                 completed_at: at,
                 async_subagent: false,
+                output_redacted: false,
             },
         );
         state.transcript.set_rows(model.into_rows());
@@ -1098,6 +1132,7 @@ mod retained_tests {
                             started_at: at,
                             parent_tool_call_id: None,
                             memory_recall: None,
+                            tool_presentation: None,
                             diffs: if kind == "edit" {
                                 vec![crate::acp::state::DiffPreview {
                                     path: "/tmp/retained.txt".into(),
@@ -1142,6 +1177,7 @@ mod retained_tests {
                         output: blocks,
                         completed_at: at,
                         async_subagent: false,
+                        output_redacted: false,
                     },
                 );
                 state.transcript.set_rows(model.into_rows());
@@ -1281,6 +1317,7 @@ mod retained_tests {
                         output: blocks.clone(),
                         completed_at: crate::time::Timestamp::now(),
                         async_subagent: false,
+                        output_redacted: false,
                     },
                 );
                 state.transcript.set_rows(model.into_rows());
@@ -1345,17 +1382,20 @@ mod retained_tests {
                 view.result = rx;
                 view.load = Some(tokio::spawn(async {}));
                 let highest_seq = model.last_seq();
-                tx.send(Ok(Some(crate::acp::client::http::RetainedReplay {
-                    transcript: model.into_retained(),
-                    highest_seq,
-                    coverage: if highest_seq == 0 {
-                        Vec::new()
-                    } else {
-                        vec![(1, highest_seq)]
+                tx.send(Ok(Some((
+                    crate::acp::client::http::RetainedReplay {
+                        transcript: model.into_retained(),
+                        highest_seq,
+                        coverage: if highest_seq == 0 {
+                            Vec::new()
+                        } else {
+                            vec![(1, highest_seq)]
+                        },
+                        incomplete,
+                        history_identity: "fixture".into(),
                     },
-                    incomplete,
-                    history_identity: "fixture".into(),
-                })))
+                    Some(false),
+                ))))
                 .unwrap();
                 assert!(view.tick());
                 for width in [32, 100] {
@@ -1412,6 +1452,7 @@ mod retained_tests {
                                 started_at: crate::time::Timestamp::now(),
                                 parent_tool_call_id: None,
                                 memory_recall: None,
+                                tool_presentation: None,
                                 diffs: Vec::new(),
                             },
                         },
@@ -1505,6 +1546,7 @@ mod retained_tests {
                             started_at: crate::time::Timestamp::now(),
                             parent_tool_call_id: None,
                             memory_recall: None,
+                            tool_presentation: None,
                             diffs: Vec::new(),
                         },
                     },

@@ -9,6 +9,7 @@ pub(super) use super::unix::{
     restore_environment_value, terminate_process_group, try_wait_status_hook,
 };
 
+use super::unix::mark_close_on_exec;
 /// Read an already-running Ghostty's window names without activating it.
 #[cfg(not(test))]
 pub(crate) fn ghostty_window_titles() -> Result<Vec<String>, String> {
@@ -498,7 +499,7 @@ impl StagingVolume {
                     return Err(std::io::Error::from_raw_os_error(libc::EBADF));
                 }
                 let ceiling = ceiling.map_err(std::io::Error::from_raw_os_error)?;
-                staging_cloexec_descriptors(ceiling)
+                mark_close_on_exec(ceiling)
             });
         }
         command
@@ -626,6 +627,23 @@ impl StagingVolume {
         drop(self.image_file.take());
         self.closed = true;
         Ok(())
+    }
+}
+
+/// The product keeps an unproven image as evidence. A failed test must not: it would stay
+/// attached until the machine restarts.
+#[cfg(test)]
+impl Drop for StagingVolume {
+    fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
+        // By mount point: another image may have the device number by now.
+        let mut detach = Command::new("/usr/bin/hdiutil");
+        detach.args(["detach", "-force"]).arg(&self.root);
+        if staging_tool(&mut detach).is_ok() {
+            let _ = std::fs::remove_file(&self.image);
+        }
     }
 }
 
@@ -1036,27 +1054,6 @@ fn staging_fd_ceiling() -> std::io::Result<i32> {
     i32::try_from(ceiling).map_err(|_| std::io::Error::from_raw_os_error(libc::EOVERFLOW))
 }
 
-fn staging_cloexec_descriptors(ceiling: i32) -> std::io::Result<()> {
-    for fd in 3..ceiling {
-        // SAFETY: fcntl accepts arbitrary descriptor numbers and is
-        // async-signal-safe. Preserve all existing flags and open descriptors.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        if flags < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::EBADF) {
-                continue;
-            }
-            return Err(error);
-        }
-        if flags & libc::FD_CLOEXEC == 0
-            && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
 /// System disk-image tools are trusted, but their completion still has a
 /// deadline. Any failure leaves the backing image and caller's recovery marker.
 fn staging_tool(command: &mut Command) -> anyhow::Result<Vec<u8>> {
@@ -1093,7 +1090,11 @@ fn staging_tool_before(
                 "cannot make staging diagnostics nonblocking"
             );
         }
-        fn drain(pipe: &mut impl std::io::Read, bytes: &mut Vec<u8>) -> anyhow::Result<bool> {
+        fn drain(
+            program: &std::ffi::OsStr,
+            pipe: &mut impl std::io::Read,
+            bytes: &mut Vec<u8>,
+        ) -> anyhow::Result<bool> {
             let mut buffer = [0u8; 8192];
             // Bound each pass too: continuously writing output must not defer
             // checking the tool deadline.
@@ -1103,7 +1104,8 @@ fn staging_tool_before(
                     Ok(count) => {
                         anyhow::ensure!(
                             bytes.len() + count <= STAGING_TOOL_OUTPUT,
-                            "macOS staging tool exceeded diagnostic limit"
+                            "{}, so AoE did not use its output",
+                            super::printed_too_much(program, STAGING_TOOL_OUTPUT)
                         );
                         bytes.extend_from_slice(&buffer[..count]);
                     }
@@ -1122,8 +1124,8 @@ fn staging_tool_before(
                 Instant::now() < deadline,
                 "macOS staging tool deadline expired"
             );
-            let out_done = drain(&mut stdout, &mut out)?;
-            let err_done = drain(&mut stderr, &mut err)?;
+            let out_done = drain(command.get_program(), &mut stdout, &mut out)?;
+            let err_done = drain(command.get_program(), &mut stderr, &mut err)?;
             if status.is_none() {
                 status = child.try_wait()?;
             }
@@ -1397,6 +1399,22 @@ mod staging_volume_tests {
     }
 
     #[test]
+    fn a_volume_dropped_open_leaves_no_attached_image() {
+        let (parent, volume) = volume();
+        let image = volume.image.clone();
+        let folder = parent.path().file_name().unwrap().to_str().unwrap();
+        let attached = || {
+            let info = success(Command::new("/usr/bin/hdiutil").arg("info"));
+            String::from_utf8_lossy(&info).contains(folder)
+        };
+        // One `attached()` call can miss the image while others attach and detach.
+        volume.wait_for_inventory().unwrap();
+        drop(volume);
+        assert!(!attached());
+        assert!(!image.exists());
+    }
+
+    #[test]
     fn git_filter_cannot_write_host() {
         let (parent, mut volume) = volume();
         let repository = parent.path().join("source");
@@ -1476,12 +1494,12 @@ mod staging_volume_tests {
             .arg("-c")
             .arg(format!("test ! -e /dev/fd/{}", duplicate.as_raw_fd()));
         unsafe {
-            probe.pre_exec(move || staging_cloexec_descriptors(ceiling));
+            probe.pre_exec(move || mark_close_on_exec(ceiling));
         }
         success(&mut probe);
         let mut missing = Command::new("/aoe-missing-executable-for-cloexec-test");
         unsafe {
-            missing.pre_exec(move || staging_cloexec_descriptors(ceiling));
+            missing.pre_exec(move || mark_close_on_exec(ceiling));
         }
         assert_eq!(
             missing.spawn().unwrap_err().kind(),
@@ -1490,7 +1508,7 @@ mod staging_volume_tests {
         let mut rejected = Command::new("/usr/bin/true");
         unsafe {
             rejected.pre_exec(move || {
-                staging_cloexec_descriptors(ceiling)?;
+                mark_close_on_exec(ceiling)?;
                 Err(std::io::Error::from_raw_os_error(libc::EACCES))
             });
         }
@@ -1611,7 +1629,7 @@ pub(super) fn open_read_nonblocking(path: &std::path::Path) -> std::io::Result<s
         .open(path)
 }
 
-pub(super) fn metadata_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
+pub fn metadata_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (metadata.dev(), metadata.ino())
 }
@@ -1675,11 +1693,11 @@ fn rename_with_flags(
 }
 
 /// tokio reads the peer through `LOCAL_PEERCRED`, the macOS counterpart of Linux `SO_PEERCRED`.
-pub(crate) fn unix_peer_uid(stream: &tokio::net::UnixStream) -> std::io::Result<u32> {
+pub fn unix_peer_uid(stream: &tokio::net::UnixStream) -> std::io::Result<u32> {
     Ok(stream.peer_cred()?.uid())
 }
 
-pub(crate) fn unix_peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
+pub fn unix_peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
     nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::LocalPeerPid)
         .ok()
         .and_then(|pid| u32::try_from(pid).ok())
@@ -1710,42 +1728,44 @@ pub(super) fn throttle_child(cmd: &mut Command) {
 }
 
 pub(super) fn collect_pid_tree(pid: u32) -> Vec<u32> {
+    if super::positive_pid(pid).is_none() {
+        return Vec::new();
+    }
     let children_map = build_children_map();
     let mut pids = vec![pid];
     super::collect_descendants_from_map(pid, &children_map, &mut pids);
     pids
 }
 
-fn try_children_map(
-    timeout: std::time::Duration,
-    deadline: Option<std::time::Instant>,
-) -> Option<(HashMap<u32, Vec<u32>>, bool)> {
-    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
-
-    let Ok(Some(output)) = crate::process::run_with_timeout(
-        Command::new("ps").args(["-o", "pid=,ppid=", "-A"]),
-        timeout,
-    ) else {
+/// Parent to children from the kernel process list (#7826), so starting `ps` cannot stall
+/// the pre-signal capture past its deadline (#7821). `None` when the table is unavailable
+/// or `deadline` has already passed; the flag is false when the read ends past `deadline`.
+fn try_children_map(deadline: std::time::Instant) -> Option<(HashMap<u32, Vec<u32>>, bool)> {
+    if std::time::Instant::now() >= deadline {
+        return None;
+    }
+    let Ok(processes) = list_processes() else {
         return None;
     };
+    let complete = std::time::Instant::now() < deadline;
+    Some((children_map_from(processes), complete))
+}
 
-    if !output.status.success() {
-        return None;
-    }
-
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-            return Some((children_map, false));
+fn children_map_from(processes: impl IntoIterator<Item = ListedProcess>) -> HashMap<u32, Vec<u32>> {
+    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+    for process in processes {
+        // Some XNU versions list the kernel task as its own child. Keep real
+        // children of PID 0, but never map PID 0 to itself: the tree walk has
+        // no visited set and would loop.
+        if process.pid == 0 {
+            continue;
         }
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 2 {
-            if let (Ok(child_pid), Ok(ppid)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
-                children_map.entry(ppid).or_default().push(child_pid);
-            }
-        }
+        children_map
+            .entry(process.parent)
+            .or_default()
+            .push(process.pid);
     }
-
-    Some((children_map, true))
+    children_map
 }
 
 /// Capture holds audit tokens, not descriptors.
@@ -1754,7 +1774,7 @@ pub(super) fn descriptor_budget() -> usize {
 }
 
 pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
-    try_children_map(std::time::Duration::from_secs(5), None)
+    try_children_map(std::time::Instant::now() + std::time::Duration::from_secs(5))
         .map(|(map, _)| map)
         .unwrap_or_default()
 }
@@ -1764,14 +1784,11 @@ pub(super) fn collect_descendant_pids(
     pid: u32,
     deadline: std::time::Instant,
 ) -> Option<(Vec<u32>, bool)> {
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    let (children_map, parsed) = try_children_map(
-        remaining.min(std::time::Duration::from_secs(5)),
-        Some(deadline),
-    )?;
+    super::positive_pid(pid)?;
+    let (children_map, complete) = try_children_map(deadline)?;
     let mut pids = vec![pid];
     let walked = super::collect_descendants_until(pid, &children_map, Some(deadline), &mut pids);
-    Some((pids, parsed && walked))
+    Some((pids, complete && walked))
 }
 
 /// One `ps -A -ww -E -o command=` fork deciding, for each candidate `i`,
@@ -1842,32 +1859,125 @@ pub(super) fn processes_matching(
 }
 
 pub(super) fn runner_group_executing(group: u32) -> anyhow::Result<bool> {
-    let mut command = Command::new("ps");
-    command
-        .args(["-A", "-o", "pid=,pgid=,stat="])
-        .env("LC_ALL", "C");
-    let output = crate::session::capture::run_with_timeout_limit(
-        command,
-        std::time::Duration::from_secs(2),
-        "runner group census",
-        1024 * 1024,
-    )?;
-    for line in std::str::from_utf8(&output)?.lines() {
-        let mut fields = line.split_ascii_whitespace();
-        fields
-            .next()
-            .context("missing process PID")?
-            .parse::<u32>()?;
-        let process_group = fields
-            .next()
-            .context("missing process group")?
-            .parse::<u32>()?;
-        let state = fields.next().context("missing process state")?;
-        if process_group == group && !state.starts_with('Z') {
-            return Ok(true);
-        }
+    Ok(list_processes()?
+        .iter()
+        .any(|process| process.executes_in(group)))
+}
+
+/// Like [`runner_group_executing`], without the members that are already exiting. It does not
+/// prove that writers are gone: an exiting process can still finish a write.
+pub(super) fn runner_group_has_survivor(group: u32) -> anyhow::Result<bool> {
+    Ok(list_processes()?
+        .iter()
+        .any(|process| process.survives_in(group)))
+}
+
+struct ListedProcess {
+    pid: u32,
+    parent: u32,
+    group: u32,
+    zombie: bool,
+    /// Set when the exit begins, before its threads stop, its files close and it is a zombie.
+    exiting: bool,
+    /// Start time in seconds since the Unix epoch.
+    started: i64,
+}
+
+impl ListedProcess {
+    fn executes_in(&self, group: u32) -> bool {
+        self.group == group && !self.zombie
     }
-    Ok(false)
+
+    fn survives_in(&self, group: u32) -> bool {
+        self.executes_in(group) && !self.exiting
+    }
+}
+
+/// Every account's processes, from the call `ps -A` makes. Starting `ps` can stall past any
+/// deadline on a Mac short of memory (#7821).
+fn list_processes() -> anyhow::Result<Vec<ListedProcess>> {
+    let mut name = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL, 0];
+    let mut read = |buffer: *mut libc::c_void, length: &mut usize| {
+        // SAFETY: the kernel writes at most `length` bytes, all owned by `buffer`; a null one
+        // only asks for the size.
+        let result = unsafe {
+            libc::sysctl(
+                name.as_mut_ptr(),
+                name.len() as libc::c_uint,
+                buffer,
+                length,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        match result {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    };
+    for _ in 0..8 {
+        let mut length = 0;
+        read(std::ptr::null_mut(), &mut length).context("sizing the process list")?;
+        // Room for processes that start before the second call.
+        length += length / 4;
+        let mut bytes = vec![0u8; length];
+        match read(bytes.as_mut_ptr().cast(), &mut length) {
+            Err(error) if error.raw_os_error() == Some(libc::ENOMEM) => continue,
+            result => result.context("reading the process list")?,
+        }
+        bytes.truncate(length);
+        return parse_process_list(&bytes);
+    }
+    anyhow::bail!("the process list outgrew its buffer")
+}
+
+/// A short or odd list is an error: read as "no process left", it would let a writer live.
+fn parse_process_list(bytes: &[u8]) -> anyhow::Result<Vec<ListedProcess>> {
+    // `struct kinfo_proc` from <sys/sysctl.h>, which libc does not declare.
+    const RECORD: usize = 648;
+    const STARTED: usize = 0;
+    const FLAGS: usize = 32;
+    const STATE: usize = 36;
+    const PID: usize = 40;
+    const PARENT: usize = 560;
+    const GROUP: usize = 564;
+    // From <sys/proc.h>.
+    const P_WEXIT: u32 = 0x2000;
+    let (records, partial) = bytes.as_chunks::<RECORD>();
+    anyhow::ensure!(partial.is_empty(), "process list has a partial record");
+    let mut processes = records
+        .iter()
+        .map(|record| {
+            let word =
+                |at: usize| -> [u8; 4] { record[at..at + 4].try_into().expect("four bytes") };
+            let id = |at: usize| {
+                u32::try_from(i32::from_ne_bytes(word(at))).context("negative process id")
+            };
+            Ok(ListedProcess {
+                pid: id(PID)?,
+                parent: id(PARENT)?,
+                group: id(GROUP)?,
+                zombie: u32::from(record[STATE]) == libc::SZOMB,
+                exiting: u32::from_ne_bytes(word(FLAGS)) & P_WEXIT != 0,
+                started: i64::from_ne_bytes(
+                    record[STARTED..STARTED + 8]
+                        .try_into()
+                        .expect("eight bytes"),
+                ),
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    // SAFETY: getpgrp only reads this process's group.
+    let (pid, group) = (std::process::id(), unsafe { libc::getpgrp() } as u32);
+    anyhow::ensure!(
+        processes
+            .iter()
+            .any(|process| process.pid == pid && process.group == group && !process.zombie),
+        "process list omits this process"
+    );
+    // Oldest first, as `ps` lists them: a runner is signalled before its children.
+    processes.sort_unstable_by_key(|process| process.pid);
+    Ok(processes)
 }
 
 #[repr(C)]
@@ -2323,33 +2433,17 @@ impl ProcessHandle {
 pub(super) fn runner_group_identities(
     group: u32,
 ) -> anyhow::Result<Vec<super::PrimeProcessIdentity>> {
-    let mut command = Command::new("ps");
-    command.args(["-A", "-o", "pid=,pgid=,stat="]);
-    let output = crate::session::capture::run_with_timeout_limit(
-        command,
-        std::time::Duration::from_secs(2),
-        "runner group identities",
-        1024 * 1024,
-    )?;
     let mut identities = Vec::new();
-    for line in std::str::from_utf8(&output)?.lines() {
-        let mut fields = line.split_whitespace();
-        let pid = fields.next().context("missing process PID")?.parse()?;
-        let pgrp = fields
-            .next()
-            .context("missing process group")?
-            .parse::<u32>()?;
-        let zombie = fields
-            .next()
-            .context("missing process state")?
-            .starts_with('Z');
-        if pgrp == group && !zombie {
-            if let Some(start_id) = process_start_id(pid)? {
-                if process_group_id(pid)? == Some(group)
-                    && process_start_id(pid)?.as_ref() == Some(&start_id)
-                {
-                    identities.push(super::PrimeProcessIdentity { pid, start_id });
-                }
+    for ListedProcess { pid, .. } in list_processes()?
+        .into_iter()
+        .filter(|process| process.group == group && !process.zombie)
+    {
+        // The list has no birth, and a pid can be reused before it is read.
+        if let Some(start_id) = process_start_id(pid)? {
+            if process_group_id(pid)? == Some(group)
+                && process_start_id(pid)?.as_ref() == Some(&start_id)
+            {
+                identities.push(super::PrimeProcessIdentity { pid, start_id });
             }
         }
     }
@@ -2370,6 +2464,11 @@ pub(super) fn process_group_id(pid: u32) -> anyhow::Result<Option<u32>> {
 
 pub(super) fn process_parent(pid: u32) -> anyhow::Result<Option<u32>> {
     Ok(process_membership(pid)?.map(|info| info.pbi_ppid))
+}
+
+pub(super) fn shell_leads_foreground_session(pid: u32) -> anyhow::Result<bool> {
+    let shell = nix::unistd::Pid::from_raw(pid as i32);
+    Ok(foreground_group_leader(pid)? == Some(pid) && nix::unistd::getsid(Some(shell))? == shell)
 }
 
 pub(super) fn foreground_group_leader(pane_pid: u32) -> anyhow::Result<Option<u32>> {
@@ -2449,14 +2548,7 @@ fn process_tree_samples_with_root(
     root: &super::PrimeProcessIdentity,
     owned_root: bool,
 ) -> anyhow::Result<Vec<super::PrimeProcessSample>> {
-    let mut command = Command::new("ps");
-    command.args(["-A", "-o", "pid=,ppid=,stat="]);
-    let output = crate::session::capture::run_with_timeout_limit(
-        command,
-        std::time::Duration::from_secs(2),
-        "tool process census",
-        1024 * 1024,
-    )?;
+    let processes = list_processes()?;
     let mut candidates = Vec::new();
     if owned_root {
         candidates.push(super::PrimeProcessSample {
@@ -2465,18 +2557,17 @@ fn process_tree_samples_with_root(
             marked: false,
         });
     }
-    for line in std::str::from_utf8(&output)?.lines() {
-        let mut fields = line.split_ascii_whitespace();
-        let pid = fields.next().context("missing process PID")?.parse()?;
-        let parent = fields.next().context("missing process parent")?.parse()?;
+    for ListedProcess {
+        pid,
+        parent,
+        zombie,
+        ..
+    } in processes
+    {
         if owned_root && pid == root.pid {
             continue;
         }
-        if !fields
-            .next()
-            .context("missing process state")?
-            .starts_with('Z')
-        {
+        if !zombie {
             candidates.push(super::PrimeProcessSample {
                 identity: super::PrimeProcessIdentity {
                     pid,
@@ -2538,44 +2629,27 @@ pub(super) fn prime_processes(
     socket: &std::path::Path,
     known: &[super::PrimeProcessIdentity],
 ) -> anyhow::Result<Vec<super::PrimeProcessIdentity>> {
-    let mut command = Command::new("ps");
-    command
-        .args(["-A", "-o", "pid=,ppid=,stat=,lstart="])
-        .env("LC_ALL", "C")
-        .env("LC_TIME", "C")
-        .env("LANG", "C")
-        .env("TZ", "UTC");
-    let output = crate::session::capture::run_with_timeout_limit(
-        command,
-        std::time::Duration::from_secs(2),
-        "Prime process census",
-        1024 * 1024,
-    )?;
     let mut samples = Vec::new();
     let mut bytes = Vec::new();
     let mut legacy_observed = Vec::new();
     let mut known_zombies = Vec::new();
-    for line in std::str::from_utf8(&output)?.lines() {
-        let mut rest = line;
-        let mut take = || -> anyhow::Result<&str> {
-            let (value, tail) = rest
-                .trim_start()
-                .split_once(char::is_whitespace)
-                .context("incomplete process census row")?;
-            rest = tail;
-            Ok(value)
-        };
-        let pid = take()?.parse::<u32>()?;
-        let parent = take()?.parse::<u32>()?;
-        let zombie = take()?.starts_with('Z');
+    // Not `ps`: it can stall past any deadline on a busy Mac (#8039).
+    for process in list_processes().context("Prime process census")? {
+        let ListedProcess {
+            pid,
+            parent,
+            zombie,
+            started,
+            ..
+        } = process;
         if zombie && known.iter().any(|identity| identity.pid == pid) {
             known_zombies.push(pid);
         }
-        if zombie || pid == std::process::id() {
+        // `ps` leaves out the kernel's own pid 0.
+        if zombie || pid == 0 || pid == std::process::id() {
             continue;
         }
-        let start = rest.trim();
-        anyhow::ensure!(!start.is_empty(), "missing process start identity");
+        let start = ps_lstart(started)?;
         let marked = match prime_launch_marker(pid, marker, socket, &mut bytes) {
             Ok(marked) => marked,
             Err(error) if known.iter().any(|identity| identity.pid == pid) => return Err(error),
@@ -2651,6 +2725,12 @@ pub(super) fn prime_processes(
         );
     }
     Ok(owned)
+}
+
+/// The start time as `LC_ALL=C TZ=UTC ps -o lstart=` prints it, without the trailing padding.
+fn ps_lstart(seconds: i64) -> anyhow::Result<String> {
+    let started = jiff::Timestamp::from_second(seconds).context("invalid process start time")?;
+    Ok(started.strftime("%a %b %e %T %Y").to_string())
 }
 
 fn prime_launch_marker(
@@ -3208,6 +3288,207 @@ impl super::SleepInhibit for CaffeinateInhibitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The census decides that no plugin writer is left, so it must see what `ps -A` sees.
+    #[test]
+    fn the_process_list_shows_a_tree_its_zombie_and_other_accounts() {
+        use std::io::BufRead as _;
+        use std::os::unix::process::CommandExt as _;
+        struct Group(std::process::Child);
+        impl Drop for Group {
+            fn drop(&mut self) {
+                // SAFETY: the unreaped leader still owns its group id.
+                unsafe { libc::killpg(self.0.id() as i32, libc::SIGKILL) };
+                let _ = self.0.wait();
+            }
+        }
+        let script = "sh -c 'echo $$; sleep 300 & echo $!; wait' & exec sleep 300";
+        let mut shell = Group(
+            Command::new("sh")
+                .args(["-c", script])
+                .process_group(0)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let root = shell.0.id();
+        let mut pids = std::io::BufReader::new(shell.0.stdout.take().unwrap())
+            .lines()
+            .map(|line| line.unwrap().parse::<u32>().unwrap());
+        let mut next = || pids.next().unwrap();
+        let (child, grandchild) = (next(), next());
+        let mut finished = Command::new("true").spawn().unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let listed = loop {
+            let listed = list_processes().unwrap();
+            if listed.iter().any(|p| p.pid == finished.id() && p.zombie) {
+                break listed;
+            }
+            assert!(std::time::Instant::now() < deadline, "no zombie appeared");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let row = |pid| {
+            let row = listed.iter().find(|p| p.pid == pid).unwrap();
+            (row.parent, row.group, row.zombie)
+        };
+        assert_eq!(row(root), (std::process::id(), root, false));
+        assert_eq!(row(finished.id()).0, std::process::id());
+        assert_eq!(row(child), (root, root, false));
+        assert_eq!(row(grandchild), (child, root, false));
+        assert_eq!(row(1).0, 0, "launchd belongs to root");
+        finished.wait().unwrap();
+    }
+
+    /// Pre-signal capture must not depend on `ps` starting (#7978): with `ps` unavailable on
+    /// `PATH`, it still reads the kernel process list and finds the child. Runs in a child
+    /// process so the empty `PATH` cannot race other tests that spawn by name.
+    #[test]
+    fn descendant_capture_reads_the_kernel_process_list_without_ps() {
+        const CHILD: &str = "_AOE_DESCENDANT_CAPTURE_WITHOUT_PS";
+        if std::env::var_os(CHILD).is_none() {
+            let no_bin = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!(
+                        "{module}::descendant_capture_reads_the_kernel_process_list_without_ps"
+                    ),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("PATH", no_bin.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        use std::io::BufRead as _;
+        use std::os::unix::process::CommandExt as _;
+        struct Group(std::process::Child);
+        impl Drop for Group {
+            fn drop(&mut self) {
+                // SAFETY: the unreaped leader still owns its group id.
+                unsafe { libc::killpg(self.0.id() as i32, libc::SIGKILL) };
+                let _ = self.0.wait();
+            }
+        }
+        assert!(
+            Command::new("ps").output().is_err(),
+            "test PATH must not resolve ps"
+        );
+        let mut shell = Group(
+            Command::new("/bin/sh")
+                .args(["-c", "/bin/sleep 300 & echo $!; wait"])
+                .process_group(0)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let root = shell.0.id();
+        let stdout = shell.0.stdout.take().unwrap();
+        let (pid_tx, pid_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let line = std::io::BufReader::new(stdout).lines().next();
+            let _ = pid_tx.send(line);
+        });
+        let child = pid_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("shell did not publish its child PID in time")
+            .unwrap()
+            .unwrap()
+            .parse::<u32>()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (pids, complete) = collect_descendant_pids(root, deadline).unwrap();
+        assert!(complete);
+        assert!(pids.contains(&child), "child {child} missing from {pids:?}");
+    }
+
+    /// For some milliseconds after a kill, a process is listed as running although its identity
+    /// can no longer be read. A stop that took it for a stranger in the group gave up.
+    #[test]
+    fn an_exiting_process_is_no_survivor_but_still_executes() {
+        const RUNNING: u32 = 2;
+        const GROUP: u32 = 77;
+        // SAFETY: getpgrp only reads this process's group.
+        let own_group = unsafe { libc::getpgrp() } as u32;
+        for (state, flags, executes, survives) in [
+            (RUNNING, 0x4004, true, true),
+            (RUNNING, 0x4004 | 0x2000, true, false),
+            (libc::SZOMB, 0x4004 | 0x2000, false, false),
+        ] {
+            let mut bytes = Vec::new();
+            for (pid, group, state, flags) in [
+                (std::process::id(), own_group, RUNNING, 0),
+                (GROUP + 1, GROUP, state, flags),
+            ] {
+                let mut record = [0u8; 648];
+                for (at, value) in [(32, flags), (36, state), (40, pid), (560, 1), (564, group)] {
+                    record[at..at + 4].copy_from_slice(&value.to_ne_bytes());
+                }
+                bytes.extend_from_slice(&record);
+            }
+            let listed = parse_process_list(&bytes).unwrap();
+            let member = listed.iter().find(|p| p.group == GROUP).unwrap();
+            assert_eq!(member.executes_in(GROUP), executes, "{state} {flags:#x}");
+            assert_eq!(member.survives_in(GROUP), survives, "{state} {flags:#x}");
+        }
+    }
+
+    #[test]
+    fn zero_pid_is_not_mapped_and_zero_root_is_rejected() {
+        let process = |pid, parent| ListedProcess {
+            pid,
+            parent,
+            group: 0,
+            zombie: false,
+            exiting: false,
+            started: 0,
+        };
+        let map = children_map_from([process(0, 0), process(1, 0), process(2, 1)]);
+        assert_eq!(map.get(&0), Some(&vec![1]));
+        assert_eq!(map.get(&1), Some(&vec![2]));
+        assert!(!map.values().flatten().any(|&pid| pid == 0));
+        assert!(collect_pid_tree(0).is_empty());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        assert!(collect_descendant_pids(0, deadline).is_none());
+    }
+
+    #[test]
+    fn a_kernel_start_time_reads_as_ps_prints_it() {
+        // The first days of a month are space padded.
+        assert_eq!(ps_lstart(0).unwrap(), "Thu Jan  1 00:00:00 1970");
+        let pid = std::process::id();
+        let listed = list_processes().unwrap();
+        let own = listed.iter().find(|process| process.pid == pid).unwrap();
+        let output = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "lstart="])
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            ps_lstart(own.started).unwrap(),
+            String::from_utf8(output.stdout).unwrap().trim()
+        );
+    }
+
+    #[test]
+    fn an_unusable_process_list_is_an_error_not_an_empty_one() {
+        for bytes in [vec![], vec![0; 647], vec![0; 648]] {
+            assert!(parse_process_list(&bytes).is_err(), "{} bytes", bytes.len());
+        }
+    }
 
     #[test]
     #[serial_test::serial]

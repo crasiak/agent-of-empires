@@ -8,14 +8,17 @@ use std::time::{Duration, Instant};
 
 use rattles::presets::prelude as spinners;
 
+use super::ask::AskText;
 use super::bindings::ActionId;
+use super::hover_preview::HoverBody;
 use super::update_bar::UpdateBar;
 use super::{
     get_indent, live_send, DragKind, HomeView, TerminalMode, ViewMode, ICON_ARCHIVED_SECTION,
     ICON_BREAKOUT, ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED,
-    ICON_IDLE, ICON_MARK, ICON_PINNED, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL,
-    ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD,
+    ICON_HOME_TERMINAL, ICON_IDLE, ICON_MARK, ICON_PINNED, ICON_PLUGIN_PAGE, ICON_STOPPED,
+    ICON_SUGGESTED, ICON_TERMINAL, ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD,
 };
+use crate::plugin::ui_state::TerminalPageState;
 use crate::session::config::{GroupByMode, NarrowLayout, RowTagMode, SidebarPosition, SortOrder};
 use crate::session::{Item, Status};
 use crate::tui::components::hover::paint_hover_bg;
@@ -25,6 +28,7 @@ use crate::tui::components::{
     set_prefixed_input_cursor_position, truncate_to_width, HelpOverlay, Preview,
 };
 use crate::tui::responsive;
+use crate::tui::session_state::StatusColor;
 use crate::tui::styles::{has_min_contrast, Theme};
 
 /// The working subagents to list (the daemon sends the newest, oldest first) and how many are left out.
@@ -252,7 +256,7 @@ pub(super) fn split_preview_rects(inner: Rect, terminal_percent: u16) -> Option<
 
 /// Pane lines to capture for the preview, accounting for the scrollback offset plus a
 /// buffer so moderate scrolls don't force a fresh capture on every wheel tick.
-fn capture_lines_for(height: u16, scroll_offset: u16) -> usize {
+pub(super) fn capture_lines_for(height: u16, scroll_offset: u16) -> usize {
     // Off the live edge: capture the whole scrollback once so the snapshot stays put. A
     // window that grew per notch was re-anchored to the advancing live edge on every
     // capture, yanking the text under the reader toward the tail. `scroll_exceeds_cache`
@@ -1211,7 +1215,7 @@ impl HomeView {
         self.footer_buttons.clear();
         self.tips_badge_rect = None;
         self.web_link_rect = None;
-        self.telemetry_ask_targets.clear();
+        self.home_ask_targets.clear();
         self.setting_notice_dismiss = None;
         self.update_bar_drawn = false;
         if !self.show_shortcut_bar {
@@ -1337,7 +1341,7 @@ impl HomeView {
             || self.hidden_pull.is_some();
         let has_update_bar = update_bar.is_some();
         // Live send relays `+` and `-` to the agent, so the question waits until it ends.
-        let show_telemetry_ask = self.telemetry_ask && !self.is_live_send_capturing();
+        let ask = self.home_ask().filter(|_| !self.is_live_send_capturing());
         let setting_notice = if self.is_live_send_capturing() {
             None
         } else {
@@ -1348,7 +1352,7 @@ impl HomeView {
         if last_prompt.is_some() {
             constraints.push(Constraint::Length(1)); // last-prompt footer
         }
-        if show_telemetry_ask {
+        if ask.is_some() {
             constraints.push(Constraint::Length(1));
         }
         if let Some(rows) = &setting_notice {
@@ -1371,7 +1375,7 @@ impl HomeView {
             next_row += 1;
             i
         });
-        let telemetry_ask_idx = show_telemetry_ask.then(|| {
+        let ask_idx = ask.as_ref().map(|_| {
             let i = next_row;
             next_row += 1;
             i
@@ -1486,11 +1490,13 @@ impl HomeView {
         {
             self.handle_drag_end();
         }
+        // The prompt is the selected Session's, so a hover preview leaves the row blank.
+        let last_prompt = last_prompt.filter(|_| self.hover_preview.shown.is_none());
         if let (Some(idx), Some(text)) = (last_prompt_idx, last_prompt.as_deref()) {
             self.render_last_prompt_footer(frame, main_chunks[idx], theme, text);
         }
-        if let Some(idx) = telemetry_ask_idx {
-            self.render_telemetry_ask(frame, main_chunks[idx], theme);
+        if let (Some(idx), Some(ask)) = (ask_idx, ask) {
+            self.render_home_ask(frame, main_chunks[idx], theme, ask.text());
         }
         if let (Some(idx), Some(rows)) = (setting_notice_idx, setting_notice.as_deref()) {
             self.render_setting_notice(frame, main_chunks[idx], theme, rows);
@@ -1518,17 +1524,12 @@ impl HomeView {
 
         // Render dialogs on top
         if self.show_help {
-            let live_on_enter = self.help_live_on_enter().unwrap_or(matches!(
-                self.profile_default_attach_mode,
-                crate::session::AttachMode::LiveSend
-            ));
             HelpOverlay::render(
                 frame,
                 area,
                 theme,
                 self.sort_order,
                 self.strict_hotkeys,
-                live_on_enter,
                 &mut self.help_scroll,
             );
         }
@@ -1604,6 +1605,7 @@ impl HomeView {
             command_palette,
             session_search,
             tool_picker_dialog,
+            plugin_link_picker_dialog,
             send_message_dialog,
             permission_response_dialog,
             agent_question_dialog,
@@ -1810,8 +1812,8 @@ impl HomeView {
             }
         };
         let borders = layout.list_borders();
-        // The Suggested row and the Archived / Trash sections render in a pinned bottom
-        // shelf instead of scrolling with the list. They are a contiguous suffix of
+        // The Suggested row, the Archived / Trash sections and the Terminal row render in a
+        // pinned bottom shelf instead of scrolling with the list. They are a contiguous suffix of
         // `flat_items` starting at `list_len`, with a divider between; when that divider
         // shows it carries the sort indicator, so the bottom-border copy is suppressed.
         let shelf_start = self.shelf_start();
@@ -1882,7 +1884,9 @@ impl HomeView {
         }
         self.render_web_link(frame, area, borders, title_end, theme);
 
-        if !self.has_instances() && !self.has_any_groups() && self.flat_items.is_empty() {
+        let plugin_rows_only =
+            (self.flat_items.iter()).all(|i| matches!(i, Item::PluginPage { .. }));
+        if !self.has_instances() && !self.has_any_groups() && plugin_rows_only {
             let empty_text = vec![
                 Line::from(""),
                 Line::from("No sessions yet").style(Style::default().fg(theme.dimmed)),
@@ -1891,8 +1895,16 @@ impl HomeView {
                 Line::from("or 'aoe add .'").style(Style::default().fg(theme.hint)),
             ];
             let para = Paragraph::new(empty_text).alignment(Alignment::Center);
-            frame.render_widget(para, inner);
-            return;
+            let rows = (list_len as u16).min(inner.height);
+            let below = Rect {
+                y: inner.y + rows,
+                height: inner.height - rows,
+                ..inner
+            };
+            frame.render_widget(para, below);
+            if self.flat_items.is_empty() {
+                return;
+            }
         }
 
         // Split the inner area into the scrolling workspace list, an optional
@@ -1902,7 +1914,10 @@ impl HomeView {
         const SHELF_MIN_ROWS: usize = 2;
         let inner_h = inner.height as usize;
         let (list_region, divider_y, shelf_region) = if shelf_start.is_some() {
-            let shelf_len = self.flat_items.len() - list_len;
+            let shelf_len: usize = self
+                .row_heights(list_len..self.flat_items.len())
+                .iter()
+                .sum();
             let divider_rows = if show_divider { 1 } else { 0 };
             // Keep the shelf near 40% of the pane at most so an expanded Trash
             // can't crowd out the workspace list, but always leave room for the
@@ -1941,63 +1956,79 @@ impl HomeView {
         } else {
             list_region.height as usize
         };
-        let rows = self.list_row_layout(list_len, list_visible_height);
-        let scroll = &rows.scroll;
-
-        let mut lines: Vec<Line> = Vec::new();
-        if scroll.has_more_above {
-            lines.push(Line::from(Span::styled(
-                format!("  [{} more above]", scroll.scroll_offset),
-                Style::default().fg(theme.dimmed),
-            )));
-        }
-        let content_start = lines.len();
-        for (i, item) in self.flat_items[..list_len]
-            .iter()
-            .skip(scroll.scroll_offset)
-            .take(scroll.list_visible)
-            .enumerate()
-        {
-            let abs_idx = i + scroll.scroll_offset;
-            let is_selected = self.is_sidebar_item_selected(item, abs_idx);
-            let is_hovered = !is_selected && Some(abs_idx) == hover_idx;
-            let is_match =
-                !self.search_matches.is_empty() && self.search_matches.contains(&abs_idx);
-            let boxed = rows.boxed == Some(abs_idx);
-            let width = if boxed {
-                inner.width.saturating_sub(2)
-            } else {
-                inner.width
+        let region_lines = |rows: std::ops::Range<usize>, height: usize, boxes_live: bool| {
+            // Only the workspace list boxes the live-send row; the shelf scrolls on its own.
+            let layout = boxes_live.then(|| self.list_row_layout(rows.end, height));
+            let region_scroll;
+            let scroll = match &layout {
+                Some(layout) => &layout.scroll,
+                None => {
+                    region_scroll = self.region_scroll(rows.clone(), height).0;
+                    &region_scroll
+                }
             };
-            let mut line = self.render_list_line(
-                item,
-                is_selected,
-                is_match,
-                theme,
-                width,
-                pin_gutter,
-                &needs_you,
-            );
-            if let Some(bg) = self.sidebar_row_background(item, is_selected, is_hovered, theme) {
-                line = paint_sidebar_row_background(line, width, bg);
+            let boxed = layout.as_ref().and_then(|layout| layout.boxed);
+            let first = rows.start + scroll.scroll_offset;
+            let mut lines: Vec<Line> = Vec::new();
+            if scroll.has_more_above {
+                lines.push(Line::from(Span::styled(
+                    format!("  [{} more above]", scroll.scroll_offset),
+                    Style::default().fg(theme.dimmed),
+                )));
             }
-            if boxed {
-                lines.extend(box_sidebar_row(line, inner.width, theme.text));
-            } else {
-                lines.push(line);
+            let content_start = lines.len();
+            for (abs_idx, item) in self
+                .flat_items
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(scroll.list_visible)
+            {
+                let is_selected = self.is_sidebar_item_selected(item, abs_idx);
+                let is_hovered = !is_selected && Some(abs_idx) == hover_idx;
+                let is_match =
+                    !self.search_matches.is_empty() && self.search_matches.contains(&abs_idx);
+                let is_boxed = boxed == Some(abs_idx);
+                let width = if is_boxed {
+                    inner.width.saturating_sub(2)
+                } else {
+                    inner.width
+                };
+                let mut line = self.render_list_line(
+                    item,
+                    is_selected,
+                    is_match,
+                    theme,
+                    width,
+                    pin_gutter,
+                    &needs_you,
+                );
+                if let Some(bg) = self.sidebar_row_background(item, is_selected, is_hovered, theme)
+                {
+                    line = paint_sidebar_row_background(line, width, bg);
+                }
+                if is_boxed {
+                    lines.extend(box_sidebar_row(line, inner.width, theme.text));
+                } else {
+                    lines.push(line);
+                }
+                if let Item::Session { id, depth } = item {
+                    lines.extend(self.subagent_lines(id, *depth, theme, inner.width, pin_gutter));
+                }
             }
-            if let Item::Session { id, depth } = item {
-                lines.extend(self.subagent_lines(id, *depth, theme, inner.width, pin_gutter));
+            if let Some(layout) = &layout {
+                lines.truncate(content_start + layout.content_height);
             }
-        }
-        lines.truncate(content_start + rows.content_height);
-        if scroll.has_more_below {
-            let remaining = list_len - scroll.scroll_offset - scroll.list_visible;
-            lines.push(Line::from(Span::styled(
-                format!("  [{} more below]", remaining),
-                Style::default().fg(theme.dimmed),
-            )));
-        }
+            if scroll.has_more_below {
+                let remaining = rows.end - first - scroll.list_visible;
+                lines.push(Line::from(Span::styled(
+                    format!("  [{remaining} more below]"),
+                    Style::default().fg(theme.dimmed),
+                )));
+            }
+            lines
+        };
+        let lines = region_lines(0..list_len, list_visible_height, true);
         frame.render_widget(Paragraph::new(lines), list_region);
 
         // --- Divider between the workspace list and pinned shelf ---
@@ -2019,58 +2050,12 @@ impl HomeView {
 
         // --- Pinned shelf (Trash / Archived sections), scrolled on its own ---
         if shelf_start.is_some() && shelf_region.height > 0 {
-            let shelf_items = &self.flat_items[list_len..];
-            let shelf_visible = shelf_region.height as usize;
-            let shelf_cursor = self
-                .cursor
-                .saturating_sub(list_len)
-                .min(shelf_items.len().saturating_sub(1));
-            let sscroll = crate::tui::components::scroll::calculate_scroll(
-                shelf_items.len(),
-                shelf_cursor,
-                shelf_visible,
+            let lines = region_lines(
+                list_len..self.flat_items.len(),
+                shelf_region.height as usize,
+                false,
             );
-            let mut slines: Vec<Line> = Vec::new();
-            if sscroll.has_more_above {
-                slines.push(Line::from(Span::styled(
-                    format!("  [{} more above]", sscroll.scroll_offset),
-                    Style::default().fg(theme.dimmed),
-                )));
-            }
-            for (i, item) in shelf_items
-                .iter()
-                .skip(sscroll.scroll_offset)
-                .take(sscroll.list_visible)
-                .enumerate()
-            {
-                let abs_idx = list_len + sscroll.scroll_offset + i;
-                let is_selected = self.is_sidebar_item_selected(item, abs_idx);
-                let is_hovered = !is_selected && Some(abs_idx) == hover_idx;
-                let is_match =
-                    !self.search_matches.is_empty() && self.search_matches.contains(&abs_idx);
-                let mut line = self.render_list_line(
-                    item,
-                    is_selected,
-                    is_match,
-                    theme,
-                    inner.width,
-                    pin_gutter,
-                    &needs_you,
-                );
-                if let Some(bg) = self.sidebar_row_background(item, is_selected, is_hovered, theme)
-                {
-                    line = paint_sidebar_row_background(line, inner.width, bg);
-                }
-                slines.push(line);
-            }
-            if sscroll.has_more_below {
-                let remaining = shelf_items.len() - sscroll.scroll_offset - sscroll.list_visible;
-                slines.push(Line::from(Span::styled(
-                    format!("  [{} more below]", remaining),
-                    Style::default().fg(theme.dimmed),
-                )));
-            }
-            frame.render_widget(Paragraph::new(slines), shelf_region);
+            frame.render_widget(Paragraph::new(lines), shelf_region);
         }
 
         // Render the search bar while typing and while a committed search is live, so
@@ -2166,6 +2151,7 @@ impl HomeView {
             || self.afk_batch_dialog.is_some()
             || self.command_palette.is_some()
             || self.session_search.is_some()
+            || self.plugin_link_picker_dialog.is_some()
             || self.send_message_dialog.is_some()
             || self.update_confirm_dialog.is_some()
             || serve_open
@@ -2199,9 +2185,26 @@ impl HomeView {
         )
     }
 
-    /// Line count of each list row: a session row plus its display-only subagent lines.
-    pub(super) fn list_row_heights(&self, list_len: usize) -> Vec<usize> {
-        self.flat_items[..list_len]
+    /// The scroll window over `rows` of `flat_items` in a region `height` lines tall, and each
+    /// row's line count. A cursor outside `rows` is clamped into them.
+    pub(super) fn region_scroll(
+        &self,
+        rows: std::ops::Range<usize>,
+        height: usize,
+    ) -> (crate::tui::components::scroll::ScrollLayout, Vec<usize>) {
+        let cursor = self
+            .cursor
+            .saturating_sub(rows.start)
+            .min(rows.len().saturating_sub(1));
+        let heights = self.row_heights(rows);
+        let scroll =
+            crate::tui::components::scroll::calculate_weighted_scroll(&heights, cursor, height);
+        (scroll, heights)
+    }
+
+    /// Line count of each of `rows`: a session row plus its display-only subagent lines.
+    fn row_heights(&self, rows: std::ops::Range<usize>) -> Vec<usize> {
+        self.flat_items[rows]
             .iter()
             .map(|item| match item {
                 Item::Session { id, .. } => {
@@ -2375,6 +2378,19 @@ impl HomeView {
                     .fg(if *failed { theme.error } else { theme.group })
                     .bold(),
             ),
+            Item::PluginPage { page, .. } => (
+                if page.is_home_terminal() {
+                    ICON_HOME_TERMINAL
+                } else {
+                    ICON_PLUGIN_PAGE
+                },
+                Cow::Borrowed(page.title.as_str()),
+                Style::default().fg(if page.state == TerminalPageState::NeedsApproval {
+                    theme.dimmed
+                } else {
+                    theme.text
+                }),
+            ),
             Item::Session { id, .. } => {
                 if let Some(inst) = self.get_instance(id) {
                     // Each view mode contributes only the live-state glyph and color for
@@ -2411,37 +2427,11 @@ impl HomeView {
                                     Status::Creating => spinner_starting(&inst.created_at),
                                 }
                             };
-                            // Unread paints only on resting rows (Idle/Unknown); a
-                            // live status keeps its own color and spinner. Sunk rows
-                            // (archived/snoozed) never paint it, since the user
-                            // dismissed them; the flag stays on disk and comes back on
-                            // restore. Snooze is checked in every sort mode here, not
-                            // just Attention, so a snoozed unread row still drops the
-                            // dot (#2571).
-                            let unread_resting = crate::session::unread_enabled()
-                                && inst.is_unread()
-                                && !inst.is_archived()
-                                && !inst.is_ignored()
-                                && !inst.is_snoozed()
-                                && matches!(inst.status, Status::Idle | Status::Unknown);
-                            let color = if is_shown_dormant && !unread_resting {
-                                theme.dormant()
+                            let unread_resting = inst.shows_unread();
+                            let color = if unread_resting {
+                                theme.unread
                             } else {
-                                match inst.status {
-                                    Status::Running => theme.running,
-                                    Status::Waiting => theme.waiting,
-                                    Status::Idle if unread_resting => theme.unread,
-                                    Status::Idle => {
-                                        theme.idle_color_at_age(idle_age, self.idle_decay_window)
-                                    }
-                                    Status::Unknown if unread_resting => theme.unread,
-                                    Status::Unknown => theme.waiting,
-                                    Status::Stopped => theme.dimmed,
-                                    Status::Error => theme.error,
-                                    Status::Starting => theme.dimmed,
-                                    Status::Deleting => theme.waiting,
-                                    Status::Creating => theme.accent,
-                                }
+                                StatusColor::of(inst, self.idle_decay_window).on(theme)
                             };
                             let mut modifier = ratatui::style::Modifier::empty();
                             if unread_resting {
@@ -2553,6 +2543,10 @@ impl HomeView {
         } else {
             style
         };
+        if matches!(item, Item::PluginPage { page, .. } if page.state != TerminalPageState::NeedsApproval)
+        {
+            icon_style = icon_style.fg(theme.accent);
+        }
         if is_match {
             icon_style = icon_style.add_modifier(ratatui::style::Modifier::BOLD);
             text_style = text_style.add_modifier(ratatui::style::Modifier::BOLD);
@@ -2631,12 +2625,34 @@ impl HomeView {
         let room = (list_width as usize).saturating_sub(prefix_width);
         let text_width = rendered_width(&text);
 
+        if let Item::PluginPage { page, count } = item {
+            // The name gives way, so the count or state always shows.
+            let (note, note_style) = super::plugin_pages::row_note(page.state, *count, theme);
+            let note_room = rendered_width(&note) + LAST_ACTIVITY_RIGHT_MARGIN;
+            let title = truncate_to_width(&text, room.saturating_sub(note_room + 1));
+            let gap = room.saturating_sub(rendered_width(&title) + note_room);
+            line_spans.push(Span::styled(title, text_style));
+            line_spans.push(Span::raw(" ".repeat(gap)));
+            line_spans.push(Span::styled(
+                note,
+                if is_selected {
+                    selected_row_style(note_style, theme)
+                } else {
+                    note_style
+                },
+            ));
+            return Line::from(line_spans);
+        }
+
         let Some((id, inst)) = inst else {
             line_spans.push(Span::styled(truncate_to_width(&text, room), text_style));
             return Line::from(line_spans);
         };
 
-        let show_structured = inst.is_structured() && self.show_structured_badge;
+        let unused_badge = self.is_marked_unused(id).then_some(" unused");
+        // A list of the usual width has no room for both.
+        let show_structured =
+            inst.is_structured() && self.show_structured_badge && unused_badge.is_none();
         let badge_text: Option<&'static str> =
             if self.view_mode == ViewMode::Terminal && inst.is_sandboxed() {
                 Some(match self.get_terminal_mode(id) {
@@ -2656,7 +2672,8 @@ impl HomeView {
         let setup_badge = inst.created_without_setup.then_some(" [no setup]");
         let badge_width = badge_text.map_or(0, |s| s.len())
             + terminal_badge.as_ref().map_or(0, |s| s.len())
-            + setup_badge.map_or(0, |s| s.len());
+            + setup_badge.map_or(0, |s| s.len())
+            + unused_badge.map_or(0, |s| s.len());
         let age = if self.show_activity_age {
             row_age(inst)
         } else {
@@ -2740,6 +2757,17 @@ impl HomeView {
         }
         if let Some(badge) = badge_text {
             let badge_style = Style::default().fg(theme.sandbox);
+            line_spans.push(Span::styled(
+                badge,
+                if is_selected {
+                    selected_row_style(badge_style, theme)
+                } else {
+                    badge_style
+                },
+            ));
+        }
+        if let Some(badge) = unused_badge {
+            let badge_style = Style::default().fg(theme.dimmed);
             line_spans.push(Span::styled(
                 badge,
                 if is_selected {
@@ -2872,7 +2900,7 @@ impl HomeView {
     pub(super) fn list_row_layout(&self, list_len: usize, visible_height: usize) -> ListRowLayout {
         use crate::tui::components::scroll::calculate_weighted_scroll;
         let cursor = self.cursor.min(list_len.saturating_sub(1));
-        let mut heights = self.list_row_heights(list_len);
+        let mut heights = self.row_heights(0..list_len);
         let live_idx = self
             .live_send
             .as_ref()
@@ -2927,7 +2955,17 @@ impl HomeView {
         if let Some(state) = &self.live_send {
             return Some(state.tmux_name.clone());
         }
-        let id = self.selected_session.as_ref()?;
+        if let Some(page) = self.plugin_page_at_cursor() {
+            // On another tmux server than the Daemon's, the name can be another shell's.
+            let same_tmux =
+                !page.is_home_terminal() || self.session_feed.native_interaction_available();
+            return page.tmux_session.clone().filter(|_| same_tmux);
+        }
+        self.pane_tmux_name(self.selected_session.as_deref()?)
+    }
+
+    /// The tmux session the current view mode shows for `id`.
+    pub(super) fn pane_tmux_name(&self, id: &str) -> Option<String> {
         let inst = self.get_instance(id)?;
         let name = match &self.view_mode {
             ViewMode::Structured => {
@@ -3037,8 +3075,8 @@ impl HomeView {
         worker.set_forward_empty(forward_empty);
     }
 
-    /// Paint the unfocused split half and its divider. Touches no preview geometry, so
-    /// mouse, scroll and selection keep describing the focused half.
+    /// Paint the unfocused split half and its divider. Its geometry goes to
+    /// `split_passive_view` alone, so scroll and selection keep describing the focused half.
     fn render_split_passive_half(
         &mut self,
         frame: &mut Frame,
@@ -3150,6 +3188,12 @@ impl HomeView {
                 &super::bindings::label(ActionId::Activate, self.strict_hotkeys),
             );
         }
+        self.split_passive_view = crate::tui::home::PreviewTextView {
+            pane: output,
+            first_line: preview::compute_scroll(parsed_lines, output.height as usize, scroll_offset)
+                as usize,
+            total_lines: parsed_lines,
+        };
         frame.buffer_mut().set_style(
             rect,
             Style::default().add_modifier(ratatui::style::Modifier::DIM),
@@ -3261,8 +3305,13 @@ impl HomeView {
             .as_ref()
             .and_then(live_send::LiveSendWorker::pinned_identity)
             .filter(|_| live);
+        let receipt = self
+            .live_send_worker
+            .as_ref()
+            .and_then(live_send::LiveSendWorker::input_receipt)
+            .filter(|_| live && pinned.is_none());
         let retargeted = self.preview_capture_worker.as_mut().is_some_and(|worker| {
-            worker.set_target(desired.as_deref().unwrap_or_default(), pinned)
+            worker.set_bound_target(desired.as_deref().unwrap_or_default(), pinned, receipt)
         });
         if retargeted || self.preview_capture_target != desired {
             let terminal_mode = if matches!(&self.view_mode, ViewMode::Terminal) {
@@ -3280,7 +3329,9 @@ impl HomeView {
             } else {
                 TerminalMode::Host
             };
+            let on_page = self.plugin_page_at_cursor().is_some();
             let cache = match &self.view_mode {
+                _ if on_page => &mut self.plugin_page_cache,
                 ViewMode::Structured => &mut self.preview_cache,
                 ViewMode::Tool(_) => &mut self.tool_preview_cache,
                 ViewMode::Terminal => match terminal_mode {
@@ -3327,7 +3378,7 @@ impl HomeView {
         height: u16,
         select: fn(&mut Self) -> &mut super::PreviewCache,
     ) {
-        let Some(id) = self.selected_session.clone() else {
+        let Some(id) = self.preview_owner() else {
             return;
         };
         // Drop a cache documenting a different pane than the one displayed: only worker
@@ -3373,7 +3424,7 @@ impl HomeView {
         }
         if frozen
             && !frame.invalidates_cache
-            && !(self.live_pinned_pane().is_some() && frame.content.is_empty())
+            && !(worker.is_bound_target() && frame.content.is_empty())
         {
             // While frozen, a routine fresh frame would shift the held content out from
             // under the reader, so apply only when the held snapshot cannot cover the read
@@ -3403,7 +3454,8 @@ impl HomeView {
         // into the cache without copying its content.
         let frame_budget = frame.budget;
         let content_is_empty = frame.content.is_empty();
-        let captured_lines = select(self).store_capture(
+        let cache = select(self);
+        let captured_lines = cache.store_capture(
             frame.content,
             id,
             frame.target,
@@ -3411,6 +3463,7 @@ impl HomeView {
             (width, height),
             frame.cursor,
         );
+        cache.input_receipt = frame.input_receipt;
 
         if invalidates_cache {
             return;
@@ -3488,10 +3541,9 @@ impl HomeView {
             .passive_pane_synced
             .iter()
             .filter(|(id, synced)| {
-                let Some(inst) = self.get_instance(id) else {
+                let Some(name) = self.passive_tmux_name(id) else {
                     return false;
                 };
-                let name = crate::tmux::Session::resolve_name_for_display(id, &inst.title);
                 match crate::tmux::observed_window_size_from_cache(&name) {
                     Some((observed, at)) => passive_synced_contradicted(synced, observed, at),
                     None => false,
@@ -3581,7 +3633,10 @@ impl HomeView {
             self.preview_wake.notify_one();
             return;
         }
-        let live_session = self.live_send.as_ref().map(|live| live.session_id.clone());
+        let live_session = self
+            .live_send
+            .as_ref()
+            .and_then(|live| live.session_id.clone());
         let selected = self.selected_session.clone();
         for (id, cols, rows) in wants {
             if Some(id.as_str()) == exclude || Some(id.as_str()) == live_session.as_deref() {
@@ -3626,13 +3681,76 @@ impl HomeView {
         }
     }
 
-    pub(super) fn refresh_preview_cache_if_needed(&mut self, width: u16, height: u16) {
-        // Forward an agent's OSC 52 copy to the host clipboard (#2420): the VT reader
-        // extracts it from the raw pane stream, the capture worker relays it here, and
-        // `copy_to_clipboard` delivers it as drag-select copies do. Applied on the render
-        // thread so the re-emitted escape can't interleave with a frame flush. Drained
-        // unconditionally but gated at the forward, so a copy arriving while the setting
-        // is off is discarded rather than parked to clobber the clipboard later.
+    /// Outside live-send nothing keeps the pane sized to the preview: a full-screen program
+    /// stays at the size of whatever terminal it was last attached from, so the
+    /// bottom-anchored capture clips its top rows. Resize the detached pane to the output
+    /// geometry for a WYSIWYG preview, deduped per (key, w, h) so the 250ms poll doesn't
+    /// SIGWINCH-storm the program. The dedup is invalidated on attach and on live enter/exit,
+    /// where the real window size changes. `key` is as in [`Self::passive_tmux_name`].
+    fn sync_passive_pane(&mut self, key: String, width: u16, height: u16) {
+        if self.live_send.is_some() || width == 0 || height == 0 {
+            return;
+        }
+        let want = (key, width, height);
+        let synced = self
+            .passive_pane_synced
+            .get(&want.0)
+            .map(|s| (want.0.clone(), s.cols, s.rows));
+        match passive_resize_step(&want, synced.as_ref(), self.preview_pane_pending.as_ref()) {
+            PassiveResizeStep::InSync => {
+                crate::tmux::cancel_pending_passive_resize(&want.0);
+                self.passive_pane_queued.remove(&want.0);
+                self.preview_pane_pending = None;
+            }
+            PassiveResizeStep::Arm => {
+                self.preview_pane_pending = Some(want);
+                // Nudge the event loop so the confirming refresh isn't left to
+                // the next natural wake: an idle home view can go ~5s between
+                // draws, and the debounce would hold a real resize that long. On
+                // the nudged frame a genuine change fires and a one-frame toast
+                // transient lands back InSync without touching tmux.
+                self.preview_wake.notify_one();
+            }
+            PassiveResizeStep::Fire => {
+                // The tmux work runs on the resize worker, never paint, and
+                // re-runs the attach, size-owner and existence gates. The pending
+                // slot stays armed until completion adopts the dedup, so a session
+                // that does not exist yet retries once started.
+                if let Some(session_name) = self.passive_tmux_name(&want.0) {
+                    crate::tmux::queue_passive_resize(crate::tmux::PassiveResizeIntent {
+                        session_id: want.0.clone(),
+                        session_name,
+                        cols: want.1,
+                        rows: want.2,
+                        // The user is viewing this pane; its
+                        // resize goes ahead of queued fleet work.
+                        priority: true,
+                    });
+                    self.passive_pane_queued.insert(want.0, (want.1, want.2));
+                }
+            }
+        }
+    }
+
+    /// The tmux session a passive-resize key stands for: a session's ID, or the tmux name of a
+    /// plugin page's view or of the home terminal, which belong to no session.
+    fn passive_tmux_name(&self, key: &str) -> Option<String> {
+        match self.get_instance(key) {
+            Some(inst) => Some(crate::tmux::Session::resolve_name_for_display(
+                key,
+                &inst.title,
+            )),
+            None => [crate::tmux::PAGE_PREFIX, crate::tmux::HOME_TERMINAL_PREFIX]
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+                .then(|| key.to_owned()),
+        }
+    }
+
+    /// Forward the shown program's OSC 52 copy to the host clipboard (#2420). Called on the render
+    /// thread, so the re-emitted escape can't interleave with a frame flush. A copy that arrives
+    /// while the setting is off is dropped, not kept to clobber the clipboard later.
+    fn forward_clipboard(&self) {
         if let Some(text) = self
             .preview_capture_worker
             .as_ref()
@@ -3642,69 +3760,19 @@ impl HomeView {
                 crate::tui::clipboard::copy_to_clipboard(&text);
             }
         }
+    }
+
+    pub(super) fn refresh_preview_cache_if_needed(&mut self, width: u16, height: u16) {
+        self.forward_clipboard();
         // LiveCaptureWorker is the only capture source and runs off paint, so the
         // preview_apply_us metric covers moving the newest frame into the cache, not tmux
         // capture latency.
-        let in_live = self.live_send.is_some();
         // Passive completions were adopted by `reconcile_passive_fleet` earlier this
         // frame, so the live-dedup invalidation for a resize that raced live entry is
         // already in place for the sizing below.
         self.resize_live_pane_if_target(live_send::LiveSendTarget::Agent, width, height);
-        // Outside live-send nothing keeps the agent's pane sized to the preview: a
-        // full-screen agent stays at the size of whatever terminal it was last attached
-        // from, so the bottom-anchored capture clips its top rows. Resize the detached
-        // pane to the output geometry for a WYSIWYG preview, deduped per (session, w, h)
-        // so the 250ms poll doesn't SIGWINCH-storm the agent. The dedup is invalidated on
-        // attach and on live enter/exit, where the real window size changes.
-        if !in_live && width > 0 && height > 0 {
-            if let Some(id) = self.selected_session.clone() {
-                let want = (id, width, height);
-                let synced = self
-                    .passive_pane_synced
-                    .get(&want.0)
-                    .map(|s| (want.0.clone(), s.cols, s.rows));
-                match passive_resize_step(
-                    &want,
-                    synced.as_ref(),
-                    self.preview_pane_pending.as_ref(),
-                ) {
-                    PassiveResizeStep::InSync => {
-                        crate::tmux::cancel_pending_passive_resize(&want.0);
-                        self.passive_pane_queued.remove(&want.0);
-                        self.preview_pane_pending = None;
-                    }
-                    PassiveResizeStep::Arm => {
-                        self.preview_pane_pending = Some(want);
-                        // Nudge the event loop so the confirming refresh isn't left to
-                        // the next natural wake: an idle home view can go ~5s between
-                        // draws, and the debounce would hold a real resize that long. On
-                        // the nudged frame a genuine change fires and a one-frame toast
-                        // transient lands back InSync without touching tmux.
-                        self.preview_wake.notify_one();
-                    }
-                    PassiveResizeStep::Fire => {
-                        // The tmux work runs on the resize worker, never paint, and
-                        // re-runs the attach, size-owner and existence gates. The pending
-                        // slot stays armed until completion adopts the dedup, so a session
-                        // that does not exist yet retries once started.
-                        if let Some(inst) = self.get_instance(&want.0) {
-                            crate::tmux::queue_passive_resize(crate::tmux::PassiveResizeIntent {
-                                session_id: want.0.clone(),
-                                session_name: crate::tmux::Session::resolve_name_for_display(
-                                    &want.0,
-                                    &inst.title,
-                                ),
-                                cols: want.1,
-                                rows: want.2,
-                                // The user is viewing this session; its
-                                // resize goes ahead of queued fleet work.
-                                priority: true,
-                            });
-                            self.passive_pane_queued.insert(want.0, (want.1, want.2));
-                        }
-                    }
-                }
-            }
+        if let Some(id) = self.selected_session.clone() {
+            self.sync_passive_pane(id, width, height);
         }
 
         // The capture worker is the only capture source; with nothing new the cache keeps
@@ -3771,6 +3839,7 @@ impl HomeView {
     /// indicator and the drag-select copy so they read what the renderer painted.
     pub(super) fn active_preview_cache(&self) -> &super::PreviewCache {
         match &self.view_mode {
+            _ if self.plugin_page_at_cursor().is_some() => &self.plugin_page_cache,
             ViewMode::Structured => &self.preview_cache,
             ViewMode::Tool(_) => &self.tool_preview_cache,
             ViewMode::Terminal => {
@@ -3797,11 +3866,14 @@ impl HomeView {
     pub(super) fn active_preview_cursor(&self) -> Option<crate::tmux::PaneCursor> {
         let cache = self.active_preview_cache();
         let target = cache.capture_target.as_deref()?;
-        if self
-            .live_pinned_pane()
-            .or(self.preview_capture_target.as_deref())
-            != Some(target)
-        {
+        let bound = self.live_send_worker.as_ref().and_then(|worker| {
+            worker.pinned_pane().or_else(|| {
+                worker
+                    .input_receipt()
+                    .map(|receipt| receipt.identity.pane_id.as_str())
+            })
+        });
+        if bound.or(self.preview_capture_target.as_deref()) != Some(target) {
             return None;
         }
         let worker = self.preview_capture_worker.as_ref()?;
@@ -3928,8 +4000,169 @@ impl HomeView {
         );
     }
 
+    /// The view on screen, unless it is the agent's.
+    fn preview_view_label(&self) -> Option<String> {
+        match &self.view_mode {
+            ViewMode::Structured => None,
+            ViewMode::Terminal => Some("terminal".to_owned()),
+            ViewMode::Tool(name) => Some(name.clone()),
+        }
+    }
+
+    /// The preview's title: the session with its status icon, plus the view.
+    fn preview_title(
+        &self,
+        inst: &crate::session::Instance,
+        title_color: Color,
+        theme: &Theme,
+    ) -> Line<'static> {
+        let idle_age = inst.idle_age();
+        let is_fresh_idle = matches!(idle_age, Some(age) if age < self.idle_decay_window);
+        let status_color = StatusColor::of(inst, self.idle_decay_window).on(theme);
+        // An archived/trashed row is parked and its body renders the
+        // placeholder, so force the title icon to the stopped glyph:
+        // a stale pre-poll status could otherwise show a live spinner.
+        // Error/Deleting are live delete-op states and keep their icon.
+        let (icon, icon_color) = if (inst.is_archived() || inst.is_trashed())
+            && !matches!(inst.status, Status::Error | Status::Deleting)
+        {
+            (ICON_STOPPED, theme.dimmed)
+        } else if inst.is_shown_dormant() {
+            (ICON_DORMANT, status_color)
+        } else {
+            let icon = match inst.status {
+                Status::Running => spinner_running(&inst.created_at),
+                Status::Waiting => spinner_waiting(&inst.created_at),
+                Status::Idle if is_fresh_idle => {
+                    spinner_idle_fresh(&inst.created_at, inst.idle_entered_at)
+                }
+                Status::Idle => ICON_IDLE,
+                Status::Unknown => ICON_UNKNOWN,
+                Status::Stopped => ICON_STOPPED,
+                Status::Error => ICON_ERROR,
+                Status::Starting => spinner_starting(&inst.created_at),
+                Status::Deleting => ICON_DELETING,
+                Status::Creating => spinner_starting(&inst.created_at),
+            };
+            (icon, status_color)
+        };
+        let mut spans = vec![
+            Span::raw(" "),
+            Span::styled(icon, Style::default().fg(icon_color)),
+            Span::raw(" "),
+            Span::styled(inst.title.clone(), Style::default().fg(title_color).bold()),
+        ];
+        if let Some(view) = self.preview_view_label() {
+            spans.push(Span::styled(
+                format!(" \u{00b7} {view}"),
+                Style::default().fg(title_color),
+            ));
+        }
+        spans.push(Span::raw(" "));
+        Line::from(spans)
+    }
+
+    /// Paint the row under the pointer instead of the selected Session. The geometry that
+    /// clicks, scrolling and selection read keeps describing the selected one.
+    fn render_hover_preview(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) -> bool {
+        let Some(id) = self.hover_preview_session() else {
+            return false;
+        };
+        let Some((title, body, info_height)) = self.get_instance(&id).map(|inst| {
+            (
+                self.preview_title(inst, theme.title, theme),
+                self.hover_preview_body(inst),
+                match self.view_mode {
+                    ViewMode::Structured => preview::agent_info_height(inst),
+                    ViewMode::Terminal | ViewMode::Tool(_) => preview::terminal_info_height(inst),
+                },
+            )
+        }) else {
+            return false;
+        };
+        let compact = responsive::is_narrow(area.width, self.narrow_breakpoint);
+        let mut block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme.border))
+            .padding(Padding::horizontal(1));
+        const HINT: &str = " pointer preview ";
+        if title.width() + HINT.len() + 3 <= area.width as usize {
+            let hint = Span::styled(HINT, Style::default().fg(theme.dimmed).italic());
+            block = block.title_top(Line::from(hint).right_aligned());
+        }
+        let inner = block.inner(area);
+        frame.render_widget(block.title(title), area);
+
+        let pane = match body {
+            HoverBody::Pane(pane) => pane,
+            HoverBody::Note(heading, body) => {
+                self.stop_hover_capture();
+                render_placeholder(
+                    frame,
+                    inner,
+                    theme,
+                    Placeholder {
+                        heading,
+                        body: body.into(),
+                        inst: None,
+                        hint: None,
+                        wrap: true,
+                    },
+                );
+                return true;
+            }
+        };
+        let show_info = self.show_preview_info;
+        let output = preview::PreviewLayout::compute(inner, compact, show_info, info_height).output;
+        self.refresh_hover_capture(&id, &pane, output);
+        let Some(inst) = self.get_instance(&id) else {
+            return true;
+        };
+        let cache = &self.hover_preview.cache;
+        let lines = cache
+            .parsed_text
+            .as_ref()
+            .map_or(0, |text| text.lines.len());
+        let scroll = passive_capture_scroll_offset(lines, output.height as usize, cache.cursor);
+        let cached = CachedPreview::new(cache.parsed_text.as_ref(), cache.is_pending_for(&id));
+        if matches!(self.view_mode, ViewMode::Structured) {
+            Preview::render_with_cache(
+                frame,
+                inner,
+                inst,
+                cached,
+                scroll,
+                theme,
+                self.idle_decay_window,
+                compact,
+                show_info,
+            );
+        } else {
+            Preview::render_terminal_preview(
+                frame,
+                inner,
+                inst,
+                self.auxiliary_presence_for_view(inst),
+                cached,
+                scroll,
+                theme,
+                compact,
+                show_info,
+                &super::bindings::label(ActionId::Activate, self.strict_hotkeys),
+            );
+        }
+        true
+    }
+
     /// Paint the preview and refresh geometry used by selection and live-send.
     fn render_preview(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        self.split_passive_view = Default::default();
+        self.drawn_preview = None;
+        if self.render_hover_preview(frame, area, theme) {
+            return;
+        }
+        self.drawn_preview = Some(self.preview_view());
         self.structured_transcript_painted = false;
         if self.system_health_open {
             self.preview_outer_area = area;
@@ -3946,7 +4179,9 @@ impl HomeView {
             );
             return;
         }
-        if self.render_suggestions_pane(frame, area, theme) {
+        if self.render_suggestions_pane(frame, area, theme)
+            || self.render_plugin_page(frame, area, theme)
+        {
             return;
         }
         let compact = responsive::is_narrow(area.width, self.narrow_breakpoint);
@@ -3992,67 +4227,13 @@ impl HomeView {
 
         // The title names the selected session with its status icon, plus the view when it
         // isn't the agent's; with no session selected, just the view.
-        let view_label = match &self.view_mode {
-            ViewMode::Structured => None,
-            ViewMode::Terminal => Some("terminal".to_owned()),
-            ViewMode::Tool(name) => Some(name.clone()),
-        };
         let mut session_title: Option<Line> = self
             .selected_session
             .as_ref()
             .and_then(|id| self.get_instance(id))
-            .map(|inst| {
-                let idle_age = inst.idle_age();
-                let is_fresh_idle = matches!(idle_age, Some(age) if age < self.idle_decay_window);
-                // An archived/trashed row is parked and its body renders the
-                // placeholder, so force the title icon to the stopped glyph:
-                // a stale pre-poll status could otherwise show a live spinner.
-                // Error/Deleting are live delete-op states and keep their icon.
-                let (icon, icon_color) = if (inst.is_archived() || inst.is_trashed())
-                    && !matches!(inst.status, Status::Error | Status::Deleting)
-                {
-                    (ICON_STOPPED, theme.dimmed)
-                } else if inst.is_shown_dormant() {
-                    // Dormant (idle-reaped, resumable) structured worker;
-                    // distinct glyph + dim amber. See #2250.
-                    (ICON_DORMANT, theme.dormant())
-                } else {
-                    match inst.status {
-                        Status::Running => (spinner_running(&inst.created_at), theme.running),
-                        Status::Waiting => (spinner_waiting(&inst.created_at), theme.waiting),
-                        Status::Idle if is_fresh_idle => (
-                            spinner_idle_fresh(&inst.created_at, inst.idle_entered_at),
-                            theme.idle_color_at_age(idle_age, self.idle_decay_window),
-                        ),
-                        Status::Idle => (
-                            ICON_IDLE,
-                            theme.idle_color_at_age(idle_age, self.idle_decay_window),
-                        ),
-                        Status::Unknown => (ICON_UNKNOWN, theme.waiting),
-                        Status::Stopped => (ICON_STOPPED, theme.dimmed),
-                        Status::Error => (ICON_ERROR, theme.error),
-                        Status::Starting => (spinner_starting(&inst.created_at), theme.dimmed),
-                        Status::Deleting => (ICON_DELETING, theme.waiting),
-                        Status::Creating => (spinner_starting(&inst.created_at), theme.accent),
-                    }
-                };
-                let mut spans = vec![
-                    Span::raw(" "),
-                    Span::styled(icon, Style::default().fg(icon_color)),
-                    Span::raw(" "),
-                    Span::styled(inst.title.clone(), Style::default().fg(title_color).bold()),
-                ];
-                if let Some(view) = &view_label {
-                    spans.push(Span::styled(
-                        format!(" \u{00b7} {view}"),
-                        Style::default().fg(title_color),
-                    ));
-                }
-                spans.push(Span::raw(" "));
-                Line::from(spans)
-            })
+            .map(|inst| self.preview_title(inst, title_color, theme))
             .or_else(|| {
-                view_label
+                self.preview_view_label()
                     .map(|view| Line::styled(format!(" {view} "), Style::default().fg(title_color)))
             });
         if let Some(line) = session_title.as_mut() {
@@ -4564,6 +4745,89 @@ impl HomeView {
         // painted. `preview_selection` is populated only during a live drag or a
         // finalized highlight, so this is otherwise a no-op.
         self.paint_preview_selection(frame, theme);
+    }
+
+    /// The preview of a plugin row: its view while the program runs, else what starts it. False
+    /// when the cursor is elsewhere.
+    fn render_plugin_page(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) -> bool {
+        let Some(page) = self.plugin_page_at_cursor().cloned() else {
+            return false;
+        };
+        if self.plugin_page_cache.session_id != self.preview_owner() {
+            self.plugin_page_cache = super::PreviewCache::default();
+            self.preview_scroll_offset = 0;
+            self.clear_preview_selection();
+        }
+        let color = if self.live_send.is_some() {
+            theme.accent
+        } else {
+            theme.terminal_border
+        };
+        let title = Line::styled(format!(" {} ", page.title), Style::default().fg(color));
+        let mut block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(color))
+            .padding(Padding::horizontal(1))
+            .title(title.bold());
+        let inner = block.inner(area);
+        let (width, height) = (inner.width, inner.height);
+        if let Some(indicator) = format_scroll_indicator(
+            self.active_captured_lines(),
+            height as usize,
+            self.preview_scroll_offset,
+        ) {
+            let style = Style::default().fg(theme.dimmed).italic();
+            block = block.title_top(Line::styled(indicator, style).right_aligned());
+        }
+        frame.render_widget(block, area);
+        self.preview_outer_area = area;
+        self.preview_area = inner;
+        self.preview_pane_area = inner;
+        self.preview_visible_rows = height as usize;
+        self.preview_text_view = crate::tui::home::PreviewTextView::default();
+        self.diff_area = Rect::default();
+
+        let running = self.displayed_pane_tmux_name();
+        self.sync_split_capture_worker(None);
+        self.sync_preview_capture_worker(running.clone());
+        let Some(tmux_name) = running else {
+            let hint = Paragraph::new(self.plugin_view_hint(&page))
+                .style(Style::default().fg(theme.dimmed))
+                .alignment(Alignment::Center);
+            frame.render_widget(hint, inner);
+            return true;
+        };
+        self.adopt_passive_resize_completions();
+        if self.active_tui_count <= 1 {
+            self.invalidate_externally_resized_panes();
+        }
+        match self.live_send.as_ref().map(|state| state.target.clone()) {
+            Some(target) => self.resize_live_pane_if_target(target, width, height),
+            None => self.sync_passive_pane(tmux_name, width, height),
+        }
+        self.forward_clipboard();
+        self.apply_worker_capture(width, height, |s| &mut s.plugin_page_cache);
+        self.plugin_page_cache.ensure_parsed();
+        if let Some(text) = &self.plugin_page_cache.parsed_text {
+            let lines = text.lines.len();
+            preview::render_scrolled_output(
+                frame,
+                inner,
+                text,
+                lines,
+                height as usize,
+                self.preview_scroll_offset,
+                Style::default().fg(theme.text),
+            );
+            self.set_preview_text_view(inner, lines);
+        }
+        if let Some(pos) = self.live_preview_cursor_pos() {
+            frame.set_cursor_position(pos);
+        }
+        self.paint_preview_links(frame.buffer_mut());
+        self.paint_preview_selection(frame, theme);
+        true
     }
 
     /// Underline the hyperlink spans on the visible preview rows: the host terminal
@@ -5121,13 +5385,16 @@ impl HomeView {
                     } else {
                         "b hide sidebar"
                     };
-                    let swap_cmd = match state.target {
+                    let session_cmds = match state.target {
                         live_send::LiveSendTarget::Terminal
-                        | live_send::LiveSendTarget::ContainerTerminal => "t agent",
-                        _ => "t terminal",
+                        | live_send::LiveSendTarget::ContainerTerminal => {
+                            " \u{00b7} t agent \u{00b7} | split"
+                        }
+                        live_send::LiveSendTarget::Page(_) => "",
+                        _ => " \u{00b7} t terminal \u{00b7} | split",
                     };
                     let menu = format!(
-                        "  {lead}:  k palette \u{00b7} {sidebar_cmd} \u{00b7} {swap_cmd} \u{00b7} | split \u{00b7} q exit "
+                        "  {lead}:  k palette \u{00b7} {sidebar_cmd}{session_cmds} \u{00b7} q exit "
                     );
                     let menu_budget = (area.width as usize)
                         .saturating_sub(unicode_width::UnicodeWidthStr::width(chip));
@@ -5180,10 +5447,10 @@ impl HomeView {
             };
             // The Ctrl+C reminder sits just before the exit chord so it reads as
             // "Ctrl+C sent to agent · <chord> to exit". Empty outside the flash window.
-            let flash = if flash_ctrl_c {
-                "Ctrl+C sent to agent \u{00b7} "
-            } else {
-                ""
+            let flash = match state.target {
+                _ if !flash_ctrl_c => "",
+                live_send::LiveSendTarget::Page(_) => "Ctrl+C sent to plugin \u{00b7} ",
+                _ => "Ctrl+C sent to agent \u{00b7} ",
             };
             let badge = self.hidden_pull_badge(theme);
             let kept_width = badge.as_ref().map_or(0, |badge| 2 + badge.width())
@@ -5344,13 +5611,10 @@ impl HomeView {
                 }
             }
 
-            // On a session row Enter and Tab are complements: `default_attach_mode` routes
-            // Enter to live-send or tmux attach and Tab does the other, so both labels resolve
-            // here and can never advertise the same action. Acp rows ignore the setting and
-            // keep the plain "Attach" label. The Suggested row takes both keys into its pane,
-            // so it advertises only Enter and the hints never repeat a label. Mirrors
-            // `HelpOverlay`'s wording.
-            let on_suggested = self.on_suggested_row();
+            // A structured view keeps the plain "Attach" label. Mirrors `HelpOverlay`'s wording.
+            // The Suggested row and a plugin row open with both keys, so they advertise only
+            // Enter. Neither is a session: view, tool and group keys do not apply.
+            let no_session_keys = self.on_suggested_row() || self.plugin_page_at_cursor().is_some();
             let (enter_action_text, tab_action_text) = match self.flat_items.get(self.cursor) {
                 Some(Item::Group {
                     collapsed: true, ..
@@ -5359,21 +5623,20 @@ impl HomeView {
                     collapsed: false, ..
                 }) => (Some("Collapse"), None),
                 Some(Item::Session { id, .. }) => {
-                    if self
-                        .get_instance(id)
-                        .is_some_and(|inst| inst.is_structured())
-                    {
+                    if self.structured_view_selected(id) {
                         (Some("Attach"), None)
-                    } else if matches!(
-                        self.default_attach_mode(id),
-                        Some(crate::session::AttachMode::LiveSend)
-                    ) {
-                        (Some("Live"), Some("Attach"))
                     } else {
-                        (Some("Attach"), Some("Live"))
+                        (Some("Live"), Some("Attach"))
                     }
                 }
                 Some(Item::Suggested { .. }) => (Some("Browse"), None),
+                Some(Item::PluginPage { page, .. }) => {
+                    if page.state == TerminalPageState::NeedsApproval {
+                        (Some("Review"), None)
+                    } else {
+                        (Some("Live"), Some("Attach"))
+                    }
+                }
                 None => (None, None),
             };
             // After another window took live control: its status, then the key that takes
@@ -5381,9 +5644,13 @@ impl HomeView {
             let takeover = self
                 .live_takeover
                 .as_ref()
-                .filter(|taken| self.selected_session.as_deref() == Some(taken.session_id.as_str()))
+                .filter(|taken| match &taken.session_id {
+                    Some(_) => self.selected_session == taken.session_id,
+                    None => self.displayed_pane_tmux_name().as_ref() == Some(&taken.tmux_name),
+                })
                 .map(|taken| taken.taker);
-            let live_key = takeover.and_then(|taker| {
+            let mut taken_back = false;
+            if let Some(taker) = takeover {
                 groups.push((
                     0,
                     None,
@@ -5392,31 +5659,26 @@ impl HomeView {
                         Style::default().fg(theme.text).bold(),
                     )],
                 ));
-                // No key hint where neither key enters live mode; the row's hints stay.
-                let (click, key) = match self.live_key(self.selected_session.as_deref()?)? {
-                    live_send::LiveKey::Tab => (
-                        ktab,
-                        super::bindings::label(ActionId::ActivateAlt, strict).replace("Ctrl+", "^"),
-                    ),
-                    live_send::LiveKey::Enter => (kenter, enter_label.clone()),
-                };
-                click?;
-                groups.push((0, click, mk(&key, "take control")));
-                Some(click)
-            });
+                // No key hint on a structured row, which has no live mode; the row's hints stay.
+                taken_back = kenter.is_some()
+                    && self
+                        .selected_session
+                        .as_deref()
+                        .is_none_or(|id| !self.structured_view_selected(id));
+                if taken_back {
+                    groups.push((0, kenter, mk(&enter_label, "take control")));
+                }
+            }
             if let (Some(enter_action_text), Some(_)) = (enter_action_text, kenter) {
-                if live_key != Some(kenter) {
+                if !taken_back {
                     groups.push((0, kenter, mk(&enter_label, enter_action_text)));
                 }
             }
             if let (Some(tab_action_text), Some(_)) = (tab_action_text, ktab) {
-                if live_key != Some(ktab) {
-                    groups.push((2, ktab, mk(&tab_label, tab_action_text)));
-                }
+                groups.push((2, ktab, mk(&tab_label, tab_action_text)));
             }
 
-            // The Suggested row is not a session: view, tool and group keys do not apply.
-            if !on_suggested {
+            if !no_session_keys {
                 let (click, key) = bound(ActionId::ToggleView);
                 groups.push((2, click, mk(&key, "View")));
                 if matches!(self.view_mode, ViewMode::Tool(_)) {
@@ -5465,7 +5727,7 @@ impl HomeView {
                 let (click, key) = bound(ActionId::SendMessage);
                 groups.push((1, click, mk(&key, "Msg")));
             }
-            if !self.flat_items.is_empty() && !on_suggested {
+            if !self.flat_items.is_empty() && !no_session_keys {
                 let (click, key) = bound(ActionId::Delete);
                 groups.push((3, click, mk(&key, "Del")));
             }
@@ -5499,7 +5761,7 @@ impl HomeView {
 
             let (click, key) = bound(ActionId::SearchStart);
             groups.push((4, click, mk_key(&key)));
-            if !on_suggested {
+            if !no_session_keys {
                 let (click, key) = bound(ActionId::Diff);
                 groups.push((4, click, mk(&key, "Diff")));
             }
@@ -5820,7 +6082,7 @@ impl HomeView {
         frame.render_widget(Paragraph::new(Line::from(spans)).style(row_style), area);
     }
 
-    fn render_telemetry_ask(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+    fn render_home_ask(&mut self, frame: &mut Frame, area: Rect, theme: &Theme, ask: AskText) {
         let key = Style::default().fg(theme.accent).bold();
         let hint = Style::default().fg(theme.hint);
         // A key Home binds elsewhere is not offered; its label stays clickable.
@@ -5834,22 +6096,20 @@ impl HomeView {
                 ]
             }
         };
-        let share = answer('+', "share");
+        let yes = answer('+', ask.yes);
         let separator = Span::styled(" · ", hint);
-        let decline = answer('-', "no");
-        let answers =
-            share.iter().chain(&decline).map(Span::width).sum::<usize>() + separator.width();
+        let no = answer('-', ask.no);
+        let answers = yes.iter().chain(&no).map(Span::width).sum::<usize>() + separator.width();
         // A narrow row keeps both answers visible over the full question.
-        let full = " Share anonymous usage counts? ";
-        let text = if full.len() + answers <= area.width as usize {
-            full
+        let text = if ask.question.len() + 2 + answers <= area.width as usize {
+            ask.question
         } else {
-            " Usage counts? "
+            ask.short
         };
-        let question = Span::styled(text, Style::default().fg(theme.text));
+        let question = Span::styled(format!(" {text} "), Style::default().fg(theme.text));
 
         let mut x = area.x.saturating_add(question.width() as u16);
-        for (opt_in, spans) in [(true, &share[..]), (false, &decline[..])] {
+        for (target, spans) in [(true, &yes[..]), (false, &no[..])] {
             let width = spans.iter().map(Span::width).sum::<usize>() as u16;
             let rect = Rect {
                 x,
@@ -5859,17 +6119,17 @@ impl HomeView {
             }
             .intersection(area);
             if !rect.is_empty() {
-                self.telemetry_ask_targets.push((opt_in, rect));
+                self.home_ask_targets.push((target, rect));
             }
             x = x.saturating_add(width + separator.width() as u16);
         }
 
         let mut spans = vec![question];
-        spans.extend(share);
+        spans.extend(yes);
         spans.push(separator);
-        spans.extend(decline);
+        spans.extend(no);
         spans.push(Span::styled(
-            "  ·  counts only, never prompts or paths",
+            format!("  ·  {}", ask.remark),
             Style::default().fg(theme.dimmed),
         ));
         frame.render_widget(

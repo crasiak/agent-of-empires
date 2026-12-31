@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import { SidebarGroupHeader } from "../sidebar/SidebarGroupHeader";
+import { SidebarCompactContext } from "../../lib/sidebarCompact";
 import type { SidebarGroup } from "../../lib/sidebarGroups";
 import { MARK_MEANING, meaningText } from "../../lib/sidebarMarks";
 import { PluginUiProvider } from "../../lib/pluginUiContext";
@@ -25,6 +26,8 @@ function workspace(id: string, statuses: SessionStatus[], sunk?: "archived"): Wo
   );
 }
 const idle = (n: number) => Array<SessionStatus>(n).fill("Idle");
+const unread = (id: string) =>
+  makeWorkspace(id, [makeSession({ id: `${id}-s0`, title: id, status: "Idle", unread: true })]);
 const views = (...wss: Workspace[]) => wss.map((w) => ({ key: w.id, workspace: w }));
 
 function group(over: Partial<SidebarGroup> = {}): SidebarGroup {
@@ -75,76 +78,117 @@ function renderHeader(props: Partial<Parameters<typeof SidebarGroupHeader>[0]> =
 
 const text = (id: string) => screen.queryByTestId(id)?.textContent;
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 describe("SidebarGroupHeader", () => {
-  // (case, workspaces, red badge, its tooltip, amber waiting count): Waiting has its own pill.
+  // (case, workspaces, red error pill, count of the rest, its colour, its tooltip): one count for what needs you,
+  // in the waiting colour while a Session waits and in unread otherwise; errors keep their own pill.
   it.each([
+    ["unread only", views(unread("u")), undefined, "1", "unread", "1 needs you"],
     [
-      "Waiting and Error sessions",
-      views(workspace("a", ["Waiting", "Running"]), workspace("b", ["Error"])),
-      "1",
-      "1 Session has an error",
-      "1",
+      "one waiting among unread",
+      views(unread("u"), workspace("a", ["Waiting", "Running"])),
+      undefined,
+      "2",
+      "waiting",
+      "2 need you · 1 waiting",
     ],
+    ["only waiting", views(workspace("a", ["Waiting", "Waiting"])), undefined, "2", "waiting", "2 waiting for you"],
     [
-      "mixed, with two errors",
+      "an error and a waiting",
       views(workspace("a", ["Waiting", "Error"]), workspace("b", ["Error"])),
       "2",
-      "2 Sessions have errors",
       "1",
+      "waiting",
+      "1 waiting for you",
     ],
-    ["one Error session", views(workspace("b", ["Error"])), "1", "1 Session has an error", undefined],
+    ["one error", views(workspace("b", ["Error"])), "1", undefined, undefined, undefined],
+    // Archived Sessions count toward neither.
     [
-      "only Error sessions",
-      views(workspace("a", ["Error", "Idle"]), workspace("b", ["Error"])),
-      "2",
-      "2 Sessions have errors",
-      undefined,
-    ],
-    ["only Waiting sessions", views(workspace("a", ["Waiting", "Waiting"])), undefined, undefined, "2"],
-    // An archived Error session counts toward neither.
-    [
-      "Waiting plus an archived Error",
+      "waiting plus an archived error",
       views(workspace("a", ["Waiting"]), workspace("arch", ["Error"], "archived")),
       undefined,
-      undefined,
       "1",
+      "waiting",
+      "1 waiting for you",
     ],
-    ["nothing needing attention", views(workspace("w1", idle(3))), undefined, undefined, undefined],
-    // Sunk wins over Waiting.
     [
-      "waiting but archived sessions",
+      "archived waiting",
       views(workspace("arch", ["Waiting", "Waiting"], "archived")),
       undefined,
       undefined,
       undefined,
+      undefined,
     ],
-  ])("attention badges for %s", (_n, workspaces, badge, tooltip, waiting) => {
+    ["nothing needing attention", views(workspace("w1", idle(3))), undefined, undefined, undefined, undefined],
+  ])("counts for %s", (_n, workspaces, errors, count, tone, tip) => {
     renderHeader({ group: group({ workspaces }) });
-    expect(text("sidebar-group-attention-badge")).toBe(badge);
-    const pill = screen.queryByTestId("sidebar-group-waiting-badge");
-    expect(pill?.querySelector(".sr-only")?.textContent).toBe(waiting && `${waiting} waiting for you`);
+    expect(text("sidebar-group-error-badge")).toBe(errors);
+    const pill = screen.queryByTestId("sidebar-group-needs-you-badge");
+    expect(pill?.querySelector("[data-count]")?.textContent).toBe(count);
+    expect(pill?.className.match(/text-status-(waiting|unread)/)?.[1]).toBe(tone);
+    // Waiting also shows its status glyph, so it differs by more than colour.
+    expect(!!pill?.querySelector("[data-testid=sidebar-group-waiting-mark]")).toBe(tone === "waiting");
+    expect(pill?.querySelector(".sr-only")?.textContent).toBe(tip);
+    if (!pill) return;
     // Inside the header's button, so a collapsed group still shows it and names it.
-    if (waiting) {
-      const button = pill!.closest("button");
-      expect(button).not.toBeNull();
-      expect(button!.getAttribute("aria-expanded")).not.toBeNull();
-      fireEvent.mouseEnter(pill!.parentElement!);
-      expect(screen.getByRole("tooltip").textContent).toBe(`${waiting} waiting for you`);
-      fireEvent.mouseLeave(pill!.parentElement!);
-    }
-    if (tooltip) {
-      fireEvent.mouseEnter(screen.getByTestId("sidebar-group-attention-badge").parentElement!);
-      expect(screen.getByRole("tooltip").textContent).toBe(tooltip);
+    expect(pill.closest("button")?.getAttribute("aria-expanded")).not.toBeNull();
+    fireEvent.mouseEnter(pill.parentElement!);
+    expect(screen.getByRole("tooltip").textContent).toBe(tip);
+  });
+
+  it("keeps the Waiting glyph in the compact rail, where the counts drop their dots", () => {
+    render(
+      <SidebarCompactContext.Provider value>
+        <SidebarGroupHeader
+          group={group({ workspaces: views(workspace("a", ["Waiting"])) })}
+          hasActiveChild={false}
+          onClick={() => {}}
+          onNewSession={() => {}}
+          offline={false}
+          rowsId="sidebar-rows-test"
+        />
+      </SidebarCompactContext.Provider>,
+    );
+    const pill = screen.getByTestId("sidebar-group-needs-you-badge");
+    expect([
+      !!pill.querySelector("[data-testid=sidebar-group-waiting-mark]"),
+      !!pill.querySelector(".rounded-full"),
+    ]).toEqual([true, false]);
+  });
+
+  it("animates the Waiting glyph in the count, as rows do", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("matchMedia", (media: string) => ({
+      matches: false,
+      media,
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+    try {
+      renderHeader({ group: group({ workspaces: views(workspace("a", ["Waiting"])) }) });
+      const mark = screen.getByTestId("sidebar-group-waiting-mark");
+      const seen = new Set<string | null>();
+      for (let i = 0; i < 20; i++) {
+        seen.add(mark.textContent);
+        act(() => void vi.advanceTimersByTime(100));
+      }
+      expect(seen.size).toBeGreaterThan(1);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
     }
   });
 
   it("a filter hides a waiting Session from both pills", () => {
     const workspaces = views(workspace("a", ["Waiting"]), workspace("b", ["Error"]));
     renderHeader({ group: group({ workspaces }), rows: workspaces.slice(1) });
-    expect(text("sidebar-group-attention-badge"), "a filter hides a waiting Session from both pills").toBe("1");
-    expect(screen.queryByTestId("sidebar-group-waiting-badge")).toBeNull();
+    // Fork: upstream v1.32 split the pills into an error pill and one needs-you count.
+    expect(text("sidebar-group-error-badge"), "a filter hides a waiting Session from both pills").toBe("1");
+    expect(screen.queryByTestId("sidebar-group-needs-you-badge")).toBeNull();
   });
 
   it.each([
@@ -170,7 +214,9 @@ describe("SidebarGroupHeader", () => {
           />
         </PluginUiProvider>,
       );
-      expect(text("sidebar-group-attention-badge")).toBe(badge);
+      // Fork: upstream v1.32 counts a plugin's attention in the needs-you pill, not the error pill.
+      const pill = screen.queryByTestId("sidebar-group-needs-you-badge");
+      expect(pill?.querySelector("[data-count]")?.textContent).toBe(badge);
     } finally {
       entriesRef.current = [];
     }
@@ -316,5 +362,25 @@ describe("SidebarGroupHeader", () => {
 
     fireEvent.contextMenu(screen.getByTestId("sidebar-group-header"));
     expect(screen.queryByTestId("sidebar-group-context-menu-settings")).toBeNull();
+  });
+
+  // iOS Safari raises no contextmenu on a hold.
+  it("opens its menu on a hold without folding the Group, and folds it again on the next key press", () => {
+    vi.useFakeTimers();
+    const onClick = vi.fn();
+    const onToggleHidden = vi.fn();
+    renderHeader({ group: group({ kind: "sessionGroup", groupPath: "old" }), onClick, onToggleHidden });
+    const button = screen.getByTestId("sidebar-group-header").querySelector<HTMLElement>("button[aria-expanded]")!;
+    fireEvent.touchStart(button, { touches: [{ clientX: 10, clientY: 10 }] });
+    act(() => vi.advanceTimersByTime(500));
+    fireEvent.touchEnd(button);
+    fireEvent.click(button);
+    fireEvent.click(screen.getByTestId("sidebar-group-context-menu-hide"));
+    expect(onClick).not.toHaveBeenCalled();
+    expect(onToggleHidden).toHaveBeenCalledOnce();
+
+    fireEvent.keyDown(button, { key: "Enter" });
+    fireEvent.click(button);
+    expect(onClick).toHaveBeenCalledOnce();
   });
 });

@@ -31,6 +31,7 @@ const SYSTEMD = [
 
 let schema: unknown[] = [];
 vi.mock("../../lib/api", () => ({
+  fetchSpeech: vi.fn(() => Promise.resolve(null)),
   fetchDevices: vi.fn(() => Promise.resolve(null)),
   fetchThemes: vi.fn(() => Promise.resolve([])),
   fetchSuggestions: vi.fn(() => Promise.resolve(null)),
@@ -82,7 +83,7 @@ describe("Settings layout", () => {
     expect(within(group).getAllByText("Needs restart")).toHaveLength(1);
     expect(within(rowOf("Run Sessions in systemd scopes")).queryByText("Needs restart")).toBeNull();
     expect(describedBy("Run Sessions in systemd scopes")).toContain(within(heading).getByText("Needs restart").id);
-    fireEvent.click(within(group).getByRole("button", { name: /Advanced/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Show \d+ more settings?/ }));
     expect(within(rowOf("Slice")).getByText("Needs restart")).toBeTruthy();
   });
 });

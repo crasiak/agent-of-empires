@@ -1517,7 +1517,7 @@ fn paint_never_forks_tmux_even_with_empty_absent_or_expired_caches() {
         session_guard.force_present(&[&target]);
         let dir = tempfile::tempdir().unwrap();
         let (source, _) =
-            crate::tmux::vt::dummy_channel_with_input(&target, &dir.path().join("channel"), false);
+            crate::tmux::vt::dummy_output_channel(&target, &dir.path().join("channel"));
         let retained = Arc::as_ptr(&source) as usize;
         let weak = Arc::downgrade(&source);
         let paint_thread = std::thread::current().id();
@@ -1801,6 +1801,7 @@ fn tui_send_refuses_a_shelved_live_pane() {
             let _ = crate::tmux::tmux_command()
                 .args(["kill-session", "-t", &pane])
                 .output();
+            crate::tmux::test_helpers::settle_server();
             assert!(
                 env.view
                     .get_instance(&inst.id)

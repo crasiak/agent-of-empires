@@ -1,6 +1,8 @@
 //! Process utilities for tmux session management
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -37,7 +39,7 @@ pub(crate) fn validate_recovery_file(file: &std::fs::File) -> anyhow::Result<()>
 }
 
 /// Leaves `file` open as descriptor `target` in `command`'s child, rewound for its reader.
-pub(crate) fn inherit_file_at_fd(
+pub fn inherit_file_at_fd(
     command: &mut std::process::Command,
     file: std::fs::File,
     target: i32,
@@ -69,7 +71,7 @@ pub(crate) fn mount_points() -> std::io::Result<std::collections::HashSet<std::p
 
 /// Whether `name` is a TCC-protected folder directly under `home`, so opening
 /// it would prompt. Always false off macOS, where no such prompt exists.
-pub(crate) fn is_tcc_protected_home_dir(parent: &Path, name: &str, home: Option<&Path>) -> bool {
+pub fn is_tcc_protected_home_dir(parent: &Path, name: &str, home: Option<&Path>) -> bool {
     #[cfg(target_os = "macos")]
     {
         macos::is_tcc_protected_home_dir(parent, name, home)
@@ -95,7 +97,7 @@ pub(super) struct SupervisorSignals {
 
 /// Whether reading stdin's terminal won't stop this process with SIGTTIN: it is in the
 /// terminal's foreground process group. False when stdin is no terminal.
-pub(crate) fn stdin_terminal_is_foreground() -> bool {
+pub fn stdin_terminal_is_foreground() -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         unix::stdin_terminal_is_foreground()
@@ -107,7 +109,7 @@ pub(crate) fn stdin_terminal_is_foreground() -> bool {
 }
 
 /// Whether stdin has input, or its end, within `timeout`, so one read then won't block.
-pub(crate) fn stdin_readable_within(timeout: std::time::Duration) -> std::io::Result<bool> {
+pub fn stdin_readable_within(timeout: std::time::Duration) -> std::io::Result<bool> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         unix::stdin_readable_within(timeout)
@@ -121,7 +123,7 @@ pub(crate) fn stdin_readable_within(timeout: std::time::Duration) -> std::io::Re
 
 /// One read of whatever stdin holds, without waiting for a full line; empty at end of
 /// input.
-pub(crate) fn read_stdin_chunk() -> std::io::Result<Vec<u8>> {
+pub fn read_stdin_chunk() -> std::io::Result<Vec<u8>> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         unix::read_stdin_chunk()
@@ -137,7 +139,7 @@ pub(crate) fn read_stdin_chunk() -> std::io::Result<Vec<u8>> {
 
 /// The service manager or container init that owns this process, if any, so a
 /// server must stay in the foreground rather than detach from it.
-pub(crate) fn supervisor() -> Option<&'static str> {
+pub fn supervisor() -> Option<&'static str> {
     let mut signals = platform::supervisor_signals();
     #[cfg(unix)]
     {
@@ -148,7 +150,7 @@ pub(crate) fn supervisor() -> Option<&'static str> {
 
 /// The inherited env [`supervisor`] reads, for a child the user started by hand that
 /// must not stay in the foreground on its account.
-pub(crate) const SUPERVISOR_ENV_MARKERS: &[&str] = &["NOTIFY_SOCKET", "XPC_SERVICE_NAME"];
+pub const SUPERVISOR_ENV_MARKERS: &[&str] = &["NOTIFY_SOCKET", "XPC_SERVICE_NAME"];
 
 fn supervised_by(signals: &SupervisorSignals) -> Option<&'static str> {
     let launchd_job = signals.xpc_service_name.as_deref().is_some_and(|name| {
@@ -192,8 +194,13 @@ mod platform {
 
     pub(super) fn try_wait_status_hook(
         child: &mut std::process::Child,
+        kill_group: impl FnOnce() -> bool,
     ) -> std::io::Result<Option<std::process::ExitStatus>> {
-        child.try_wait()
+        let status = child.try_wait()?;
+        if status.is_some() {
+            kill_group();
+        }
+        Ok(status)
     }
     pub(super) fn restore_environment_value(
         _: super::FrozenEnvironmentValue<String, Vec<u8>>,
@@ -217,7 +224,7 @@ mod platform {
     }
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn metadata_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
+pub fn metadata_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
     platform::metadata_identity(metadata)
 }
 pub(crate) fn open_read_nonblocking(path: &std::path::Path) -> std::io::Result<std::fs::File> {
@@ -390,9 +397,9 @@ pub(crate) const LIVE_PANE_ENV_KEYS: [&str; 3] = ["TERM", "TMUX", "TMUX_PANE"];
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct NativeLaunchPayload<T, E> {
-    pub(crate) argv: Vec<String>,
+    pub argv: Vec<String>,
     pub(crate) cwd: T,
-    pub(crate) environment: Vec<(E, E)>,
+    pub environment: Vec<(E, E)>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -411,12 +418,14 @@ pub(crate) fn frozen_environment_value(
     }
 }
 
-#[cfg(test)]
-pub(crate) mod test_support {
+#[cfg(any(test, debug_assertions))]
+pub mod test_support {
     thread_local! { static EXECUTABLE: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) }; }
-    pub(crate) struct NativeLaunchExecutable;
+    // Debug builds keep this so the root crate's tests can pin core's native launch
+    // executable, as the fork's server tests do.
+    pub struct NativeLaunchExecutable;
     impl NativeLaunchExecutable {
-        pub(crate) fn install(path: std::path::PathBuf) -> Self {
+        pub fn install(path: std::path::PathBuf) -> Self {
             EXECUTABLE.with(|slot| {
                 assert!(slot.borrow().is_none());
                 *slot.borrow_mut() = Some(path);
@@ -435,8 +444,68 @@ pub(crate) mod test_support {
         EXECUTABLE.with(|slot| slot.borrow().clone())
     }
 
+    /// Re-enter one libtest case in a private, killable process. Output stays off
+    /// the terminal, including OSC52 sequences emitted by clipboard tests.
+    pub fn isolated_test_process(test: &str, timeout: std::time::Duration) -> bool {
+        use std::process::{Command, Stdio};
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        const CHILD: &str = "AOE_TUI_TEST_CHILD";
+        const ENTERED: &str = "AOE_TUI_TEST_ENTERED";
+        if std::env::var(CHILD).as_deref() == Ok(test) {
+            std::fs::write(std::env::var_os(ENTERED).expect("child entry path"), test)
+                .expect("acknowledge selected test");
+            return true;
+        }
+        let home = tempfile::tempdir().expect("private child home");
+        let socket = home.path().join("tmux.sock");
+        let entered = home.path().join("entered");
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(CHILD, test)
+            .env(ENTERED, &entered)
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .env("XDG_DATA_HOME", home.path())
+            .env("XDG_CACHE_HOME", home.path())
+            .env("TMPDIR", home.path())
+            .env("AOE_TMUX_SOCKET", &socket)
+            .env_remove("TMUX")
+            .stdin(Stdio::null());
+        let result = crate::process::run_with_timeout_process_group(&mut command, timeout);
+        // tmux daemonizes out of the child's process group; reap its private
+        // server after both normal exit and watchdog termination.
+        if socket.exists() {
+            let mut cleanup = Command::new("tmux");
+            cleanup
+                .arg("-S")
+                .arg(&socket)
+                .arg("kill-server")
+                .stdin(Stdio::null());
+            let cleanup = crate::process::run_with_timeout(&mut cleanup, timeout)
+                .expect("kill private tmux server")
+                .expect("private tmux cleanup timed out");
+            assert!(cleanup.status.success(), "private tmux cleanup failed");
+        }
+        let output = result
+            .expect("spawn isolated test")
+            .expect("isolated test watchdog expired");
+        assert!(
+            output.status.success(),
+            "isolated test failed: {:?}\n{:?}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(entered).expect("selected test did not run"),
+            test
+        );
+        false
+    }
+
     /// Opens a FIFO's write end once its reader is there, failing at `deadline` instead of
     /// blocking forever when the reader has gone.
+    #[cfg(test)]
     #[cfg(unix)]
     pub(crate) fn open_fifo_writer(
         path: &std::path::Path,
@@ -463,8 +532,8 @@ pub(crate) mod test_support {
     }
 }
 
-pub(crate) fn executable_for_native_launch() -> std::io::Result<std::path::PathBuf> {
-    #[cfg(test)]
+pub fn executable_for_native_launch() -> std::io::Result<std::path::PathBuf> {
+    #[cfg(any(test, debug_assertions))]
     if let Some(executable) = test_support::executable() {
         return Ok(executable);
     }
@@ -574,7 +643,7 @@ pub fn exec_post_login_opencode_yolo() -> anyhow::Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use platform::{unix_peer_pid, unix_peer_uid};
+pub use platform::{unix_peer_pid, unix_peer_uid};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use unix::detach_daemon_stdin;
 
@@ -596,7 +665,7 @@ pub(crate) fn codex_managed_preferences_present() -> bool {
 }
 
 /// System memory + agent-count sampling for the TUI diagnostics strip.
-pub(crate) mod metrics;
+pub mod metrics;
 
 pub mod systemd;
 
@@ -695,7 +764,7 @@ impl OwnedProcessGroup {
         anyhow::bail!("owned group signalling unsupported: {signal}")
     }
 
-    pub(crate) fn settle(&mut self, grace: Duration) -> anyhow::Result<()> {
+    pub fn settle(&mut self, grace: Duration) -> anyhow::Result<()> {
         self.settle_with_signal(grace, Self::signal)
     }
 
@@ -771,7 +840,7 @@ pub(crate) struct OwnedProcessTree<'a> {
 }
 
 impl<'a> OwnedProcessTree<'a> {
-    pub(crate) fn capture(root: &'a OwnedProcessGroup) -> anyhow::Result<Self> {
+    pub fn capture(root: &'a OwnedProcessGroup) -> anyhow::Result<Self> {
         let mut tree = Self {
             root,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -828,7 +897,7 @@ impl<'a> OwnedProcessTree<'a> {
         anyhow::bail!("owned descendant custody unsupported on this platform")
     }
 
-    pub(crate) fn settle(&self, grace: Duration) -> anyhow::Result<()> {
+    pub fn settle(&self, grace: Duration) -> anyhow::Result<()> {
         self.root.exited()?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -900,7 +969,7 @@ fn unreaped_group_settled(leader: u32) -> bool {
 /// Both names are relative to retained directory descriptors; there is no
 /// check-then-rename fallback on platforms without an exclusive rename syscall.
 #[cfg(unix)]
-pub(crate) fn rename_exclusive(
+pub fn rename_exclusive(
     source_dir: &std::os::fd::OwnedFd,
     source: &std::ffi::OsStr,
     destination_dir: &std::os::fd::OwnedFd,
@@ -928,7 +997,7 @@ pub(crate) fn rename_exchange(
     destination_dir: &std::os::fd::OwnedFd,
     destination: &std::ffi::OsStr,
 ) -> std::io::Result<()> {
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     if let Some(errno) = EXCHANGE_ERROR.get() {
         return Err(std::io::Error::from_raw_os_error(errno));
     }
@@ -947,16 +1016,16 @@ pub(crate) fn rename_exchange(
 }
 
 #[cfg(unix)]
-pub(crate) fn exchange_unsupported(error: &std::io::Error) -> bool {
+pub fn exchange_unsupported(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::Unsupported
         || error.raw_os_error().is_some_and(|code| {
             [libc::EINVAL, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
         })
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 thread_local! {
-    pub(crate) static EXCHANGE_ERROR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    pub static EXCHANGE_ERROR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 
 /// Wait for `child` to exit, killing and reaping it if it outlives `timeout`.
@@ -969,34 +1038,37 @@ pub fn wait_with_timeout(
     child: &mut Child,
     timeout: Duration,
 ) -> std::io::Result<Option<ExitStatus>> {
-    wait_with_timeout_inner(child, timeout, false, false, None)
+    wait_with_timeout_inner(child, timeout, false, None, None)
 }
 
 fn wait_with_timeout_inner(
     child: &mut Child,
     timeout: Duration,
     kill_process_group: bool,
-    cleanup_on_exit: bool,
+    on_exit: Option<&mut dyn FnMut() -> bool>,
     cancel: Option<&CancellationToken>,
 ) -> std::io::Result<Option<ExitStatus>> {
     wait_with_timeout_inner_with_clock(
         child,
         timeout,
         kill_process_group,
-        cleanup_on_exit,
+        on_exit,
         cancel,
         Instant::now,
         std::thread::sleep,
     )
 }
 
+/// `on_exit` runs once `child` has exited, before it is reaped, and says whether to kill the
+/// members its group still has.
+///
 /// Group signals require `child` to be its process-group leader.
 /// Injected time keeps deadline tests independent of child scheduling.
 fn wait_with_timeout_inner_with_clock(
     child: &mut Child,
     timeout: Duration,
     kill_process_group: bool,
-    cleanup_on_exit: bool,
+    mut on_exit: Option<&mut dyn FnMut() -> bool>,
     cancel: Option<&CancellationToken>,
     mut now: impl FnMut() -> Instant,
     mut sleep: impl FnMut(Duration),
@@ -1008,10 +1080,11 @@ fn wait_with_timeout_inner_with_clock(
     let mut poll = Duration::from_millis(1);
     loop {
         if !termination_requested {
-            let status = if cleanup_on_exit {
-                platform::try_wait_status_hook(child)?
-            } else {
-                child.try_wait()?
+            let status = match on_exit.as_mut() {
+                Some(on_exit) => {
+                    platform::try_wait_status_hook(child, || on_exit() && kill_process_group)?
+                }
+                None => child.try_wait()?,
             };
             if let Some(status) = status {
                 return Ok(Some(status));
@@ -1046,16 +1119,44 @@ fn wait_with_timeout_inner_with_clock(
     }
 }
 
-/// Spawn `cmd` with stdout/stderr captured in temporary regular files and wait
-/// for it to exit, killing it if it outlives `timeout`. Returns `Ok(None)` when
-/// the timeout fired and the child was killed; `Err` covers spawn/wait failures.
+/// Spawn `cmd` with stdout/stderr captured through pipes and wait for it to
+/// exit, killing it if it outlives `timeout`. Returns `Ok(None)` when the
+/// timeout fired and the child was killed; `Err` covers spawn/wait failures.
 ///
-/// Regular temporary files prevent a full pipe buffer from wedging the child
-/// before the deadline and keep capture independent of inherited writers.
+/// The pipes are read while the child runs, so a full one can't wedge it. A
+/// descendant that keeps them open doesn't delay the return, and gets a broken
+/// pipe if it writes later: nobody would read or bound that output.
+/// A stream over 64 MiB kills the child and is an `Err`, never a cut result.
 /// The caller keeps control of stdin; pipe it to null when the child might
 /// prompt (SSH passphrases, credential helpers).
 pub fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<Option<Output>> {
-    run_with_timeout_inner(cmd, timeout, false, None, None)
+    run_with_timeout_inner(
+        cmd,
+        timeout,
+        false,
+        false,
+        None,
+        [Retain::All(OUTPUT_LIMIT); 2],
+        None,
+    )
+}
+
+/// [`run_with_timeout`] where `retain` says what stdout and stderr keep.
+pub fn run_with_timeout_retaining(
+    cmd: &mut Command,
+    timeout: Duration,
+    retain: [Retain; 2],
+) -> std::io::Result<Option<Output>> {
+    run_with_timeout_inner(cmd, timeout, false, false, None, retain, None)
+}
+
+/// [`run_with_timeout`] for output that is only shown or logged: any amount is fine, and the
+/// last [`OUTPUT_TAIL`] bytes of each stream come back.
+pub(crate) fn run_with_timeout_keeping_tail(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> std::io::Result<Option<Output>> {
+    run_with_timeout_inner(cmd, timeout, false, false, None, [Retain::Tail; 2], None)
 }
 
 /// [`run_with_timeout`] that also kills the child once `cancel` fires, returning `Ok(None)`.
@@ -1064,7 +1165,15 @@ pub fn run_until_cancelled(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> std::io::Result<Option<Output>> {
-    run_with_timeout_inner(cmd, timeout, false, Some(cancel), None)
+    run_with_timeout_inner(
+        cmd,
+        timeout,
+        false,
+        false,
+        Some(cancel),
+        [Retain::All(OUTPUT_LIMIT); 2],
+        None,
+    )
 }
 
 /// [`run_with_timeout`] variant that makes the child a process-group leader
@@ -1081,7 +1190,9 @@ pub fn run_with_timeout_process_group(
         cmd,
         timeout,
         cfg!(any(target_os = "linux", target_os = "macos")),
+        false,
         None,
+        [Retain::All(OUTPUT_LIMIT); 2],
         None,
     )
 }
@@ -1178,7 +1289,7 @@ pub fn run_with_bounded_stdout(
 /// Run a command without capturing output; cancellation terminates and reaps
 /// its process group with the same bounded grace as a timeout.
 /// Remaining process-group members are killed before reaping an exited leader.
-pub(crate) fn run_status_with_timeout_process_group(
+pub fn run_status_with_timeout_process_group(
     cmd: &mut Command,
     timeout: Duration,
     cancel: Option<&CancellationToken>,
@@ -1192,10 +1303,32 @@ pub(crate) fn run_status_with_timeout_process_group(
         &mut child,
         timeout,
         cfg!(any(target_os = "linux", target_os = "macos")),
-        true,
+        Some(&mut || true),
         cancel,
     )
 }
+
+/// [`run_with_timeout_process_group`] that also kills the group once `cancel` fires, and kills
+/// the members the leader left behind when it exits. `retain` says what stdout and stderr keep.
+pub fn run_owned_process_group(
+    cmd: &mut Command,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    retain: [Retain; 2],
+) -> std::io::Result<Option<Output>> {
+    platform::configure_process_group(cmd);
+    run_with_timeout_inner(
+        cmd,
+        timeout,
+        cfg!(any(target_os = "linux", target_os = "macos")),
+        true,
+        Some(cancel),
+        retain,
+        None,
+    )
+}
+
+/// [`run_with_timeout_process_group`] that also kills the group once `cancel` fires.
 pub(crate) fn run_until_cancelled_process_group(
     cmd: &mut Command,
     timeout: Duration,
@@ -1206,27 +1339,33 @@ pub(crate) fn run_until_cancelled_process_group(
         cmd,
         timeout,
         cfg!(any(target_os = "linux", target_os = "macos")),
+        false,
         Some(cancel),
+        [Retain::All(OUTPUT_LIMIT); 2],
         None,
     )
 }
 
-/// [`run_until_cancelled_process_group`] that also passes `on_output` each stream's bytes while
-/// the child runs, best effort: usually by the next poll, later behind a backlog of more than
-/// one pass.
-pub(crate) fn run_until_cancelled_process_group_observed(
+/// [`run_until_cancelled_process_group`] for output that is only logged or searched for an error:
+/// any amount is fine, and the last [`OUTPUT_TAIL`] bytes of each stream come back.
+///
+/// `on_output` gets each stream's bytes as they are read. It runs on the waiting thread, so it
+/// must return promptly.
+pub(crate) fn run_until_cancelled_process_group_keeping_tail(
     cmd: &mut Command,
     timeout: Duration,
     cancel: &CancellationToken,
-    on_output: &mut dyn FnMut(OutputStream, &[u8]),
+    on_output: Option<&mut dyn FnMut(OutputStream, &[u8])>,
 ) -> std::io::Result<Option<Output>> {
     platform::configure_process_group(cmd);
     run_with_timeout_inner(
         cmd,
         timeout,
         cfg!(any(target_os = "linux", target_os = "macos")),
+        false,
         Some(cancel),
-        Some(on_output),
+        [Retain::Tail; 2],
+        on_output,
     )
 }
 
@@ -1236,36 +1375,133 @@ pub(crate) enum OutputStream {
     Stderr,
 }
 
-/// Reads what a child appended to its capture files since the last call.
-struct OutputTail<'a> {
-    stdout: std::fs::File,
-    stderr: std::fs::File,
-    forward: &'a mut dyn FnMut(OutputStream, &[u8]),
-}
+/// Most bytes one stream may hold for a caller that parses it, far above any real listing.
+const OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
+
+/// Bytes kept of one stream for a caller that only needs its end.
+const OUTPUT_TAIL: usize = 1024 * 1024;
 
 /// Bytes read per stream on one pass while the child runs, so a fast writer can't hold off the
 /// wait loop's deadline and cancel checks.
-const TAIL_PASS_LIMIT: usize = 64 * 1024;
+const READ_PASS_LIMIT: usize = 64 * 1024;
 
-impl OutputTail<'_> {
-    /// Best effort: a failed read loses progress, not the captured output. `limit` bounds each
-    /// stream's bytes; `None` drains to the current end.
-    fn forward_new(&mut self, limit: Option<usize>) {
-        let mut buf = [0u8; 8192];
-        for (stream, file) in [
-            (OutputStream::Stdout, &mut self.stdout),
-            (OutputStream::Stderr, &mut self.stderr),
-        ] {
-            let mut left = limit.unwrap_or(usize::MAX);
-            while left > 0 {
-                let want = left.min(buf.len());
-                let Ok(n @ 1..) = file.read(&mut buf[..want]) else {
-                    break;
-                };
-                (self.forward)(stream, &buf[..n]);
-                left -= n;
-            }
+/// The start of every over-limit output error: which command, and the limit it passed.
+pub(crate) fn printed_too_much(program: &OsStr, limit: usize) -> String {
+    let name = Path::new(program).file_name().unwrap_or(program);
+    let size = match (limit >> 20, limit >> 10) {
+        (0, 0) => format!("{limit} bytes"),
+        (0, kib) => format!("{kib} KiB"),
+        (mib, _) => format!("{mib} MiB"),
+    };
+    format!("`{}` printed more than {size}", name.to_string_lossy())
+}
+
+/// How much of a stream its caller gets.
+#[derive(Clone, Copy)]
+pub enum Retain {
+    /// All of it; more bytes than this is an error.
+    All(usize),
+    /// The first this many bytes; the rest is read and dropped.
+    Head(usize),
+    /// The last `OUTPUT_TAIL` bytes.
+    Tail,
+}
+
+/// One stream of a child. A pipe, not a file: the child can't truncate it, and nothing can write
+/// to it once the reader is gone.
+struct StreamCapture {
+    reader: std::io::PipeReader,
+    /// Held open, so the reader never sees an end of file, which would keep waking the wait.
+    writer: std::io::PipeWriter,
+    kept: VecDeque<u8>,
+    retain: Retain,
+    /// Names the command in the over-limit error.
+    program: OsString,
+}
+
+impl StreamCapture {
+    fn new(retain: Retain, program: &OsStr) -> std::io::Result<Self> {
+        use nix::fcntl::{fcntl, FcntlArg, OFlag};
+        let (reader, writer) = std::io::pipe()?;
+        // Only this end: the child gets the other one, which has to block.
+        fcntl(&reader, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
+        Ok(Self {
+            reader,
+            writer,
+            kept: VecDeque::new(),
+            retain,
+            program: program.to_owned(),
+        })
+    }
+
+    /// Bytes written and not read yet.
+    fn queued(&self) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd as _;
+        let mut queued: libc::c_int = 0;
+        // SAFETY: the descriptor is open and `queued` outlives the call.
+        if unsafe { libc::ioctl(self.reader.as_raw_fd(), libc::FIONREAD, &mut queued) } < 0 {
+            return Err(std::io::Error::last_os_error());
         }
+        Ok(queued as usize)
+    }
+
+    /// Reads what is there, up to `pass_limit` bytes.
+    fn read_available(
+        &mut self,
+        mut pass_limit: usize,
+        mut on_output: impl FnMut(&[u8]),
+    ) -> std::io::Result<()> {
+        let mut buf = [0u8; 8192];
+        while pass_limit > 0 {
+            let want = pass_limit.min(buf.len());
+            let n = match self.reader.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            on_output(&buf[..n]);
+            self.kept.extend(&buf[..n]);
+            match self.retain {
+                Retain::All(limit) if self.kept.len() > limit => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::FileTooLarge,
+                        format!(
+                            "{}, so AoE stopped it and did not use its output",
+                            printed_too_much(&self.program, limit)
+                        ),
+                    ));
+                }
+                Retain::All(_) => {}
+                Retain::Head(limit) => self.kept.truncate(limit),
+                Retain::Tail => {
+                    let excess = self.kept.len().saturating_sub(OUTPUT_TAIL);
+                    self.kept.drain(..excess);
+                }
+            }
+            pass_limit -= n;
+        }
+        Ok(())
+    }
+}
+
+/// Waits until one of `streams` has output, or for `timeout`.
+fn wait_readable(streams: &[StreamCapture; 2], timeout: Duration) {
+    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+    use std::os::fd::AsFd as _;
+    let mut fds = streams
+        .each_ref()
+        .map(|stream| PollFd::new(stream.reader.as_fd(), PollFlags::POLLIN));
+    // Rounded up, so a wait under a millisecond doesn't spin.
+    let millis = timeout.as_micros().div_ceil(1000);
+    if poll(
+        &mut fds,
+        PollTimeout::try_from(millis).unwrap_or(PollTimeout::MAX),
+    )
+    .is_err()
+    {
+        std::thread::sleep(timeout);
     }
 }
 
@@ -1273,27 +1509,23 @@ fn run_with_timeout_inner(
     cmd: &mut Command,
     timeout: Duration,
     kill_process_group: bool,
+    cleanup_on_exit: bool,
     cancel: Option<&CancellationToken>,
-    on_output: Option<&mut dyn FnMut(OutputStream, &[u8])>,
+    retain: [Retain; 2],
+    mut on_output: Option<&mut dyn FnMut(OutputStream, &[u8])>,
 ) -> std::io::Result<Option<Output>> {
+    let cancelled = || cancel.is_some_and(CancellationToken::is_cancelled);
     // Before any setup, so a cancelled run can't fail on it instead.
-    if cancel.is_some_and(CancellationToken::is_cancelled) {
+    if cancelled() {
         return Ok(None);
     }
-    let mut stdout_file = tempfile::NamedTempFile::new()?;
-    let mut stderr_file = tempfile::NamedTempFile::new()?;
-    cmd.stdout(Stdio::from(stdout_file.reopen()?));
-    cmd.stderr(Stdio::from(stderr_file.reopen()?));
-    // Separate handles, so tailing doesn't move the offsets the final read starts from.
-    let mut tail = match on_output {
-        Some(forward) => Some(OutputTail {
-            stdout: stdout_file.reopen()?,
-            stderr: stderr_file.reopen()?,
-            forward,
-        }),
-        None => None,
-    };
-    if cancel.is_some_and(CancellationToken::is_cancelled) {
+    let streams = [
+        StreamCapture::new(retain[0], cmd.get_program())?,
+        StreamCapture::new(retain[1], cmd.get_program())?,
+    ];
+    cmd.stdout(Stdio::from(streams[0].writer.try_clone()?));
+    cmd.stderr(Stdio::from(streams[1].writer.try_clone()?));
+    if cancelled() {
         return Ok(None);
     }
     let mut child = cmd.spawn()?;
@@ -1313,40 +1545,67 @@ fn run_with_timeout_inner(
         }
     });
 
-    let waited = match tail.as_mut() {
-        None => wait_with_timeout_inner(&mut child, timeout, kill_process_group, false, cancel)?,
-        Some(tail) => wait_with_timeout_inner_with_clock(
-            &mut child,
-            timeout,
-            kill_process_group,
-            false,
-            cancel,
-            Instant::now,
-            |pause| {
-                tail.forward_new(Some(TAIL_PASS_LIMIT));
-                std::thread::sleep(pause);
-            },
-        )?,
+    let read = |[stdout, stderr]: &mut [StreamCapture; 2], limits: [usize; 2]| {
+        let mut forward = |stream, bytes: &[u8]| {
+            if let Some(on_output) = on_output.as_mut() {
+                on_output(stream, bytes);
+            }
+        };
+        stdout.read_available(limits[0], |bytes| forward(OutputStream::Stdout, bytes))?;
+        stderr.read_available(limits[1], |bytes| forward(OutputStream::Stderr, bytes))
     };
-    let Some(status) = waited else {
-        return Ok(None);
-    };
-    // Only a child that exited drains: a killed one's backlog would hold back its outcome.
-    if let Some(tail) = tail.as_mut() {
-        tail.forward_new(None);
+    // Also ends a child whose capture failed, by the same path as a cancel.
+    let kill = cancel.map_or_else(CancellationToken::new, CancellationToken::child_token);
+    // Shared by the two callbacks, which never run at the same time.
+    let state = RefCell::new((streams, read, None));
+    let waited = wait_with_timeout_inner_with_clock(
+        &mut child,
+        timeout,
+        kill_process_group,
+        Some(&mut || {
+            let (streams, read, failure) = &mut *state.borrow_mut();
+            if failure.is_none() {
+                // All the exited child wrote, however large its pipe is. A descendant that writes
+                // on can't hold up the return.
+                *failure = streams[0]
+                    .queued()
+                    .and_then(|stdout| Ok([stdout, streams[1].queued()?]))
+                    .and_then(|queued| read(streams, queued))
+                    .err();
+            }
+            cleanup_on_exit || failure.is_some() || kill.is_cancelled()
+        }),
+        Some(&kill),
+        Instant::now,
+        |pause| {
+            let (streams, read, failure) = &mut *state.borrow_mut();
+            // Reads for the whole pause, so output doesn't change how often the child is checked.
+            let until = Instant::now() + pause;
+            loop {
+                if failure.is_none() {
+                    *failure = read(streams, [READ_PASS_LIMIT; 2]).err();
+                }
+                let left = until.saturating_duration_since(Instant::now());
+                if failure.is_some() {
+                    kill.cancel();
+                    std::thread::sleep(left);
+                    return;
+                }
+                if left.is_zero() {
+                    return;
+                }
+                wait_readable(streams, left);
+            }
+        },
+    )?;
+    let ([stdout, stderr], _, failure) = state.into_inner();
+    if let Some(error) = failure {
+        return if cancelled() { Ok(None) } else { Err(error) };
     }
-    // Regular files, rather than pipes drained by background threads, keep
-    // output capture bounded when a descendant outlives the direct child. A
-    // read reaches the current EOF without waiting for every inherited writer
-    // handle to close.
-    let mut stdout = Vec::new();
-    stdout_file.as_file_mut().read_to_end(&mut stdout)?;
-    let mut stderr = Vec::new();
-    stderr_file.as_file_mut().read_to_end(&mut stderr)?;
-    Ok(Some(Output {
+    Ok(waited.map(|status| Output {
         status,
-        stdout,
-        stderr,
+        stdout: stdout.kept.into(),
+        stderr: stderr.kept.into(),
     }))
 }
 
@@ -1394,9 +1653,22 @@ pub fn reset_signals_on_exec(cmd: &mut Command) {
     }
 }
 
+/// Keeps `cmd`'s child from inheriting this process's descriptors, apart from stdio and what a
+/// later `pre_exec` hands it. For children that live long.
+///
+/// macOS marks a new pipe close-on-exec in a second call (rust-lang/rust#95584). A child forked
+/// in between holds it open, and a `spawn` on another thread that reads it blocks until that
+/// child exits.
+pub fn close_descriptors_on_exec(cmd: &mut Command) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    unix::close_descriptors_on_exec(cmd);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = cmd;
+}
+
 /// Collect all descendant PIDs of `pid` using a pre-built parent -> children map.
 /// Shared by the per-OS `collect_pid_tree` implementations, which each build the map
-/// their own way (a `/proc` scan on Linux, a `ps` parse on macOS).
+/// their own way (a `/proc` scan on Linux, the kernel process list on macOS).
 fn collect_descendants_from_map(
     pid: u32,
     children_map: &HashMap<u32, Vec<u32>>,
@@ -1413,12 +1685,18 @@ fn collect_descendants_until(
     deadline: Option<Instant>,
     pids: &mut Vec<u32>,
 ) -> bool {
+    if pid == 0 {
+        return true;
+    }
     let mut stack = vec![pid];
     while let Some(parent) = stack.pop() {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return false;
         }
         for &child in children_map.get(&parent).into_iter().flatten().rev() {
+            if child == 0 {
+                continue;
+            }
             pids.push(child);
             stack.push(child);
         }
@@ -1432,15 +1710,14 @@ pub fn get_pane_pid(session_name: &str) -> Option<u32> {
     // The pane id must travel alone: `session:%id` reads as a window
     // spec and falls back to the window's active pane (tmux 3.7c). A client
     // without UTF-8 prints the tab as `_`, so the query passes `-u`.
-    let output = crate::tmux::tmux_query_command()
-        .args([
+    let output =
+        crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args([
             "display-message",
             "-t",
             &pane,
             "-p",
             "#{pane_dead}\t#{pane_pid}",
-        ])
-        .output()
+        ]))
         .ok()?;
 
     if !output.status.success() {
@@ -1682,7 +1959,7 @@ pub(crate) fn prime_processes(
     }
 }
 
-pub use aoe_daemon_client::ProcessBirthIdentity;
+pub use aoe_daemon_client::{ProcessBirthIdentity, ReservationOwner};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ProcessBirthFingerprint {
@@ -1690,9 +1967,7 @@ pub struct ProcessBirthFingerprint {
     process: [u8; 32],
 }
 
-pub(crate) fn process_birth_fingerprint(
-    identity: &ProcessBirthIdentity,
-) -> ProcessBirthFingerprint {
+pub fn process_birth_fingerprint(identity: &ProcessBirthIdentity) -> ProcessBirthFingerprint {
     use sha2::{Digest, Sha256};
     ProcessBirthFingerprint {
         boot: Sha256::digest(identity.boot_id.as_bytes()).into(),
@@ -1702,16 +1977,13 @@ pub(crate) fn process_birth_fingerprint(
 
 /// A handle to one physical process incarnation, never its process group.
 /// Callers must establish their own custody before sending any signal.
-pub(crate) struct CapturedProcess {
+pub struct CapturedProcess {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     handle: platform::ProcessHandle,
 }
 
 impl CapturedProcess {
-    pub(crate) fn capture(
-        pid: u32,
-        expected: &ProcessBirthIdentity,
-    ) -> anyhow::Result<Option<Self>> {
+    pub fn capture(pid: u32, expected: &ProcessBirthIdentity) -> anyhow::Result<Option<Self>> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             if process_birth_identity(pid)?.as_ref() != Some(expected) {
@@ -1736,7 +2008,7 @@ impl CapturedProcess {
         }
     }
 
-    pub(crate) fn exited(&self) -> anyhow::Result<bool> {
+    pub fn exited(&self) -> anyhow::Result<bool> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.handle.exited()
@@ -1745,7 +2017,7 @@ impl CapturedProcess {
         anyhow::bail!("incarnation-bound process control unsupported on this platform")
     }
 
-    pub(crate) fn signal(&self, signal: i32) -> anyhow::Result<()> {
+    pub fn signal(&self, signal: i32) -> anyhow::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.handle.signal(signal)
@@ -1898,7 +2170,23 @@ pub(crate) struct RunnerProcessGuard {
     members: parking_lot::Mutex<RunnerMembers>,
     #[cfg(target_os = "linux")]
     group_anchor: Option<platform::ProcessHandle>,
+    /// Descendants captured by the first supervisor stop signal; `None` until then.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    stop: parking_lot::Mutex<Option<StopState>>,
 }
+
+/// Descendants held across the TERM and KILL calls of one supervisor teardown.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct StopState {
+    descendants: Vec<Descendant>,
+    reservation: Option<HandleReservation<'static>>,
+    term_sent: bool,
+    killed_at: Option<Instant>,
+}
+
+/// How long a captured descendant may outlive SIGKILL before teardown gives up on it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const DESCENDANT_KILL_GRACE: Duration = Duration::from_secs(5);
 
 /// Upper bound on handles kept for escaped descendants.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1938,6 +2226,14 @@ impl<'a> HandleReservation<'a> {
         });
         Self { granted, pool }
     }
+
+    /// Gives everything above `keep` back to the pool.
+    fn shrink_to(&mut self, keep: usize) {
+        let excess = self.granted.saturating_sub(keep);
+        self.pool
+            .fetch_sub(excess, std::sync::atomic::Ordering::SeqCst);
+        self.granted -= excess;
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1972,10 +2268,7 @@ fn discovery_or_incomplete(
 }
 
 impl RunnerProcessGuard {
-    pub(crate) fn capture(
-        pid: u32,
-        fingerprint: Option<ProcessBirthFingerprint>,
-    ) -> anyhow::Result<Self> {
+    pub fn capture(pid: u32, fingerprint: Option<ProcessBirthFingerprint>) -> anyhow::Result<Self> {
         use sha2::{Digest, Sha256};
         anyhow::ensure!(pid != 0, "invalid runner PID");
         let obsolete_boot = if let Some(expected) = fingerprint {
@@ -2021,6 +2314,7 @@ impl RunnerProcessGuard {
                 members: parking_lot::Mutex::new(RunnerMembers::default()),
                 #[cfg(target_os = "linux")]
                 group_anchor,
+                stop: parking_lot::Mutex::new(None),
             };
             if !obsolete {
                 #[cfg(target_os = "linux")]
@@ -2074,7 +2368,7 @@ impl RunnerProcessGuard {
         };
         if !root_attested && anchor.is_none() {
             anyhow::ensure!(
-                !runner_group_executing(self.pid)?,
+                !runner_group_has_survivor(self.pid)?,
                 "runner group ownership is unattested; retain evidence until external settlement"
             );
             return Ok(());
@@ -2157,6 +2451,116 @@ impl RunnerProcessGuard {
         runner_group_executing(self.pid)
     }
 
+    /// Whether the runner or a descendant captured by `signal_stop` still executes.
+    pub(crate) fn stop_executing(&self) -> anyhow::Result<bool> {
+        if self.executing()? {
+            return Ok(true);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(state) = self.stop.lock().as_mut() {
+            let up = state
+                .descendants
+                .iter()
+                .any(|descendant| !descendant.handle.physically_exited().unwrap_or(false));
+            if up {
+                if state
+                    .killed_at
+                    .is_none_or(|at| at.elapsed() < DESCENDANT_KILL_GRACE)
+                {
+                    return Ok(true);
+                }
+                let pids: Vec<u32> = state
+                    .descendants
+                    .iter()
+                    .filter(|d| !d.handle.physically_exited().unwrap_or(false))
+                    .map(|d| d.pid)
+                    .collect();
+                tracing::warn!(
+                    target: "process.reap",
+                    pid = self.pid,
+                    descendants = ?pids,
+                    "captured descendant outlived SIGKILL"
+                );
+            }
+            // Keep the `Some` so a retry does not rescan.
+            state.descendants.clear();
+            state.reservation = None;
+        }
+        Ok(false)
+    }
+
+    /// Snapshots the runner's descendants once; later calls and `signal_stop` reuse it.
+    pub(crate) fn capture_stop(&self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let mut stop = self.stop.lock();
+            if stop.is_some() {
+                return;
+            }
+            let mut reservation = HandleReservation::take(
+                &RESERVED_HANDLES,
+                MAX_DESCENDANT_HANDLES,
+                platform::descriptor_budget(),
+            );
+            let (descendants, unproven) =
+                discovery_or_incomplete(self.pid, self.capture_descendants(reservation.granted));
+            if unproven {
+                tracing::warn!(
+                    target: "process.reap",
+                    pid = self.pid,
+                    "some descendants could not be captured; a setsid child may survive"
+                );
+            }
+            reservation.shrink_to(descendants.len());
+            *stop = Some(StopState {
+                reservation: (!descendants.is_empty()).then_some(reservation),
+                descendants,
+                term_sent: false,
+                killed_at: None,
+            });
+        }
+    }
+
+    /// Signals the runner group and the descendants captured before the first signal, so a
+    /// `setsid` child dies with its runner. The group error is returned after both paths ran.
+    pub(crate) fn signal_stop(&self, signal: i32) -> anyhow::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.capture_stop();
+            let mut stop = self.stop.lock();
+            let state = stop.as_mut().expect("initialized above");
+            let result = self.signal_reporting(signal);
+            let delivered = result.as_deref().unwrap_or(&[]);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            for descendant in &state.descendants {
+                // A second TERM can cut short a shutdown the first one started.
+                if signal == libc::SIGTERM
+                    && (state.term_sent || self.signal_covers(descendant.pid, delivered))
+                {
+                    continue;
+                }
+                if let Err(error) = descendant.handle.signal_owned(signal, deadline) {
+                    tracing::warn!(
+                        target: "process.reap",
+                        pid = descendant.pid,
+                        signal,
+                        %error,
+                        "could not signal captured descendant"
+                    );
+                }
+            }
+            if signal == libc::SIGKILL && state.killed_at.is_none() {
+                state.killed_at = Some(Instant::now());
+            }
+            if signal == libc::SIGTERM {
+                state.term_sent = true;
+            }
+            result.map(|_| ())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        self.signal(signal)
+    }
+
     pub(crate) fn signal(&self, signal: i32) -> anyhow::Result<()> {
         self.signal_reporting(signal).map(|_| ())
     }
@@ -2205,6 +2609,17 @@ impl RunnerProcessGuard {
     /// it. Best effort: a process forked after this snapshot is missed.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn capture_descendants(&self, budget: usize) -> anyhow::Result<(Vec<Descendant>, bool)> {
+        self.capture_descendants_excluding(std::process::id(), budget)
+    }
+
+    /// Never captures `excluded_pid` or its subtree: the Daemon can be forked under an agent
+    /// by `aoe acp tail`, and stopping that Session must not signal it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn capture_descendants_excluding(
+        &self,
+        excluded_pid: u32,
+        budget: usize,
+    ) -> anyhow::Result<(Vec<Descendant>, bool)> {
         let attested = !self.obsolete
             && self.fingerprint.is_some()
             && runner_birth_identity(self.pid)?
@@ -2224,8 +2639,17 @@ impl RunnerProcessGuard {
         };
         // An incomplete table still yields candidates; each passes the identity checks below.
         unproven |= !complete;
+        let mut excluded = std::collections::HashSet::from([excluded_pid]);
         for pid in tree {
-            if pid == self.pid {
+            if pid == self.pid || excluded.contains(&pid) {
+                continue;
+            }
+            if platform::process_parent(pid)
+                .ok()
+                .flatten()
+                .is_some_and(|parent| excluded.contains(&parent))
+            {
+                excluded.insert(pid);
                 continue;
             }
             if handles.len() >= budget || Instant::now() >= deadline {
@@ -2271,7 +2695,7 @@ impl RunnerProcessGuard {
         Ok((handles, unproven))
     }
 
-    pub(crate) fn settle(&self, grace: Duration) -> anyhow::Result<()> {
+    pub fn settle(&self, grace: Duration) -> anyhow::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let reservation = HandleReservation::take(
             &RESERVED_HANDLES,
@@ -2358,7 +2782,7 @@ impl RunnerProcessGuard {
 }
 
 /// The effective uid of a connected Unix-socket peer.
-pub(crate) fn peer_uid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
+pub fn peer_uid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
     platform::peer_uid(stream)
 }
 
@@ -2435,7 +2859,7 @@ fn identity_from_ps(
     }
 }
 
-pub(crate) fn process_birth_identity(pid: u32) -> anyhow::Result<Option<ProcessBirthIdentity>> {
+pub fn process_birth_identity(pid: u32) -> anyhow::Result<Option<ProcessBirthIdentity>> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         #[cfg(target_os = "linux")]
@@ -2456,10 +2880,47 @@ pub(crate) fn process_birth_identity(pid: u32) -> anyhow::Result<Option<ProcessB
     }
 }
 
-pub(crate) fn process_birth_is_live(
-    pid: u32,
-    expected: &ProcessBirthIdentity,
-) -> anyhow::Result<bool> {
+fn pid_namespace() -> anyhow::Result<Option<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::pid_namespace().map(Some)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(None)
+    }
+}
+
+pub(crate) fn reservation_owner(pid: u32) -> anyhow::Result<ReservationOwner> {
+    Ok(ReservationOwner {
+        pid,
+        birth: process_birth_identity(pid)?
+            .ok_or_else(|| anyhow::anyhow!("process {pid} is gone"))?,
+        pid_namespace: pid_namespace()?,
+    })
+}
+
+/// True only on proof: an owner in another boot or PID namespace, or one that
+/// cannot be probed, counts as running.
+pub(crate) fn reservation_owner_is_gone(owner: &ReservationOwner) -> bool {
+    if boot_id().as_ref() != Some(&owner.birth.boot_id)
+        || !pid_namespace().is_ok_and(|namespace| namespace == owner.pid_namespace)
+    {
+        return false;
+    }
+    if !matches!(process_birth_is_live(owner.pid, &owner.birth), Ok(false)) {
+        return false;
+    }
+    match process_birth_identity(owner.pid) {
+        // `hidepid` also hides a running process of another user.
+        Ok(None) => !worker::is_pid_alive(owner.pid),
+        // The PID was reused, or the owner exited and is not yet reaped.
+        Ok(Some(_)) => true,
+        Err(_) => false,
+    }
+}
+
+pub fn process_birth_is_live(pid: u32, expected: &ProcessBirthIdentity) -> anyhow::Result<bool> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let Some(current) = process_birth_identity(pid)? else {
@@ -2560,14 +3021,14 @@ thread_local! {
     pub(crate) static FAIL_CAPTURED_TREE_AFTER_ROOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub(crate) struct CapturedProcessTree {
+pub struct CapturedProcessTree {
     receipt: CapturedProcessTreeReceipt,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     handles: Vec<Option<platform::ProcessHandle>>,
 }
 
 impl CapturedProcessTree {
-    pub(crate) fn capture(pid: u32) -> anyhow::Result<Self> {
+    pub fn capture(pid: u32) -> anyhow::Result<Self> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let start_id = platform::process_start_id(pid)?
@@ -2653,8 +3114,11 @@ impl CapturedProcessTree {
         anyhow::bail!("incarnation-bound signalling unsupported on this platform")
     }
 
-    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-    pub(crate) fn all_exited(&self) -> anyhow::Result<bool> {
+    #[cfg(all(
+        any(test, debug_assertions),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    pub fn all_exited(&self) -> anyhow::Result<bool> {
         for handle in self.handles.iter().flatten() {
             if !handle.exited()? {
                 return Ok(false);
@@ -2663,7 +3127,7 @@ impl CapturedProcessTree {
         Ok(true)
     }
 
-    pub(crate) fn settle(&self, grace: Duration) -> anyhow::Result<()> {
+    pub fn settle(&self, grace: Duration) -> anyhow::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             #[cfg(test)]
@@ -2847,7 +3311,7 @@ pub fn parent_and_argv0(pid: u32) -> Option<(u32, String)> {
 
 /// Read the controlling terminal's foreground group ID, which is its leader's PID.
 /// A group can outlive its leader; callers needing a live process must verify it.
-pub(crate) fn foreground_group_leader(pane_pid: u32) -> anyhow::Result<Option<u32>> {
+pub fn foreground_group_leader(pane_pid: u32) -> anyhow::Result<Option<u32>> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         platform::foreground_group_leader(pane_pid)
@@ -2856,6 +3320,19 @@ pub(crate) fn foreground_group_leader(pane_pid: u32) -> anyhow::Result<Option<u3
     {
         let _ = pane_pid;
         Ok(None)
+    }
+}
+
+/// Check that the shell leads both the session and the terminal's foreground group.
+pub fn shell_leads_foreground_session(pid: u32) -> anyhow::Result<bool> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        platform::shell_leads_foreground_session(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        Ok(false)
     }
 }
 
@@ -2988,7 +3465,7 @@ fn sleep_inhibit_unavailable() -> bool {
 /// no logind), and false on platforms with only `NoopInhibitor`. The latch is
 /// monotonic and never resets for the daemon's lifetime, so this stays false
 /// until restart even if the missing tool is later installed.
-pub(crate) fn sleep_inhibit_backend_available() -> bool {
+pub fn sleep_inhibit_backend_available() -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         !sleep_inhibit_unavailable()
@@ -3068,15 +3545,30 @@ pub const DEFAULT_PANE_STOP_GRACE: Duration = Duration::from_secs(10);
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const KILL_ROUNDS: usize = 3;
 
+/// Convert a process id to a positive `Pid`, rejecting 0 and values that would wrap negative.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn positive_pid(pid: u32) -> Option<Pid> {
+    i32::try_from(pid)
+        .ok()
+        .filter(|&pid| pid > 0)
+        .map(Pid::from_raw)
+}
+
 /// SIGTERM the tree children first, wait up to `grace` for them to exit, then SIGKILL in rounds,
 /// each reading the process table again for what the survivors forked. Only pids still running
 /// when the wait ends are walked, so a pid seen to exit and then reused is left alone.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn kill_with_fallback(root: u32, grace: Duration) {
+    let Some(root_pid) = positive_pid(root) else {
+        return;
+    };
     let first = platform::collect_pid_tree(root);
+    if first.is_empty() {
+        return;
+    }
     // Neither Linux nor XNU reuses a pid while it is a live session's id, so a process whose
     // session is `root` is in the session `root` started.
-    let session = nix::unistd::getsid(Some(Pid::from_raw(root as i32)))
+    let session = nix::unistd::getsid(Some(root_pid))
         .ok()
         .map(|sid| sid.as_raw() as u32)
         .filter(|&sid| sid == root);
@@ -3088,8 +3580,11 @@ fn kill_with_fallback(root: u32, grace: Duration) {
     );
 
     for &p in first.iter().rev() {
+        let Some(target) = positive_pid(p) else {
+            continue;
+        };
         tracing::debug!(target: "process.signal", pid = p, signal = "SIGTERM", "sending signal");
-        let _ = kill(Pid::from_raw(p as i32), Signal::SIGTERM);
+        let _ = kill(target, Signal::SIGTERM);
     }
 
     let mut walked = await_tree_exit(&first, grace);
@@ -3106,6 +3601,9 @@ fn kill_with_fallback(root: u32, grace: Duration) {
         }
         for &p in found.iter().rev() {
             sent.insert(p);
+            let Some(target) = positive_pid(p) else {
+                continue;
+            };
             if !process_exists(p) {
                 continue;
             }
@@ -3124,7 +3622,7 @@ fn kill_with_fallback(root: u32, grace: Duration) {
                 );
             }
             tracing::info!(target: "process.signal", pid = p, signal = "SIGKILL", "sending signal");
-            let _ = kill(Pid::from_raw(p as i32), Signal::SIGKILL);
+            let _ = kill(target, Signal::SIGKILL);
         }
         walked.extend(found);
     }
@@ -3165,10 +3663,11 @@ fn tree_members(
         collect_descendants_from_map(p, children_map, &mut descendants);
         members.extend(descendants.into_iter().filter(|&d| seen.insert(d)));
     }
-    if let Some(session) = session {
+    if let Some(session) = session.filter(|&sid| positive_pid(sid).is_some()) {
         let in_session = |p: u32| {
-            nix::unistd::getsid(Some(Pid::from_raw(p as i32)))
-                .is_ok_and(|sid| sid.as_raw() as u32 == session)
+            positive_pid(p)
+                .and_then(|pid| nix::unistd::getsid(Some(pid)).ok())
+                .is_some_and(|sid| sid.as_raw() as u32 == session)
         };
         let all = children_map.values().flatten().copied();
         members.extend(all.filter(|&p| in_session(p) && seen.insert(p)));
@@ -3180,28 +3679,28 @@ fn tree_members(
 /// root it was set for only.
 #[cfg(test)]
 pub(crate) mod tree_stop_test_hook {
-    type Hook = (u32, Box<dyn FnOnce() + Send>);
-    static HOOK: std::sync::Mutex<Option<Hook>> = std::sync::Mutex::new(None);
+    use std::collections::HashMap;
+    type Hook = Box<dyn FnOnce() + Send>;
+    static HOOKS: std::sync::Mutex<Option<HashMap<u32, Hook>>> = std::sync::Mutex::new(None);
 
     /// Clears the hook when dropped, run or not.
-    pub(crate) struct Armed;
+    pub(crate) struct Armed(u32);
 
-    pub(crate) fn set(root: u32, hook: impl FnOnce() + Send + 'static) -> Armed {
-        *HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some((root, Box::new(hook)));
-        Armed
+    pub fn set(root: u32, hook: impl FnOnce() + Send + 'static) -> Armed {
+        HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(root, Box::new(hook));
+        Armed(root)
     }
 
-    pub(super) fn run(root: u32) {
-        let hook = {
-            let mut slot = HOOK.lock().unwrap_or_else(|e| e.into_inner());
-            match slot.take() {
-                Some((armed, hook)) if armed == root => Some(hook),
-                other => {
-                    *slot = other;
-                    None
-                }
-            }
-        };
+    pub fn run(root: u32) {
+        let hook = HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|hooks| hooks.remove(&root));
         if let Some(hook) = hook {
             hook();
         }
@@ -3209,8 +3708,23 @@ pub(crate) mod tree_stop_test_hook {
 
     impl Drop for Armed {
         fn drop(&mut self) {
-            *HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            if let Some(hooks) = HOOKS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                hooks.remove(&self.0);
+            }
         }
+    }
+}
+
+/// Whether the group has a member that is not already exiting.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn runner_group_has_survivor(pid: u32) -> anyhow::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::runner_group_executing(pid)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::runner_group_has_survivor(pid)
     }
 }
 
@@ -3230,7 +3744,10 @@ pub(crate) fn runner_group_executing(pid: u32) -> anyhow::Result<bool> {
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn process_exists(pid: u32) -> bool {
-    match kill(Pid::from_raw(pid as i32), None) {
+    let Some(pid) = positive_pid(pid) else {
+        return false;
+    };
+    match kill(pid, None) {
         Ok(()) => true,
         Err(Errno::EPERM) => true,
         Err(_) => false,
@@ -3270,10 +3787,13 @@ pub fn continue_process_tree(pid: u32) {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn signal_process_tree(pid: u32, signal: Signal) {
-    #[cfg(target_os = "linux")]
-    let pids = linux::collect_pid_tree(pid);
-    #[cfg(target_os = "macos")]
-    let pids = macos::collect_pid_tree(pid);
+    if positive_pid(pid).is_none() {
+        return;
+    }
+    let pids = platform::collect_pid_tree(pid);
+    if pids.is_empty() {
+        return;
+    }
 
     tracing::debug!(
         target: "process.tree",
@@ -3282,7 +3802,10 @@ fn signal_process_tree(pid: u32, signal: Signal) {
         "signaling process tree"
     );
     for &p in pids.iter().rev() {
-        if let Err(e) = kill(Pid::from_raw(p as i32), signal) {
+        let Some(target) = positive_pid(p) else {
+            continue;
+        };
+        if let Err(e) = kill(target, signal) {
             if e != Errno::ESRCH {
                 tracing::debug!(
                     target: "process.signal",
@@ -3432,6 +3955,56 @@ mod tests {
     fn a_failed_descendant_discovery_is_an_incomplete_census() {
         let (handles, unproven) = discovery_or_incomplete(1, Err(anyhow::anyhow!("probe failed")));
         assert!(handles.is_empty() && unproven);
+    }
+
+    /// Kills the listed pids on drop so a failed assertion leaks nothing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    struct KillPids(Vec<u32>);
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl Drop for KillPids {
+        fn drop(&mut self) {
+            for pid in &self.0 {
+                unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn capture_skips_the_excluded_pid_and_its_subtree() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        // Runner children: `a` (stands in for the Daemon) with its own child `gc`, and `b`.
+        let mut runner = Command::new("sh")
+            .arg("-c")
+            .arg(r#"sh -c "$1" sh & echo "a $!"; sleep 600 & echo "b $!"; wait"#)
+            .arg("sh")
+            .arg(r#"sleep 600 & echo "gc $!"; wait"#)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut cleanup = KillPids(vec![runner.id()]);
+        let mut lines = BufReader::new(runner.stdout.take().unwrap()).lines();
+        let mut pids = HashMap::new();
+        while pids.len() < 3 {
+            let line = lines.next().unwrap().unwrap();
+            let (name, pid) = line.split_once(' ').unwrap();
+            let pid: u32 = pid.parse().unwrap();
+            cleanup.0.push(pid);
+            pids.insert(name.to_string(), pid);
+        }
+        let birth = runner_birth_identity(runner.id()).unwrap().unwrap();
+        let guard =
+            RunnerProcessGuard::capture(runner.id(), Some(process_birth_fingerprint(&birth)))
+                .unwrap();
+        let (captured, _) = guard.capture_descendants_excluding(pids["a"], 16).unwrap();
+        let captured: Vec<u32> = captured.iter().map(|d| d.pid).collect();
+        assert!(captured.contains(&pids["b"]), "{captured:?}");
+        assert!(!captured.contains(&pids["a"]), "{captured:?}");
+        assert!(!captured.contains(&pids["gc"]), "{captured:?}");
+        let _ = runner.kill();
+        let _ = runner.wait();
     }
 
     #[test]
@@ -3711,12 +4284,12 @@ mod tests {
         let marker = format!("aoe_orphan_scan_marker_{}", std::process::id());
         let absent = format!("aoe_absent_scan_marker_{}", std::process::id());
 
-        // The marker rides as `$0` of a compound list so sh does not exec it away.
+        // The marker rides as `$0`. sh waits in its own `read`, so killing it leaves no child.
         let mut child = Command::new("sh")
             .arg("-c")
-            .arg("sleep 30; true")
+            .arg("read line")
             .arg(&marker)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -3835,6 +4408,7 @@ mod tests {
         file.seek(std::io::SeekFrom::End(0)).unwrap();
         let mut reader = Command::new("cat");
         reader.arg("/dev/fd/9");
+        close_descriptors_on_exec(&mut reader);
         inherit_file_at_fd(&mut reader, file.try_clone().unwrap(), 9).unwrap();
         assert_eq!(reader.output().unwrap().stdout, b"payload");
 
@@ -4204,6 +4778,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn zero_and_out_of_range_roots_are_rejected_without_walking_or_signaling() {
+        let children_map = HashMap::from([(0, vec![0, 1]), (1, vec![2]), (100, vec![0, 101])]);
+        let mut from_zero = Vec::new();
+        collect_descendants_from_map(0, &children_map, &mut from_zero);
+        assert!(from_zero.is_empty());
+
+        let mut from_root = vec![100];
+        collect_descendants_from_map(100, &children_map, &mut from_root);
+        assert_eq!(from_root, vec![100, 101]);
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            for invalid in [0, (i32::MAX as u32) + 1, u32::MAX] {
+                assert!(!process_exists(invalid));
+                assert!(platform::collect_pid_tree(invalid).is_empty());
+                assert!(platform::collect_descendant_pids(invalid, deadline).is_none());
+                assert!(tree_members(&[invalid], Some(invalid), &children_map).is_empty());
+
+                let hook_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let flag = hook_ran.clone();
+                let _armed = tree_stop_test_hook::set(invalid, move || {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+                kill_process_tree(invalid);
+                assert!(
+                    !hook_ran.load(std::sync::atomic::Ordering::SeqCst),
+                    "kill_process_tree({invalid}) must return before walking or signaling"
+                );
+                stop_process_tree(invalid);
+                continue_process_tree(invalid);
+            }
+        }
+    }
+
     #[cfg(unix)]
     fn assert_child_reaped(pid: u32) {
         let mut status = 0;
@@ -4395,7 +5005,7 @@ mod tests {
                 &mut group.child,
                 timeout,
                 true,
-                status_hook,
+                status_hook.then_some(&mut || true),
                 status_hook.then_some(&token),
                 || initial.take().unwrap_or_else(|| clock.get()),
                 |duration| {
@@ -4490,22 +5100,158 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn run_with_timeout_does_not_wait_for_descendant_output_writer() {
-        // The immediate child (sh) exits fast but backgrounds a `sleep` that
-        // retains stdout/stderr. Output capture must read the current regular
-        // file contents without waiting for that descendant to close its
-        // inherited handles. `sleep 10` (>> the 4s assertion) ensures an
-        // inherited pipe plus an unbounded drain would visibly fail.
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "sleep 10 & printf done"]);
+        // `sleep 10` outlives the 4s assertion, so waiting for its inherited handles would fail.
+        for run in [run_with_timeout, run_with_timeout_keeping_tail] {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 10 & printf $!"]);
 
-        let start = Instant::now();
-        let output = run_with_timeout(&mut cmd, Duration::from_millis(500))
+            let start = Instant::now();
+            let output = run(&mut cmd, Duration::from_millis(500))
+                .unwrap()
+                .expect("the sh child exits quickly, so an Output is produced");
+            assert!(
+                start.elapsed() < Duration::from_secs(4),
+                "output capture must not wait on a descendant that still holds the handle"
+            );
+            assert!(output.status.success());
+            let descendant = String::from_utf8(output.stdout).unwrap().parse().unwrap();
+            nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(descendant),
+                nix::sys::signal::Signal::SIGKILL,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_descendant_cannot_write_output_after_the_return() {
+        let root = tempfile::tempdir().unwrap();
+        // Ends with `root`, so a failed run leaves nothing behind.
+        let script = r#"(
+            trap '' PIPE
+            while [ -d "$1" ] && [ ! -e "$1/go" ]; do sleep 0.01; done
+            echo late
+            echo "status=$?" > "$1/status"
+        ) & echo done"#;
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script, "sh"]).arg(root.path());
+        let output = run_with_timeout(&mut cmd, Duration::from_secs(30))
             .unwrap()
-            .expect("the sh child exits quickly, so an Output is produced");
-        assert!(
-            start.elapsed() < Duration::from_secs(4),
-            "output capture must not wait on a descendant that still holds the handle"
-        );
+            .expect("the sh child exits by itself");
+        assert_eq!(output.stdout, b"done\n");
+
+        std::fs::write(root.path().join("go"), "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            let status = std::fs::read_to_string(root.path().join("status")).unwrap_or_default();
+            if status.contains("status=") && status.ends_with('\n') {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "the descendant never wrote");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // Some shells also flush the failed text here, so this is not an exact match.
+        assert!(!status.contains("status=0"), "the late write must fail");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn captured_output_is_bounded_while_the_child_runs() {
+        // Without the bound, `yes` runs into the watchdog, which is `Ok(None)`.
+        let error = run_with_timeout_inner(
+            &mut Command::new("yes"),
+            Duration::from_secs(5),
+            false,
+            false,
+            None,
+            [Retain::All(4096); 2],
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
+        assert!(error
+            .to_string()
+            .starts_with("`yes` printed more than 4 KiB"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_stream_keeps_only_what_its_caller_reads() {
+        // Both streams carry far more than a pipe holds, so the child needs them read.
+        let output = run_owned_process_group(
+            Command::new("sh").args(["-c", "head -c 2097152 /dev/zero | tee /dev/stderr"]),
+            Duration::from_secs(30),
+            &CancellationToken::new(),
+            [Retain::Head(0), Retain::Head(8192)],
+        )
+        .unwrap()
+        .expect("the child exits by itself");
         assert!(output.status.success());
+        assert_eq!((output.stdout.len(), output.stderr.len()), (0, 8192));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn output_over_the_limit_ends_the_group_of_a_leader_that_exits() {
+        use std::io::Read;
+        let (mut alive, held) = std::os::unix::net::UnixStream::pair().unwrap();
+        alive
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut cmd = Command::new("sh");
+        // The descendant holds descriptor 3 and none of the captured streams. The output fits the
+        // smallest pipe, so the leader can exit while the read is held.
+        cmd.args([
+            "-c",
+            "exec 3<&0; sleep 60 >/dev/null 2>&1 & printf '%s ' $$; head -c 256 /dev/zero",
+        ])
+        .stdin(Stdio::from(std::os::fd::OwnedFd::from(held)));
+        platform::configure_process_group(&mut cmd);
+        // Holds the first read until the leader has exited, so the limit is always passed after it.
+        let mut leader = None;
+        let mut wait_for_exit = |_: OutputStream, bytes: &[u8]| {
+            if leader.is_some() {
+                return;
+            }
+            let text = String::from_utf8_lossy(bytes);
+            let pid = text.split(' ').next().unwrap().parse().unwrap();
+            leader = Some(pid);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !unix::child_exited_unreaped(pid).unwrap() {
+                assert!(Instant::now() < deadline, "the leader never exited");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let error = run_with_timeout_inner(
+            &mut cmd,
+            Duration::from_secs(30),
+            true,
+            false,
+            None,
+            [Retain::All(64); 2],
+            Some(&mut wait_for_exit),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
+        drop(cmd);
+        // End of file, once the last process that holds the other end is gone.
+        assert_eq!(alive.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_child_that_truncates_its_output_keeps_an_intact_tail() {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            r"head -c 2097152 /dev/zero | tr '\0' x; : > /dev/stdout; printf 'error: no space left'",
+        ]);
+        let output = run_with_timeout_keeping_tail(&mut cmd, Duration::from_secs(30))
+            .unwrap()
+            .expect("the child exits by itself");
+        assert_eq!(output.stdout.len(), OUTPUT_TAIL);
+        assert!(!output.stdout.contains(&0));
+        assert!(output.stdout.ends_with(b"xerror: no space left"));
     }
 }

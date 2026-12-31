@@ -1,4 +1,4 @@
-// The state cards on a phone (#6872): each shows at the end of the transcript, clear of the floating header and above
+// The state cards on a phone (#6872): each shows at the end of the transcript, clear of the header and above
 // the composer, and its fix works from there. Each card's own rows are in AdapterCard.test.tsx and StateCard.test.tsx.
 
 import { devices, type Locator, type Page } from "@playwright/test";
@@ -22,7 +22,7 @@ async function expectAtTranscriptEnd(page: Page, card: Locator) {
   const composer = (await page.locator("[data-session-composer]").boundingBox())!;
   const headerEnd = header.y + header.height;
   expect(box.y + box.height, "above the composer").toBeLessThanOrEqual(composer.y);
-  expect(box.y, "clear of the floating header").toBeGreaterThanOrEqual(headerEnd);
+  expect(box.y, "below the header").toBeGreaterThanOrEqual(headerEnd);
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(
     0,
   );
@@ -33,7 +33,7 @@ test("a stopped Session's card starts it", async ({ page }) => {
     title: "phone-stopped",
     workerState: "absent",
     acpSessionId: "acp-1",
-    sessionFields: { acp_agent: "claude" },
+    sessionFields: { acp_agent: "fake-agent" },
     initialEvents: [stopped("user_stopped")],
   });
   const spawns: string[] = [];
@@ -48,9 +48,40 @@ test("a stopped Session's card starts it", async ({ page }) => {
   await expect.poll(() => spawns).toEqual(["POST"]);
 });
 
+test("a stopped host Session's card says sandbox.required keeps it stopped, until the config changes", async ({
+  page,
+}) => {
+  const mock = await mockAcpSession(page, {
+    title: "phone-host-refused",
+    workerState: "absent",
+    acpSessionId: "acp-1",
+    sessionFields: { acp_agent: "fake-agent", is_sandboxed: false },
+    initialEvents: [stopped("user_stopped")],
+  });
+  let required = true;
+  await page.route(/\/api\/settings(\?|$)/, (r) => r.fulfill({ json: { sandbox: { required } } }));
+  await openStructuredSession(page, mock);
+  const card = stateCard(page, "stopped");
+  await expectAtTranscriptEnd(page, card);
+  await expect(card).toContainText("sandbox.required is on");
+  await expect(card.getByRole("button", { name: "Start" })).toHaveCount(0);
+  await expect(page.getByTestId("composer-reason")).toContainText("sandbox.required is on");
+
+  const refocus = () => page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  required = false;
+  await refocus();
+  await card.getByRole("button", { name: "Start" }).focus();
+
+  // Start goes away with the focus, which stays in the conversation.
+  required = true;
+  await refocus();
+  await expect(card.getByRole("button", { name: "Start" })).toHaveCount(0);
+  await expect(page.getByTestId("acp-viewport")).toBeFocused();
+});
+
 test("a Start refused after the card left still says so when the card comes back", async ({ page }) => {
   // Mutable: the sessions poll reads it each time, as the Daemon reports the Worker starting and then gone again.
-  const fields: Record<string, unknown> = { acp_agent: "claude", acp_worker_state: "absent" };
+  const fields: Record<string, unknown> = { acp_agent: "fake-agent", acp_worker_state: "absent" };
   const mock = await mockAcpSession(page, {
     title: "phone-start-refused",
     acpSessionId: "acp-1",

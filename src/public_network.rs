@@ -3,7 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-pub(crate) fn strip_ipv6_brackets(host: &str) -> &str {
+pub fn strip_ipv6_brackets(host: &str) -> &str {
     host.strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host)
@@ -27,7 +27,7 @@ fn forbidden_v4(ip: Ipv4Addr) -> bool {
         || (a == 198 && (b == 18 || b == 19))
 }
 
-pub(crate) fn is_forbidden_target(ip: IpAddr) -> bool {
+pub fn is_forbidden_target(ip: IpAddr) -> bool {
     if let IpAddr::V4(ip) = ip.to_canonical() {
         return forbidden_v4(ip);
     }
@@ -53,7 +53,7 @@ pub(crate) fn is_forbidden_target(ip: IpAddr) -> bool {
         || ip.is_unique_local()
 }
 
-pub(crate) async fn resolve_vetted_addrs(url: &reqwest::Url) -> Option<Vec<SocketAddr>> {
+pub async fn resolve_vetted_addrs(url: &reqwest::Url) -> Option<Vec<SocketAddr>> {
     let host = strip_ipv6_brackets(url.host_str()?);
     let port = url.port_or_known_default()?;
     let addrs: Vec<_> = tokio::time::timeout(
@@ -75,10 +75,7 @@ fn vetted_addrs(addrs: Vec<SocketAddr>) -> Option<Vec<SocketAddr>> {
     }
 }
 
-pub(crate) fn build_pinned_client(
-    host: &str,
-    addrs: &[SocketAddr],
-) -> reqwest::Result<reqwest::Client> {
+pub fn build_pinned_client(host: &str, addrs: &[SocketAddr]) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .no_proxy()
         .no_gzip()

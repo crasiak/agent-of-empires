@@ -39,10 +39,13 @@ fn marked(app: &AnchoredDir) -> Result<bool> {
 }
 
 /// The first fork migration (v042_afk_control) creates this private directory, and no
-/// upstream release creates it, so fork main stores at cursors 42 through 82 carry it even
+/// upstream release creates it, so fork main stores at cursors 42 through 91 carry it even
 /// when no lineage marker was ever written.
 const FORK_AFK_ROOT: &str = "afk";
 const FORK_AFK_INTRODUCED: u32 = 42;
+
+/// The highest cursor any published upstream release writes (v1.32.0, upstream v091).
+const UPSTREAM_MAX_CURSOR: u32 = 91;
 
 fn fork_afk_root(app: &AnchoredDir) -> Result<bool> {
     let Some(stat) = app.entry_stat(Path::new(FORK_AFK_ROOT))? else {
@@ -53,18 +56,22 @@ fn fork_afk_root(app: &AnchoredDir) -> Result<bool> {
         && stat.st_mode & 0o077 == 0)
 }
 
-/// Bound to the published fork and upstream v1.30 histories. Version compatibility
+/// Bound to the published fork and upstream v1.32 histories. Version compatibility
 /// must be checked first; later upstream releases need a fresh collision review.
 ///
+/// Upstream v1.32 writes cursors up to 91, so an unmarked cursor from 83 through 91 may
+/// be an upstream store (v1.30 only reached 82). Fork installs that stopped at 86 before
+/// lineage markers existed still carry the private `afk` root, so they stay admitted.
+///
 /// Admitted without a marker:
-/// - cursors 83 and above, which only the fork wrote;
+/// - cursors above [`UPSTREAM_MAX_CURSOR`], which only the fork wrote;
 /// - no `.schema_version` at all, even when Home Manager or Ledger seeded config first,
 ///   because no release has run there yet (fork main migrated such a dir from 0);
-/// - cursors 42 through 82 holding the fork's private `afk` root, which is what a fork
-///   main run that stopped partway leaves behind.
+/// - cursors 42 through [`UPSTREAM_MAX_CURSOR`] holding the fork's private `afk` root,
+///   which every fork main install at those cursors carries, finished or not.
 pub(super) fn admit(app: &Path, cursor: u32) -> Result<()> {
     let app = AnchoredDir::open(app)?;
-    if marked(&app)? || cursor >= 83 {
+    if marked(&app)? || cursor > UPSTREAM_MAX_CURSOR {
         return Ok(());
     }
     let no_cursor = app.entry_stat(Path::new(".schema_version"))?.is_none();
@@ -117,7 +124,7 @@ mod tests {
     #[test]
     fn a_partial_fork_main_run_is_identified_by_its_private_afk_root() {
         use std::os::unix::fs::PermissionsExt;
-        for cursor in [41, 42, 61, 72, 82] {
+        for cursor in [41, 42, 61, 72, 82, 83, 86, 91] {
             let app = tempfile::tempdir().unwrap();
             fs::write(app.path().join(".schema_version"), cursor.to_string()).unwrap();
             let root = app.path().join(FORK_AFK_ROOT);
@@ -142,10 +149,14 @@ mod tests {
 
     #[test]
     fn admission_requires_published_range_or_explicit_safe_lineage() {
-        for cursor in [0, 40, 72, 79, 81, 82, 83, 86, 87, 95, 96] {
+        for cursor in [0, 40, 72, 79, 81, 82, 83, 86, 87, 91, 92, 96, 105] {
             let app = tempfile::tempdir().unwrap();
             fs::write(app.path().join(".schema_version"), cursor.to_string()).unwrap();
-            assert_eq!(admit(app.path(), cursor).is_ok(), cursor >= 83);
+            assert_eq!(
+                admit(app.path(), cursor).is_ok(),
+                cursor > UPSTREAM_MAX_CURSOR,
+                "cursor {cursor}"
+            );
             publish(app.path()).unwrap();
             admit(app.path(), cursor).unwrap();
             let before = fs::read(app.path().join(MARKER)).unwrap();

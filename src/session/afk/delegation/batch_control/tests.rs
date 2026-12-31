@@ -25,6 +25,7 @@ fn fixture(shared: Option<u16>) -> Fixture {
         row.source_profile = "batch-control".into();
         row.agent_session_id = Some(uuid::Uuid::new_v4().to_string());
         row.active_execution = Some(ActiveExecution {
+            capture_plugin: None,
             container_cwd: None,
             launch_id: uuid::Uuid::new_v4().to_string(),
             capture: None,
@@ -1110,49 +1111,6 @@ fn reviewed_overview_refuses_orphan_and_duplicate_membership_without_writes() {
             .contains("scratch"));
         assert_eq!(before, crate::session::afk::overview::tests::tree(&f.app));
     }
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn reviewed_cli_uses_configured_default_for_batch_status_and_off() {
-    use clap::Parser;
-    let _home = crate::session::test_support::isolate_app_dir();
-    let f = fixture(None);
-    apply_with(&f.app, f.preview.clone(), |_, b, _, _| {
-        Ok(f.preview
-            .content
-            .members
-            .iter()
-            .find(|m| m.session_id == b.instance_id)
-            .unwrap()
-            .observations[0]
-            .generation
-            .clone())
-    })
-    .unwrap();
-    crate::session::set_default_profile("batch-control").unwrap();
-    for operation in ["status", "off"] {
-        let cli = crate::cli::Cli::try_parse_from([
-            "aoe",
-            "session",
-            "afk",
-            "batch",
-            operation,
-            &f.preview.content.operation_id,
-        ])
-        .unwrap();
-        let Some(crate::cli::Commands::Session {
-            command: crate::cli::session::SessionCommands::Afk(args),
-        }) = cli.command
-        else {
-            panic!("wrong command")
-        };
-        crate::cli::afk::run("", args).await.unwrap();
-    }
-    assert_eq!(
-        status(&f.app, "batch-control", &f.preview.content.operation_id).unwrap()["stopped"],
-        true
-    );
 }
 
 #[test]

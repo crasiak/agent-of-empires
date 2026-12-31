@@ -11,7 +11,7 @@
 //! `branch_exists_spawn_failure.rs` isolates `PATH`.
 //!
 //! Modules behind `#[cfg(debug_assertions)]` use test hooks and helpers that
-//! only debug builds compile, so release test builds (the Nix checks) skip them.
+//! only debug builds compile. The crate's own tests need a debug build too.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod afk_observation_clock;
@@ -27,8 +27,9 @@ mod common;
 #[cfg(unix)]
 mod frozen_environment;
 
-mod acp_aoe_agent;
+mod acp_doctor_profile;
 mod acp_lint_stream;
+mod acp_meta_schema;
 mod agents_detect;
 mod daemon_client;
 #[cfg(debug_assertions)]
@@ -76,6 +77,8 @@ mod acp_silent_orphan;
 
 #[cfg(unix)]
 mod acp_proxy_launch;
+#[cfg(debug_assertions)]
+mod acp_proxy_sign_in;
 #[cfg(debug_assertions)]
 mod acp_runner_control;
 mod acp_runner_orphan;

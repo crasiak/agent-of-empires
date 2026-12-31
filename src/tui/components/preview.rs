@@ -7,6 +7,7 @@ use ratatui::prelude::*;
 use ratatui::widgets::*;
 
 use crate::session::Instance;
+use crate::tui::session_state::StatusColor;
 use crate::tui::styles::Theme;
 
 /// Light value type the renderers consume in place of a raw `&str`.
@@ -605,26 +606,12 @@ impl Preview {
 
         // A dormant (idle-reaped, resumable) structured worker reads "Dormant" in
         // dim amber, distinct from a deliberate Stop or a live Idle. See #2250.
-        let (status, status_color) = if instance.is_shown_dormant() {
-            ("Dormant".to_string(), theme.dormant())
+        let status = if instance.is_shown_dormant() {
+            "Dormant".to_string()
         } else {
-            (
-                format!("{:?}", instance.status),
-                match instance.status {
-                    crate::session::Status::Running => theme.running,
-                    crate::session::Status::Waiting => theme.waiting,
-                    crate::session::Status::Idle => {
-                        theme.idle_color_at_age(instance.idle_age(), idle_decay_window)
-                    }
-                    crate::session::Status::Unknown => theme.waiting,
-                    crate::session::Status::Stopped => theme.dimmed,
-                    crate::session::Status::Error => theme.error,
-                    crate::session::Status::Starting => theme.dimmed,
-                    crate::session::Status::Deleting => theme.waiting,
-                    crate::session::Status::Creating => theme.accent,
-                },
-            )
+            format!("{:?}", instance.status)
         };
+        let status_color = StatusColor::of(instance, idle_decay_window).on(theme);
         let status_row = vec![
             Span::styled("Status: ", dim),
             Span::styled(status, Style::default().fg(status_color)),
@@ -916,7 +903,7 @@ pub(crate) fn visible_line_range(
 /// offset first keeps every frame O(visible), so scroll cost is flat no matter
 /// how much scrollback is held. Rendered at scroll 0 because the slice already
 /// starts at the top visible row.
-fn render_scrolled_output(
+pub(crate) fn render_scrolled_output(
     frame: &mut Frame,
     area: Rect,
     text: &Text<'static>,

@@ -41,7 +41,7 @@ impl HomeView {
                 }
             }
             Some(Item::Group { .. }) => self.toggle_group_marks(),
-            Some(Item::Suggested { .. }) | None => {}
+            Some(Item::Suggested { .. } | Item::PluginPage { .. }) | None => {}
         }
     }
 

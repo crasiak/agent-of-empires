@@ -66,7 +66,7 @@ impl IntakeBrief {
 }
 
 /// Separate the initial turn before rendering native resume flags. Only our exact trailer qualifies.
-pub(crate) fn split_launch_args(args: &str) -> (String, Option<String>) {
+pub fn split_launch_args(args: &str) -> (String, Option<String>) {
     let Ok(mut words) = shell_words::split(args) else {
         return (args.to_string(), None);
     };

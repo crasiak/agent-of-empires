@@ -1659,7 +1659,14 @@ impl HomeView {
             .session_feed
             .native_live_lease()
             .ok_or_else(|| anyhow::anyhow!("Native terminal input is unavailable"))?;
-        let send = live_send::LiveSendWorker::spawn(name, Some(capture.waker()), lease, None, true);
+        let send = live_send::LiveSendWorker::spawn_for_pane(
+            name,
+            Some(capture.waker()),
+            lease,
+            None,
+            None,
+            true,
+        );
         Ok(CaptureTerminal {
             session_id: id.to_owned(),
             title,

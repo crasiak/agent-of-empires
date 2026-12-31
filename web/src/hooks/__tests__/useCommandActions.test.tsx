@@ -115,14 +115,20 @@ describe("buildConversationActions", () => {
     ({ id: "s1", title: "My Session", status: "idle", created_at: "2026-01-01T00:00:00Z", ...over }) as SessionResponse;
 
   it("maps a hit to Conversations row data carrying its session id", () => {
-    const actions = buildConversationActions([hit()], [session()], null);
+    const actions = buildConversationActions(
+      [hit({ match_count: 2 })],
+      [session({ archived_at: "2026-01-02T00:00:00Z" })],
+      null,
+    );
     expect(actions).toHaveLength(1);
     expect(actions[0]).toMatchObject({
       id: "conversation:s1",
       sessionId: "s1",
       title: "My Session",
       group: "Conversations",
-      subtitle: "matched text",
+      detail: "matched text",
+      meta: "2 matches",
+      state: { text: "Archived" },
     });
   });
 });
@@ -179,5 +185,27 @@ describe("useCommandActions Take control", () => {
     publishLivePane("a:agent:0", pane({ viewOnly: false }));
     publishLivePane("a:paired-host:0", pane({ surface: "paired-host", viewOnly: false }));
     expect(find(actionsFor({ activeSessionId: "a" }), "action:take-control")).toBeUndefined();
+  });
+});
+
+describe("useCommandActions device surface", () => {
+  const choose = vi.fn();
+
+  it("offers the device's own default, not a choice for one Session", () => {
+    // The stored preference applies to every Session this browser draws, so neither label may
+    // read as a setting for the Session that is open.
+    const cards = find(actionsFor({ deviceSurface: { surface: "terminal", choose } }), "action:choose-device-surface")!;
+    expect(cards.title).toBe("Default this device to structured view");
+    expect(cards.subtitle).toBe("every Session on this browser");
+    cards.perform();
+    expect(choose).toHaveBeenCalledWith("structured");
+
+    const terminal = find(
+      actionsFor({ deviceSurface: { surface: "structured", choose } }),
+      "action:choose-device-surface",
+    )!;
+    expect(terminal.title).toBe("Default this device to terminal");
+    terminal.perform();
+    expect(choose).toHaveBeenCalledWith("terminal");
   });
 });
