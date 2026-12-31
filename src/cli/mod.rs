@@ -208,7 +208,6 @@ pub fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-#[cfg(any(test, debug_assertions))]
 fn patch_instance<F, R>(
     instances: &mut [crate::session::Instance],
     identifier: &str,

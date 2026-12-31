@@ -8,7 +8,6 @@ use crate::time::Timestamp;
 use std::sync::Arc;
 
 /// Convert session facts without runtime snapshots.
-#[cfg(any(test, debug_assertions))]
 pub(crate) fn session_response_from_instance(inst: &Instance) -> SessionResponse {
     let profile_config = std::cell::OnceCell::new();
     let load = || {
