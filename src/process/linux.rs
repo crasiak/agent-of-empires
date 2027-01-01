@@ -3375,6 +3375,20 @@ pub(super) fn process_parent(pid: u32) -> anyhow::Result<Option<u32>> {
     }
 }
 
+/// The program `pid` runs: its argv[0] and the executable `/proc` links it to.
+pub(super) fn process_program(pid: u32) -> super::ProcessProgram {
+    let argv0 = fs::read(format!("/proc/{pid}/cmdline"))
+        .ok()
+        .and_then(|cmdline| {
+            let argv0 = cmdline.split(|byte| *byte == 0).next()?;
+            (!argv0.is_empty()).then(|| String::from_utf8_lossy(argv0).into_owned())
+        });
+    super::ProcessProgram {
+        argv0,
+        executable: fs::read_link(format!("/proc/{pid}/exe")).ok(),
+    }
+}
+
 pub(super) fn parent_and_argv0(pid: u32) -> Option<(u32, String)> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let ppid = u32::try_from(parse_stat_field(&stat, 3)?).ok()?;

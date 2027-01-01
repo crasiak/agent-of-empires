@@ -1114,11 +1114,16 @@ pub(super) fn resolve(
             }
             let tool = hint.map_or("", |hint| hint.tool.as_str());
             let pid = hint.and_then(|hint| hint.process.as_ref().map(|(pid, _)| *pid));
-            let pane = select_legacy(name, &panes, tool, pid, contains_pid)
-                .context("binding absent (legacy or lost with tmux server)")?;
+            let tree_deadline = deadline
+                .deadline
+                .min(std::time::Instant::now() + LEGACY_TREE_BUDGET);
+            let (pane, matched) = select_legacy(name, &panes, tool, pid, contains_pid, |root| {
+                crate::process::process_tree_programs(root, LEGACY_TREE_LIMIT, tree_deadline)
+            })
+            .context("binding absent (legacy or lost with tmux server)")?;
             let identity = Identity::capture(pane, deadline)?;
             let encoded = identity.encode()?;
-            let matched = if pid.is_some() { "PID" } else { "agent-tool" };
+            let matched = matched.label();
             // Adopt-once holds per tmux-server lifetime, not across server/options loss.
             let reason = format!("binding absent (legacy or lost with tmux server); re-adopted on unique {matched} match");
             publish(
@@ -1491,49 +1496,113 @@ pub(super) struct Candidate {
     pub command: String,
 }
 
+/// The evidence that proved a legacy pane runs the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LegacyMatch {
+    /// The recorded agent PID is in the pane's process tree.
+    Pid,
+    /// `pane_current_command` names the tool.
+    Tool,
+    /// A process in the pane's tree runs the tool: its argv[0] or executable names it.
+    Process,
+}
+
+impl LegacyMatch {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pid => "PID",
+            Self::Tool => "agent-tool",
+            Self::Process => "agent-process",
+        }
+    }
+}
+
+/// Bounds the process-tree read behind one legacy pane.
+const LEGACY_TREE_LIMIT: usize = 256;
+const LEGACY_TREE_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
 pub(super) fn select_legacy<'a>(
     session: &str,
     panes: &'a [Candidate],
     tool: &str,
     known_pid: Option<u32>,
     contains_pid: impl Fn(u32, u32) -> bool,
-) -> Result<&'a Candidate> {
-    let mut found = None;
-    for pane in panes.iter().filter(|pane| !pane.dead) {
-        let matches = match known_pid {
-            Some(pid) => contains_pid(pane.pid, pid),
-            None => tool_matches(tool, &pane.command),
-        };
-        if matches {
-            if found.is_some() {
-                return Err(Refusal::Legacy {
-                    session: session.into(),
-                    reason: "multiple matching panes",
-                }
-                .into());
-            }
-            found = Some(pane);
-        }
-    }
-    found.ok_or_else(|| {
+    tree_programs: impl Fn(u32) -> Option<Vec<crate::process::ProcessProgram>>,
+) -> Result<(&'a Candidate, LegacyMatch)> {
+    let refuse = |reason| -> anyhow::Error {
         Refusal::Legacy {
             session: session.into(),
-            reason: "no matching pane",
+            reason,
         }
         .into()
-    })
+    };
+    let names = tool_names(tool);
+    let mut found = None;
+    for pane in panes.iter().filter(|pane| !pane.dead) {
+        let matched = match known_pid {
+            Some(pid) => contains_pid(pane.pid, pid).then_some(LegacyMatch::Pid),
+            None if names.is_empty() => None,
+            None if path_names_tool(&names, &pane.command) => Some(LegacyMatch::Tool),
+            // A pane whose tree cannot be read might be a second match.
+            None => tree_programs(pane.pid)
+                .ok_or_else(|| refuse("pane process tree unreadable"))?
+                .iter()
+                .any(|program| program_runs_tool(&names, program))
+                .then_some(LegacyMatch::Process),
+        };
+        if let Some(matched) = matched {
+            if found.is_some() {
+                return Err(refuse("multiple matching panes"));
+            }
+            found = Some((pane, matched));
+        }
+    }
+    found.ok_or_else(|| refuse("no matching pane"))
 }
 
-fn tool_matches(tool: &str, command: &str) -> bool {
-    let command = std::path::Path::new(command)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
-    if tool.is_empty() || command.is_empty() {
-        return false;
+/// The names the tool's processes run as: the tool id, its binary, aliases and retired binaries.
+fn tool_names(tool: &str) -> Vec<&str> {
+    if tool.is_empty() {
+        return Vec::new();
     }
-    command == tool
-        || crate::agents::get_agent(tool).is_some_and(|agent| agent.aliases.contains(&command))
+    let mut names = vec![tool];
+    if let Some(agent) = crate::agents::get_agent(tool) {
+        let binary = std::path::Path::new(agent.binary)
+            .file_name()
+            .and_then(|name| name.to_str());
+        names.extend(binary);
+        names.extend(agent.aliases.iter().copied());
+        names.extend(agent.retired_binaries.iter().copied());
+    }
+    names.retain(|name| !name.is_empty());
+    names
+}
+
+fn program_runs_tool(names: &[&str], program: &crate::process::ProcessProgram) -> bool {
+    program
+        .argv0
+        .as_deref()
+        .is_some_and(|argv0| path_names_tool(names, argv0))
+        || program
+            .executable
+            .as_deref()
+            .and_then(|path| path.to_str())
+            .is_some_and(|path| path_names_tool(names, path))
+}
+
+/// True when `path`'s basename is one of `names`, or `path` is `<name>/versions/<version>`,
+/// the layout Claude Code's native installer runs from (its process title is the version).
+fn path_names_tool(names: &[&str], path: &str) -> bool {
+    fn name(path: Option<&std::path::Path>) -> Option<&str> {
+        path?.file_name()?.to_str()
+    }
+    let path = std::path::Path::new(path);
+    if name(Some(path)).is_some_and(|base| names.contains(&base)) {
+        return true;
+    }
+    let versions = path.parent();
+    name(versions) == Some("versions")
+        && name(versions.and_then(|dir| dir.parent())).is_some_and(|dir| names.contains(&dir))
 }
 
 #[cfg(test)]
@@ -1565,7 +1634,7 @@ mod tests {
         let error = unavailable("fixture", "checked pane left the preview window", true);
         assert!(is_refusal(&error));
         assert!(!format!("{error:#}").contains("restart"));
-        let cause = select_legacy("fixture", &[], "pi", None, |_, _| false).unwrap_err();
+        let cause = select_legacy("fixture", &[], "pi", None, |_, _| false, |_| None).unwrap_err();
         let error = unavailable_with_cause("fixture", cause, true);
         assert!(is_refusal(&error));
         assert!(format!("{error:#}").contains("restart"));
@@ -2940,11 +3009,16 @@ mod tests {
             (vec![agent.clone()], Some(777), None),
             (vec![shell.clone(), pane("%10", 101, "pi")], Some(777), None),
         ] {
-            let selected = select_legacy("fixture", &panes, "pi", pid, |root, child| {
-                root == child || (root == 101 && child == 777)
-            });
+            let selected = select_legacy(
+                "fixture",
+                &panes,
+                "pi",
+                pid,
+                |root, child| root == child || (root == 101 && child == 777),
+                |_| Some(Vec::new()),
+            );
             match expected {
-                Some(id) => assert_eq!(selected.unwrap().pane_id, id),
+                Some(id) => assert_eq!(selected.unwrap().0.pane_id, id),
                 None => {
                     let error = selected.unwrap_err().to_string();
                     assert!(error.contains("fixture"));
@@ -2952,5 +3026,295 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A real legacy session whose agent runs under a wrapper from `<tool>/versions/<version>`,
+    /// so the pane's command never names the tool.
+    #[test]
+    fn legacy_session_adopts_a_versioned_agent_under_a_wrapper_once() {
+        use super::super::test_helpers::{
+            pane_field, require_tmux, settle_server, TmuxTestSession,
+        };
+        require_tmux!();
+        let wait_for_agent = |pane: &str| {
+            let pid = pane_field(pane, "#{pane_pid}").parse().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !crate::process::process_tree_programs(pid, 64, deadline).is_some_and(|tree| {
+                tree.iter().any(|program| {
+                    program
+                        .argv0
+                        .as_deref()
+                        .is_some_and(|argv0| argv0.ends_with("/9.9.9"))
+                })
+            }) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{pane} never started the agent"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_ne!(pane_field(pane, "#{pane_current_command}"), "fixturetool");
+        };
+        let root = tempfile::tempdir().unwrap();
+        let versions = root.path().join("fixturetool").join("versions");
+        std::fs::create_dir_all(&versions).unwrap();
+        let agent = versions.join("9.9.9");
+        // A multicall coreutils (NixOS) cannot run as `9.9.9`, so fall back to bash.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let on_path =
+            |name: &'static str| std::env::split_paths(&path).map(move |dir| dir.join(name));
+        let (_, args) = ["/bin/cat", "/usr/bin/cat"]
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .chain(on_path("cat"))
+            .map(|path| (path, ""))
+            .chain(on_path("bash").map(|path| (path, " -c \"read -r line\"")))
+            .find(|(candidate, args)| {
+                // Store copies are read-only, so a failed candidate cannot be overwritten.
+                let _ = std::fs::remove_file(&agent);
+                std::fs::copy(candidate, &agent).is_ok()
+                    && std::process::Command::new(&agent)
+                        .args(
+                            (!args.is_empty())
+                                .then_some(["-c", "true"])
+                                .into_iter()
+                                .flatten(),
+                        )
+                        .stdin(std::process::Stdio::null())
+                        .status()
+                        .is_ok_and(|status| status.success())
+            })
+            .expect("cat or bash runs under another name");
+        let command = format!(
+            "sh -c 'printf AGENT_ONLY; {}{args}; exit 0'",
+            agent.display()
+        );
+        for agents in 1..=2 {
+            settle_server();
+            let guard = TmuxTestSession::new(&format!("{}versioned", super::super::SESSION_PREFIX));
+            let first = tmux(&[
+                "new-session",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id}",
+                "-s",
+                guard.name(),
+                "-x",
+                "80",
+                "-y",
+                "24",
+                &command,
+            ]);
+            tmux(&["set-option", "-t", guard.name(), "@aoe_kind", "agent"]);
+            wait_for_agent(&first);
+            if agents == 2 {
+                let second = tmux(&[
+                    "new-window",
+                    "-d",
+                    "-t",
+                    guard.name(),
+                    "-P",
+                    "-F",
+                    "#{pane_id}",
+                    &command,
+                ]);
+                wait_for_agent(&second);
+            }
+            let session = Session::from_name(guard.name()).with_agent_tool("fixturetool");
+            let result = session.try_capture_pane(20);
+            if agents == 2 {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("multiple matching panes"), "{error}");
+                let binding = format!("#{{{OPTION}}}");
+                assert!(tmux(&["display-message", "-p", "-t", &first, &binding]).is_empty());
+                continue;
+            }
+            assert!(result.unwrap().contains("AGENT_ONLY"));
+            assert!(!tmux(&[
+                "display-message",
+                "-p",
+                "-t",
+                &first,
+                &format!("#{{{OPTION}}}")
+            ])
+            .is_empty());
+            let reason = tmux(&[
+                "display-message",
+                "-p",
+                "-t",
+                &first,
+                &format!("#{{{REASON_OPTION}}}"),
+            ]);
+            assert!(
+                reason.contains("re-adopted on unique agent-process match"),
+                "{reason}"
+            );
+            // The published binding keeps resolving.
+            assert!(session.try_capture_pane(20).unwrap().contains("AGENT_ONLY"));
+        }
+    }
+
+    fn program(argv0: &str, executable: &str) -> crate::process::ProcessProgram {
+        crate::process::ProcessProgram {
+            argv0: (!argv0.is_empty()).then(|| argv0.into()),
+            executable: (!executable.is_empty()).then(|| executable.into()),
+        }
+    }
+
+    /// Trees copied from legacy sessions whose `pane_current_command` is a process title.
+    #[test]
+    fn legacy_adoption_finds_the_agent_in_the_pane_process_tree() {
+        const CLAUDE: &str = "/Users/u/.local/share/claude/versions/2.1.355";
+        const PI: &str = "/nix/store/h-pi-bolt-core-jit-1.4.9/libexec/pi-bolt/pi";
+        let wrapper = || {
+            vec![
+                program("bash", "/bin/bash"),
+                program("ledger", "/Users/u/.nix-profile/bin/ledger"),
+                program(
+                    "/nix/store/h-python/bin/python3.11",
+                    "/nix/store/h-python/bin/python3.11",
+                ),
+            ]
+        };
+        let claude_tree = || {
+            let mut tree = wrapper();
+            tree.push(program(CLAUDE, CLAUDE));
+            tree
+        };
+        // A title rewritten into argv[0] still leaves the executable path.
+        let retitled_tree = || {
+            let mut tree = wrapper();
+            tree.push(program("2.1.355", CLAUDE));
+            tree
+        };
+        let pi_tree = || {
+            let mut tree = wrapper();
+            tree.push(program(PI, PI));
+            tree.push(program("node", "/nix/store/h-node/bin/node"));
+            tree
+        };
+        let near_misses = || {
+            let mut tree = wrapper();
+            for (argv0, executable) in [
+                (
+                    "/Users/u/.headroom/bin/claude-personal-sub-headroom-ledger",
+                    "",
+                ),
+                (
+                    "/u/hooks/bin/pi-ic-darwin-arm64",
+                    "/u/hooks/bin/pi-ic-darwin-arm64",
+                ),
+                ("/u/.local/share/other/versions/2.1.355", ""),
+                ("/u/.local/share/claude/2.1.355", ""),
+                ("claude-helper", ""),
+            ] {
+                tree.push(program(argv0, executable));
+            }
+            tree
+        };
+        let trees = |root: u32| match root {
+            1 => Some(claude_tree()),
+            2 => Some(retitled_tree()),
+            3 => Some(pi_tree()),
+            4 => Some(near_misses()),
+            5 => Some(wrapper()),
+            _ => None,
+        };
+        let mut dead = pane("%2", 1, "2.1.355");
+        dead.dead = true;
+        let cases: [(&str, Vec<Candidate>, Option<(&str, LegacyMatch)>, &str); 11] = [
+            (
+                "claude",
+                vec![pane("%1", 1, "2.1.355")],
+                Some(("%1", LegacyMatch::Process)),
+                "",
+            ),
+            (
+                "claude",
+                vec![pane("%1", 2, "2.1.355")],
+                Some(("%1", LegacyMatch::Process)),
+                "",
+            ),
+            (
+                "pi",
+                vec![pane("%1", 3, "pi-bin")],
+                Some(("%1", LegacyMatch::Process)),
+                "",
+            ),
+            (
+                "claude",
+                vec![pane("%1", 5, "zsh"), pane("%2", 1, "2.1.355")],
+                Some(("%2", LegacyMatch::Process)),
+                "",
+            ),
+            // The pane title still wins before any tree is read.
+            (
+                "claude",
+                vec![pane("%1", 9, "claude")],
+                Some(("%1", LegacyMatch::Tool)),
+                "",
+            ),
+            (
+                "claude",
+                vec![pane("%1", 4, "2.1.355")],
+                None,
+                "no matching pane",
+            ),
+            (
+                "pi",
+                vec![pane("%1", 1, "2.1.355")],
+                None,
+                "no matching pane",
+            ),
+            (
+                "claude",
+                vec![dead, pane("%3", 5, "zsh")],
+                None,
+                "no matching pane",
+            ),
+            (
+                "claude",
+                vec![pane("%1", 1, "2.1.355"), pane("%2", 2, "2.1.355")],
+                None,
+                "multiple matching panes",
+            ),
+            (
+                "claude",
+                vec![pane("%1", 9, "claude"), pane("%2", 1, "2.1.355")],
+                None,
+                "multiple matching panes",
+            ),
+            (
+                "claude",
+                vec![pane("%1", 1, "2.1.355"), pane("%2", 8, "zsh")],
+                None,
+                "pane process tree unreadable",
+            ),
+        ];
+        for (tool, panes, expected, refusal) in cases {
+            let selected = select_legacy("fixture", &panes, tool, None, |_, _| false, trees);
+            match expected {
+                Some((id, kind)) => {
+                    let (pane, matched) = selected.unwrap();
+                    assert_eq!(
+                        (pane.pane_id.as_str(), matched),
+                        (id, kind),
+                        "{tool} {panes:?}"
+                    );
+                }
+                None => {
+                    let error = selected.unwrap_err().to_string();
+                    assert!(error.contains(refusal), "{tool} {panes:?}: {error}");
+                    assert!(error.contains("restart"));
+                }
+            }
+        }
+        // Neither an unknown tool nor a recorded PID reads a process tree.
+        let panes = [pane("%1", 1, "2.1.355")];
+        let unread =
+            |_: u32| -> Option<Vec<crate::process::ProcessProgram>> { panic!("process tree read") };
+        assert!(select_legacy("fixture", &panes, "", None, |_, _| false, unread).is_err());
+        assert!(select_legacy("fixture", &panes, "claude", Some(7), |_, _| false, unread).is_err());
     }
 }
