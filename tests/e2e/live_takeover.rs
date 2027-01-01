@@ -110,6 +110,11 @@ fn test_web_claim_takes_control_from_the_tuis_guarded_preview() {
 
     // Allow a cold start after a build, but observe each readiness condition.
     const STARTUP: Duration = Duration::from_secs(30);
+    // Fork: the debug TUI reports the VT channel its live worker adopts into this directory.
+    // Its first arm waits for the release file, which exists from the start.
+    let gate = h.home_path().join("vt-arm-gate");
+    std::fs::create_dir(&gate).expect("create VT arm gate");
+    std::fs::write(gate.join("attempt-1-release"), b"").expect("release the first VT arm");
     h.spawn_tui();
     let runtime_state = h.home_path().join("runtime-state");
     crate::harness::wait_until(
@@ -137,6 +142,22 @@ fn test_web_claim_takes_control_from_the_tuis_guarded_preview() {
         } else {
             Err(format!(
                 "the TUI never took the size lock; holder is {owner:?}"
+            ))
+        }
+    });
+
+    // Fork: the live worker arms its VT pipe shortly after it takes the size lock, and may
+    // first arm and drop another. A Web socket that connects before the live worker's pipe
+    // holds takes the free pipe and reports the grid, so wait until the pipe the pane holds
+    // is the one the live worker adopted.
+    crate::harness::wait_until(STARTUP, Duration::from_millis(50), || {
+        let adopted = std::fs::read_to_string(gate.join("adopted-owner")).unwrap_or_default();
+        let pipe = show_option(&socket, &agent_session, "@aoe_vt_pipe_owner");
+        if !adopted.is_empty() && pipe == adopted {
+            Ok(())
+        } else {
+            Err(format!(
+                "the live worker's VT pipe never held; adopted {adopted:?}, pane holds {pipe:?}"
             ))
         }
     });
