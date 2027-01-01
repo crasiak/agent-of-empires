@@ -12,7 +12,7 @@ pub(super) use super::unix::{
 use super::unix::mark_close_on_exec;
 /// Read an already-running Ghostty's window names without activating it.
 #[cfg(not(test))]
-pub(crate) fn ghostty_window_titles() -> Result<Vec<String>, String> {
+pub fn ghostty_window_titles() -> Result<Vec<String>, String> {
     if !ghostty_automation_allowed()? {
         return Ok(Vec::new());
     }
