@@ -20,7 +20,8 @@ jobs:
   test:
     name: Mobile
     # Only this repository's own branches use RunsOn; everything else runs on GitHub's machines.
-    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.RUNS_ON_DISABLED != 'true' && format('runs-on={0}-mobile-{1}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, github.run_attempt) || 'ubuntu-latest' }}
+    # Fork: RunsOn serves only the upstream repository, as in the fork's other workflows.
+    runs-on: ${{ github.repository == 'agent-of-empires/agent-of-empires' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.RUNS_ON_DISABLED != 'true' && format('runs-on={0}-mobile-{1}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, github.run_attempt) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
