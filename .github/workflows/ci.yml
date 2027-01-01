@@ -498,7 +498,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/aoe-nix-logs"
           limits=()
           if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
-            limits=(--max-jobs 1 --cores 2)
+            # Fork: one cargo job. Since the aoe-core split, cargo pipelining starts the root
+            # crate while aoe-core is still in codegen, and the two release rustc processes
+            # (about 15 GB together) exhausted the hosted runner. Release uses one codegen
+            # unit per crate, so this only serializes the two crates.
+            limits=(--max-jobs 1 --cores 1)
           fi
           python3 .github/scripts/nix-build-diagnostics.py nix build \
             --no-link --no-update-lock-file --print-out-paths -L "${limits[@]}" \
