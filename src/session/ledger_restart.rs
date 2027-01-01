@@ -243,39 +243,6 @@ mod tests {
     }
 
     #[test]
-    fn optional_report_command_does_not_change_legacy_cli() {
-        use clap::Parser;
-        assert!(crate::cli::Cli::try_parse_from([
-            "aoe",
-            "session",
-            "report-launch",
-            "--agent",
-            "codex",
-            "--account",
-            "work",
-            "--launcher",
-            "ledger-headroom",
-            "--launch-profile",
-            "work"
-        ])
-        .is_ok());
-        assert!(crate::cli::Cli::try_parse_from([
-            "aoe",
-            "session",
-            "report-ledger-launch",
-            "--supervised-exec",
-            "--run-id",
-            "run-next",
-            "--restart-intent",
-            "restart_abc"
-        ])
-        .is_ok());
-        assert!(
-            crate::cli::Cli::try_parse_from(["aoe", "session", "report-ledger-launch"]).is_err()
-        );
-    }
-
-    #[test]
     fn intent_args_preserve_requested_resume_without_claiming_success() {
         let (launch, ledger) = prior();
         let args = record_arguments(

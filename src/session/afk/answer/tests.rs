@@ -145,7 +145,7 @@ fn builtin(id: &str) -> String {
 }
 
 fn corpus() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/afk/menu-formats/fixtures")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/afk/menu-formats/fixtures")
 }
 
 #[test]

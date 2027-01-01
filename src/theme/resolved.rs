@@ -302,7 +302,8 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
     // starting + stopped don't have TUI equivalents; derive from
     // waiting + dimmed so they still pulse against the picked theme.
     css.insert("--color-status-running".into(), hex(theme.running));
-    css.insert("--color-status-waiting".into(), hex(theme.waiting));
+    let waiting = separate_from(theme.waiting, theme.accent, bg, WAITING_ACCENT_GAP);
+    css.insert("--color-status-waiting".into(), hex(waiting));
     css.insert("--color-status-warning".into(), hex(theme.waiting));
     css.insert("--color-status-fresh-idle".into(), hex(theme.fresh_idle));
     css.insert("--color-status-idle".into(), hex(theme.idle));
@@ -312,20 +313,49 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
         "--color-text-on-status-error".into(),
         hex(readable_on(theme.error)),
     );
-    // Error and warning hues lifted to read as text on these surfaces and their banner's `/10` tint.
-    for (key, hue) in [
-        ("--color-status-error-text", theme.error),
-        ("--color-status-warning-text", theme.waiting),
+    let backdrops = group_header_backdrops(bg, deeper, elevated_2);
+    for (role, hue, row_fills, count_tint) in [
+        ("error", theme.error, 0, Some(10)),
+        ("warning", theme.waiting, 0, None),
+        ("unread", theme.unread, 1, Some(10)),
+        ("waiting", waiting, 2, Some(15)),
     ] {
-        css.insert(
-            key.into(),
-            hex(lift_until(
-                hue,
-                bg,
-                &[bg, elevated_1, composite(hue, bg, 0.1)],
-                TEXT_CONTRAST_RATIO,
-            )),
+        let mut surfaces = status_text_surfaces(hue, bg, elevated_1, deeper).to_vec();
+        surfaces.extend(
+            session_row_surfaces(waiting, deeper, theme.border)
+                .into_iter()
+                .take(row_fills),
         );
+        if role == "error" {
+            surfaces.extend(top_bar_surfaces(bg, deeper, theme.border, elevated_2));
+        }
+        // A plugin page's row, hovered (`NAV_ROW_IDLE`) or in the top bar's "+N" menu.
+        if role == "waiting" {
+            surfaces.push(elevated_2);
+        }
+        let text = lift_until(hue, bg, &surfaces, TEXT_CONTRAST_RATIO);
+        css.insert(format!("--color-status-{role}-text"), hex(text));
+        if let Some(percent) = count_tint {
+            let (fill, count_text) = count_pill(hue, text, percent, backdrops);
+            css.insert(format!("--color-status-{role}-count"), fill);
+            css.insert(format!("--color-status-{role}-count-text"), hex(count_text));
+        }
+        // The top bar's toggles count on the page colour alone (`TopBar.tsx`).
+        if matches!(role, "unread" | "waiting") {
+            let readable =
+                |fill: Color| first_readable(text, &[fill]).unwrap_or_else(|| readable_on(fill));
+            css.insert(
+                format!("--color-status-{role}-badge-text"),
+                hex(readable(bg)),
+            );
+            // A phone's ☰ itself, on its own surface-800 (`float-control`).
+            if role == "waiting" {
+                css.insert(
+                    "--color-status-waiting-control-text".into(),
+                    hex(readable(elevated_2)),
+                );
+            }
+        }
     }
     css.insert(
         "--color-status-starting".into(),
@@ -493,13 +523,108 @@ fn active_frame(accent: Color, bg: Color, fill: Color) -> Color {
     lift_until(accent, bg, &surfaces, NON_TEXT_CONTRAST_RATIO)
 }
 
+/// Alphas of a status hue's tint under its own text: `/10` notices and `/15` count pills.
+const STATUS_TINT_ALPHAS: [f32; 2] = [0.1, 0.15];
+
+/// Where status text is drawn: the page, cards, the sidebar, and its own hue's tints over the page and the sidebar.
+fn status_text_surfaces(hue: Color, bg: Color, elevated_1: Color, deeper: Color) -> [Color; 7] {
+    let [a, b] = STATUS_TINT_ALPHAS;
+    [
+        bg,
+        elevated_1,
+        deeper,
+        composite(hue, bg, a),
+        composite(hue, bg, b),
+        composite(hue, deeper, a),
+        composite(hue, deeper, b),
+    ]
+}
+
+/// What a group header's count pill sits on (`SidebarGroupHeader.tsx`): the sidebar, which `chrome-canvas` lightens
+/// toward the page at its top, at rest and under the header's hover fill.
+fn group_header_backdrops(bg: Color, deeper: Color, elevated_2: Color) -> [Color; 4] {
+    let top = mix(bg, deeper, 0.45);
+    [
+        deeper,
+        top,
+        composite(elevated_2, deeper, 0.5),
+        composite(elevated_2, top, 0.5),
+    ]
+}
+
+/// What the top bar's error count sits on (`ErrorBar.tsx`): the canvas's top on a wide screen, each also under the
+/// count's hover fill, and on a phone its own surface-800 (`float-control`), which a tap replaces or keeps.
+fn top_bar_surfaces(bg: Color, deeper: Color, border: Color, elevated_2: Color) -> [Color; 5] {
+    let top = mix(bg, deeper, 0.45);
+    [
+        top,
+        bg,
+        composite(border, top, 0.5),
+        composite(border, bg, 0.5),
+        elevated_2,
+    ]
+}
+
+/// The fills under a sidebar row's title (`web/src/lib/sessionRowChrome.ts`): the hovered waiting tint, under an
+/// unread or waiting title while any Session in its workspace waits, then the open row's fill, under a waiting title
+/// only, since an open row shows no unread mark.
+fn session_row_surfaces(waiting: Color, deeper: Color, border: Color) -> [Color; 2] {
+    [
+        composite(waiting, deeper, 0.2),
+        composite(border, deeper, 0.7),
+    ]
+}
+
+/// How far waiting is moved off an accent it sits on in OKLab, with a margin over the four roles' floor (`ROLE_GAP`
+/// in the tests).
+const WAITING_ACCENT_GAP: f32 = 0.07;
+
+/// `color` mixed toward `bg`'s readable pole in 2% steps until it is `gap` from `other` in OKLab; a colour already
+/// that far stays as it is.
+fn separate_from(color: Color, other: Color, bg: Color, gap: f32) -> Color {
+    let pole = readable_on(bg);
+    // When the readable pole is the accent itself, the gap lies the other way.
+    let away = if pole == WHITE { BLACK } else { WHITE };
+    [pole, away]
+        .into_iter()
+        .flat_map(|p| (0..=50).map(move |step| mix(color, p, step as f32 / 50.0)))
+        .find(|c| oklab_distance(*c, other) >= gap)
+        .unwrap_or(pole)
+}
+
+/// Euclidean distance in OKLab, where equal distances look about equally different.
+fn oklab_distance(a: Color, b: Color) -> f32 {
+    let (a, b) = (oklab(a), oklab(b));
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+fn oklab(c: Color) -> [f32; 3] {
+    let (r, g, b) = rgb_components(c);
+    let lin = |v: u8| {
+        let v = v as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let (r, g, b) = (lin(r), lin(g), lin(b));
+    let l = (0.412_221_5 * r + 0.536_332_5 * g + 0.051_446 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_397 * b).cbrt();
+    let s = (0.088_302_5 * r + 0.281_718_8 * g + 0.629_978_7 * b).cbrt();
+    [
+        0.210_454_3 * l + 0.793_617_8 * m - 0.004_072_05 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904 * l + 0.782_771_8 * m - 0.808_675_8 * s,
+    ]
+}
+
 /// `color` mixed toward `bg`'s readable pole in 2% steps until it clears
 /// `floor` against every surface. When no step does (surfaces on both sides of
 /// mid-grey), it returns the step whose worst surface reads best.
 fn lift_until(color: Color, bg: Color, surfaces: &[Color], floor: f32) -> Color {
-    let pole = readable_on(bg);
     let worst = |c: Color| worst_contrast(c, surfaces);
-    let steps: [Color; 51] = std::array::from_fn(|step| mix(color, pole, step as f32 / 50.0));
+    let steps = toward(color, readable_on(bg));
     steps
         .into_iter()
         .find(|c| worst(*c) >= floor)
@@ -509,6 +634,32 @@ fn lift_until(color: Color, bg: Color, surfaces: &[Color], floor: f32) -> Color 
                 .max_by(|a, b| worst(*a).total_cmp(&worst(*b)))
                 .expect("fifty-one steps")
         })
+}
+
+/// `color` mixed toward `pole` in fifty steps, `color` first.
+fn toward(color: Color, pole: Color) -> [Color; 51] {
+    std::array::from_fn(|step| mix(color, pole, step as f32 / 50.0))
+}
+
+/// A group header's count (`SidebarGroupHeader.tsx`): its fill, `hue` at `percent` over the header's backdrops, and
+/// its text, from `first_readable`, since a mid-grey theme's sidebar can want the pole its page does not. Where no step
+/// reads, the count is the hue opaque.
+fn count_pill(hue: Color, text: Color, percent: u8, backdrops: [Color; 4]) -> (String, Color) {
+    // The fill's alpha as a byte, so the model composites what the browser paints.
+    let byte = (f32::from(percent) * 2.55).round() as u8;
+    let pills = backdrops.map(|b| composite(hue, b, f32::from(byte) / 255.0));
+    first_readable(text, &pills)
+        .map(|c| (format!("{}{byte:02x}", hex(hue)), c))
+        .unwrap_or_else(|| (hex(hue), readable_on(hue)))
+}
+
+/// `text` stepped toward black and white in turn, the first step that reads at 4.5:1 on every one of `surfaces`.
+fn first_readable(text: Color, surfaces: &[Color]) -> Option<Color> {
+    let [dark, light] = [BLACK, WHITE].map(|pole| toward(text, pole));
+    dark.into_iter()
+        .zip(light)
+        .flat_map(|(d, l)| [d, l])
+        .find(|c| worst_contrast(*c, surfaces) >= TEXT_CONTRAST_RATIO)
 }
 
 /// `c`'s lowest contrast against any of `surfaces`.
@@ -574,14 +725,20 @@ mod tests {
                     );
                     continue;
                 }
+                // A group header count's fill carries its tint as an alpha byte, unless the count is opaque.
+                let lens: &[usize] = if key.ends_with("-count") {
+                    &[7, 9]
+                } else {
+                    &[7]
+                };
                 assert!(
-                    value.len() == 7
+                    lens.contains(&value.len())
                         && value.starts_with('#')
                         && value
                             .chars()
                             .skip(1)
                             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
-                    "{name}: var {key} = {value} not a lowercase #rrggbb"
+                    "{name}: var {key} = {value} not lowercase #rrggbb"
                 );
             }
         }
@@ -678,15 +835,18 @@ mod tests {
             contrast_ratio(fg, composite(bg, surface, 0.4)) >= 4.5,
             "catppuccin-latte: text-brand-100 must remain readable on bg-brand-900/40"
         );
-        // A warning hue too pale to read is lifted; one that reads stays, as index.css's zinc default.
+        // A warning or unread hue too pale to read is lifted; one that reads stays, as in index.css's zinc.
         for (name, lifted) in [("catppuccin-latte", true), ("zinc", false)] {
             let vars = resolve_theme(name).web.css_vars;
-            assert_eq!(
-                vars["--color-status-warning-text"] != vars["--color-status-warning"],
-                lifted,
-                "{name}: status-warning-text {} lifted off status-warning",
-                if lifted { "was not" } else { "was" }
-            );
+            for role in ["warning", "unread", "waiting"] {
+                assert_eq!(
+                    vars[&format!("--color-status-{role}-text")]
+                        != vars[&format!("--color-status-{role}")],
+                    lifted,
+                    "{name}: status-{role}-text {} lifted off status-{role}",
+                    if lifted { "was not" } else { "was" }
+                );
+            }
         }
 
         for name in builtin_theme_names() {
@@ -724,13 +884,58 @@ mod tests {
                 segment >= TEXT_CONTRAST_RATIO,
                 "{name}: --color-text-primary on --color-surface-950 is {segment:.2}, below body-text AA"
             );
-            // Status error and warning text, and the notices strip's body text, sit on these surfaces.
-            for fg in [
-                "--color-status-error-text",
-                "--color-status-warning-text",
-                "--color-text-primary",
-                "--color-text-subtle",
-            ] {
+            // Status text on the page, cards and sidebar, and on its own hue's /10 and /15 tints over the page
+            // and the sidebar (notices and other tinted labels); unread and waiting titles also on a row's
+            // hovered waiting tint, and waiting titles on the open row's fill. Group header counts have their own pair.
+            let (page, sidebar) = (var("--color-surface-900"), var("--color-surface-950"));
+            for role in ["error", "warning", "unread", "waiting"] {
+                let (hue, text) = (
+                    var(&format!("--color-status-{role}")),
+                    var(&format!("--color-status-{role}-text")),
+                );
+                for (surface, label) in [
+                    (page, "surface-900"),
+                    (var("--color-surface-850"), "surface-850"),
+                    (sidebar, "surface-950"),
+                    (composite(hue, page, 0.1), "/10 over surface-900"),
+                    (composite(hue, page, 0.15), "/15 over surface-900"),
+                    (composite(hue, sidebar, 0.1), "/10 over surface-950"),
+                    (composite(hue, sidebar, 0.15), "/15 over surface-950"),
+                ]
+                .into_iter()
+                .chain(
+                    [
+                        (
+                            composite(var("--color-status-waiting"), sidebar, 0.2),
+                            "status-waiting/20 over surface-950",
+                        ),
+                        (
+                            composite(var("--color-surface-700"), sidebar, 0.7),
+                            "surface-700/70 over surface-950",
+                        ),
+                    ]
+                    .into_iter()
+                    .take(match role {
+                        "unread" => 1,
+                        "waiting" => 2,
+                        _ => 0,
+                    }),
+                ) {
+                    let ratio = contrast_ratio(text, surface);
+                    assert!(
+                        ratio >= TEXT_CONTRAST_RATIO,
+                        "{name}: status-{role}-text on {label} is {ratio:.2}, below body-text AA"
+                    );
+                }
+            }
+            let top_bar = top_bar_error_contrast(&theme.web.css_vars);
+            assert!(
+                top_bar >= TEXT_CONTRAST_RATIO,
+                "{name}: status-error-text on the top bar is {top_bar:.2}, below body-text AA"
+            );
+            assert_counts_readable(name, &theme.web.css_vars, |_| Some(true));
+            // The notices strip's body text.
+            for fg in ["--color-text-primary", "--color-text-subtle"] {
                 for surface in ["--color-surface-900", "--color-surface-850"] {
                     let ratio = contrast_ratio(var(fg), var(surface));
                     assert!(
@@ -744,16 +949,6 @@ mod tests {
             for (fg, surface, label) in [
                 ("--color-text-primary", tint, "bg-status-error/10"),
                 ("--color-text-subtle", tint, "bg-status-error/10"),
-                ("--color-status-error-text", tint, "bg-status-error/10"),
-                (
-                    "--color-status-warning-text",
-                    composite(
-                        var("--color-status-warning"),
-                        var("--color-surface-900"),
-                        0.1,
-                    ),
-                    "bg-status-warning/10",
-                ),
                 (
                     "--color-text-primary",
                     var("--color-surface-950"),
@@ -846,6 +1041,171 @@ mod tests {
                     "{name}: session-active frame vs {label} is {ratio:.2}, below the non-text floor"
                 );
             }
+        }
+    }
+
+    /// OKLab distance kept between the four role colours: the accent, waiting, unread and running.
+    const ROLE_GAP: f32 = 0.05;
+
+    /// The toggles' counts on the page, a waiting ☰ on its own fill, and each group header count's text on its fill
+    /// over every header backdrop, the fill's alpha as the browser reads it, and, where `tinted` names it, whether a
+    /// count kept its tint.
+    fn assert_counts_readable(
+        name: &str,
+        vars: &BTreeMap<String, String>,
+        tinted: impl Fn(&str) -> Option<bool>,
+    ) {
+        let var = |k: &str| color_from_hex(&vars[k]);
+        let [page, sidebar, hover] =
+            ["900", "950", "800"].map(|s| var(&format!("--color-surface-{s}")));
+        for role in ["unread", "waiting"] {
+            let badge = contrast_ratio(var(&format!("--color-status-{role}-badge-text")), page);
+            assert!(
+                badge >= TEXT_CONTRAST_RATIO,
+                "{name}: the {role} toggle count on surface-900 is {badge:.2}"
+            );
+        }
+        let menu = contrast_ratio(var("--color-status-waiting-control-text"), hover);
+        assert!(
+            menu >= TEXT_CONTRAST_RATIO,
+            "{name}: a waiting ☰ on surface-800 is {menu:.2}"
+        );
+        for role in ["error", "unread", "waiting"] {
+            let fill = &vars[&format!("--color-status-{role}-count")];
+            let alpha = fill.get(7..9).map_or(1.0, |a| {
+                f32::from(u8::from_str_radix(a, 16).unwrap()) / 255.0
+            });
+            if let Some(tinted) = tinted(role) {
+                assert_eq!(
+                    fill.len() == 9,
+                    tinted,
+                    "{name}: the {role} count's fill is {fill}"
+                );
+            }
+            let text = var(&format!("--color-status-{role}-count-text"));
+            for backdrop in group_header_backdrops(page, sidebar, hover) {
+                let ratio = contrast_ratio(text, composite(color_from_hex(fill), backdrop, alpha));
+                assert!(
+                    ratio >= TEXT_CONTRAST_RATIO,
+                    "{name}: the {role} count on {} is {ratio:.2}",
+                    hex(backdrop)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn user_themes_group_counts_stay_readable() {
+        // Dark user themes whose counts fell short: the error count by 0.1 hovered near the top of the sidebar; at 2:1
+        // at rest on mid grey, where the sidebar wants the pole the page does not; on a lighter grey with a white
+        // error, where no text reads on the tint and the count turns opaque; the toggle's white unread count at
+        // 4.17:1 on a grey page with a darker sidebar; and a waiting ☰ at 4.23:1 on its own fill.
+        for (palette, tinted) in [
+            ("#101010/#c34141/", Some(true)),
+            ("#808080/#000000/", Some(true)),
+            ("#8a8a8a/#ffffff/", Some(false)),
+            ("#7c7c7c/#000000/#ffffff", None),
+            ("#707070/#000000/", None),
+        ] {
+            let mut parts = palette.split('/');
+            let [background, error, unread] = [(); 3].map(|_| parts.next().unwrap());
+            let mut theme = Theme {
+                background: color_from_hex(background),
+                error: color_from_hex(error),
+                ..Theme::default()
+            };
+            if !unread.is_empty() {
+                theme.unread = color_from_hex(unread);
+            }
+            let vars = web_projection(&theme, ThemeAppearance::Dark).css_vars;
+            assert_counts_readable(palette, &vars, |role| tinted.filter(|_| role == "error"));
+        }
+        // A hovered plugin page row's waiting title read 4.22:1 here.
+        let theme = Theme {
+            background: Color::Rgb(0x40, 0x40, 0x40),
+            waiting: Color::Rgb(0x80, 0x80, 0x80),
+            ..Theme::default()
+        };
+        let vars = web_projection(&theme, ThemeAppearance::Dark).css_vars;
+        let [title, hover] = ["--color-status-waiting-text", "--color-surface-800"]
+            .map(|k| color_from_hex(&vars[k]));
+        assert!(contrast_ratio(title, hover) >= TEXT_CONTRAST_RATIO);
+        // The top bar's error count on dark user themes: the first read 4.39:1 hovered, the second 4.27:1 on a phone.
+        for (background, error, border) in [
+            (
+                Color::Rgb(0x10, 0x10, 0x10),
+                Color::Rgb(0xc3, 0x41, 0x41),
+                Color::Rgb(0x30, 0x30, 0x30),
+            ),
+            (
+                Color::Rgb(0x16, 0x16, 0x16),
+                Color::Rgb(0xc3, 0x5f, 0x5f),
+                Color::Rgb(0x20, 0x20, 0x20),
+            ),
+        ] {
+            let theme = Theme {
+                background,
+                error,
+                border,
+                ..Theme::default()
+            };
+            let vars = web_projection(&theme, ThemeAppearance::Dark).css_vars;
+            let ratio = top_bar_error_contrast(&vars);
+            assert!(
+                ratio >= TEXT_CONTRAST_RATIO,
+                "the top bar's error count is {ratio:.2} with {}",
+                vars["--color-surface-900"]
+            );
+        }
+    }
+
+    /// The shared error text's lowest contrast on the top bar, at rest, hovered, and on a phone's surface-800,
+    /// which is read here, not through `top_bar_surfaces`.
+    fn top_bar_error_contrast(vars: &BTreeMap<String, String>) -> f32 {
+        let var = |k: &str| color_from_hex(&vars[k]);
+        let [page, sidebar, border, phone] =
+            ["900", "950", "700", "800"].map(|s| var(&format!("--color-surface-{s}")));
+        let text = var("--color-status-error-text");
+        worst_contrast(text, &top_bar_surfaces(page, sidebar, border, phone))
+            .min(contrast_ratio(text, phone))
+    }
+
+    #[test]
+    fn role_colors_stay_apart() {
+        let roles = [
+            "--color-brand-500",
+            "--color-status-waiting",
+            "--color-status-unread",
+            "--color-status-running",
+        ];
+        for name in builtin_theme_names() {
+            let vars = resolve_theme(name).web.css_vars;
+            for (i, a) in roles.iter().enumerate() {
+                for b in &roles[i + 1..] {
+                    let gap = oklab_distance(color_from_hex(&vars[*a]), color_from_hex(&vars[*b]));
+                    assert!(
+                        gap >= ROLE_GAP,
+                        "{name}: {a} and {b} are {gap:.3} apart, under {ROLE_GAP}"
+                    );
+                }
+            }
+        }
+        // A user theme whose waiting is its accent gets a waiting of its own, also when both are the readable
+        // pole; warnings keep the theme's colour.
+        for shared in [Color::Rgb(0xfe, 0x64, 0x0b), WHITE] {
+            let theme = Theme {
+                waiting: shared,
+                accent: shared,
+                ..Theme::default()
+            };
+            let vars = web_projection(&theme, ThemeAppearance::Dark).css_vars;
+            let gap = oklab_distance(color_from_hex(&vars["--color-status-waiting"]), shared);
+            assert!(
+                gap >= ROLE_GAP,
+                "user theme: waiting is {gap:.3} from its accent {}",
+                hex(shared)
+            );
+            assert_eq!(vars["--color-status-warning"], hex(shared));
         }
     }
 
@@ -987,7 +1347,7 @@ mod tests {
 
     fn web_semantic_color_vars_used_by_dashboard() -> BTreeSet<String> {
         let mut vars = BTreeSet::new();
-        let web_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("web/src");
+        let web_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/src");
         collect_web_semantic_color_vars(&web_src, &mut vars);
         vars
     }

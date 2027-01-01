@@ -7,6 +7,8 @@ import { MemoryRouter } from "react-router-dom";
 import { useSessions } from "../../hooks/useSessions";
 import { setServerDown } from "../../lib/connectionState";
 import { TopBar } from "../TopBar";
+import type { PhoneNeedsYou } from "../../hooks/useNeedsYouCount";
+import { SidebarCountsShownContext } from "../../lib/sidebarCounts";
 import { DisconnectBanner } from "../DisconnectBanner";
 import { useConnectionBanner } from "../../hooks/useConnectionBanner";
 
@@ -24,6 +26,7 @@ afterEach(() => {
 type TopBarOverrides = {
   onToggleSidebar?: () => void;
   needsYouCount?: number;
+  phoneNeedsYou?: PhoneNeedsYou;
 };
 
 function topBarProps(overrides: TopBarOverrides = {}) {
@@ -37,6 +40,7 @@ function topBarProps(overrides: TopBarOverrides = {}) {
     isPaneOpen: () => true,
     onTogglePane: vi.fn(),
     needsYouCount: overrides.needsYouCount ?? 0,
+    phoneNeedsYou: overrides.phoneNeedsYou ?? { count: 0, text: "0 need you", pageWaits: false },
     isDevBuild: false,
     appMenu: [],
     onGoDashboard: vi.fn(),
@@ -62,6 +66,36 @@ describe("TopBar", () => {
     fireEvent.click(exit);
     expect(onExitFocusMode).toHaveBeenCalledTimes(1);
     expect(onToggleSidebar).not.toHaveBeenCalled();
+  });
+
+  it("drops the number, its label and its announcement while sidebar counts are off", () => {
+    const bar = (shown: boolean) => (
+      <SidebarCountsShownContext.Provider value={shown}>
+        <TopBar
+          {...topBarProps({
+            needsYouCount: 3,
+            phoneNeedsYou: { count: 5, text: "3 need you; Desks, 2 need you", pageWaits: true },
+          })}
+          phoneFloating
+        />
+      </SidebarCountsShownContext.Provider>
+    );
+    const { getByRole, getByTestId, queryByTestId, rerender } = render(bar(true), { wrapper: MemoryRouter });
+    const live = getByTestId("topbar-attention-live-region");
+    expect(getByTestId("topbar-needs-you-badge").textContent).toBe("3");
+    // A phone's drawer lists the plugin pages, so its button counts them too.
+    const menu = getByRole("button", { name: "Show sessions, 3 need you; Desks, 2 need you" });
+    expect(menu.textContent).toBe("5");
+    // The waiting hue as text fails 4.5:1 in some themes; the token stepped for the count's own fill doesn't.
+    expect(menu.querySelector("span[aria-hidden]")!.className).toContain("text-status-waiting-badge-text");
+    expect(menu.className).toContain("text-status-waiting-control-text");
+    expect(live.textContent).toBe("3 need you; Desks, 2 need you");
+
+    rerender(bar(false));
+    expect(queryByTestId("topbar-needs-you-badge")).toBeNull();
+    expect(getByRole("button", { name: "Toggle sidebar" })).toBeTruthy();
+    expect(getByRole("button", { name: "Show sessions" }).textContent).toBe("");
+    expect(live.textContent).toBe("");
   });
 });
 

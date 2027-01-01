@@ -97,21 +97,8 @@ mod tests {
 
     #[test]
     fn pi_launch_reports_are_validated_and_pane_scoped() {
-        use clap::Parser;
-        let argv = [
-            "aoe",
-            "session",
-            "report-launch",
-            "--agent",
-            "pi",
-            "--account",
-            "personal",
-            "--launcher",
-            "ledger-headroom",
-            "--launch-profile",
-            "personal-oss",
-        ];
-        assert!(crate::cli::Cli::try_parse_from(argv).is_ok());
+        // The CLI parse half of this test is in src/cli/core_cli_parse_tests.rs,
+        // because aoe-core cannot see the root crate's CLI.
         let mut report = LaunchReport {
             instance_id: "1234567890abcdef".into(),
             pane_id: "%17".into(),
@@ -127,9 +114,6 @@ mod tests {
         assert_eq!(LaunchReport::decode(&encoded, "%18"), None);
         report.identity.agent = "other".into();
         assert!(report.encode().is_err());
-        let mut invalid_argv = argv;
-        invalid_argv[4] = "other";
-        assert!(crate::cli::Cli::try_parse_from(invalid_argv).is_err());
     }
 
     #[test]

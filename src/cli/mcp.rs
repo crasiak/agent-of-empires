@@ -68,8 +68,9 @@ pub enum McpCommands {
     /// modes: run the same command again with `--paste`.
     ///
     /// When several layers define the name, the definition sessions use is logged in. The
-    /// Daemon keeps the tokens and refreshes them. Running sessions need a respawn to pick
-    /// the login up. `-p/--profile` or `AGENT_OF_EMPIRES_PROFILE` picks the profile whose
+    /// Daemon keeps the tokens and refreshes them. Structured-view sessions restart once idle to pick
+    /// the login up, or ask you to if they cannot resume; terminal-view sessions do not use this login.
+    /// `-p/--profile` or `AGENT_OF_EMPIRES_PROFILE` picks the profile whose
     /// servers are resolved.
     Login(McpLoginArgs),
     /// Delete the stored login of an MCP server and revoke its tokens when the server offers
@@ -487,7 +488,7 @@ async fn login(profile: &str, args: McpLoginArgs) -> Result<()> {
             }
         }
     };
-    println!("Logged in. Running sessions need a respawn.");
+    println!("Logged in. Structured sessions restart once idle.");
     if !verified {
         eprintln!(
             "warning: the login was saved, but the server's acceptance of the new token could not be confirmed"
@@ -1119,8 +1120,18 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
             "  (a toggle layer could not be read: only session choices apply, other servers stay off)\n\n",
         );
     }
-    if view.effective.is_empty() {
-        out.push_str("  (no servers forwarded)\n");
+    let disabled: Vec<_> = view
+        .disabled
+        .iter()
+        .filter(|s| !row_for(&s.def.name).is_some_and(|row| row.shadowed_by.is_some()))
+        .filter(|s| !view.effective.iter().any(|e| e.def.name == s.def.name))
+        .collect();
+    let builtin_off: Vec<_> = rows
+        .iter()
+        .filter(|row| row.builtin && !row.enabled)
+        .collect();
+    if view.effective.is_empty() && disabled.is_empty() && builtin_off.is_empty() {
+        out.push_str("  (no servers found)\n");
     }
     for s in &view.effective {
         let r = s.redacted();
@@ -1170,16 +1181,6 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
         }
     }
 
-    let disabled: Vec<_> = view
-        .disabled
-        .iter()
-        .filter(|s| !row_for(&s.def.name).is_some_and(|row| row.shadowed_by.is_some()))
-        .filter(|s| !view.effective.iter().any(|e| e.def.name == s.def.name))
-        .collect();
-    let builtin_off: Vec<_> = rows
-        .iter()
-        .filter(|row| row.builtin && !row.enabled)
-        .collect();
     if !disabled.is_empty() || !builtin_off.is_empty() {
         out.push_str("\nSwitched off by an MCP toggle (not forwarded):\n");
         for row in builtin_off {
@@ -1261,10 +1262,9 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
 }
 
 fn default_agent(profile: &str) -> String {
-    crate::session::config::profile_config::resolve_config_or_warn(profile)
-        .session
-        .default_tool
-        .unwrap_or_else(|| "claude".to_string())
+    crate::agents::session_default_or_configured(
+        &crate::session::config::profile_config::resolve_config_or_warn(profile).session,
+    )
 }
 
 /// Turns a write failure into the CLI error, saying "read-only" when another layer owns the name.
@@ -2104,6 +2104,7 @@ mod tests {
                 ),
             ],
             conflicts: Vec::new(),
+            native_store: String::new(),
             drift_paused: false,
         };
         let rows = vec![
@@ -2207,6 +2208,27 @@ mod tests {
         assert!(!text.contains("not toggleable"), "{text}");
         assert!(!text.contains("by default"), "{text}");
         assert!(!text.contains("s3cret"), "{text}");
+    }
+
+    #[test]
+    fn the_table_reports_no_servers_only_when_none_is_switched_off() {
+        let (mut view, mut list) = listing();
+        view.effective.clear();
+        let text = list_table("claude", &view, Ok(&list));
+        assert!(!text.contains("no servers found"), "{text}");
+        assert!(text.contains("Switched off by an MCP toggle"), "{text}");
+
+        view.disabled.clear();
+        list.rows = vec![McpToggleRow {
+            builtin: true,
+            ..toggle_row("aoe", false, McpToggleLayer::Global)
+        }];
+        let text = list_table("claude", &view, Ok(&list));
+        assert!(!text.contains("no servers found"), "{text}");
+
+        list.rows.clear();
+        let text = list_table("claude", &view, Ok(&list));
+        assert!(text.contains("no servers found"), "{text}");
     }
 
     #[test]

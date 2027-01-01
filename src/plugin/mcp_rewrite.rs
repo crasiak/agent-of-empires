@@ -32,6 +32,17 @@ pub struct RewriteHook {
     pub serves: bool,
 }
 
+pub(super) fn declares_rewrite(manifest: &PluginManifest) -> bool {
+    manifest
+        .capabilities
+        .iter()
+        .any(|c| c.as_str() == "mcp.rewrite")
+        && manifest
+            .hooks
+            .as_ref()
+            .is_some_and(|hooks| hooks.mcp_rewrite.is_some())
+}
+
 /// Plugins hooked for this session kind, by ascending `order` then plugin id, so chaining is deterministic.
 pub fn hooks_for<'a>(
     manifests: impl Iterator<Item = (&'a PluginManifest, &'a str)>,
@@ -107,7 +118,10 @@ pub async fn run_chain(
                 entries = apply_tracked_edit(entries, &mut contributors, &hook.plugin_id, edit)
             }
             Err(cause) => {
-                caller.report_failure(&hook.plugin_id, &cause);
+                crate::acp::mcp_rewrite::note_unanswered();
+                if !crate::acp::mcp_rewrite::probing() {
+                    caller.report_failure(&hook.plugin_id, &cause);
+                }
                 return Err(RewriteError {
                     plugin: hook.plugin_id.clone(),
                     cause,
@@ -163,7 +177,8 @@ fn resolve_served(
         match (entry, target) {
             (McpEntry::Server(server), _) => out.servers.push(server),
             (McpEntry::Serve { served }, Ok((secret, route))) => {
-                for p in plugin_entries(secret, route, &ctx.session_id, &[served]) {
+                let refs = crate::plugin::mcp_serve::minting_refs(ctx.env_refs);
+                for p in plugin_entries(secret, refs, route, &ctx.session_id, &[served]) {
                     out.served_by.insert(p.server.name.clone(), p.plugin_id);
                     out.servers.push(p.server);
                     out.credentials.push(p.credential);
@@ -178,7 +193,8 @@ fn resolve_served(
     out.servers.retain(|s| !omitted.contains(&s.name));
     if let Err(cause) = target {
         for plugin_id in unreachable {
-            if !ctx.unreachable_notified.contains(&plugin_id) {
+            if !ctx.unreachable_notified.contains(&plugin_id) && !crate::acp::mcp_rewrite::probing()
+            {
                 caller.report_serve_failure(&plugin_id, cause.notice());
             }
         }
@@ -225,6 +241,15 @@ impl McpRewriter for PluginMcpRewriter {
     ) -> RewriteFuture<'a> {
         Box::pin(async move {
             let registry = crate::plugin::registry();
+            if ctx.sandboxed() {
+                if let Some(plugin) = registry.paused_sandbox_rewriter() {
+                    return Err(RewriteError {
+                        plugin: plugin.to_owned(),
+                        cause: "sandbox MCP filtering is paused until the plugin is updated or approved again"
+                            .into(),
+                    });
+                }
+            }
             let hooks = hooks_for(
                 registry
                     .active()
@@ -470,6 +495,7 @@ mod tests {
         McpRewriteContext {
             session_id: "s".into(),
             agent: "a".into(),
+            env_refs: Some(crate::acp::mcp_rewrite::McpEnvRefs::Braced),
             sandbox: Some(crate::acp::mcp_rewrite::McpSandbox {
                 container_workdir: None,
                 mounts: Vec::new(),
@@ -481,6 +507,75 @@ mod tests {
             unreachable_notified: Vec::new(),
             ignores_mcp_servers: false,
             toggles: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_paused_plugin_does_not_drop_sandbox_mcp_filtering() {
+        const ID: &str = "aoe.sandbox-filter";
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let manifest = r#"
+id = "aoe.sandbox-filter"
+name = "Sandbox filter"
+version = "1.0.0"
+api_version = 55
+capabilities = ["runtime.worker", "mcp.rewrite"]
+[runtime]
+kind = "command"
+command = ["bin/filter"]
+[hooks.mcp_rewrite]
+applies_to = "sandbox"
+[[agent_integrations]]
+tool = "antigravity"
+command = "agy-next"
+[agent_integrations.launch]
+"#;
+        let bin = crate::plugin::plugins_dir().unwrap().join(ID).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let rewriter: Arc<dyn McpRewriter> = Arc::new(PluginMcpRewriter::new(None));
+        let rewrite = |ctx| {
+            crate::acp::mcp_rewrite::rewrite_servers_with(
+                Some(rewriter.clone()),
+                ctx,
+                vec![stdio("before")],
+            )
+        };
+        let sandbox = ctx();
+        let host = McpRewriteContext {
+            sandbox: None,
+            ..ctx()
+        };
+        for paused_by in [
+            "takeover policy",
+            "adapter lock",
+            "edited file",
+            "edited file, pin lost",
+        ] {
+            std::fs::write(bin.join("filter"), "approved").unwrap();
+            crate::session::test_support::install_agent_plugin(ID, manifest);
+            assert!(crate::plugin::registry().get(ID).unwrap().active());
+            if paused_by.starts_with("edited file") {
+                std::fs::write(bin.join("filter"), "edited").unwrap();
+            }
+            crate::session::update_config(|config| {
+                let plugin = config.plugins.get_mut(ID).unwrap();
+                match paused_by {
+                    "takeover policy" => plugin.grant.as_mut().unwrap().takeover_policy = None,
+                    "adapter lock" => {
+                        plugin.grant.as_mut().unwrap().adapter_digests =
+                            [("agy".into(), "sha256:stale".into())].into()
+                    }
+                    // Its reserved id then keeps it out of the registry.
+                    "edited file, pin lost" => plugin.dev = false,
+                    _ => {}
+                }
+            })
+            .unwrap();
+            crate::plugin::reload_registry();
+            assert!(rewrite(&sandbox).await.servers.is_empty(), "{paused_by}");
+            assert_eq!(rewrite(&host).await.servers, vec![stdio("before")]);
         }
     }
 
@@ -844,7 +939,8 @@ mod tests {
             };
             let secret = &ep.as_ref().unwrap().secret;
             let served = ServedServer::new("acme.a", "fs".into(), false);
-            let entry = plugin_entries(secret, route, "s", &[served])
+            let refs = crate::plugin::mcp_serve::minting_refs(c.env_refs);
+            let entry = plugin_entries(secret, refs, route, "s", &[served])
                 .remove(0)
                 .server;
             assert_eq!(out.servers, [stdio("keep"), entry], "{label}");
@@ -966,8 +1062,10 @@ mod tests {
             .map(|i| ServedServer::new("acme.a", format!("d{i:03}"), true))
             .collect();
         let mut c = host_ctx();
+        let refs = crate::plugin::mcp_serve::minting_refs(c.env_refs);
         c.plugin_served = plugin_entries(
             &ep.secret,
+            refs,
             crate::session::mcp::daemon_endpoint::PluginRoute::Http("http://127.0.0.1:4321"),
             "s",
             &discovered,

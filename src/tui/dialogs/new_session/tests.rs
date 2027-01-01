@@ -2,7 +2,7 @@ use super::*;
 use crate::session::test_support::declare_profile_agents;
 use crate::session::{Config, Instance, SandboxInfo};
 use crate::tui::dialogs::test_keys::{alt_key, ctrl_key, key};
-use crate::tui::dialogs::test_render::find;
+use crate::tui::dialogs::test_render::{self, find};
 use std::fs;
 
 const TEST_PATH: &str = ".";
@@ -99,7 +99,7 @@ fn screen_of(dialog: &mut NewSessionDialog, width: u16, height: u16) -> String {
 }
 
 fn draw(dialog: &mut NewSessionDialog) -> ratatui::buffer::Buffer {
-    crate::tui::dialogs::test_render::draw(100, 40, |f, theme| dialog.render(f, f.area(), theme))
+    test_render::draw(100, 40, |f, theme| dialog.render(f, f.area(), theme))
 }
 
 /// A suggestion with an empty prompt and no source text: just the Prompt row.
@@ -230,6 +230,49 @@ fn a_pasted_prompt_keeps_its_newlines_but_other_fields_stay_single_line() {
     focus(&mut dialog, |f| f.title);
     dialog.handle_paste("one\ntwo");
     assert_eq!(dialog.title.value(), "onetwo");
+}
+
+#[test]
+fn an_open_confirm_ignores_a_paste_into_the_path_it_asks_about() {
+    for (create_dir, host_fork) in [(Some(false), None), (None, Some(false))] {
+        let mut dialog = single_tool_dialog();
+        focus(&mut dialog, |f| f.path);
+        let asked_about = dialog.path.value().to_string();
+        dialog.confirm_create_dir = create_dir;
+        dialog.confirm_host_fork = host_fork;
+        dialog.handle_paste("/other");
+        assert_eq!(dialog.path.value(), asked_about);
+    }
+}
+
+#[test]
+fn a_narrow_terminal_shows_the_whole_question_and_answers_where_they_are_clicked() {
+    for (create_dir, host_fork, question_end) in
+        [(Some(false), None, "Create?"), (None, Some(false), "host?")]
+    {
+        for (width, label, submits) in [
+            (48, "[N]o", false),
+            (48, "[y]es", true),
+            (44, "[N]o", false),
+            (40, "[N]o", false),
+            (40, "[y]es", true),
+            (30, "[N]o", false),
+            (30, "[y]es", true),
+        ] {
+            let mut dialog = single_tool_dialog();
+            dialog.confirm_create_dir = create_dir;
+            dialog.confirm_host_fork = host_fork;
+            let buf = test_render::draw(width, 40, |f, theme| dialog.render(f, f.area(), theme));
+            find(&buf, question_end);
+            let (col, row) = find(&buf, label);
+            let result = dialog.handle_click(col, row);
+            assert_eq!(matches!(result, Some(DialogResult::Submit(_))), submits);
+            assert_eq!(
+                (dialog.confirm_create_dir, dialog.confirm_host_fork),
+                (None, None)
+            );
+        }
+    }
 }
 
 #[test]
@@ -1034,6 +1077,26 @@ fn test_project_sandbox_override_seeds_and_keeps_direct_toggle() {
 
 #[test]
 #[serial_test::serial]
+fn a_required_sandbox_stays_on_and_says_why() {
+    let temp_home = tempfile::tempdir().unwrap();
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+    // No container runtime: the row still shows, since the session cannot run without one.
+    let mut dialog = single_tool_dialog();
+    dialog.docker_available = false;
+    dialog.reload_config_defaults();
+    focus(&mut dialog, |f| f.sandbox);
+    assert_eq!(dialog.error_message, None);
+    dialog.handle_key(key(KeyCode::Char(' ')));
+    assert!(dialog.sandbox_enabled);
+    assert!(dialog
+        .error_message
+        .as_deref()
+        .is_some_and(|message| message.contains("sandbox.required")));
+}
+
+#[test]
+#[serial_test::serial]
 fn test_scratch_ignores_the_retained_projects_sandbox_override() {
     let temp_home = tempfile::tempdir().expect("temp home");
     let _home = crate::session::test_support::isolate_home(temp_home.path());
@@ -1198,14 +1261,8 @@ fn test_typed_tilde_path_finds_the_registered_projects_overrides() {
     assert!(dialog.worktree_enabled, "worktree override via ~ path");
 }
 
-#[test]
-fn terminal_fork_hides_structured_despite_structured_default() {
-    let mut dialog = single_tool_dialog();
-    dialog.structured_default = true;
-    dialog.set_structured_capable(true);
-    dialog.apply_structured_default();
-    assert!(dialog.structured_enabled);
-    dialog.set_fork_from(crate::session::ForkSeed::Terminal {
+fn terminal_fork_seed() -> crate::session::ForkSeed {
+    crate::session::ForkSeed::Terminal {
         parent: Box::new(crate::session::ConversationBinding {
             session_id: "parent".into(),
             execution: Some(crate::session::ExecutionBinding {
@@ -1222,9 +1279,68 @@ fn terminal_fork_hides_structured_despite_structured_default() {
         }),
         child_session_id: "child".into(),
         unattributed_parent_agent: None,
-    });
+        source_image: None,
+    }
+}
+
+#[test]
+fn terminal_fork_hides_structured_despite_structured_default() {
+    let mut dialog = single_tool_dialog();
+    dialog.structured_default = true;
+    dialog.set_structured_capable(true);
+    dialog.apply_structured_default();
+    assert!(dialog.structured_enabled);
+    dialog.set_fork_from(terminal_fork_seed());
     assert!(!dialog.structured_capable);
     assert!(!dialog.structured_enabled);
+}
+
+#[test]
+#[serial_test::serial]
+fn a_fork_that_keeps_its_sandbox_ignores_the_dialogs_own_settings() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    crate::session::update_config(|config| {
+        config.sandbox.enabled_by_default = false;
+        config.worktree.enabled = true;
+    })
+    .unwrap();
+    let mut dialog = single_tool_dialog();
+    dialog.docker_available = true;
+    dialog.set_fork_from(terminal_fork_seed());
+    dialog.keep_fork_sandboxed();
+    dialog.extra_env = vec!["OWN=1".into()];
+    dialog.extra_env_overridden = true;
+    dialog.hook_env.entries = vec!["OWN=1".into()];
+    let data = submitted(dialog.build_submit_result());
+    assert!(data.sandbox && data.sandbox_image.is_empty());
+    assert!(data.extra_env.is_empty() && data.hook_env.is_empty());
+
+    dialog.reload_config_defaults();
+    focus(&mut dialog, |fields| fields.sandbox);
+    dialog.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    assert!(!dialog.sandbox_config_mode);
+    let data = submitted(dialog.build_submit_result());
+    assert!(data.sandbox && !data.worktree_enabled);
+}
+
+#[test]
+#[serial_test::serial]
+fn a_fork_left_on_the_host_without_a_runtime_stays_in_its_folder() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    crate::session::update_config(|config| config.worktree.enabled = true).unwrap();
+    let mut dialog = single_tool_dialog();
+    dialog.docker_available = false;
+    dialog.worktree_enabled = true;
+    dialog.set_fork_from(terminal_fork_seed());
+    dialog.keep_fork_sandboxed();
+    let data = submitted(dialog.build_submit_result());
+    assert!(!data.sandbox && !data.worktree_enabled);
+
+    dialog.reload_config_defaults();
+    let data = submitted(dialog.build_submit_result());
+    assert!(!data.sandbox && !data.worktree_enabled, "after a reload");
 }
 
 /// A structured fork's child must run the ACP `session/fork` handshake, so the
@@ -1238,6 +1354,7 @@ fn structured_fork_stays_structured_despite_terminal_default() {
     assert!(!dialog.structured_enabled);
     dialog.set_fork_from(crate::session::ForkSeed::Structured {
         parent_acp_session_id: "acp-parent".into(),
+        source_store: None,
     });
     assert!(dialog.structured_enabled);
     dialog.set_structured(false);
@@ -1250,6 +1367,69 @@ fn structured_fork_stays_structured_despite_terminal_default() {
     ));
 }
 
+#[test]
+#[serial_test::serial]
+fn structured_fork_asks_before_it_leaves_a_default_sandbox() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    config_with_sandbox_env(None);
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    let repo = tempfile::tempdir().expect("repo dir");
+    let mut dialog = single_tool_dialog();
+    for opened_on_host_only_agent in [true, false] {
+        dialog = single_tool_dialog();
+        dialog.docker_available = true;
+        dialog.reload_config_defaults();
+        assert!(dialog.sandbox_enabled, "the config turns the sandbox on");
+        if opened_on_host_only_agent {
+            dialog.sandbox_enabled = false;
+        }
+
+        dialog.set_fork_from(crate::session::ForkSeed::Structured {
+            parent_acp_session_id: "acp-parent".into(),
+            source_store: None,
+        });
+        dialog.focus_title();
+        assert!(!dialog.sandbox_enabled, "after the seed");
+        dialog.handle_key(key(KeyCode::Enter));
+        assert_eq!(dialog.confirm_host_fork, Some(false), "as opened");
+        dialog.handle_key(key(KeyCode::Esc));
+    }
+
+    focus(&mut dialog, |f| f.path);
+    dialog.path = Input::new(repo.path().to_string_lossy().to_string());
+    dialog.handle_key(key(KeyCode::Tab));
+    assert!(!dialog.sandbox_enabled, "after a path edit");
+    dialog.more_options = true;
+    assert_eq!(dialog.field_indices().sandbox, FieldIndices::ABSENT);
+
+    dialog.set_structured_capable(true);
+    for answer in [KeyCode::Esc, KeyCode::Char('n'), KeyCode::Enter] {
+        dialog.handle_key(key(KeyCode::Enter));
+        assert_eq!(dialog.confirm_host_fork, Some(false), "{answer:?}");
+        assert!(matches!(
+            dialog.handle_key(key(answer)),
+            DialogResult::Continue
+        ));
+        assert_eq!(dialog.confirm_host_fork, None, "{answer:?}");
+    }
+    dialog.handle_key(key(KeyCode::Enter));
+    let data = submitted(dialog.handle_key(key(KeyCode::Char('y'))));
+    assert!(!data.sandbox);
+
+    crate::session::config::update_config(|config| config.sandbox.enabled_by_default = false)
+        .expect("host default");
+    focus(&mut dialog, |f| f.path);
+    dialog.handle_key(key(KeyCode::Tab));
+    submitted(dialog.handle_key(key(KeyCode::Enter)));
+
+    // Still a host request, which the Daemon refuses by naming the setting.
+    crate::session::config::update_config(|config| config.sandbox.required = true).unwrap();
+    focus(&mut dialog, |f| f.path);
+    dialog.handle_key(key(KeyCode::Tab));
+    assert!(!submitted(dialog.handle_key(key(KeyCode::Enter))).sandbox);
+}
+
 /// A structured fork whose agent cannot run structured here is refused, not sent
 /// as a terminal session carrying an ACP parent id.
 #[test]
@@ -1258,6 +1438,7 @@ fn structured_fork_without_a_structured_capable_agent_is_refused() {
     dialog.set_structured_capable(false);
     dialog.set_fork_from(crate::session::ForkSeed::Structured {
         parent_acp_session_id: "acp-parent".into(),
+        source_store: None,
     });
     assert!(!dialog.validate_structured());
     assert!(dialog

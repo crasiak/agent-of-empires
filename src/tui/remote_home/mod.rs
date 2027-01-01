@@ -210,7 +210,7 @@ async fn run(
     let mut state = RemoteHomeState::new(endpoint)?;
     let mut pending = Some(start_refresh(&state));
     terminal.draw(|f| render::render(f, f.area(), theme, &state))?;
-    #[cfg(feature = "e2e-tests")]
+    #[cfg(debug_assertions)]
     crate::tui::app::e2e_render_ack(true)?;
 
     let mut refresh_timer = tokio::time::interval(std::time::Duration::from_secs(3));
@@ -222,7 +222,7 @@ async fn run(
             RemoteEvent::Input(None) => return Ok(()),
             RemoteEvent::Refreshed(snapshot) => {
                 pending = None;
-                apply_snapshot(&mut state, snapshot);
+                apply_snapshot(&mut state, *snapshot);
                 terminal.draw(|f| render::render(f, f.area(), theme, &state))?;
                 continue;
             }
@@ -237,7 +237,7 @@ async fn run(
         let CrosstermEvent::Key(key) = evt else {
             continue;
         };
-        #[cfg(feature = "e2e-tests")]
+        #[cfg(debug_assertions)]
         if key.code == KeyCode::F(12) && std::env::var_os("AOE_E2E_INPUT_BARRIER").is_some() {
             terminal.draw(|f| render::render(f, f.area(), theme, &state))?;
             crate::tui::app::e2e_render_ack(false)?;
@@ -363,7 +363,9 @@ async fn refresh(state: &mut RemoteHomeState) {
 
 enum RemoteEvent {
     Input(Option<std::io::Result<CrosstermEvent>>),
-    Refreshed(RemoteSnapshot),
+    // Boxed because, after the v1.32 merge, the snapshot dwarfs the
+    // other variants (clippy::large_enum_variant).
+    Refreshed(Box<RemoteSnapshot>),
     Tick,
 }
 
@@ -377,7 +379,7 @@ where
 {
     tokio::select! {
         event = events.next() => RemoteEvent::Input(event),
-        snapshot = async { pending.as_mut().expect("guarded refresh").await }, if pending.is_some() => RemoteEvent::Refreshed(snapshot),
+        snapshot = async { pending.as_mut().expect("guarded refresh").await }, if pending.is_some() => RemoteEvent::Refreshed(Box::new(snapshot)),
         _ = timer.tick() => RemoteEvent::Tick,
     }
 }

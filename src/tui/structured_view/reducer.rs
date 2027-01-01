@@ -34,8 +34,8 @@ use crate::acp::state::{
     PendingWakeup, PlanStepStatus, SessionNotice, SessionUsage, SubagentRecord, SubagentState,
 };
 use crate::acp::transcript::{
-    merge_transcript_rows, patch_transcript_row, prepend_transcript_rows, upsert_transcript_row,
-    TranscriptDelta, TranscriptRow, TranscriptRowKind,
+    label_handoff, merge_transcript_rows, patch_transcript_row, prepend_transcript_rows,
+    upsert_transcript_row, TranscriptDelta, TranscriptRow, TranscriptRowKind,
 };
 
 #[derive(Debug, Clone)]
@@ -141,10 +141,11 @@ pub struct AcpTranscript {
     /// Older history remains to page in over `?view=rows&before=`.
     pub has_more_older: bool,
     /// Highest seq applied from a `reduced_state` or `transcript_delta` frame.
-    /// Used as the `since` cursor for reconnect and to drop stale frames.
+    /// Used to drop stale frames.
     pub last_seq: u64,
-    /// Highest seq the held rows are known to include. Unlike `last_seq`, a
-    /// connect's `reduced_state` does not advance it ahead of the rows.
+    /// Highest seq the held rows are known to include, and the `since` cursor
+    /// for reconnect. Unlike `last_seq`, a `reduced_state` does not advance it
+    /// ahead of the rows.
     pub rows_seq: u64,
 }
 
@@ -165,6 +166,8 @@ pub struct ToolCallRow {
     /// apply_patch tools). When non-empty the renderer prefers these over
     /// the compact diff derived from `old_string`/`new_string` args.
     pub diffs: Vec<DiffPreview>,
+    /// Header the agent or its profile supplied; replaces the raw name and target.
+    pub presentation: Option<crate::acp::state::ToolPresentation>,
     pub completed: Option<ToolCompletion>,
 }
 
@@ -174,6 +177,7 @@ pub struct ToolCompletion {
     /// Empty string when the agent didn't ship a content body; the
     /// view layer falls back to a status word in that case.
     pub content: String,
+    pub output_redacted: bool,
 }
 
 /// How a tool call ended. `Stopped` is not a failure: it is the turn-end
@@ -294,6 +298,16 @@ impl AcpTranscript {
         self.projection_revision += 1;
     }
 
+    /// Label a held prompt whose failed handoff no row update brought: its row
+    /// lay below the socket's replay.
+    pub fn label_failed_handoff(&mut self, event: &crate::acp::state::Event) {
+        if let crate::acp::state::Event::PromptHandoffFailed { row_id, failure } = event {
+            if label_handoff(&mut self.server_rows, row_id, failure).is_some() {
+                self.projection_revision += 1;
+            }
+        }
+    }
+
     /// The ordered transcript rows, as the daemon folded them.
     pub fn rows(&self) -> &[TranscriptRow] {
         &self.server_rows
@@ -334,7 +348,8 @@ impl AcpTranscript {
     /// back.
     pub fn apply_transcript_delta(&mut self, seq: u64, delta: TranscriptDelta) {
         self.last_seq = self.last_seq.max(seq);
-        self.rows_seq = self.rows_seq.max(seq);
+        // One event can change several rows, so its own seq is not complete yet.
+        self.rows_seq = self.rows_seq.max(seq.saturating_sub(1));
         match delta {
             TranscriptDelta::Append(row) => upsert_transcript_row(&mut self.server_rows, row),
             TranscriptDelta::Patch { row, .. } => patch_transcript_row(&mut self.server_rows, row),
@@ -576,6 +591,7 @@ mod tests {
             started_at: Timestamp::now(),
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_presentation: None,
             diffs: Vec::new(),
         }
     }
@@ -748,9 +764,12 @@ mod tests {
             Event::WakeupScheduled {
                 at,
                 reason: Some("check ci".into()),
+                tool_call_id: None,
             },
             Event::MonitorArmed {
                 description: Some("tail logs".into()),
+                timeout_ms: None,
+                tool_call_id: None,
             },
         ]);
         let mut t = AcpTranscript::new("s-1");

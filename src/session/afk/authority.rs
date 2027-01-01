@@ -22,7 +22,7 @@ pub(super) fn publication_result(run: impl FnOnce() -> Result<Value>) -> Result<
     }
     Ok(value)
 }
-pub(crate) mod migration;
+pub mod migration;
 pub(crate) mod migration_v2;
 pub(crate) mod migration_v3;
 pub(super) use migration_v2::frozen::Session;

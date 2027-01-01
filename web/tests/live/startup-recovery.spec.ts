@@ -1,10 +1,26 @@
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, expect } from "../helpers/liveTest";
 import { appDirFor, listSessions, resolveAoeBinary, seedSessionViaAoeAdd } from "../helpers/aoeServe";
 
 const defaultMessage = "wake up: pick up what you were doing";
+
+/** Sets `[session]` keys in a config file, replacing existing values and adding the table if absent. */
+function setSessionKeys(path: string, lines: string) {
+  const entries = lines.split("\n").filter((line) => line.includes("="));
+  const keys = new Set(entries.map((line) => line.split("=")[0].trim()));
+  const text = existsSync(path) ? readFileSync(path, "utf8") : "";
+  let inSession = false;
+  const kept = text.split("\n").filter((line) => {
+    if (/^\s*\[/.test(line)) inSession = line.trim() === "[session]";
+    return !(inSession && keys.has(line.split("=")[0].trim()));
+  });
+  const header = kept.findIndex((line) => line.trim() === "[session]");
+  if (header === -1) kept.push("", "[session]", ...entries);
+  else kept.splice(header + 1, 0, ...entries);
+  writeFileSync(path, `${kept.join("\n")}\n`);
+}
 const nativeId = "11111111-2222-4333-8444-555555555555";
 interface AgentEvent {
   event: string;
@@ -93,12 +109,12 @@ while True:
             encoding: "utf8",
           });
           expect(created.status, created.stderr).toBe(0);
-          seedSessionViaAoeAdd({ title })({
+          seedSessionViaAoeAdd({ title, tool: "claude" })({
             ...seed,
             env: { ...seed.env, AGENT_OF_EMPIRES_PROFILE: "recovery-other" },
           });
         } else {
-          seedSessionViaAoeAdd({ title })(seed);
+          seedSessionViaAoeAdd({ title, tool: "claude" })(seed);
         }
         const transcriptDir = join(
           seed.home,
@@ -108,7 +124,9 @@ while True:
         );
         mkdirSync(transcriptDir, { recursive: true });
         writeFileSync(join(transcriptDir, `${nativeId}.jsonl`), "{}\n");
-        appendFileSync(join(appDir, "config.toml"), `\n[session]\n${scenario.config}\n`);
+        // Fork: `aoe profile create` now writes the whole config, [session] included, so a second
+        // [session] table would make it unreadable. Set the keys inside the existing table instead.
+        setSessionKeys(join(appDir, "config.toml"), scenario.config);
         const profilesDir = join(appDir, "profiles");
         let seeded = false;
         for (const profile of readdirSync(profilesDir)) {

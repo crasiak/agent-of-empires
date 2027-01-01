@@ -1,11 +1,18 @@
 import type { SessionStatus, Workspace } from "../../lib/types";
 import {
+  nestChildRows,
   sidebarGroupHasLiveWorkspace,
   type NestedSidebarGroup,
   type SidebarGroup,
   type SidebarWorkspaceView,
 } from "../../lib/sidebarGroups";
-import { workspaceIsSunk, workspaceIsTrashed } from "../../lib/sidebarSort";
+import {
+  showsUnread,
+  workspaceIsHidden,
+  workspaceIsListed,
+  workspaceIsSunk,
+  workspaceIsTrashed,
+} from "../../lib/sidebarSort";
 
 function workspaceMatchesQuery(ws: Workspace, q: string): boolean {
   return (
@@ -43,11 +50,24 @@ export interface MenuSelection {
   project: ReadonlySet<string>;
 }
 
+/** What the Status section lists. */
+export type MenuStatus = SessionStatus | "Unread";
+
+/** A Session with the unread dot is Unread and not its Status, so each Session counts once. */
+const menuStatus = (s: Session, unreadOn: boolean): MenuStatus => (unreadOn && showsUnread(s) ? "Unread" : s.status);
+
 /** Options within a section combine with OR; an empty section passes everything. */
-export function menuTests(sel: MenuSelection): { session: SessionTest | null; path: (projectPath: string) => boolean } {
+export function menuTests(
+  sel: MenuSelection,
+  unreadOn: boolean,
+): { session: SessionTest | null; path: (projectPath: string) => boolean } {
   const any = (set: ReadonlySet<string>, value: string) => set.size === 0 || set.has(value);
+  const status = new Set(sel.status);
+  // An Unread pick waits while the indicator is off, as a plugin's does while its facet is missing.
+  if (!unreadOn) status.delete("Unread");
   return {
-    session: sel.status.size + sel.agent.size === 0 ? null : (s) => any(sel.status, s.status) && any(sel.agent, s.tool),
+    session:
+      status.size + sel.agent.size === 0 ? null : (s) => any(status, menuStatus(s, unreadOn)) && any(sel.agent, s.tool),
     path: (projectPath) => any(sel.project, projectPath),
   };
 }
@@ -55,7 +75,9 @@ export function menuTests(sel: MenuSelection): { session: SessionTest | null; pa
 type RowFilter = ReturnType<typeof makeRowFilter>;
 type EmptyGroupFilter = (group: SidebarGroup, ...parentNames: string[]) => boolean;
 
-/** Filters each group's rows and drops groups left empty. A headerless subgroup has no name of its own to match. */
+/** Filters each group's rows and drops groups left empty. Rows are nested again, since a child whose parent is hidden
+ *  becomes top level; `sortRank` puts it back at its place under the sort. A headerless subgroup has no name of its
+ *  own to match. */
 function filterLevel<G extends SidebarGroup>(
   groups: G[],
   keep: RowFilter,
@@ -66,7 +88,13 @@ function filterLevel<G extends SidebarGroup>(
     groups
       .map((g) => {
         const names = g.headerless ? parentNames : [g.displayName, ...parentNames];
-        return { ...g, workspaces: g.workspaces.filter((v) => keep(v, ...names)) };
+        return {
+          ...g,
+          workspaces: nestChildRows(
+            g.workspaces.filter((v) => keep(v, ...names)),
+            g.nestRollUp,
+          ),
+        };
       })
       // Fork: a pinned empty header survives when its own filter keeps it.
       .filter((g) => g.workspaces.length > 0 || (g.pinnedEmpty && keepEmpty?.(g, ...parentNames)))
@@ -114,9 +142,10 @@ export function shownSessionCount(groups: SidebarGroup[], keep?: SessionTest): n
 }
 
 /** Statuses in the Filter menu's order. */
-export const MENU_STATUSES: SessionStatus[] = [
+export const MENU_STATUSES: MenuStatus[] = [
   "Waiting",
   "Running",
+  "Unread",
   "Idle",
   "Error",
   "Starting",
@@ -127,7 +156,7 @@ export const MENU_STATUSES: SessionStatus[] = [
 ];
 
 /** Shown Sessions per Status, Agent and project path, for the Filter menu's options. */
-export function menuOptionCounts(groups: SidebarGroup[]) {
+export function menuOptionCounts(groups: SidebarGroup[], unreadOn: boolean) {
   const counts = {
     status: new Map<string, number>(),
     agent: new Map<string, number>(),
@@ -135,7 +164,7 @@ export function menuOptionCounts(groups: SidebarGroup[]) {
   };
   const bump = (m: Map<string, number>, k: string) => m.set(k, (m.get(k) ?? 0) + 1);
   for (const { session, projectPath } of shownSessions(groups)) {
-    bump(counts.status, session.status);
+    bump(counts.status, menuStatus(session, unreadOn));
     bump(counts.agent, session.tool);
     bump(counts.project, projectPath);
   }
@@ -201,18 +230,49 @@ export const sunkViews = (groups: SidebarGroup[]) => {
   return [...byId.values()].sort((a, b) => compareSunk(a.workspace, b.workspace));
 };
 
-/** Rendered row keys in render order, so Shift+click ranges only span visible rows. `allGroups`
- *  supplies the footer, which ignores group collapse and lists each workspace once. */
+/** The rows a hidden Group hides, under that Group's header in the Hidden section. */
+export interface HiddenGroupRows {
+  path: string;
+  views: SidebarWorkspaceView[];
+}
+
+/** The Hidden section in list order: a header per hidden Group, then the rows hidden on their own. */
+export function hiddenRows(groups: SidebarGroup[]): { groups: HiddenGroupRows[]; loose: SidebarWorkspaceView[] } {
+  const byPath = new Map<string, SidebarWorkspaceView[]>();
+  const loose: SidebarWorkspaceView[] = [];
+  const seen = new Set<string>();
+  for (const g of groups) {
+    for (const v of g.workspaces) {
+      if (!workspaceIsHidden(v.workspace) || seen.has(v.key)) continue;
+      seen.add(v.key);
+      // One hiding mark per row, so its first Session names the Group.
+      const path = v.workspace.sessions[0]?.hidden_group;
+      if (path == null) loose.push(v);
+      else byPath.set(path, [...(byPath.get(path) ?? []), v]);
+    }
+  }
+  return { groups: [...byPath].map(([path, views]) => ({ path, views })), loose };
+}
+
+/** Rendered row keys in render order, so Shift+click ranges only span visible rows. `allGroups` supplies the
+ *  Hidden section and the footer, which ignore group collapse; the footer lists each workspace once. A Hidden
+ *  section header in `hiddenFolded` hides its rows. */
 export function renderedOrder(
   groups: SidebarGroup[],
   expandAll: boolean,
   sunkExpanded: boolean,
   allGroups: SidebarGroup[] = groups,
+  hidden: { expanded: boolean; folded?: ReadonlySet<string> } = { expanded: false },
 ): string[] {
   const keys = new Set<string>();
   for (const g of groups) {
     if (!sidebarGroupHasLiveWorkspace(g) || !(expandAll || !g.collapsed)) continue;
-    for (const v of g.workspaces) if (!workspaceIsSunk(v.workspace)) keys.add(v.key);
+    for (const v of g.workspaces) if (workspaceIsListed(v.workspace)) keys.add(v.key);
+  }
+  if (hidden.expanded) {
+    const section = hiddenRows(allGroups);
+    for (const h of section.groups) if (!hidden.folded?.has(h.path)) for (const v of h.views) keys.add(v.key);
+    for (const v of section.loose) keys.add(v.key);
   }
   if (sunkExpanded) for (const v of sunkViews(allGroups)) keys.add(v.key);
   return [...keys];

@@ -15,7 +15,7 @@ const MAX_LINES_WORDS: usize = 120;
 /// The four lines in display order; each is cited statements or "Unknown".
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ArcLines {
+pub struct ArcLines {
     pub goal: String,
     pub recent: String,
     pub pending: String,
@@ -40,7 +40,7 @@ impl ArcLines {
         .then_some(lines)
     }
 
-    pub(crate) fn labelled(&self) -> [(&'static str, &str); 4] {
+    pub fn labelled(&self) -> [(&'static str, &str); 4] {
         [
             ("Goal", self.goal.as_str()),
             ("Recent", self.recent.as_str()),
@@ -51,7 +51,7 @@ impl ArcLines {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StenoArc {
+pub struct StenoArc {
     pub lines: ArcLines,
     /// The record's own stamp, for example "covered through w31 (turns 301-310); reduced w1-w31".
     pub covered: String,
@@ -95,11 +95,11 @@ pub(crate) fn humanize_age(
 
 impl StenoArc {
     /// The arc's age at `now` (the caller's clock, so it advances at render time).
-    pub(crate) fn age(&self, now: DateTime<Utc>) -> Option<String> {
+    pub fn age(&self, now: DateTime<Utc>) -> Option<String> {
         humanize_age(self.generated_at, now)
     }
 
-    pub(crate) fn status(&self) -> super::ArcStatus {
+    pub fn status(&self) -> super::ArcStatus {
         if self.current {
             super::ArcStatus::Current
         } else {
@@ -113,7 +113,7 @@ impl StenoArc {
     }
 
     /// The popup text for the cited windows, in order; an unreadable window says so.
-    pub(crate) fn windows_text(&self, windows: &[u32]) -> String {
+    pub fn windows_text(&self, windows: &[u32]) -> String {
         let mut out = Vec::new();
         for &window in windows {
             match self.record().and_then(|record| read_window(record, window)) {
@@ -126,7 +126,7 @@ impl StenoArc {
 
     /// The record's events for the cited windows' turns, oldest first, from `events.jsonl`:
     /// the session as the stenographer normalised it, the same for every harness.
-    pub(crate) fn transcript_text(&self, windows: &[u32]) -> String {
+    pub fn transcript_text(&self, windows: &[u32]) -> String {
         use std::io::BufRead;
         let Some(record) = self.record() else {
             return "The record is not readable.".into();
@@ -216,7 +216,7 @@ static CITE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
 });
 
 /// The cites in `text`: each one's byte span and the windows it names, ranges expanded.
-pub(crate) fn cite_spans(text: &str) -> Vec<(std::ops::Range<usize>, Vec<u32>)> {
+pub fn cite_spans(text: &str) -> Vec<(std::ops::Range<usize>, Vec<u32>)> {
     CITE.captures_iter(text)
         .map(|caps| {
             let mut windows = Vec::new();
@@ -370,21 +370,21 @@ fn valid_session_id(id: &str) -> bool {
 }
 
 /// Whether the session can have a record: a recorded harness and a native conversation id.
-pub(crate) fn readable(session: &crate::session::Instance) -> bool {
+pub fn readable(session: &crate::session::Instance) -> bool {
     ArcKey::of(session).is_some()
 }
 
 /// The conversation an arc belongs to: the stenographer's harness directory and the native
 /// conversation id. An arc read for one key is never shown for another.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ArcKey {
+pub struct ArcKey {
     harness: &'static str,
     session_id: String,
 }
 
 impl ArcKey {
     /// The key of the session's current conversation, when it can have a record.
-    pub(crate) fn of(session: &crate::session::Instance) -> Option<Self> {
+    pub fn of(session: &crate::session::Instance) -> Option<Self> {
         let harness = harness(&session.tool)?;
         let session_id = session
             .agent_session_id
@@ -407,7 +407,7 @@ impl ArcKey {
 /// conversation is therefore unshowable, not merely cleared somewhere: no caller has to
 /// remember to drop it. The inner state is private to this module for that reason.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct StenoSlot(Option<Cached>);
+pub struct StenoSlot(Option<Cached>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Cached {
@@ -425,7 +425,7 @@ impl StenoSlot {
 }
 
 /// The arc to show for the session: only one read for its current conversation.
-pub(crate) fn arc(session: &crate::session::Instance) -> Option<&StenoArc> {
+pub fn arc(session: &crate::session::Instance) -> Option<&StenoArc> {
     session
         .steno
         .for_key(ArcKey::of(session).as_ref())?
@@ -434,7 +434,7 @@ pub(crate) fn arc(session: &crate::session::Instance) -> Option<&StenoArc> {
 }
 
 /// The shown arc is the last good one, kept because the latest read of its file failed.
-pub(crate) fn read_failed(session: &crate::session::Instance) -> bool {
+pub fn read_failed(session: &crate::session::Instance) -> bool {
     session
         .steno
         .for_key(ArcKey::of(session).as_ref())
@@ -443,7 +443,7 @@ pub(crate) fn read_failed(session: &crate::session::Instance) -> bool {
 
 /// The session's current conversation has been looked up at least once. False for a row the
 /// sweep has not reached, and for a row whose conversation id changed since its last lookup.
-pub(crate) fn checked(session: &crate::session::Instance) -> bool {
+pub fn checked(session: &crate::session::Instance) -> bool {
     session
         .steno
         .for_key(ArcKey::of(session).as_ref())
@@ -455,12 +455,12 @@ pub(crate) fn checked(session: &crate::session::Instance) -> bool {
 /// conversation, marked stale and `read_failed` at once, so it is never called current after
 /// a failed read; it stays until the file reads again or disappears (the band keeps its height
 /// meanwhile). An arc for another conversation is never kept. True when the slot changed.
-pub(crate) fn refresh(session: &mut crate::session::Instance, root: &Path) -> bool {
+pub fn refresh(session: &mut crate::session::Instance, root: &Path) -> bool {
     refresh_with(session, |key| lookup(root, key.harness, &key.session_id))
 }
 
 /// [`refresh`] against a listing of the live root taken once for a pass over many rows.
-pub(crate) fn refresh_listed(session: &mut crate::session::Instance, live: &LiveListing) -> bool {
+pub fn refresh_listed(session: &mut crate::session::Instance, live: &LiveListing) -> bool {
     refresh_with(session, |key| live.lookup(key))
 }
 
@@ -500,8 +500,8 @@ fn refresh_with(
 }
 
 /// Puts `arc` in the slot for the session's current conversation, as a successful read would.
-#[cfg(test)]
-pub(crate) fn set_for_test(session: &mut crate::session::Instance, arc: Option<StenoArc>) {
+#[cfg(any(test, debug_assertions))]
+pub fn set_for_test(session: &mut crate::session::Instance, arc: Option<StenoArc>) {
     session.steno.0 = ArcKey::of(session).map(|key| Cached {
         key,
         arc: arc.map(Box::new),
@@ -510,8 +510,8 @@ pub(crate) fn set_for_test(session: &mut crate::session::Instance, arc: Option<S
 }
 
 /// Puts `arc` in the slot as a failed read of the current conversation leaves it.
-#[cfg(test)]
-pub(crate) fn set_failed_for_test(session: &mut crate::session::Instance, arc: StenoArc) {
+#[cfg(any(test, debug_assertions))]
+pub fn set_failed_for_test(session: &mut crate::session::Instance, arc: StenoArc) {
     session.steno.0 = ArcKey::of(session).map(|key| Cached {
         key,
         arc: Some(Box::new(arc)),
@@ -546,7 +546,7 @@ fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= cap).then_some(bytes)
 }
 
-pub(crate) fn live_root() -> Option<PathBuf> {
+pub fn live_root() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".local/share/steno-replay/live"))
 }
 
@@ -614,8 +614,8 @@ fn newest(records: impl Iterator<Item = PathBuf>, session_id: &str) -> Lookup {
 /// its harness folders. A pass over many rows resolves every row against it, so it costs one
 /// listing of the root and of each profile's harness folders, then one `stat` per profile
 /// that actually holds the row's id, instead of a root listing and a `stat` per profile for
-/// every row. Resolves exactly as [`lookup`] would at the moment of listing.
-pub(crate) struct LiveListing {
+/// every row. Resolves exactly as `lookup` would at the moment of listing.
+pub struct LiveListing {
     profiles: Vec<(
         PathBuf,
         std::collections::HashMap<&'static str, std::collections::HashSet<std::ffi::OsString>>,
@@ -625,7 +625,7 @@ pub(crate) struct LiveListing {
 impl LiveListing {
     /// Lists `root`. An unreadable or missing root lists as empty: every row resolves to
     /// `Gone`, as the per-row lookup does.
-    pub(crate) fn list(root: &Path) -> Self {
+    pub fn list(root: &Path) -> Self {
         let profiles = std::fs::read_dir(root)
             .into_iter()
             .flatten()

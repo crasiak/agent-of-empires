@@ -14,6 +14,7 @@ use crate::daemon::{
     StartSessionBody, TerminalSize, TerminalTarget,
 };
 use crate::daemon::{RuntimeConnection, RuntimeCursor, RuntimeSnapshot, SessionMutation};
+use crate::plugin::ui_state::TerminalPage;
 use crate::session::AuxiliaryTarget;
 
 #[derive(Debug, Clone)]
@@ -52,6 +53,13 @@ pub(crate) struct VersionMismatch {
     pub attention: crate::tui::dialogs::DaemonAttention,
     /// Both versions, for the Connections row.
     pub detail: String,
+}
+
+impl VersionMismatch {
+    /// What a view that needs a matching Daemon tells the user to do.
+    pub(crate) fn advice(&self) -> String {
+        format!("The Daemon is {}. {}", self.detail, self.attention.detail())
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -158,15 +166,34 @@ pub(crate) enum SessionRequest {
         target: AuxiliaryTarget,
         size: Option<TerminalSize>,
         adoption: Option<crate::session::LegacyToolAdoption>,
+        only_if_running: bool,
     },
     EnsureAgent {
         size: Option<TerminalSize>,
+        only_if_running: bool,
     },
     StartAgent {
         size: Option<TerminalSize>,
     },
     CancelCreation,
     SmartRename,
+}
+
+impl SessionRequest {
+    /// A click's request: it changes nothing, so however it fails there is no outcome to resolve.
+    fn changes_nothing(&self) -> bool {
+        matches!(
+            self,
+            Self::EnsureAgent {
+                only_if_running: true,
+                ..
+            } | Self::EnsureAuxiliary {
+                only_if_running: true,
+                adoption: None,
+                ..
+            }
+        )
+    }
 }
 
 pub(crate) enum SessionCommandOutcome {
@@ -377,6 +404,9 @@ pub(crate) struct NativePreparation {
 pub(crate) struct PreparedTerminal {
     pub tmux_name: String,
     pub recovery: Option<RecoveryPane>,
+    pub input_pane: Option<crate::session::LegacyToolObservation>,
+    /// A plugin page's view is open, but its plugin didn't take the link to show.
+    pub link_refused: bool,
 }
 
 pub(crate) struct RecoveryPane {
@@ -461,6 +491,23 @@ impl CapturedRequest {
             })
             .map_err(CommandFailure::Rejected);
         assert!(self.reply.send(reply).is_ok());
+    }
+
+    /// Answer with the pane the Daemon confirmed.
+    pub fn prepared(self, cursor: RuntimeCursor, outcome: TerminalTarget) {
+        let reply = CommandReply::Terminal(MutationReceipt { cursor, outcome });
+        assert!(self.reply.send(Ok(reply)).is_ok());
+    }
+
+    /// Answer with a committed change, and with `refused` that what followed it was refused.
+    pub fn commit(self, cursor: RuntimeCursor, refused: bool) {
+        let reply = if refused {
+            let failure = CommandFailure::Rejected("refused".into());
+            CommandReply::CommittedFailure { cursor, failure }
+        } else {
+            CommandReply::Mutation(cursor)
+        };
+        assert!(self.reply.send(Ok(reply)).is_ok());
     }
 }
 
@@ -556,11 +603,42 @@ struct PendingCommand {
     terminal: Option<PendingTerminal>,
     marks_unread: bool,
     is_engagement: bool,
+    changes_nothing: bool,
     deferred_native: Option<Box<DeferredNativePreparation>>,
     diff_save: Option<tokio::sync::oneshot::Sender<Result<RuntimeCursor, CommandFailure>>>,
 }
 
 impl PendingCommand {
+    /// Whether the person moved on from the pane this command prepares.
+    fn superseded(&self) -> bool {
+        self.terminal
+            .as_ref()
+            .is_some_and(|terminal| terminal.cancelled.load(Ordering::SeqCst))
+    }
+
+    /// The failure of a command whose answer was lost.
+    fn interrupted(&self, message: &str) -> CommandFailure {
+        if self.changes_nothing {
+            CommandFailure::Rejected(message.into())
+        } else {
+            CommandFailure::Unknown(format!("{message}; outcome unknown"))
+        }
+    }
+
+    /// Whether `failure` leaves a change someone asked for in doubt. A lost "last used" or read stamp
+    /// does not: the next snapshot shows the row as it is.
+    fn in_doubt(&self, failure: &CommandFailure) -> bool {
+        matches!(failure, CommandFailure::Unknown(_)) && !self.is_engagement
+    }
+
+    /// The pane request waiting behind a superseded one, if `failure` is a known refusal: that is
+    /// about the pane left behind, not the next one.
+    fn successor(&mut self, failure: &CommandFailure) -> Option<Box<DeferredNativePreparation>> {
+        (self.superseded() && !matches!(failure, CommandFailure::Unknown(_)))
+            .then(|| self.deferred_native.take())
+            .flatten()
+    }
+
     fn fail(&mut self, id: &str, failure: CommandFailure, errors: &mut Vec<SessionCommandError>) {
         let unknown = matches!(&failure, CommandFailure::Unknown(_));
         let diff_failure = self.diff_save.take();
@@ -580,6 +658,9 @@ impl PendingCommand {
             // queued error is the only path to that prompt. A native command
             // carrying a terminal must queue it too, or the row stays blocked
             // with nothing to unblock it.
+        }
+        if unknown && self.is_engagement {
+            return;
         }
         errors.push(SessionCommandError {
             id: id.into(),
@@ -655,6 +736,13 @@ async fn run_namespace(
                     outcome: O::Committed,
                 })
         }
+        N::HideGroup(body) => client
+            .hide_group(&body, epoch)
+            .await
+            .map(|cursor| MutationReceipt {
+                cursor,
+                outcome: O::Committed,
+            }),
         N::MoveGroup(body) => client
             .move_group(&body, epoch)
             .await
@@ -680,6 +768,15 @@ async fn run_namespace(
                 .map(|cursor| MutationReceipt {
                     cursor,
                     outcome: O::Committed,
+                })
+        }
+        N::ArchiveUnused(body) => {
+            client
+                .archive_unused(&body, epoch)
+                .await
+                .map(|r| MutationReceipt {
+                    cursor: r.cursor,
+                    outcome: O::ArchivedUnused(r.outcome),
                 })
         }
     }
@@ -745,6 +842,7 @@ async fn run_command_writer(
                 request: SessionRequest::EnsureAgent { .. }
                     | SessionRequest::StartAgent { .. }
                     | SessionRequest::EnsureAuxiliary { .. }
+                    | SessionRequest::AttachProject(_)
                     | SessionRequest::Mutation(
                         SessionMutation::Start(_) | SessionMutation::Restart(_)
                     ),
@@ -779,6 +877,10 @@ async fn run_queued_command(
     let allowed = request.native.as_ref().map_or_else(
         || grant.load(Ordering::SeqCst) == request.lease,
         NativeLease::is_valid,
+    );
+    let changes_nothing = matches!(
+        &request.request,
+        CommandRequest::Session { request, .. } if request.changes_nothing()
     );
     let result = if !allowed {
         Err(CommandFailure::Rejected(
@@ -850,21 +952,19 @@ async fn run_queued_command(
                     target,
                     size,
                     adoption,
+                    only_if_running,
                 } => {
+                    let body = StartSessionBody {
+                        size,
+                        only_if_running,
+                    };
                     let receipt = match target {
                         AuxiliaryTarget::Host { index } => {
-                            client
-                                .ensure_terminal(&id, index, &StartSessionBody { size }, epoch)
-                                .await
+                            client.ensure_terminal(&id, index, &body, epoch).await
                         }
                         AuxiliaryTarget::Container { index } => {
                             client
-                                .ensure_container_terminal(
-                                    &id,
-                                    index,
-                                    &StartSessionBody { size },
-                                    epoch,
-                                )
+                                .ensure_container_terminal(&id, index, &body, epoch)
                                 .await
                         }
                         AuxiliaryTarget::Tool { tool_name } => {
@@ -875,6 +975,7 @@ async fn run_queued_command(
                                         tool_name,
                                         size,
                                         adoption,
+                                        only_if_running,
                                     },
                                     epoch,
                                 )
@@ -883,14 +984,27 @@ async fn run_queued_command(
                     };
                     receipt.map(CommandReply::Terminal)
                 }
-                SessionRequest::EnsureAgent { size } => client
-                    .ensure_agent(&id, &StartSessionBody { size }, epoch)
+                SessionRequest::EnsureAgent {
+                    size,
+                    only_if_running,
+                } => client
+                    .ensure_agent(
+                        &id,
+                        &StartSessionBody {
+                            size,
+                            only_if_running,
+                        },
+                        epoch,
+                    )
                     .await
                     .map(CommandReply::Terminal),
                 SessionRequest::StartAgent { size } => match client
                     .mutate_session(
                         &id,
-                        &SessionMutation::Start(StartSessionBody { size }),
+                        &SessionMutation::Start(StartSessionBody {
+                            size,
+                            ..Default::default()
+                        }),
                         epoch,
                     )
                     .await
@@ -945,9 +1059,10 @@ async fn run_queued_command(
             },
         }
         .or_else(|error| match error {
+            error if changes_nothing => Err(CommandFailure::Rejected(error.to_string())),
             error @ crate::daemon::DaemonClientError::Committed { .. } => {
                 let message = error.to_string();
-                let crate::daemon::DaemonClientError::Committed { cursor, code } = error else {
+                let crate::daemon::DaemonClientError::Committed { cursor, code, .. } = error else {
                     unreachable!();
                 };
                 let failure = if matches!(
@@ -1926,8 +2041,9 @@ impl SessionFeed {
         &mut self,
         id: String,
         size: Option<(u16, u16)>,
+        only_if_running: bool,
     ) -> anyhow::Result<NativePreparation> {
-        self.prepare_agent(id, size, false)
+        self.prepare_agent(id, size, false, only_if_running)
     }
 
     pub(crate) fn start_agent(
@@ -1935,7 +2051,7 @@ impl SessionFeed {
         id: String,
         size: Option<(u16, u16)>,
     ) -> anyhow::Result<NativePreparation> {
-        self.prepare_agent(id, size, true)
+        self.prepare_agent(id, size, true, false)
     }
 
     fn prepare_agent(
@@ -1943,6 +2059,7 @@ impl SessionFeed {
         id: String,
         size: Option<(u16, u16)>,
         start: bool,
+        only_if_running: bool,
     ) -> anyhow::Result<NativePreparation> {
         let generation = self.native_grant.load(Ordering::SeqCst);
         anyhow::ensure!(generation & 1 == 1, "Native interaction is unavailable");
@@ -1982,7 +2099,10 @@ impl SessionFeed {
             if start {
                 SessionRequest::StartAgent { size }
             } else {
-                SessionRequest::EnsureAgent { size }
+                SessionRequest::EnsureAgent {
+                    size,
+                    only_if_running,
+                }
             },
             Some(lease.clone()),
             Some(PendingTerminal {
@@ -2043,6 +2163,7 @@ impl SessionFeed {
         target: AuxiliaryTarget,
         size: Option<(u16, u16)>,
         adoption: Option<crate::session::LegacyToolAdoption>,
+        only_if_running: bool,
     ) -> anyhow::Result<NativePreparation> {
         anyhow::ensure!(
             adoption.is_none() || matches!(&target, AuxiliaryTarget::Tool { .. }),
@@ -2079,6 +2200,7 @@ impl SessionFeed {
                 target: target.clone(),
                 size,
                 adoption,
+                only_if_running,
             },
             Some(lease.clone()),
             Some(PendingTerminal {
@@ -2088,6 +2210,103 @@ impl SessionFeed {
                 result: ready,
             }),
         )?;
+        Ok(NativePreparation { lease, result })
+    }
+
+    /// Asks the Daemon what each of `pages` finds for `query`.
+    pub(crate) fn search_plugin_pages(
+        &self,
+        pages: &[crate::tui::dialogs::SearchPage],
+        query: &str,
+    ) -> crate::tui::dialogs::PendingAnswers {
+        let (sender, answers) = std::sync::mpsc::channel();
+        let mut requests = tokio::task::JoinSet::new();
+        let control = self.quit_control.borrow();
+        let client = control.as_ref().map(|control| control.client.clone());
+        for (index, page) in pages.iter().cloned().enumerate() {
+            let Some(client) = client.clone() else { break };
+            let (sender, query) = (sender.clone(), query.to_owned());
+            requests.spawn(crate::task_util::supervise(
+                "tui.plugin_search",
+                crate::task_util::PanicPolicy::Log,
+                async move {
+                    let found = client
+                        .search_plugin_page(&page.plugin_id, &page.id, &query)
+                        .await;
+                    if let Err(error) = &found {
+                        tracing::debug!(target: "tui.plugin_ui", plugin = %page.plugin_id, page = %page.id, %error, "plugin search failed");
+                    }
+                    let _ = sender.send((index, found.ok()));
+                },
+            ));
+        }
+        crate::tui::dialogs::PendingAnswers::new(answers, requests)
+    }
+
+    /// Start the program of a plugin page or the home terminal, or find the running one. It
+    /// belongs to no session, so it doesn't wait in a session's queue.
+    pub(crate) fn open_plugin_page(
+        &self,
+        page: TerminalPage,
+        size: Option<(u16, u16)>,
+        restart: bool,
+        only_if_running: bool,
+        link: Option<String>,
+    ) -> anyhow::Result<NativePreparation> {
+        let generation = self.native_grant.load(Ordering::SeqCst);
+        anyhow::ensure!(generation & 1 == 1, "Native interaction is unavailable");
+        let client = self
+            .quit_control
+            .borrow()
+            .as_ref()
+            .map(|control| control.client.clone())
+            .ok_or_else(|| anyhow::anyhow!("Runtime disconnected"))?;
+        let lease = NativeLease {
+            grant: self.native_grant.clone(),
+            generation,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let size = size.and_then(|(cols, rows)| {
+            Some(TerminalSize {
+                cols: std::num::NonZeroU16::new(cols)?,
+                rows: std::num::NonZeroU16::new(rows)?,
+            })
+        });
+        let (ready, result) = tokio::sync::oneshot::channel();
+        tokio::spawn(crate::task_util::supervise(
+            "tui.plugin_page",
+            crate::task_util::PanicPolicy::Log,
+            async move {
+                let opened = if page.is_home_terminal() {
+                    let body = crate::daemon::HomeTerminalBody {
+                        size,
+                        only_if_running,
+                    };
+                    let shell = client.open_home_terminal(&body).await;
+                    shell.map(|shell| (shell.tmux_session, shell.input_pane, false))
+                } else {
+                    let body = crate::daemon::PluginPageTerminalBody {
+                        size,
+                        restart,
+                        only_if_running,
+                        link,
+                    };
+                    let view = client
+                        .open_plugin_page_terminal(&page.plugin_id, &page.id, &body)
+                        .await;
+                    view.map(|view| (view.tmux_session, view.input_pane, view.link_refused))
+                };
+                let opened = opened
+                    .map(|(tmux_name, input_pane, link_refused)| PreparedTerminal {
+                        tmux_name,
+                        recovery: None,
+                        input_pane,
+                        link_refused,
+                    })
+                    .map_err(|error| error.to_string());
+                let _ = ready.send(opened);
+            },
+        ));
         Ok(NativePreparation { lease, result })
     }
 
@@ -2128,8 +2347,11 @@ impl SessionFeed {
         );
         if let Some(pending) = self.pending.get_mut(&id) {
             anyhow::ensure!(
-                pending.is_engagement
-                    && pending.deferred_native.is_none()
+                (pending.is_engagement || pending.superseded())
+                    && pending
+                        .deferred_native
+                        .as_ref()
+                        .is_none_or(|child| !child.native.is_valid())
                     && matches!(
                         &request,
                         SessionRequest::EnsureAgent { .. } | SessionRequest::EnsureAuxiliary { .. }
@@ -2167,6 +2389,7 @@ impl SessionFeed {
         }
         let (result, receiver) = tokio::sync::oneshot::channel();
         let marks_unread = matches!(&request, SessionRequest::Mutation(SessionMutation::Unread(body)) if body.unread);
+        let changes_nothing = request.changes_nothing();
         let is_engagement = matches!(&request, SessionRequest::Mutation(SessionMutation::Access))
             || matches!(&request, SessionRequest::Mutation(SessionMutation::Unread(body)) if !body.unread);
         commands
@@ -2192,6 +2415,7 @@ impl SessionFeed {
                 terminal,
                 marks_unread,
                 is_engagement,
+                changes_nothing,
                 deferred_native: None,
                 diff_save: None,
             },
@@ -2231,6 +2455,17 @@ impl SessionFeed {
         self.applied.clone()
     }
 
+    pub(crate) fn applied_profile_missing(&self, name: &str) -> bool {
+        self.applied.as_ref().is_some_and(|snapshot| {
+            snapshot.contents.health == crate::daemon::RuntimeHealth::Healthy
+                && !snapshot
+                    .contents
+                    .profiles
+                    .iter()
+                    .any(|profile| profile.name == name)
+        })
+    }
+
     pub(crate) fn mark_snapshot_applied(&mut self, snapshot: Arc<RuntimeSnapshot>) -> bool {
         let permissions_changed = self.applied.as_ref().is_none_or(|previous| {
             previous.contents.health != snapshot.contents.health
@@ -2263,31 +2498,30 @@ impl SessionFeed {
                 match pending.result.try_recv() {
                     Ok(Ok(reply)) => pending.reply = Some(reply),
                     Ok(Err(error)) => {
-                        if matches!(&error, CommandFailure::Unknown(_)) {
+                        if pending.in_doubt(&error) {
                             unknown_ids.push(id.clone());
                         }
+                        deferred.extend(pending.successor(&error).map(|child| (id.clone(), child)));
                         pending.fail(id, error, &mut errors);
                         return false;
                     }
                     Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                        unknown_ids.push(id.clone());
-                        pending.fail(
-                            id,
-                            CommandFailure::Unknown("runtime request interrupted; outcome unknown".into()),
-                            &mut errors,
-                        );
+                        let failure = pending.interrupted("runtime request interrupted");
+                        if pending.in_doubt(&failure) {
+                            unknown_ids.push(id.clone());
+                        }
+                        pending.fail(id, failure, &mut errors);
                         return false;
                     }
                     Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return true,
                 }
             }
             if pending.grant.load(Ordering::SeqCst) != pending.lease {
-                unknown_ids.push(id.clone());
-                pending.fail(
-                    id,
-                    CommandFailure::Unknown("runtime permission changed before confirmation; outcome unknown".into()),
-                    &mut errors,
-                );
+                let failure = pending.interrupted("runtime permission changed before confirmation");
+                if pending.in_doubt(&failure) {
+                    unknown_ids.push(id.clone());
+                }
+                pending.fail(id, failure, &mut errors);
                 return false;
             }
             if let (Some(reply), Some(snapshot)) = (&pending.reply, snapshot) {
@@ -2299,9 +2533,10 @@ impl SessionFeed {
                         let Some(CommandReply::CommittedFailure { failure, .. }) = pending.reply.take() else {
                             unreachable!();
                         };
-                        if matches!(&failure, CommandFailure::Unknown(_)) {
+                        if pending.in_doubt(&failure) {
                             unknown_ids.push(id.clone());
                         }
+                        deferred.extend(pending.successor(&failure).map(|child| (id.clone(), child)));
                         pending.fail(id, failure, &mut errors);
                         return false;
                     }
@@ -2313,6 +2548,7 @@ impl SessionFeed {
                     if let Some(terminal) = pending.terminal.take() {
                         if terminal.cancelled.load(Ordering::SeqCst) {
                             let _ = terminal.result.send(Err("Native continuation cancelled".into()));
+                            deferred.extend(pending.deferred_native.take().map(|child| (id.clone(), child)));
                             return false;
                         }
                         let PendingTerminal {
@@ -2402,7 +2638,12 @@ impl SessionFeed {
                                     }
                                     None => None,
                                 };
-                                Ok(PreparedTerminal { tmux_name: outcome.tmux_session, recovery })
+                                Ok(PreparedTerminal {
+                                    tmux_name: outcome.tmux_session,
+                                    recovery,
+                                    input_pane: outcome.input_pane,
+                                    link_refused: false,
+                                })
                             });
                             let _ = terminal.send(ready.map_err(str::to_owned));
                         }
@@ -2857,6 +3098,16 @@ impl SessionFeed {
     }
 
     #[cfg(test)]
+    pub(crate) fn connect_for_test(&self, client: crate::daemon::DaemonClient) {
+        set_grant(&self.native_grant, true);
+        self.quit_control.send_replace(Some(QuitCancellationHandle {
+            client,
+            epoch: "test".into(),
+            grant: self.grant.clone(),
+        }));
+    }
+
+    #[cfg(test)]
     pub(crate) fn publish_for_test(&self, result: SessionFeedResult) {
         self.sender.send_replace(Some(result));
     }
@@ -3152,6 +3403,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_click_does_not_block_its_session() {
+        let app = axum::Router::new()
+            .fallback(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for click in [true, false] {
+            for agent in [true, false] {
+                let (mut feed, requests) = feed_with_native_lane();
+                let initial = native_identity_snapshot(1);
+                feed.publish_for_test(SessionFeedResult::Snapshot(initial.clone()));
+                feed.mark_snapshot_applied(initial);
+                let writer = tokio::spawn(run_command_writer(
+                    crate::daemon::DaemonClient::new(&url, None).unwrap(),
+                    "test".into(),
+                    feed.grant.clone(),
+                    requests,
+                    None,
+                ));
+                let mut prepared = if agent {
+                    feed.ensure_agent("session".into(), None, click)
+                } else {
+                    let target = AuxiliaryTarget::Host { index: 0 };
+                    feed.ensure_auxiliary("session".into(), target, None, None, click)
+                }
+                .unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while prepared.result.try_recv().is_err() {
+                        feed.drain_command_errors();
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the failure arrives");
+                assert_eq!(feed.can_submit("session"), click, "agent: {agent}");
+                writer.abort();
+            }
+            for disconnected in [true, false] {
+                let (mut feed, mut requests) = feed_with_native_lane();
+                let initial = native_identity_snapshot(1);
+                let cursor = initial.cursor.clone();
+                feed.publish_for_test(SessionFeedResult::Snapshot(initial.clone()));
+                feed.mark_snapshot_applied(initial);
+                let _prepared = feed.ensure_agent("session".into(), None, click).unwrap();
+                let command = requests.try_recv().unwrap();
+                if disconnected {
+                    set_grant(&feed.native_grant, false);
+                    let reply = Ok(CommandReply::Mutation(cursor));
+                    command.result.send(reply).unwrap();
+                } else {
+                    drop(command);
+                }
+                feed.drain_command_errors();
+                let blocked = feed.quarantined.contains("session");
+                assert_eq!(blocked, !click, "disconnected: {disconnected}");
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn unknown_outcome_is_sent_once_and_follows_the_next_snapshot() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let requests: [fn() -> SessionRequest; 7] = [
@@ -3306,17 +3618,18 @@ mod tests {
                 feed.submit("session".into(), engagement).unwrap();
                 let parent = requests.try_recv().unwrap();
                 let mut prepared = if agent {
-                    feed.ensure_agent("session".into(), Some((80, 24)))
+                    feed.ensure_agent("session".into(), Some((80, 24)), false)
                 } else {
                     feed.ensure_auxiliary(
                         "session".into(),
                         AuxiliaryTarget::Host { index: 0 },
                         Some((80, 24)),
                         None,
+                        false,
                     )
                 }
                 .unwrap();
-                assert!(feed.ensure_agent("session".into(), None).is_err());
+                assert!(feed.ensure_agent("session".into(), None, false).is_err());
                 assert!(feed.start_agent("session".into(), None).is_err());
                 assert!(feed
                     .restart_agent("session".into(), Default::default())
@@ -3386,6 +3699,7 @@ mod tests {
                             agent_process_confirmed: false,
                             agent_pane_id: None,
                             agent_pane_identity: None,
+                            input_pane: None,
                             lifecycle_generation: 4,
                             profile: "test".into(),
                         },
@@ -3434,6 +3748,7 @@ mod tests {
                     AuxiliaryTarget::Host { index: 0 },
                     None,
                     None,
+                    false,
                 )
                 .unwrap();
             let mut next = native_identity_snapshot(2);
@@ -3484,14 +3799,15 @@ mod tests {
             }
             feed.publish_for_test(SessionFeedResult::Snapshot(next.clone()));
             feed.mark_snapshot_applied(next);
-            feed.drain_command_errors();
+            let errors = feed.drain_command_errors();
             assert!(matches!(prepared.result.try_recv(), Ok(Err(_))), "{change}");
             assert!(
                 requests.try_recv().is_err(),
                 "{change}: no native request may be sent"
             );
             if matches!(change, "unknown" | "closed" | "epoch") {
-                assert!(feed.quarantined.contains("session"));
+                assert!(errors.is_empty(), "{change}: nobody asked for the stamp");
+                assert!(!feed.quarantined.contains("session"), "{change}");
             }
             feed.namespace_quarantined = false;
             let restored = native_identity_snapshot(3);
@@ -3517,7 +3833,7 @@ mod tests {
             feed.mark_snapshot_applied(current);
             feed.submit("session".into(), parent).unwrap();
             let _parent = requests.try_recv().unwrap();
-            assert!(feed.ensure_agent("session".into(), None).is_err());
+            assert!(feed.ensure_agent("session".into(), None, false).is_err());
             assert!(requests.try_recv().is_err());
         }
         for parent in 0..3 {
@@ -3528,7 +3844,7 @@ mod tests {
             let _preparation = match parent {
                 0 => feed.start_agent("session".into(), None),
                 1 => feed.restart_agent("session".into(), Default::default()),
-                _ => feed.ensure_agent("session".into(), None),
+                _ => feed.ensure_agent("session".into(), None, false),
             }
             .unwrap();
             let _parent = requests.try_recv().unwrap();
@@ -3537,7 +3853,8 @@ mod tests {
                     "session".into(),
                     AuxiliaryTarget::Host { index: 0 },
                     None,
-                    None
+                    None,
+                    false
                 )
                 .is_err());
             assert!(requests.try_recv().is_err());
@@ -3553,7 +3870,7 @@ mod tests {
             "session".into(),
             SessionRequest::Mutation(SessionMutation::Stop),
         ));
-        assert!(feed.ensure_agent("session".into(), None).is_err());
+        assert!(feed.ensure_agent("session".into(), None, false).is_err());
         assert!(requests.try_recv().is_err());
     }
 
@@ -3887,6 +4204,102 @@ mod tests {
         drop(requests);
         writer.await.unwrap();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn rename_of_another_session_completes_while_attachment_waits() -> anyhow::Result<()> {
+        use tokio::{
+            sync::oneshot,
+            time::{timeout, Duration},
+        };
+        let (entered, attach_seen) = oneshot::channel();
+        let entered = Arc::new(std::sync::Mutex::new(Some(entered)));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_attach = release.clone();
+        let app = axum::Router::new()
+            .route(
+                "/api/sessions/attaching/projects",
+                axum::routing::post(move || {
+                    let release = release_attach.clone();
+                    let entered = entered.lock().unwrap().take().unwrap();
+                    async move {
+                        let _ = entered.send(());
+                        release.notified().await;
+                        axum::http::StatusCode::BAD_REQUEST
+                    }
+                }),
+            )
+            .route(
+                "/api/sessions/other",
+                axum::routing::patch(|| async {
+                    (
+                        [
+                            (crate::daemon::RUNTIME_EPOCH_HEADER, "test"),
+                            (crate::daemon::RUNTIME_REVISION_HEADER, "2"),
+                        ],
+                        axum::Json(serde_json::json!({"outcome": {"warnings": []}})),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let client =
+            crate::daemon::DaemonClient::new(&format!("http://{}", listener.local_addr()?), None)?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (requests, receiver) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
+        let writer = tokio::spawn(run_command_writer(
+            client,
+            "test".into(),
+            Arc::new(AtomicU64::new(1)),
+            receiver,
+            None,
+        ));
+        let send = |id: &str, request| {
+            let (result, reply) = oneshot::channel();
+            assert!(requests
+                .try_send(SessionCommand {
+                    request: CommandRequest::Session {
+                        id: id.into(),
+                        request
+                    },
+                    lease: 1,
+                    native: None,
+                    result,
+                })
+                .is_ok());
+            reply
+        };
+        let mut attach = send(
+            "attaching",
+            SessionRequest::AttachProject(crate::daemon::AttachProjectBody {
+                project: "frontend".into(),
+                attach_existing_branch: false,
+                expected_profile: None,
+            }),
+        );
+        let deadline = Duration::from_secs(3);
+        timeout(deadline, attach_seen).await??;
+        let rename = send(
+            "other",
+            SessionRequest::Rename(crate::daemon::RenameSessionBody {
+                title: Some("New title".into()),
+                group: None,
+                profile: None,
+                rename_branch: false,
+                cli: None,
+            }),
+        );
+        let renamed = timeout(deadline, rename).await;
+        let attach_pending = matches!(attach.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        release.notify_one();
+        let attach_refused = timeout(deadline, attach).await??;
+        drop(requests);
+        writer.await?;
+        server.abort();
+        assert!(
+            matches!(renamed??, Ok(CommandReply::Rename(receipt)) if receipt.cursor.revision == 2)
+        );
+        assert!(attach_pending && attach_refused.is_err());
+        Ok(())
     }
 
     #[tokio::test]
@@ -4339,7 +4752,7 @@ mod tests {
             let (commands, mut requests) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
             feed.commands = Some(commands);
             set_grant(&feed.native_grant, true);
-            let mut prepared = feed.ensure_agent("session".into(), None).unwrap();
+            let mut prepared = feed.ensure_agent("session".into(), None, false).unwrap();
             let command = requests.try_recv().unwrap();
             command
                 .result
@@ -4353,6 +4766,7 @@ mod tests {
                         status: receipt_status,
                         agent_process_confirmed,
                         agent_pane_id: agent_pane_id.map(str::to_owned),
+                        input_pane: None,
                         agent_pane_identity: agent_pane_id
                             .filter(|_| agent_process_confirmed)
                             .map(crate::tmux::test_helpers::test_agent_identity),
@@ -4431,12 +4845,12 @@ mod tests {
             let mut respond = feed.terminal_driver_for_test();
             set_grant(&feed.native_grant, false);
             assert!(feed
-                .ensure_auxiliary("session".into(), target.clone(), None, None)
+                .ensure_auxiliary("session".into(), target.clone(), None, None, false)
                 .is_err());
             assert!(feed.can_submit("session"));
             set_grant(&feed.native_grant, true);
             let mut prepared = feed
-                .ensure_auxiliary("session".into(), target, None, None)
+                .ensure_auxiliary("session".into(), target, None, None, false)
                 .unwrap();
             let mut next = initial;
             Arc::make_mut(&mut next).cursor.revision = 2;
@@ -4482,6 +4896,7 @@ mod tests {
                     agent_process_confirmed: false,
                     agent_pane_id: None,
                     agent_pane_identity: None,
+                    input_pane: None,
                     lifecycle_generation: 4,
                     profile: "test".into(),
                 },

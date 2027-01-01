@@ -141,7 +141,7 @@ pub(crate) fn configured(profile: &str, id: &str, group: &str) -> StatusProfile 
     resolve(&config.tmux, id, group)
 }
 
-pub(crate) fn session_lock(name: &str) -> Arc<Mutex<()>> {
+pub fn session_lock(name: &str) -> Arc<Mutex<()>> {
     type LockMap = Mutex<HashMap<String, Weak<Mutex<()>>>>;
     static LOCKS: OnceLock<LockMap> = OnceLock::new();
     let mut locks = LOCKS
@@ -159,7 +159,7 @@ pub(crate) fn session_lock(name: &str) -> Arc<Mutex<()>> {
 
 #[derive(Debug, thiserror::Error)]
 #[error("tmux target disappeared during status profile application")]
-pub(crate) struct TargetGone;
+pub struct TargetGone;
 
 const SAVED: &str = "@aoe_status_restore";
 const SESSION_OPTIONS: &[(&str, &str)] = &[

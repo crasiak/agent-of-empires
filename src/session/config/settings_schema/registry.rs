@@ -3,8 +3,8 @@
 use super::FieldDescriptor;
 use crate::session::config::{
     AcpConfig, AuthConfig, BreakoutConfig, DiffConfig, LoggingConfig, McpConfig, SandboxConfig,
-    ServeConfig, SessionConfig, SkillsConfig, SystemdSettings, TelemetryConfig, ThemeConfig,
-    TmuxConfig, UpdatesConfig, WebConfig, WorktreeConfig,
+    ServeConfig, SessionConfig, SkillsConfig, SpeechConfig, SystemdSettings, TelemetryConfig,
+    ThemeConfig, TmuxConfig, UpdatesConfig, WebConfig, WorktreeConfig,
 };
 use crate::sound::SoundConfig;
 use crate::status_hooks::StatusHookConfig;
@@ -40,6 +40,7 @@ fn build_schema() -> Vec<FieldDescriptor> {
     out.extend(DiffConfig::settings_descriptors());
     out.extend(BreakoutConfig::settings_descriptors());
     out.extend(SkillsConfig::settings_descriptors());
+    out.extend(SpeechConfig::settings_descriptors());
     out.extend(LoggingConfig::settings_descriptors());
     out
 }
@@ -84,12 +85,13 @@ mod tests {
             assert_eq!(defaults[field], default, "{field}");
             let d = descriptor("session", field).unwrap();
             assert!(!d.profile_overridable, "{field}");
-            assert_eq!(
-                d.widget,
-                WidgetKind::Number {
-                    min: Some(min),
-                    max: Some(max),
-                },
+            // Upstream added unit and zero metadata to number widgets; this test checks the bounds.
+            assert!(
+                matches!(
+                    d.widget,
+                    WidgetKind::Number { min: Some(low), max: Some(high), .. }
+                        if low == min && high == max
+                ),
                 "{field}"
             );
             for (value, valid) in [(min - 1, false), (min, true), (max, true), (max + 1, false)] {
@@ -208,7 +210,10 @@ mod tests {
             d.widget,
             WidgetKind::Number {
                 min: Some(0),
-                max: None
+                max: None,
+                unit: Some(super::super::NumberUnit::Sessions),
+                zero: Some(super::super::ZeroMeaning::Default),
+                on_default: Some(50),
             }
         );
     }
@@ -252,6 +257,9 @@ mod tests {
                 WidgetKind::Number {
                     min: Some(0),
                     max: Some(4194304),
+                    unit: Some(super::super::NumberUnit::Tasks),
+                    zero: Some(super::super::ZeroMeaning::Default),
+                    on_default: Some(4096),
                 },
                 ValidationKind::RangeU64 {
                     min: 0,
@@ -372,20 +380,29 @@ mod tests {
             "systemd.tasks_max",
             "tmux.socket_name",
             "web.notifications_enabled",
+            // Fork: upstream v1.32's two notification-detail settings are read at startup too.
+            "web.notify_inline_actions",
             "web.notify_on_error",
             "web.notify_on_idle",
             "web.notify_on_waiting",
             "web.notify_on_wake_fire",
+            "web.notify_show_request_details",
             "web.notify_wait_for_response_secs",
         ];
         assert_eq!(paths_where(|d| d.restart), restart);
         assert_eq!(
             paths_where(|d| d.web_only),
+            // Fork: upstream v1.32 marks five more settings web-only.
             [
+                "speech.suggest_words",
+                "theme.web_name",
                 "web.auto_open_diff_pane",
                 "web.auto_open_plugin_panes",
                 "web.auto_open_terminal_pane",
                 "web.mobile_key_bar",
+                "web.server_name",
+                "web.servers",
+                "web.show_sidebar_counts",
             ]
         );
         assert!(paths_where(|d| d.web_only && d.tui_only).is_empty());
@@ -431,6 +448,8 @@ mod tests {
                     (d.section.as_str(), d.web_tab.as_deref()),
                     (_, Some("panels" | "layout"))
                         | ("web", Some("terminal"))
+                        // Fork: upstream v1.32's Security page renders `web` fields.
+                        | ("web", Some("security"))
                         | ("session", Some("worktrees"))
                         | ("session" | "acp", Some("idle-and-sleep"))
                 ),
@@ -513,6 +532,141 @@ mod tests {
     }
 
     #[test]
+    fn summaries_and_option_labels_are_plain_words() {
+        use super::super::WidgetKind;
+        let banned = ["AOE_", "config.toml", "Applies to every Profile"];
+        let has_flag = |text: &str| {
+            text.split_whitespace().any(|w| {
+                let w = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+                w.strip_prefix("--")
+                    .is_some_and(|f| f.starts_with(char::is_alphabetic))
+            })
+        };
+        let mut bad = Vec::new();
+        for d in schema_ref() {
+            let summary = d.summary.as_deref().unwrap_or("");
+            if has_flag(summary) || banned.iter().any(|b| summary.contains(b)) {
+                bad.push(format!("{} summary: {summary}", d.path()));
+            }
+            if let WidgetKind::Select { options } = &d.widget {
+                for o in options.iter().filter(|o| {
+                    o.label == o.value.to_lowercase() && o.label.chars().any(char::is_alphabetic)
+                }) {
+                    bad.push(format!("{} option label `{}`", d.path(), o.label));
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "plain-words violations:\n{}",
+            bad.join("\n")
+        );
+    }
+
+    #[test]
+    fn number_units_and_zero_meanings() {
+        use super::super::{NumberUnit as U, WidgetKind, ZeroMeaning as Z};
+        let got: Vec<(String, U, Option<Z>, Option<i64>)> = schema_ref()
+            .iter()
+            .filter_map(|d| match &d.widget {
+                WidgetKind::Number {
+                    unit: Some(unit),
+                    zero,
+                    on_default,
+                    ..
+                } => Some((d.path(), *unit, *zero, *on_default)),
+                _ => None,
+            })
+            .collect();
+        let want = [
+            (
+                "theme.idle_decay_minutes",
+                U::Minutes,
+                Some(Z::Off),
+                Some(5),
+            ),
+            ("systemd.tasks_max", U::Tasks, Some(Z::Default), Some(4096)),
+            ("session.narrow_breakpoint", U::Columns, None, None),
+            (
+                "session.split_terminal_height_percent",
+                U::Percent,
+                None,
+                None,
+            ),
+            (
+                "session.split_terminal_min_width",
+                U::Columns,
+                Some(Z::Off),
+                None,
+            ),
+            (
+                "session.split_terminal_min_height",
+                U::Rows,
+                Some(Z::Off),
+                None,
+            ),
+            ("session.snooze_duration_minutes", U::Minutes, None, None),
+            (
+                "session.session_id_poller_max_threads",
+                U::Sessions,
+                Some(Z::Default),
+                Some(50),
+            ),
+            (
+                "session.trash_retention_minutes",
+                U::Minutes,
+                Some(Z::Forever),
+                None,
+            ),
+            (
+                "session.auto_stop_idle_secs",
+                U::Seconds,
+                Some(Z::Off),
+                Some(3600),
+            ),
+            (
+                "session.prevent_sleep_idle_grace_minutes",
+                U::Minutes,
+                None,
+                None,
+            ),
+            ("web.notify_wait_for_response_secs", U::Seconds, None, None),
+            (
+                "acp.replay_events",
+                U::Events,
+                Some(Z::Unlimited),
+                Some(10000),
+            ),
+            ("acp.compaction_reminder_percent", U::Percent, None, None),
+            ("acp.notice_timeout_secs", U::Seconds, None, None),
+            (
+                "acp.silent_orphan_grace_secs",
+                U::Seconds,
+                Some(Z::Off),
+                None,
+            ),
+            ("acp.auto_stop_idle_secs", U::Seconds, Some(Z::Off), None),
+            ("diff.context_lines", U::Lines, None, None),
+            ("logging.max_size_mib", U::Mib, None, None),
+            ("logging.keep_count", U::Files, None, None),
+        ]
+        .map(|(path, unit, zero, on)| (path.to_string(), unit, zero, on));
+        assert_eq!(got, want);
+        // Leaving 0 needs a nonzero value to fill in: `on_default`, or else the declared default.
+        for d in schema_ref() {
+            if let WidgetKind::Number {
+                zero: Some(_),
+                on_default,
+                ..
+            } = &d.widget
+            {
+                let fill = on_default.or_else(|| d.default.as_ref()?.as_i64());
+                assert!(fill.is_some_and(|n| n > 0), "{} needs on_default", d.path());
+            }
+        }
+    }
+
+    #[test]
     fn acp_section_fields_are_all_structured_view_settings() {
         // The web tags every acp row "Structured view only" by section. A field
         // that also changes Terminal view belongs in another section, or the
@@ -535,6 +689,7 @@ mod tests {
                 "node_path",
                 "show_tool_durations",
                 "wrap_tool_output",
+                "show_message_times",
                 "compaction_reminder",
                 "compaction_reminder_percent",
                 "notice_display",
@@ -557,6 +712,7 @@ mod tests {
         use super::super::{RepoPolicy, ValidationKind, WebWritePolicy};
         for (field, validation) in [
             ("privileged", ValidationKind::None),
+            ("required", ValidationKind::None),
             ("cap_add", ValidationKind::CapabilityList),
             ("cap_drop", ValidationKind::CapabilityList),
             ("security_opt", ValidationKind::SecurityOptList),

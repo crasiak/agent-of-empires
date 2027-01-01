@@ -537,7 +537,7 @@ fn trash_retained_transcript_is_read_only() {
     require_tmux!();
     let mut h = TuiTestHarness::new("trash_retained");
     h.stop_daemon_on_drop();
-    h.append_config("[session]\nlive_send_on_view_switch = true\nshow_diagnostics_pane = true");
+    h.append_config("[session]\nshow_diagnostics_pane = true");
     let project = h.project_path();
     let mut retained = Instance::new("TrashRetained", project.to_str().unwrap());
     retained.tool = "fake-agent".to_string();
@@ -581,6 +581,7 @@ fn trash_retained_transcript_is_read_only() {
                     started_at: agent_of_empires::time::Timestamp::now(),
                     parent_tool_call_id: None,
                     memory_recall: None,
+                    tool_presentation: None,
                     diffs: Vec::new(),
                 },
             },
@@ -614,6 +615,7 @@ fn trash_retained_transcript_is_read_only() {
                 output: Vec::new(),
                 completed_at: agent_of_empires::time::Timestamp::now(),
                 async_subagent: false,
+                output_redacted: false,
             },
         )
         .unwrap();
@@ -641,6 +643,7 @@ fn trash_retained_transcript_is_read_only() {
                 output: Vec::new(),
                 completed_at: agent_of_empires::time::Timestamp::now(),
                 async_subagent: false,
+                output_redacted: false,
             },
         )
         .unwrap();
@@ -684,6 +687,7 @@ fn trash_retained_transcript_is_read_only() {
                 }],
                 completed_at: agent_of_empires::time::Timestamp::now(),
                 async_subagent: false,
+                output_redacted: false,
             },
         )
         .unwrap();

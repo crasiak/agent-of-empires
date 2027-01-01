@@ -379,7 +379,7 @@ mod tests {
                 "cat {}",
                 concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/src/session_search/testdata/query_v1.json"
+                    "/../src/session_search/testdata/query_v1.json"
                 )
             ),
         );

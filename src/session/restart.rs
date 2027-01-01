@@ -101,6 +101,9 @@ pub(crate) fn launched_agent(outcome: &Result<StartOutcome, String>) -> bool {
     )
 }
 
+/// The daemon's restart path now selects the wake (`select_restart_wake_message`); this
+/// fork helper remains for its configuration-failure test.
+#[cfg(test)]
 pub(crate) fn configured_wake(profile: &str) -> anyhow::Result<String> {
     crate::session::resolve_config(profile).map(|c| c.session.restart_wake_message.clone())
 }
@@ -160,7 +163,7 @@ fn send_wake_with(
 /// Wait for the restarted pane to become live and past its boot shell, then
 /// send the wake-up message. Best-effort: a failure to spawn or send is logged,
 /// never fatal.
-pub(crate) fn spawn_wake_worker(instance: Instance, wake_message: String) {
+pub fn spawn_wake_worker(instance: Instance, wake_message: String) {
     let spawn_result = std::thread::Builder::new()
         .name(format!("aoe-restart-wake/{}", instance.id))
         .stack_size(2 * 1024 * 1024)
@@ -240,6 +243,7 @@ mod tests {
         scheduled.tool = "codex".into();
         scheduled.status = Status::Running;
         scheduled.active_execution = Some(ActiveExecution {
+            capture_plugin: None,
             container_cwd: None,
             launch_id: uuid::Uuid::new_v4().to_string(),
             binding: ExecutionBinding {
@@ -373,6 +377,7 @@ mod tests {
                     op: LifecycleOperation::Launch,
                     generation: 1,
                     at: crate::time::Timestamp::now(),
+                    owner: None,
                 });
             }
             storage

@@ -1,10 +1,14 @@
 //! Fixed error discriminators shared by native clients and daemon handlers.
 
-use reqwest::{header::HeaderMap, StatusCode};
+use reqwest::{
+    header::{HeaderMap, HeaderValue},
+    StatusCode,
+};
 use serde::{Deserialize, Serialize};
 
 pub const ERROR_CODE_HEADER: &str = "aoe-error-code";
 pub const MANAGED_RESUME_CAUSE_HEADER: &str = "aoe-managed-resume-cause";
+pub const MANAGED_RESUME_ARGUMENT_HEADER: &str = "aoe-managed-resume-argument";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApiErrorCode {
@@ -20,30 +24,79 @@ pub enum ApiErrorCode {
     PluginVersionUnpinned,
     /// A pinned version whose fetched tree hash is not the attested one.
     PluginTreeHashMismatch,
+    /// A plugin command's end was not proven, so plugin changes are fenced.
+    PluginRecoveryRequired,
     PluginJobActive,
     PluginAlreadyInstalled,
+    PluginInactive,
+    /// No installed plugin declares the page or its terminal view.
+    PluginTerminalNotFound,
+    PluginTerminalFailed,
+    /// The page takes no links, or not this one.
+    PluginLinkInvalid,
+    /// No running worker for a plugin command's plugin.
+    NoWorker,
+    /// No active plugin command matches the requested id.
+    UnknownCommand,
+    PluginCliUnsupported,
+    PluginCliContext,
+    PluginCliArguments,
+    PluginCliReply,
+    PluginCliTimeout,
+    PluginCliAdmissionTimeout,
+    PluginCliWorkerGone,
+    /// The target session does not exist.
+    UnknownSession,
+    /// The plugin host is not running.
+    NoHost,
+    /// Only the Daemon's owner on its Unix socket may ask for this.
+    LocalOwnerRequired,
     /// A companion extension decision named a changed plugin, or a target AoE did not install.
     AgentExtensionRefused,
     /// Another plugin operation holds the operation lock.
     AgentExtensionBusy,
+    /// Terminal attach could not read canonical state before selecting a Session.
+    AttachSelectionBusy,
     LifecycleLocked,
     TrashIncomplete,
     LifecycleSuperseded,
     /// A conditional mutation no longer identifies its selected target.
     StaleTarget,
+    /// A Group move's Sessions are not the ones the client named, or changed before it committed.
+    GroupMembershipChanged,
+    /// An exact ACP stop committed but the Worker retirement is not yet proven.
+    AcpWorkerRetirementPending,
     /// The caller selected its target under a profile the Daemon does not serve.
     ProfileMismatch,
     PendingTargetGone,
+    /// An approval the Daemon still holds could not take that answer.
+    ApprovalRefused,
+    /// The Daemon could not read the plugin's report, so nothing was written.
+    ApprovalUnverifiable,
+    /// The decision is recorded and written to the plugin, but the pane was not woken, so
+    /// the agent may still be waiting. Repeating the same decision retries the wake.
+    ApprovalWakeFailed,
     TlsRequired,
     /// A native client did not name the Daemon's runtime protocol version.
     ProtocolMismatch,
     RuntimeEpochMismatch,
     ResumeFailed,
+    ResumeTargetRefused,
+    ImportRefused,
     /// A structured session's worker did not come up, or was lost.
     WorkerNotReady,
     LaunchIndeterminate,
+    RestoredShellCollision,
     ManagedResumeRefused(ManagedResumeCause),
     StartFailed,
+    SandboxLoginRequired,
+    SandboxLoginUnsupported,
+    /// `sandbox.required` is on and the Session would run on the host.
+    SandboxRequired,
+    /// The global config, which may hold `sandbox.required`, cannot be read, and the Session
+    /// would run on the host.
+    SandboxConfigUnreadable,
+    BeforeStartHookFailed,
     SandboxMigrationDeferred,
     SandboxMigrationFailed,
     PurgeFailed,
@@ -56,11 +109,20 @@ pub enum ApiErrorCode {
     PinSelectionRefused,
     PinNamespaceBusy,
     OutcomeUnconfirmed,
+    CleanupInventoryUnavailable,
+    MaintenanceUnavailable,
+    CleanupPlanCapacity,
+    RenameNotApplied,
     QueueClearNotSaved,
+    /// The Client withdrew this queue removal (`POST .../queue/{promptId}/keep`) before it ran.
+    QueueRemovalWithdrawn,
     /// The project path is not a directory on the Daemon host.
     WorkingDirMissing,
     /// A worktree checkout named a branch that exists neither locally nor on a remote.
     BranchNotFound,
+    AttachBranchExists,
+    AttachResumeBound,
+    AttachProjectRefused,
     /// A sandbox image request named an image no profile configures.
     UnknownImage,
     AgentHooksNotApproved,
@@ -78,10 +140,24 @@ pub enum ApiErrorCode {
     WorktreeNotManaged,
     WorktreeNameUnchanged,
     WorktreeEditConflict,
+    RenameBranchExists,
+    RenameBranchShared,
+    RenameBranchInvalid,
+    RenameBranchProtected,
+    RenameBranchNotManaged,
+    RenameBranchNotTied,
     /// A person's unsent text is in the terminal agent's input box.
     InputLineBusy,
     /// The terminal agent is showing a dialog of its own instead of accepting input.
     AgentBlocked,
+    /// Claude Code is asking whether to trust the Session's folder.
+    AgentFolderNotTrusted,
+    /// The same question although pre-trust was in effect.
+    AgentFolderTrustRefused,
+    /// Claude Code is asking to accept Bypass Permissions mode.
+    AgentBypassNotAccepted,
+    /// The agent is waiting on a dialog or question its status rules recognize.
+    AgentWaiting,
     SessionArchived,
     SessionTrashed,
     /// A conditional diff-base write named a generation that is no longer current.
@@ -95,6 +171,11 @@ pub enum ApiErrorCode {
     HostOnlyAgentWorkerStopped,
     ModelPinned,
     UnknownAgent,
+    /// The requested agent cannot run: its featured plugin is not installed, or
+    /// `aoe serve --remote` holds its dev plugin.
+    AgentUnavailable,
+    /// The configured default agent names no agent the Daemon can launch.
+    DefaultAgentUnresolved,
     /// A sandbox image cancel named a pull that has ended; another pull of the image runs.
     PullReplaced,
     /// `sandbox.allow_image_pull` is off, so the Daemon won't pull a sandbox image for a client.
@@ -115,10 +196,15 @@ pub enum ApiErrorCode {
     /// The profile's default snooze duration is out of range.
     InvalidSnoozeDuration,
     SessionNotFound,
+    AmbiguousSession,
+    /// The runtime serves no such surface (for example, a keys write to a worker's terminal).
+    SurfaceUnavailable,
     ProjectNotFound,
     ProfileNotFound,
     InvalidMcpToggleKey,
     McpServerNotFound,
+    McpServerExists,
+    McpChoiceNotRecorded,
     McpServerUnsupported,
     McpServerNotOwned,
     McpServerNoLoginNeeded,
@@ -128,6 +214,26 @@ pub enum ApiErrorCode {
     McpLoginInvalid,
     McpLoginRateLimited,
     McpAuthFailed,
+    ReplacedBinaryRejected,
+    ReportChanged,
+    DaemonRestartUnavailable,
+    DaemonRestartFailed,
+    SpeechNotConfigured,
+    /// Not an address, or one that would carry a key over the internet without TLS.
+    SpeechAddressRefused,
+    SpeechSignInRefused,
+    SpeechUnreachable,
+    /// The Speech server answered, but not with a transcript.
+    SpeechFailed,
+    /// The connection was replaced or forgotten while a new one was being tested.
+    SpeechChanged,
+    SpeechBusy,
+    /// Adding a device needs a passphrase, so each one has its own sign-in.
+    DeviceCodeNeedsPassphrase,
+    /// No address another device can open.
+    DeviceCodeUnreachable,
+    /// The code is wrong, used, closed or too old; which one is not said.
+    DeviceCodeEnded,
     TerminalSwitchRefused(TerminalSwitchReason),
 }
 
@@ -143,16 +249,39 @@ impl ApiErrorCode {
             Self::PluginReservedNamespace => "plugin_reserved_namespace",
             Self::PluginVersionUnpinned => "plugin_version_unpinned",
             Self::PluginTreeHashMismatch => "plugin_tree_hash_mismatch",
+            Self::PluginRecoveryRequired => "plugin_recovery_required",
             Self::PluginJobActive => "plugin_job_active",
             Self::PluginAlreadyInstalled => "plugin_already_installed",
+            Self::PluginInactive => "plugin_inactive",
+            Self::PluginTerminalNotFound => "plugin_terminal_not_found",
+            Self::PluginTerminalFailed => "terminal_failed",
+            Self::PluginLinkInvalid => "invalid_link",
+            Self::NoWorker => "no_worker",
+            Self::UnknownCommand => "unknown_command",
+            Self::PluginCliUnsupported => "plugin_cli_unsupported",
+            Self::PluginCliContext => "plugin_cli_context",
+            Self::PluginCliArguments => "plugin_cli_arguments",
+            Self::PluginCliReply => "plugin_cli_reply",
+            Self::PluginCliTimeout => "plugin_cli_timeout",
+            Self::PluginCliAdmissionTimeout => "plugin_cli_admission_timeout",
+            Self::PluginCliWorkerGone => "plugin_cli_worker_gone",
+            Self::UnknownSession => "unknown_session",
+            Self::NoHost => "no_host",
+            Self::LocalOwnerRequired => "local_owner_required",
             Self::AgentExtensionRefused => "agent_extension_refused",
             Self::AgentExtensionBusy => "agent_extension_busy",
+            Self::AttachSelectionBusy => "attach_selection_busy",
             Self::LifecycleLocked => "lifecycle_locked",
             Self::TrashIncomplete => "trash_incomplete",
             Self::LifecycleSuperseded => "lifecycle_superseded",
             Self::StaleTarget => "stale_target",
+            Self::GroupMembershipChanged => "group_membership_changed",
+            Self::AcpWorkerRetirementPending => "acp_worker_retirement_pending",
             Self::ProfileMismatch => "profile_mismatch",
             Self::PendingTargetGone => "pending_target_gone",
+            Self::ApprovalRefused => "approval_refused",
+            Self::ApprovalUnverifiable => "approval_unverifiable",
+            Self::ApprovalWakeFailed => "approval_wake_failed",
             Self::StartFailed => "start_failed",
             Self::SandboxMigrationDeferred => "sandbox_migration_deferred",
             Self::SandboxMigrationFailed => "sandbox_migration_failed",
@@ -161,9 +290,17 @@ impl ApiErrorCode {
             Self::ProtocolMismatch => "protocol_mismatch",
             Self::RuntimeEpochMismatch => "runtime_epoch_mismatch",
             Self::ResumeFailed => "resume_failed",
+            Self::ResumeTargetRefused => "resume_target_refused",
+            Self::ImportRefused => "import_refused",
             Self::WorkerNotReady => "worker_not_ready",
             Self::LaunchIndeterminate => "launch_indeterminate",
+            Self::RestoredShellCollision => "restored_shell_collision",
             Self::ManagedResumeRefused(_) => "managed_resume_refused",
+            Self::SandboxLoginRequired => "sandbox_login_required",
+            Self::SandboxLoginUnsupported => "sandbox_login_unsupported",
+            Self::SandboxRequired => "sandbox_required",
+            Self::SandboxConfigUnreadable => "sandbox_config_unreadable",
+            Self::BeforeStartHookFailed => "before_start_hook_failed",
             Self::NoRevive => "no_revive",
             Self::CreationTrustChanged => "creation_trust_changed",
             Self::CreationCancelled => "creation_cancelled",
@@ -173,9 +310,17 @@ impl ApiErrorCode {
             Self::PinSelectionRefused => "pin_selection_refused",
             Self::PinNamespaceBusy => "pin_namespace_busy",
             Self::OutcomeUnconfirmed => "outcome_unconfirmed",
+            Self::CleanupInventoryUnavailable => "cleanup_inventory_unavailable",
+            Self::MaintenanceUnavailable => "maintenance_unavailable",
+            Self::CleanupPlanCapacity => "cleanup_plan_capacity",
+            Self::RenameNotApplied => "rename_not_applied",
             Self::QueueClearNotSaved => "queue_clear_not_saved",
+            Self::QueueRemovalWithdrawn => "queue_removal_withdrawn",
             Self::WorkingDirMissing => "working_dir_missing",
             Self::BranchNotFound => "branch_not_found",
+            Self::AttachBranchExists => "attach_branch_exists",
+            Self::AttachResumeBound => "attach_resume_bound",
+            Self::AttachProjectRefused => "attach_project_refused",
             Self::UnknownImage => "unknown_image",
             Self::AgentHooksNotApproved => "agent_hooks_not_approved",
             Self::SmartRenameSkipped => "smart_rename_skipped",
@@ -191,8 +336,18 @@ impl ApiErrorCode {
             Self::WorktreeNotManaged => "worktree_not_managed",
             Self::WorktreeNameUnchanged => "worktree_name_unchanged",
             Self::WorktreeEditConflict => "worktree_edit_failed",
+            Self::RenameBranchExists => "rename_branch_exists",
+            Self::RenameBranchShared => "rename_branch_shared",
+            Self::RenameBranchInvalid => "rename_branch_invalid",
+            Self::RenameBranchProtected => "rename_branch_protected",
+            Self::RenameBranchNotManaged => "rename_branch_not_managed",
+            Self::RenameBranchNotTied => "rename_branch_not_tied",
             Self::InputLineBusy => "input_line_busy",
             Self::AgentBlocked => "agent_blocked",
+            Self::AgentFolderNotTrusted => "agent_folder_not_trusted",
+            Self::AgentFolderTrustRefused => "agent_folder_trust_refused",
+            Self::AgentBypassNotAccepted => "agent_bypass_not_accepted",
+            Self::AgentWaiting => "agent_waiting",
             Self::SessionArchived => "session_archived",
             Self::SessionTrashed => "session_trashed",
             Self::DiffBaseSuperseded => "diff_base_superseded",
@@ -203,6 +358,8 @@ impl ApiErrorCode {
             Self::HostOnlyAgentWorkerStopped => "host_only_agent_worker_stopped",
             Self::ModelPinned => "model_pinned",
             Self::UnknownAgent => "unknown_agent",
+            Self::AgentUnavailable => "agent_unavailable",
+            Self::DefaultAgentUnresolved => "default_agent_unresolved",
             Self::PullReplaced => "pull_replaced",
             Self::PullDisabled => "pull_disabled",
             Self::ProviderPluginInactive => "provider_plugin_inactive",
@@ -219,10 +376,14 @@ impl ApiErrorCode {
             Self::WorktreeRestoreFailed => "worktree_restore_failed",
             Self::InvalidSnoozeDuration => "invalid_snooze_duration",
             Self::SessionNotFound => "session_not_found",
+            Self::AmbiguousSession => "ambiguous_session",
+            Self::SurfaceUnavailable => "surface_unavailable",
             Self::ProjectNotFound => "project_not_found",
             Self::ProfileNotFound => "profile_not_found",
             Self::InvalidMcpToggleKey => "invalid_mcp_toggle_key",
             Self::McpServerNotFound => "mcp_server_not_found",
+            Self::McpServerExists => "mcp_server_exists",
+            Self::McpChoiceNotRecorded => "mcp_choice_not_recorded",
             Self::McpServerUnsupported => "mcp_server_unsupported",
             Self::McpServerNotOwned => "mcp_server_not_owned",
             Self::McpServerNoLoginNeeded => "mcp_server_no_login_needed",
@@ -232,6 +393,20 @@ impl ApiErrorCode {
             Self::McpLoginInvalid => "mcp_login_invalid",
             Self::McpLoginRateLimited => "mcp_login_rate_limited",
             Self::McpAuthFailed => "mcp_auth_failed",
+            Self::ReplacedBinaryRejected => "replaced_binary_rejected",
+            Self::ReportChanged => "report_changed",
+            Self::DaemonRestartUnavailable => "daemon_restart_unavailable",
+            Self::DaemonRestartFailed => "daemon_restart_failed",
+            Self::SpeechNotConfigured => "speech_not_configured",
+            Self::SpeechAddressRefused => "speech_address_refused",
+            Self::SpeechSignInRefused => "speech_sign_in_refused",
+            Self::SpeechUnreachable => "speech_unreachable",
+            Self::SpeechFailed => "speech_failed",
+            Self::SpeechChanged => "speech_changed",
+            Self::SpeechBusy => "speech_busy",
+            Self::DeviceCodeNeedsPassphrase => "device_code_needs_passphrase",
+            Self::DeviceCodeUnreachable => "device_code_unreachable",
+            Self::DeviceCodeEnded => "device_code_ended",
             Self::TerminalSwitchRefused(reason) => reason.as_str(),
         }
     }
@@ -242,17 +417,22 @@ impl ApiErrorCode {
             | Self::ElevationRequired
             | Self::AccessPolicyDenied
             | Self::LocalPluginSourceRequired
+            | Self::LocalOwnerRequired
             | Self::CityhallMode
             | Self::PullDisabled => StatusCode::FORBIDDEN,
-            Self::LifecycleLocked
+            Self::AttachSelectionBusy
+            | Self::LifecycleLocked
             | Self::TrashIncomplete
             | Self::LifecycleSuperseded
             | Self::StaleTarget
+            | Self::GroupMembershipChanged
+            | Self::AcpWorkerRetirementPending
             | Self::ProfileMismatch
             | Self::RuntimeEpochMismatch
             | Self::PinNamespaceBusy
             | Self::ResumeFailed
             | Self::LaunchIndeterminate
+            | Self::RestoredShellCollision
             | Self::ManagedResumeRefused(_)
             | Self::SandboxMigrationDeferred
             | Self::PurgeFailed
@@ -264,6 +444,7 @@ impl ApiErrorCode {
             | Self::AgentHooksNotApproved
             | Self::PluginJobActive
             | Self::PluginAlreadyInstalled
+            | Self::PluginInactive
             | Self::AgentExtensionRefused
             | Self::AgentExtensionBusy
             | Self::GroupNotEmpty
@@ -273,8 +454,15 @@ impl ApiErrorCode {
             | Self::DuplicateSession
             | Self::WorktreeTied
             | Self::WorktreeEditConflict
+            | Self::RenameBranchExists
+            | Self::RenameBranchShared
+            | Self::RenameBranchProtected
             | Self::InputLineBusy
             | Self::AgentBlocked
+            | Self::AgentFolderNotTrusted
+            | Self::AgentFolderTrustRefused
+            | Self::AgentBypassNotAccepted
+            | Self::AgentWaiting
             | Self::SessionArchived
             | Self::SessionTrashed
             | Self::DiffBaseSuperseded
@@ -283,55 +471,113 @@ impl ApiErrorCode {
             | Self::HostOnlyAgentWorkerStopped
             | Self::ModelPinned
             | Self::PullReplaced
+            | Self::ReplacedBinaryRejected
+            | Self::ReportChanged
+            | Self::DaemonRestartUnavailable
+            | Self::SpeechNotConfigured
+            | Self::DeviceCodeNeedsPassphrase
+            | Self::DeviceCodeUnreachable
+            | Self::SpeechChanged
+            | Self::SandboxLoginRequired
+            | Self::SandboxLoginUnsupported
+            | Self::SandboxRequired
+            | Self::SandboxConfigUnreadable
+            | Self::AttachBranchExists
+            | Self::AttachResumeBound
+            | Self::QueueRemovalWithdrawn
             | Self::WorktreeRestoreFailed => StatusCode::CONFLICT,
+            Self::PluginTerminalFailed => StatusCode::INTERNAL_SERVER_ERROR,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
+            Self::ApprovalRefused => StatusCode::CONFLICT,
+            Self::ApprovalUnverifiable | Self::ApprovalWakeFailed => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::ProviderPluginInactive | Self::ProviderCallUndeclared => StatusCode::NOT_FOUND,
             Self::ProviderRequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::ProviderResponseTooLarge
             | Self::ProviderWorkerGone
             | Self::ProviderMethodNotFound
             | Self::ProviderRejected => StatusCode::BAD_GATEWAY,
-            Self::ProviderNoWorker | Self::ProviderQueueFull => StatusCode::SERVICE_UNAVAILABLE,
-            Self::ProviderTimeout => StatusCode::GATEWAY_TIMEOUT,
+            Self::ProviderNoWorker | Self::ProviderQueueFull | Self::NoHost => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            Self::ProviderTimeout | Self::PluginCliTimeout | Self::PluginCliAdmissionTimeout => {
+                StatusCode::GATEWAY_TIMEOUT
+            }
+            Self::PluginCliUnsupported | Self::PluginCliContext => StatusCode::BAD_REQUEST,
+            Self::PluginCliArguments => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::PluginCliReply | Self::PluginCliWorkerGone => StatusCode::BAD_GATEWAY,
             Self::ProviderSuperseded => StatusCode::CONFLICT,
             Self::TlsRequired | Self::ProtocolMismatch => StatusCode::UPGRADE_REQUIRED,
             Self::CreateHookFailed
+            | Self::ResumeTargetRefused
+            | Self::ImportRefused
             | Self::WorkingDirMissing
             | Self::BranchNotFound
+            | Self::AttachProjectRefused
             | Self::UnknownImage
             | Self::WorktreeNotManaged
+            | Self::RenameBranchInvalid
+            | Self::RenameBranchNotManaged
+            | Self::RenameBranchNotTied
             | Self::WorktreeNameUnchanged
             | Self::SetBaseRepoRefused
             | Self::GroupSessionsRequired
             | Self::UnknownAgent
+            | Self::AgentUnavailable
+            | Self::DefaultAgentUnresolved
             | Self::InvalidSnoozeDuration
             | Self::InvalidMcpToggleKey
             | Self::McpServerUnsupported
             | Self::McpServerNotOwned
             | Self::McpProjectRequired
-            | Self::McpLoginInvalid => StatusCode::BAD_REQUEST,
+            | Self::McpLoginInvalid
+            | Self::PluginLinkInvalid
+            | Self::SpeechAddressRefused
+            | Self::AmbiguousSession
+            | Self::SurfaceUnavailable => StatusCode::BAD_REQUEST,
             Self::SessionNotFound
             | Self::ProjectNotFound
             | Self::ProfileNotFound
             | Self::McpServerNotFound
-            | Self::McpLoginNotFound => StatusCode::NOT_FOUND,
+            | Self::McpLoginNotFound
+            | Self::DeviceCodeEnded
+            | Self::PluginTerminalNotFound
+            | Self::NoWorker
+            | Self::UnknownCommand
+            | Self::UnknownSession => StatusCode::NOT_FOUND,
             Self::McpLoginExpired => StatusCode::GONE,
-            Self::McpLoginRateLimited => StatusCode::TOO_MANY_REQUESTS,
-            Self::SmartRenameSkipped | Self::McpServerNoLoginNeeded => StatusCode::CONFLICT,
+            Self::McpLoginRateLimited | Self::SpeechBusy | Self::CleanupPlanCapacity => {
+                StatusCode::TOO_MANY_REQUESTS
+            }
+            Self::SmartRenameSkipped | Self::McpServerNoLoginNeeded | Self::McpServerExists => {
+                StatusCode::CONFLICT
+            }
             Self::SmartRenameFailed
             | Self::PluginPreviewFailed
             | Self::PluginReservedNamespace
             | Self::PluginVersionUnpinned
             | Self::PluginTreeHashMismatch
-            | Self::McpAuthFailed => StatusCode::BAD_GATEWAY,
+            | Self::PluginRecoveryRequired
+            | Self::BeforeStartHookFailed
+            | Self::McpAuthFailed
+            | Self::SpeechSignInRefused
+            | Self::SpeechUnreachable
+            | Self::SpeechFailed => StatusCode::BAD_GATEWAY,
             Self::SmartRenameTimeout => StatusCode::GATEWAY_TIMEOUT,
-            Self::StartFailed | Self::SandboxMigrationFailed | Self::QueueClearNotSaved => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
+            Self::StartFailed
+            | Self::SandboxMigrationFailed
+            | Self::QueueClearNotSaved
+            | Self::McpChoiceNotRecorded
+            | Self::DaemonRestartFailed => StatusCode::INTERNAL_SERVER_ERROR,
             Self::PinSelectionRefused | Self::SetBaseSelectionRefused => {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
-            Self::OutcomeUnconfirmed | Self::WorkerNotReady => StatusCode::SERVICE_UNAVAILABLE,
+            Self::OutcomeUnconfirmed
+            | Self::CleanupInventoryUnavailable
+            | Self::MaintenanceUnavailable
+            | Self::RenameNotApplied
+            | Self::WorkerNotReady => StatusCode::SERVICE_UNAVAILABLE,
             Self::TerminalSwitchRefused(
                 TerminalSwitchReason::HandoffPending | TerminalSwitchReason::ContextUnconfirmed,
             ) => StatusCode::SERVICE_UNAVAILABLE,
@@ -376,16 +622,39 @@ impl ApiErrorCode {
             b"plugin_reserved_namespace" => Self::PluginReservedNamespace,
             b"plugin_version_unpinned" => Self::PluginVersionUnpinned,
             b"plugin_tree_hash_mismatch" => Self::PluginTreeHashMismatch,
+            b"plugin_recovery_required" => Self::PluginRecoveryRequired,
             b"plugin_job_active" => Self::PluginJobActive,
             b"plugin_already_installed" => Self::PluginAlreadyInstalled,
+            b"plugin_inactive" => Self::PluginInactive,
+            b"plugin_terminal_not_found" => Self::PluginTerminalNotFound,
+            b"terminal_failed" => Self::PluginTerminalFailed,
+            b"invalid_link" => Self::PluginLinkInvalid,
+            b"no_worker" => Self::NoWorker,
+            b"unknown_command" => Self::UnknownCommand,
+            b"plugin_cli_unsupported" => Self::PluginCliUnsupported,
+            b"plugin_cli_context" => Self::PluginCliContext,
+            b"plugin_cli_arguments" => Self::PluginCliArguments,
+            b"plugin_cli_reply" => Self::PluginCliReply,
+            b"plugin_cli_timeout" => Self::PluginCliTimeout,
+            b"plugin_cli_admission_timeout" => Self::PluginCliAdmissionTimeout,
+            b"plugin_cli_worker_gone" => Self::PluginCliWorkerGone,
+            b"unknown_session" => Self::UnknownSession,
+            b"no_host" => Self::NoHost,
+            b"local_owner_required" => Self::LocalOwnerRequired,
             b"agent_extension_refused" => Self::AgentExtensionRefused,
             b"agent_extension_busy" => Self::AgentExtensionBusy,
+            b"attach_selection_busy" => Self::AttachSelectionBusy,
             b"lifecycle_locked" => Self::LifecycleLocked,
             b"trash_incomplete" => Self::TrashIncomplete,
             b"lifecycle_superseded" => Self::LifecycleSuperseded,
             b"stale_target" => Self::StaleTarget,
+            b"group_membership_changed" => Self::GroupMembershipChanged,
+            b"acp_worker_retirement_pending" => Self::AcpWorkerRetirementPending,
             b"profile_mismatch" => Self::ProfileMismatch,
             b"pending_target_gone" if resolving_pending_target => Self::PendingTargetGone,
+            b"approval_refused" => Self::ApprovalRefused,
+            b"approval_unverifiable" => Self::ApprovalUnverifiable,
+            b"approval_wake_failed" => Self::ApprovalWakeFailed,
             b"tls_required" => Self::TlsRequired,
             b"protocol_mismatch" => Self::ProtocolMismatch,
             b"runtime_epoch_mismatch" => Self::RuntimeEpochMismatch,
@@ -393,16 +662,29 @@ impl ApiErrorCode {
             b"pin_selection_refused" => Self::PinSelectionRefused,
             b"pin_namespace_busy" => Self::PinNamespaceBusy,
             b"outcome_unconfirmed" => Self::OutcomeUnconfirmed,
+            b"cleanup_inventory_unavailable" => Self::CleanupInventoryUnavailable,
+            b"maintenance_unavailable" => Self::MaintenanceUnavailable,
+            b"cleanup_plan_capacity" => Self::CleanupPlanCapacity,
+            b"rename_not_applied" => Self::RenameNotApplied,
             b"queue_clear_not_saved" => Self::QueueClearNotSaved,
+            b"queue_removal_withdrawn" => Self::QueueRemovalWithdrawn,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
             b"resume_failed" => Self::ResumeFailed,
+            b"resume_target_refused" => Self::ResumeTargetRefused,
+            b"import_refused" => Self::ImportRefused,
             b"worker_not_ready" => Self::WorkerNotReady,
             b"launch_indeterminate" => Self::LaunchIndeterminate,
+            b"restored_shell_collision" => Self::RestoredShellCollision,
             b"managed_resume_refused" => Self::ManagedResumeRefused(managed_resume_cause(headers)),
             b"no_revive" => Self::NoRevive,
             b"creation_trust_changed" => Self::CreationTrustChanged,
             b"creation_cancelled" => Self::CreationCancelled,
             b"start_failed" => Self::StartFailed,
+            b"sandbox_login_required" => Self::SandboxLoginRequired,
+            b"sandbox_login_unsupported" => Self::SandboxLoginUnsupported,
+            b"sandbox_required" => Self::SandboxRequired,
+            b"sandbox_config_unreadable" => Self::SandboxConfigUnreadable,
+            b"before_start_hook_failed" => Self::BeforeStartHookFailed,
             b"sandbox_migration_deferred" => Self::SandboxMigrationDeferred,
             b"sandbox_migration_failed" => Self::SandboxMigrationFailed,
             b"purge_failed" => Self::PurgeFailed,
@@ -410,6 +692,9 @@ impl ApiErrorCode {
             b"create_hook_failed" => Self::CreateHookFailed,
             b"working_dir_missing" => Self::WorkingDirMissing,
             b"branch_not_found" => Self::BranchNotFound,
+            b"attach_branch_exists" => Self::AttachBranchExists,
+            b"attach_resume_bound" => Self::AttachResumeBound,
+            b"attach_project_refused" => Self::AttachProjectRefused,
             b"unknown_image" => Self::UnknownImage,
             b"smart_rename_skipped" => Self::SmartRenameSkipped,
             b"smart_rename_failed" => Self::SmartRenameFailed,
@@ -424,8 +709,18 @@ impl ApiErrorCode {
             b"worktree_not_managed" => Self::WorktreeNotManaged,
             b"worktree_name_unchanged" => Self::WorktreeNameUnchanged,
             b"worktree_edit_failed" => Self::WorktreeEditConflict,
+            b"rename_branch_exists" => Self::RenameBranchExists,
+            b"rename_branch_shared" => Self::RenameBranchShared,
+            b"rename_branch_invalid" => Self::RenameBranchInvalid,
+            b"rename_branch_protected" => Self::RenameBranchProtected,
+            b"rename_branch_not_managed" => Self::RenameBranchNotManaged,
+            b"rename_branch_not_tied" => Self::RenameBranchNotTied,
             b"input_line_busy" => Self::InputLineBusy,
             b"agent_blocked" => Self::AgentBlocked,
+            b"agent_folder_not_trusted" => Self::AgentFolderNotTrusted,
+            b"agent_folder_trust_refused" => Self::AgentFolderTrustRefused,
+            b"agent_bypass_not_accepted" => Self::AgentBypassNotAccepted,
+            b"agent_waiting" => Self::AgentWaiting,
             b"session_archived" => Self::SessionArchived,
             b"session_trashed" => Self::SessionTrashed,
             b"diff_base_superseded" => Self::DiffBaseSuperseded,
@@ -436,6 +731,8 @@ impl ApiErrorCode {
             b"host_only_agent_worker_stopped" => Self::HostOnlyAgentWorkerStopped,
             b"model_pinned" => Self::ModelPinned,
             b"unknown_agent" => Self::UnknownAgent,
+            b"agent_unavailable" => Self::AgentUnavailable,
+            b"default_agent_unresolved" => Self::DefaultAgentUnresolved,
             b"pull_replaced" => Self::PullReplaced,
             b"pull_disabled" => Self::PullDisabled,
             b"provider_plugin_inactive" => Self::ProviderPluginInactive,
@@ -452,10 +749,14 @@ impl ApiErrorCode {
             b"worktree_restore_failed" => Self::WorktreeRestoreFailed,
             b"invalid_snooze_duration" => Self::InvalidSnoozeDuration,
             b"session_not_found" => Self::SessionNotFound,
+            b"ambiguous_session" => Self::AmbiguousSession,
+            b"surface_unavailable" => Self::SurfaceUnavailable,
             b"project_not_found" => Self::ProjectNotFound,
             b"profile_not_found" => Self::ProfileNotFound,
             b"invalid_mcp_toggle_key" => Self::InvalidMcpToggleKey,
             b"mcp_server_not_found" => Self::McpServerNotFound,
+            b"mcp_server_exists" => Self::McpServerExists,
+            b"mcp_choice_not_recorded" => Self::McpChoiceNotRecorded,
             b"mcp_server_unsupported" => Self::McpServerUnsupported,
             b"mcp_server_not_owned" => Self::McpServerNotOwned,
             b"mcp_server_no_login_needed" => Self::McpServerNoLoginNeeded,
@@ -465,6 +766,20 @@ impl ApiErrorCode {
             b"mcp_login_invalid" => Self::McpLoginInvalid,
             b"mcp_login_rate_limited" => Self::McpLoginRateLimited,
             b"mcp_auth_failed" => Self::McpAuthFailed,
+            b"replaced_binary_rejected" => Self::ReplacedBinaryRejected,
+            b"report_changed" => Self::ReportChanged,
+            b"daemon_restart_unavailable" => Self::DaemonRestartUnavailable,
+            b"daemon_restart_failed" => Self::DaemonRestartFailed,
+            b"speech_not_configured" => Self::SpeechNotConfigured,
+            b"speech_address_refused" => Self::SpeechAddressRefused,
+            b"speech_sign_in_refused" => Self::SpeechSignInRefused,
+            b"speech_unreachable" => Self::SpeechUnreachable,
+            b"speech_failed" => Self::SpeechFailed,
+            b"speech_changed" => Self::SpeechChanged,
+            b"speech_busy" => Self::SpeechBusy,
+            b"device_code_needs_passphrase" => Self::DeviceCodeNeedsPassphrase,
+            b"device_code_unreachable" => Self::DeviceCodeUnreachable,
+            b"device_code_ended" => Self::DeviceCodeEnded,
             other => Self::TerminalSwitchRefused(
                 TerminalSwitchReason::ALL
                     .into_iter()
@@ -480,15 +795,30 @@ fn managed_resume_cause(headers: &HeaderMap) -> ManagedResumeCause {
     match (values.next(), values.next()) {
         (Some(value), None) => match value.as_bytes() {
             b"wrapper_contract_required" => ManagedResumeCause::WrapperContractRequired,
-            b"unsupported_managed_arguments" => ManagedResumeCause::UnsupportedManagedArguments,
+            b"unsupported_managed_arguments" => {
+                ManagedResumeCause::UnsupportedManagedArguments(managed_resume_selector(headers))
+            }
             b"opencode_schema_unattested" => ManagedResumeCause::OpenCodeSchemaUnattested,
             b"pi_transcript_binding_required" => ManagedResumeCause::PiTranscriptBindingRequired,
+            b"pi_pinned_fork_unsupported" => ManagedResumeCause::PiPinnedForkUnsupported,
             b"omp_transcript_binding_required" => ManagedResumeCause::OmpTranscriptBindingRequired,
             b"codex_conversation_unverified" => ManagedResumeCause::CodexConversationUnverified,
+            b"fork_parent_missing" => ManagedResumeCause::ForkParentMissing,
             _ => ManagedResumeCause::ExecutionContextUnattested,
         },
         _ => ManagedResumeCause::ExecutionContextUnattested,
     }
+}
+
+fn managed_resume_selector(headers: &HeaderMap) -> Option<&'static str> {
+    let value = single_header(headers, MANAGED_RESUME_ARGUMENT_HEADER)?;
+    ManagedResumeCause::session_selector(value.to_str().ok()?)
+}
+
+pub(crate) fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a HeaderValue> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
 }
 
 macro_rules! fresh_recovery_footer {
@@ -533,21 +863,73 @@ macro_rules! transcript_recovery_message {
     };
 }
 
+macro_rules! session_selectors {
+    ($($selector:literal),+) => {
+        impl ManagedResumeCause {
+            pub fn session_selector(word: &str) -> Option<&'static str> {
+                match word {
+                    $($selector => Some($selector),)+
+                    _ => None,
+                }
+            }
+
+            fn unsupported_arguments_message(selector: Option<&str>) -> &'static str {
+                match selector {
+                    $(Some($selector) => concat!(
+                        "Managed resume refused: session selector ",
+                        $selector,
+                        " in the command or arguments.\n",
+                        "Conversation preserved. Remove it, with any value, in the TUI Restart dialog,\n",
+                        "then restart.\n",
+                        fresh_recovery_footer!()
+                    ),)+
+                    _ => recovery_message!(
+                        "Managed resume refused: unsupported command or arguments.\n\
+                         Remove native selectors and unsupported context overrides."
+                    ),
+                }
+            }
+        }
+    };
+}
+
+session_selectors!(
+    "-c",
+    "--continue",
+    "-r",
+    "--from-pr",
+    "--teleport",
+    "--cloud",
+    "--remote",
+    "--fork-session",
+    "--resume",
+    "--session",
+    "--session-id",
+    "--restore",
+    "--fork",
+    "resume",
+    "fork"
+);
+
 /// Finite reasons safe to present without exposing native diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ManagedResumeCause {
     #[error("wrapper execution contract is missing")]
     WrapperContractRequired,
     #[error("managed command or arguments cannot be attested")]
-    UnsupportedManagedArguments,
+    UnsupportedManagedArguments(Option<&'static str>),
     #[error("OpenCode session schema cannot be attested")]
     OpenCodeSchemaUnattested,
     #[error("Pi exact transcript binding is missing")]
     PiTranscriptBindingRequired,
+    #[error("Pi fork needs a host pi on PATH that supports --fork and --session-id")]
+    PiPinnedForkUnsupported,
     #[error("OMP exact transcript binding is missing")]
     OmpTranscriptBindingRequired,
     #[error("Codex conversation cannot be verified in this context")]
     CodexConversationUnverified,
+    #[error("the parent of a fork with no conversation of its own is missing")]
+    ForkParentMissing,
     #[error("native execution context cannot be attested")]
     ExecutionContextUnattested,
 }
@@ -556,16 +938,18 @@ impl ManagedResumeCause {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::WrapperContractRequired => "wrapper_contract_required",
-            Self::UnsupportedManagedArguments => "unsupported_managed_arguments",
+            Self::UnsupportedManagedArguments(_) => "unsupported_managed_arguments",
             Self::OpenCodeSchemaUnattested => "opencode_schema_unattested",
             Self::PiTranscriptBindingRequired => "pi_transcript_binding_required",
+            Self::PiPinnedForkUnsupported => "pi_pinned_fork_unsupported",
             Self::OmpTranscriptBindingRequired => "omp_transcript_binding_required",
             Self::CodexConversationUnverified => "codex_conversation_unverified",
+            Self::ForkParentMissing => "fork_parent_missing",
             Self::ExecutionContextUnattested => "execution_context_unattested",
         }
     }
 
-    pub const fn message(self) -> &'static str {
+    pub fn message(self) -> &'static str {
         match self {
             Self::WrapperContractRequired => recovery_message!(
                 "Managed resume refused: wrapper contract missing.\n\
@@ -573,15 +957,17 @@ impl ManagedResumeCause {
                  session.agent_config_dir in trusted global/profile config.\n\
                  Both must match the original agent and store."
             ),
-            Self::UnsupportedManagedArguments => recovery_message!(
-                "Managed resume refused: unsupported command or arguments.\n\
-                 Remove native selectors and unsupported context overrides."
-            ),
+            Self::UnsupportedManagedArguments(selector) => {
+                Self::unsupported_arguments_message(selector)
+            }
             Self::OpenCodeSchemaUnattested => recovery_message!(
                 "Managed resume refused: OpenCode schema cannot be attested.\n\
                  Restore a verified release/build and its original database."
             ),
             Self::PiTranscriptBindingRequired => transcript_recovery_message!("Pi"),
+            Self::PiPinnedForkUnsupported => {
+                "Pi fork needs a host pi on PATH that supports --fork and --session-id"
+            }
             Self::OmpTranscriptBindingRequired => transcript_recovery_message!("OMP"),
             Self::CodexConversationUnverified => concat!(
                 "Managed resume refused: cannot verify this Codex conversation here.\n",
@@ -593,6 +979,11 @@ impl ManagedResumeCause {
                 "continue inside Codex (AoE drops this association):\n",
                 "aoe session set-session-id <session> \"\"\n",
                 "Restart, then run /resume <native-id> once Codex is idle."
+            ),
+            Self::ForkParentMissing => concat!(
+                "Managed resume refused: this fork has no conversation of its own and\n",
+                "its parent conversation is gone. Restore the parent, then retry.\n",
+                fresh_recovery_footer!()
             ),
             Self::ExecutionContextUnattested => recovery_message!(
                 "Managed resume refused: execution context cannot be attested.\n\
@@ -686,7 +1077,10 @@ mod tests {
         use ManagedResumeCause::*;
         for (value, expected) in [
             ("wrapper_contract_required", WrapperContractRequired),
-            ("unsupported_managed_arguments", UnsupportedManagedArguments),
+            (
+                "unsupported_managed_arguments",
+                UnsupportedManagedArguments(None),
+            ),
             ("opencode_schema_unattested", OpenCodeSchemaUnattested),
             (
                 "pi_transcript_binding_required",
@@ -696,7 +1090,9 @@ mod tests {
                 "omp_transcript_binding_required",
                 OmpTranscriptBindingRequired,
             ),
+            ("pi_pinned_fork_unsupported", PiPinnedForkUnsupported),
             ("codex_conversation_unverified", CodexConversationUnverified),
+            ("fork_parent_missing", ForkParentMissing),
             ("execution_context_unattested", ExecutionContextUnattested),
             ("secret-token", ExecutionContextUnattested),
             (
@@ -754,6 +1150,36 @@ mod tests {
                 ExecutionContextUnattested
             )),
         );
+        for (arguments, selector) in [
+            (&["--resume"][..], Some("--resume")),
+            (&["resume"], Some("resume")),
+            (&[], None),
+            (&["--resume", "--resume"], None),
+            (&["secret-token"], None),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                ERROR_CODE_HEADER,
+                HeaderValue::from_static("managed_resume_refused"),
+            );
+            headers.insert(
+                MANAGED_RESUME_CAUSE_HEADER,
+                HeaderValue::from_static("unsupported_managed_arguments"),
+            );
+            for argument in arguments {
+                headers.append(
+                    "aoe-managed-resume-argument",
+                    HeaderValue::from_static(argument),
+                );
+            }
+            assert_eq!(
+                ApiErrorCode::from_headers(StatusCode::CONFLICT, &headers, false),
+                Some(ApiErrorCode::ManagedResumeRefused(
+                    UnsupportedManagedArguments(selector)
+                )),
+                "{arguments:?}"
+            );
+        }
     }
 
     /// Every code; the count is checked against the enum declaration.
@@ -769,17 +1195,42 @@ mod tests {
             PluginReservedNamespace,
             PluginVersionUnpinned,
             PluginTreeHashMismatch,
+            PluginRecoveryRequired,
             PluginJobActive,
             PluginAlreadyInstalled,
+            PluginInactive,
+            PluginTerminalNotFound,
+            PluginTerminalFailed,
+            PluginLinkInvalid,
+            NoWorker,
+            UnknownCommand,
+            PluginCliUnsupported,
+            PluginCliContext,
+            PluginCliArguments,
+            PluginCliReply,
+            PluginCliTimeout,
+            PluginCliAdmissionTimeout,
+            PluginCliWorkerGone,
+            UnknownSession,
+            NoHost,
+            LocalOwnerRequired,
             AgentExtensionRefused,
             AgentExtensionBusy,
+            AttachSelectionBusy,
             LifecycleLocked,
             TrashIncomplete,
             LifecycleSuperseded,
             StaleTarget,
+            GroupMembershipChanged,
             ProfileMismatch,
             PendingTargetGone,
+            ApprovalRefused,
+            ApprovalUnverifiable,
+            ApprovalWakeFailed,
             StartFailed,
+            SandboxLoginRequired,
+            SandboxLoginUnsupported,
+            BeforeStartHookFailed,
             SandboxMigrationDeferred,
             SandboxMigrationFailed,
             PurgeFailed,
@@ -787,9 +1238,12 @@ mod tests {
             ProtocolMismatch,
             RuntimeEpochMismatch,
             ResumeFailed,
+            ResumeTargetRefused,
+            ImportRefused,
             WorkerNotReady,
             ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested),
             LaunchIndeterminate,
+            RestoredShellCollision,
             NoRevive,
             CreationTrustChanged,
             CreationCancelled,
@@ -799,9 +1253,18 @@ mod tests {
             PinSelectionRefused,
             PinNamespaceBusy,
             OutcomeUnconfirmed,
+            AcpWorkerRetirementPending,
+            CleanupInventoryUnavailable,
+            MaintenanceUnavailable,
+            CleanupPlanCapacity,
+            RenameNotApplied,
             QueueClearNotSaved,
+            QueueRemovalWithdrawn,
             WorkingDirMissing,
             BranchNotFound,
+            AttachBranchExists,
+            AttachResumeBound,
+            AttachProjectRefused,
             UnknownImage,
             AgentHooksNotApproved,
             SmartRenameSkipped,
@@ -813,6 +1276,10 @@ mod tests {
             VerifiedIdleUnavailable,
             InputLineBusy,
             AgentBlocked,
+            AgentFolderNotTrusted,
+            AgentFolderTrustRefused,
+            AgentBypassNotAccepted,
+            AgentWaiting,
             SessionArchived,
             SessionTrashed,
             DiffBaseSuperseded,
@@ -820,7 +1287,11 @@ mod tests {
             SetBaseSelectionRefused,
             AccountSwapUnavailable,
             ModelPinned,
+            SandboxRequired,
+            SandboxConfigUnreadable,
             UnknownAgent,
+            AgentUnavailable,
+            DefaultAgentUnresolved,
             ProviderPluginInactive,
             ProviderCallUndeclared,
             ProviderRequestTooLarge,
@@ -839,18 +1310,28 @@ mod tests {
             WorktreeNotManaged,
             WorktreeNameUnchanged,
             WorktreeEditConflict,
+            RenameBranchExists,
+            RenameBranchShared,
+            RenameBranchInvalid,
+            RenameBranchProtected,
+            RenameBranchNotManaged,
+            RenameBranchNotTied,
             HostOnlyAgentInSandbox,
             HostOnlyAgentWorkerStopped,
             PullReplaced,
             PullDisabled,
             InvalidSnoozeDuration,
             SessionNotFound,
+            AmbiguousSession,
+            SurfaceUnavailable,
             ProjectNotFound,
             ProfileNotFound,
             InvalidMcpToggleKey,
             McpServerUnsupported,
             McpServerNotOwned,
             McpServerNotFound,
+            McpServerExists,
+            McpChoiceNotRecorded,
             McpProjectRequired,
             McpLoginInvalid,
             McpLoginNotFound,
@@ -858,6 +1339,20 @@ mod tests {
             McpLoginRateLimited,
             McpAuthFailed,
             McpServerNoLoginNeeded,
+            ReplacedBinaryRejected,
+            ReportChanged,
+            DaemonRestartUnavailable,
+            DaemonRestartFailed,
+            SpeechNotConfigured,
+            SpeechAddressRefused,
+            SpeechSignInRefused,
+            SpeechUnreachable,
+            SpeechFailed,
+            SpeechChanged,
+            SpeechBusy,
+            DeviceCodeNeedsPassphrase,
+            DeviceCodeUnreachable,
+            DeviceCodeEnded,
         ];
         all.extend(TerminalSwitchReason::ALL.map(TerminalSwitchRefused));
         let source = include_str!("error.rs");

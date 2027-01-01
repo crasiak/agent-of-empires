@@ -793,8 +793,8 @@ fn run_locked(app: &Path, store: &Store) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) fn initialize_test(app: &Path) {
+#[cfg(any(test, debug_assertions))]
+pub fn initialize_test(app: &Path) {
     super::migration_v3::initialize_test(app);
 }
 

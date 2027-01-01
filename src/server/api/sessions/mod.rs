@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -17,10 +17,10 @@ use crate::daemon::{
     CleanupDefaults, ContextResumeAvailability, ContextResumeIndeterminateReason,
     ContextResumeUnavailableReason, CreateSessionBody, DeleteSessionBody, ListSessionsQuery,
     PendingApproval, PlanSummary, PurgeOutcome, ReclaimOwnershipBody, SessionResponse,
-    SubagentSummary, TrashSessionBody, Tristate, UpdateArchiveBody, UpdateColorBody,
-    UpdateDiffBaseBody, UpdateGroupBody, UpdateIgnoredBody, UpdateMcpAccessBody,
-    UpdateNotificationsBody, UpdatePinBody, UpdateSnoozeBody, UpdateUnreadBody,
-    WorkspaceRepoSummary,
+    SessionSuggestion, SubagentSummary, TrashSessionBody, Tristate, UpdateArchiveBody,
+    UpdateColorBody, UpdateDiffBaseBody, UpdateGroupBody, UpdateHiddenBody, UpdateIgnoredBody,
+    UpdateMcpAccessBody, UpdateNotificationsBody, UpdatePinBody, UpdateSnoozeBody,
+    UpdateUnreadBody, WorkspaceRepoSummary,
 };
 use aoe_daemon_client::ResolveAccessRequestBody;
 
@@ -35,6 +35,7 @@ use super::validate_no_shell_injection;
 use super::AppState;
 use super::{api_error, bare_not_found, session_not_found, validate_display_label};
 
+mod archive_unused;
 mod artifacts;
 mod cli_create;
 mod create;
@@ -42,11 +43,16 @@ mod delete;
 mod diff;
 mod ensure;
 mod file_edit;
+mod file_tree;
+mod import;
 mod lifecycle;
 mod list;
+mod maintenance;
 mod model;
 mod rename;
 mod research;
+mod restart_all;
+mod resume_target;
 mod search;
 mod send;
 mod surfaces;
@@ -54,30 +60,45 @@ mod tailored;
 mod update;
 mod usage;
 mod workshop;
+mod worktree_cleanup;
 
+pub(crate) use archive_unused::archive_unused;
+pub use archive_unused::archive_unused_sessions;
 pub use artifacts::*;
 pub(crate) use cli_create::{
-    default_sandbox, resolve_cli_parent, resolve_offer_tool, unknown_agent_message,
+    custom_agent_named_retired, default_sandbox, resolve_cli_parent, resolve_offer_tool,
+    unknown_agent_message,
 };
 pub use create::*;
 pub use delete::*;
 pub use diff::*;
 pub use ensure::*;
 pub use file_edit::*;
+pub use file_tree::*;
+pub(in crate::server) use import::ImportPlan;
+pub use import::{apply_session_import, launch_session_import, plan_session_import};
 pub(crate) use lifecycle::recovery_restart;
 pub use lifecycle::*;
 pub use list::*;
+pub(crate) use model::overlay_hidden;
 pub(crate) use model::session_response_from_instance;
 use model::*;
 pub use rename::*;
 pub use research::*;
+pub use restart_all::restart_all_sessions;
+pub use resume_target::set_resume_target;
+#[cfg(test)]
+pub(crate) use resume_target::set_session_id_for_test;
 pub use search::*;
 pub use send::*;
 pub use surfaces::*;
 pub use tailored::*;
+pub(crate) use update::commit_profile_update;
 pub use update::*;
 pub use usage::*;
 pub use workshop::*;
+pub(in crate::server) use worktree_cleanup::CleanupPlan;
+pub use worktree_cleanup::{apply_worktree_cleanup, plan_worktree_cleanup};
 
 /// Shell-metacharacter gate for free-form spawn fields other than
 /// `extra_args`, which goes through [`normalize_extra_args`].

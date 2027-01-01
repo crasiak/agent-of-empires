@@ -197,7 +197,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn fixtures() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ledger-run")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/ledger-run")
     }
 
     fn read_show(name: &str) -> RunShow {

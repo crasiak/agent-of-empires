@@ -6,11 +6,12 @@ use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
 
 use super::bindings::{self, ActionId};
-use super::live_send::LiveKey;
+use super::plugin_pages::{PageIntent, PageKey};
 use super::{
     live_send, DragKind, HomeView, NamespaceIntent, PendingExtensionDecision,
     PendingExtensionOffer, PermissionResponseTarget, PreviewSelection, TerminalMode, ViewMode,
 };
+use crate::plugin::ui_state::TerminalPageState;
 use crate::session::config::repo_config;
 use crate::session::config::{
     load_config, update_app_state, update_config, GroupByMode, SidebarPosition, SortOrder,
@@ -21,14 +22,15 @@ use crate::tui::dialogs::{
     builtin_commands, CommandPaletteDialog, ConfirmDialog, ContextMenuAction, ContextMenuDialog,
     DeleteDialogConfig, DialogResult, GroupDeleteOptions, GroupDeleteOptionsDialog,
     HooksInstallDialog, InfoDialog, NewSessionData, NewSessionDialog, NoAgentsAction,
-    PaletteAction, PaletteCommand, PaletteGroup, Pick, ProfilePickerAction, ProjectsDialog,
-    RenameDialog, RenameMode, RepoTrustAction, RestartDialog, Surface, TipsDialog, TipsOutcome,
-    UnifiedDeleteDialog, WorktreeNameDialog,
+    PaletteAction, PaletteCommand, PaletteGroup, Pick, PluginLinkOption, ProfilePickerAction,
+    ProjectsDialog, RenameDialog, RenameMode, RepoTrustAction, RestartDialog, SearchPage, Surface,
+    TipsDialog, TipsOutcome, UnifiedDeleteDialog, WorktreeNameDialog, JUMP_TO_SESSION,
 };
 use crate::tui::dialogs::{DashboardLaunch, ServeAction, ServeView};
 use crate::tui::diff::{DiffAction, DiffView};
 use crate::tui::highlight::HighlightFilterOutcome;
 use crate::tui::responsive;
+use crate::tui::session_state::SessionState;
 use crate::tui::settings::{SettingsAction, SettingsView};
 use crate::tui::suggestions::SuggestionsAction;
 
@@ -45,6 +47,7 @@ const DOUBLE_CLICK_THRESHOLD: std::time::Duration = std::time::Duration::from_mi
 /// resolve which one the cursor is on here instead of repeating the path checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SidebarSection {
+    Hidden,
     Trash,
     Archived,
 }
@@ -58,40 +61,14 @@ pub(super) fn web_plugin_disabled() -> bool {
 }
 
 impl HomeView {
-    /// Tools the new-session dialog and the project form offer. A runnable bundled adapter is
-    /// offered alongside the terminal agents, so a machine with none still gets
-    /// a dialog rather than the no-agents pointer, and the wizard's choice stays
-    /// selectable where native tools exist.
+    /// Tools the new-session dialog and the project form offer.
     pub(super) fn dialog_tools(&self) -> crate::tmux::AvailableTools {
-        self.dialog_tools_with_bundle(self.bundle_ready())
-    }
-
-    /// Whether the dialog offers the bundled adapter, by the rule the web form
-    /// uses. The readiness itself comes from the detection worker: probing node
-    /// here would spawn a process on the UI thread every time the dialog opens.
-    fn bundle_ready(&self) -> bool {
-        let config = load_config().ok().flatten().unwrap_or_default();
-        crate::acp::quickstart::bundled_offered(
-            &config,
-            &crate::acp::agent_policy::AgentPolicy::load(),
-            || self.bundled_ready,
-        )
-    }
-
-    pub(super) fn dialog_tools_with_bundle(
-        &self,
-        bundle_ready: bool,
-    ) -> crate::tmux::AvailableTools {
-        if !bundle_ready {
-            return self.available_tools.clone();
-        }
-        self.available_tools
-            .with_tool(crate::acp::quickstart::BUNDLED_AGENT)
+        self.available_tools.clone()
     }
 }
 
-/// Whether two list rows name the same session, group or Suggested row.
-fn same_row(a: &Item, b: &Item) -> bool {
+/// Whether two list rows name the same session, group, plugin page or Suggested row.
+pub(super) fn same_row(a: &Item, b: &Item) -> bool {
     match (a, b) {
         (Item::Session { id: a, .. }, Item::Session { id: b, .. }) => a == b,
         (
@@ -107,6 +84,9 @@ fn same_row(a: &Item, b: &Item) -> bool {
             },
         ) => a == b && a_profile == b_profile,
         (Item::Suggested { .. }, Item::Suggested { .. }) => true,
+        (Item::PluginPage { page: a, .. }, Item::PluginPage { page: b, .. }) => {
+            a.plugin_id == b.plugin_id && a.id == b.id
+        }
         _ => false,
     }
 }
@@ -187,7 +167,7 @@ fn split_bracketed_paste(text: &str) -> Vec<live_send::TmuxKey> {
 /// The visible part of the pane that receives input, and how many of its rows are
 /// clipped above the preview, so a cell maps to the pane row actually painted there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PaneSlice {
+pub(super) struct PaneSlice {
     visible: ratatui::layout::Rect,
     clipped_rows: u16,
 }
@@ -210,7 +190,7 @@ impl PaneSlice {
 /// rect would report a column past its right edge as though the pane were window-wide.
 /// A pointer outside pane 0 is dropped rather than clamped, which would synthesise a
 /// click on its border.
-fn mouse_target(
+pub(super) fn mouse_target(
     cursor: &crate::tmux::PaneCursor,
     view: super::PreviewTextView,
     col: u16,
@@ -428,6 +408,15 @@ fn slice_line_columns(line: &ratatui::text::Line, from: u16, to_excl: u16, width
 }
 
 const PAGE_STEP: u16 = 10;
+
+pub(super) fn reply_error_dialog(error: &anyhow::Error) -> InfoDialog {
+    let title = if error.is::<crate::plugin::agent_integration::ReplyNotWoken>() {
+        "Agent Not Woken"
+    } else {
+        "Response Not Sent"
+    };
+    InfoDialog::new(title, &error.to_string())
+}
 
 impl HomeView {
     pub(in crate::tui) fn selected_is_trashed(&self) -> bool {
@@ -674,6 +663,7 @@ impl HomeView {
         self.pending_permission_response = None;
         self.restart_dialog = None;
         self.tool_picker_dialog = None;
+        self.plugin_link_picker_dialog = None;
         if self
             .rename_dialog
             .as_ref()
@@ -822,9 +812,6 @@ impl HomeView {
                 self.preview_scroll_offset = 0;
                 self.tool_preview_cache = super::PreviewCache::default();
             }
-            if let Some(action) = self.maybe_auto_start_live_send() {
-                return Some(action);
-            }
             if let Some(id) = self.selected_session.clone() {
                 if let Err(error) = self.prepare_native_attachment(
                     &id,
@@ -899,9 +886,8 @@ impl HomeView {
     /// Handle a left-click on the sidebar collapse/expand affordances: the button on the
     /// expanded list's top-right border, or anywhere in the collapsed strip. True when the
     /// click toggled one, so the caller stops before the row-click path. The button sits
-    /// inside `list_area`, so this MUST run before `hit_list` or the click falls through
-    /// to `handle_empty_list_click` and opens a new session. No-op while a non-live
-    /// overlay is open, so the sidebar can't toggle behind a modal.
+    /// inside `list_area`, so this MUST run before `hit_list`. No-op while a non-live overlay
+    /// is open, so the sidebar can't toggle behind a modal.
     pub fn handle_sidebar_collapse_click(&mut self, col: u16, row: u16) -> bool {
         if self.has_non_live_send_overlay() {
             return false;
@@ -995,14 +981,18 @@ impl HomeView {
     /// Open the web dashboard in the browser. The flash never names the URL, which can
     /// carry the token.
     pub(super) fn open_web_dashboard(&mut self) {
-        let Some(url) = self.web_dashboard_link().map(str::to_owned) else {
-            return;
-        };
-        let status = match crate::util::open_url::open_url(&url) {
-            Ok(()) => "opened the web dashboard".to_owned(),
+        if let Some(url) = self.web_dashboard_link().map(str::to_owned) {
+            self.open_dashboard_url(&url, "the web dashboard");
+        }
+    }
+
+    /// `what` names it in the flash, which must not show the URL.
+    pub(super) fn open_dashboard_url(&mut self, url: &str, what: &str) {
+        let status = match crate::util::open_url::open_url(url) {
+            Ok(()) => format!("opened {what}"),
             Err(e) => {
-                crate::tui::clipboard::copy_to_clipboard(&url);
-                format!("{e}; copied the web dashboard link")
+                crate::tui::clipboard::copy_to_clipboard(url);
+                format!("{e}; copied the link to {what}")
             }
         };
         self.flash_status(status);
@@ -1034,19 +1024,19 @@ impl HomeView {
         let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
         self.match_tool_hotkey(&key).is_some()
             || bindings::binds_chord_in_any_context(&key, self.strict_hotkeys)
-            || bindings::resolve_action(&key, self.strict_hotkeys, &self.bindings_ctx(false))
-                .is_some()
+            || bindings::resolve(&key, self.strict_hotkeys, &self.bindings_ctx(false)).is_some()
+            || self.plugin_command_for_key(&key).is_some()
     }
 
-    /// Click on the usage-count line's `+ share` or `- no`, answering it like the key.
-    pub fn handle_telemetry_ask_click(&mut self, col: u16, row: u16) -> bool {
+    /// Click on one of the question line's answers, the same as its key.
+    pub fn handle_home_ask_click(&mut self, col: u16, row: u16) -> bool {
         if self.has_non_live_send_overlay() {
             return false;
         }
-        let Some(opt_in) = crate::tui::dialogs::hit(&self.telemetry_ask_targets, col, row) else {
+        let Some(yes) = crate::tui::dialogs::hit(&self.home_ask_targets, col, row) else {
             return false;
         };
-        self.answer_telemetry_ask(opt_in);
+        self.answer_home_ask(yes);
         true
     }
 
@@ -1548,6 +1538,20 @@ impl HomeView {
                 }
                 None
             }
+            "archive_unused" => {
+                if let Err(e) = self.archive_unused() {
+                    tracing::warn!(target: "tui.input", "unused sessions not archived: {e:#}");
+                    self.info_dialog = Some(InfoDialog::new(
+                        "Could Not Archive Sessions",
+                        "Nothing was archived, because AoE is reconnecting or still working on another change. Wait a moment, then try again.",
+                    ));
+                }
+                None
+            }
+            "stop_marking_unused" => {
+                self.save_unused_setting(crate::session::config::UnusedSessions::Off);
+                None
+            }
             "approve_suggestion_hooks" => {
                 self.suggestions_feed.approve_held_trust();
                 None
@@ -1635,6 +1639,13 @@ impl HomeView {
                         "Legacy Tool Adoption Failed",
                         &error.to_string(),
                     ));
+                }
+                None
+            }
+            "restart_plugin_view" => {
+                if let Some(page) = self.pending_page_restart.take() {
+                    self.exit_live_send_if_active();
+                    self.open_plugin_view(&page, PageIntent::Live, true, None);
                 }
                 None
             }
@@ -2012,6 +2023,9 @@ impl HomeView {
             }
             return true;
         }
+        if self.new_dialog.is_some() && self.handle_info_dialog_click(col, row) {
+            return true;
+        }
         if let Some(dialog) = &mut self.new_dialog {
             if let Some(result) = dialog.handle_click(col, row) {
                 self.pending_dialog_click_action = self.apply_new_dialog_result(result);
@@ -2089,10 +2103,7 @@ impl HomeView {
             let _ = view.handle_click(col, row);
             return true;
         }
-        if let Some(dialog) = &self.info_dialog {
-            if let Some(DialogResult::Cancel) = dialog.handle_click(col, row) {
-                self.dismiss_info_dialog();
-            }
+        if self.handle_info_dialog_click(col, row) {
             return true;
         }
         if let Some(view) = &mut self.connections_view {
@@ -2167,6 +2178,17 @@ impl HomeView {
                     self.tool_picker_dialog = None;
                     self.pending_dialog_click_action = self.activate_tool(tool_name, false);
                 }
+            }
+            return true;
+        }
+        if let Some(picker) = &mut self.plugin_link_picker_dialog {
+            let result = picker.handle_click(col, row);
+            match result {
+                DialogResult::Continue => {}
+                DialogResult::Cancel => {
+                    self.plugin_link_picker_dialog = None;
+                }
+                DialogResult::Submit(idx) => self.submit_plugin_link(idx),
             }
             return true;
         }
@@ -2378,6 +2400,16 @@ impl HomeView {
         }
     }
 
+    fn handle_info_dialog_click(&mut self, col: u16, row: u16) -> bool {
+        let Some(dialog) = &self.info_dialog else {
+            return false;
+        };
+        if let Some(DialogResult::Cancel) = dialog.handle_click(col, row) {
+            self.dismiss_info_dialog();
+        }
+        true
+    }
+
     /// Act on a new-session dialog result, from a key or a click.
     fn apply_new_dialog_result(&mut self, result: DialogResult<NewSessionData>) -> Option<Action> {
         match result {
@@ -2405,12 +2437,11 @@ impl HomeView {
             // The creation already continues once the sent answer is saved.
             DialogResult::Submit(_) if self.pending_extension_decision.is_some() => None,
             DialogResult::Submit(data) => {
+                if self.refuse_missing_creation_profile(&data.profile) {
+                    return None;
+                }
                 // Check if the tool uses hooks and user hasn't acknowledged yet
-                let tool_name = if data.tool.is_empty() {
-                    "claude".to_string()
-                } else {
-                    data.tool.clone()
-                };
+                let tool_name = self.tool_or_default(&data.tool, &data.profile);
 
                 let resolved_config = crate::session::host_hook_disclosure_config_with_repo(
                     &data.profile,
@@ -2487,6 +2518,7 @@ impl HomeView {
         // coords, so once the user does anything else the cells underneath can change and
         // it would point at unrelated content. Covers the live-send branch below too.
         self.clear_preview_selection();
+        self.end_hover_preview();
         self.enforce_trash_read_only();
         if super::bindings::is_launcher_shortcut(&key)
             && (self.tailored_window.is_some() || !self.has_non_live_send_overlay())
@@ -2976,6 +3008,21 @@ impl HomeView {
             }
         }
 
+        if let Some(picker) = &mut self.plugin_link_picker_dialog {
+            let result = picker.handle_key(key);
+            match result {
+                DialogResult::Continue => return None,
+                DialogResult::Cancel => {
+                    self.plugin_link_picker_dialog = None;
+                    return None;
+                }
+                DialogResult::Submit(idx) => {
+                    self.submit_plugin_link(idx);
+                    return None;
+                }
+            }
+        }
+
         if self.confirm_dialog.is_none() {
             if let Some(dialog) = &mut self.snooze_duration_dialog {
                 match dialog.handle_key(key) {
@@ -3434,6 +3481,13 @@ impl HomeView {
                         } else {
                             Some(name)
                         };
+                        if profile
+                            .as_deref()
+                            .is_some_and(|name| self.session_feed.applied_profile_missing(name))
+                        {
+                            self.show_profile_picker();
+                            return None;
+                        }
                         if let Err(e) = self.switch_profile(profile) {
                             tracing::error!(target: "tui.input", "Failed to switch profile: {}", e);
                         }
@@ -3531,8 +3585,7 @@ impl HomeView {
                             if let Err(error) = crate::plugin::agent_integration::respond(
                                 instance, &snapshot, response,
                             ) {
-                                self.info_dialog =
-                                    Some(InfoDialog::new("Response Not Sent", &error.to_string()));
+                                self.info_dialog = Some(reply_error_dialog(&error));
                             }
                         } else {
                             self.info_dialog = Some(InfoDialog::new(
@@ -3575,28 +3628,27 @@ impl HomeView {
                                 session_id,
                                 snapshot,
                             } => {
-                                let Some(instance) = self.get_instance(&session_id) else {
+                                if self.get_instance(&session_id).is_none() {
                                     self.info_dialog = Some(InfoDialog::new(
                                         "Response Not Sent",
                                         "The session is no longer available. The response was not sent.",
                                     ));
                                     return None;
-                                };
-                                let response = aoe_plugin_api::agent_integration::AgentIntegrationResponse::Approval {
-                                    choice: match choice {
-                                        crate::tui::dialogs::PermissionResponseChoice::Allow => aoe_plugin_api::agent_integration::IntegrationApprovalChoice::Allow,
-                                        crate::tui::dialogs::PermissionResponseChoice::AllowAlways => aoe_plugin_api::agent_integration::IntegrationApprovalChoice::AllowAlways,
-                                        crate::tui::dialogs::PermissionResponseChoice::Deny => aoe_plugin_api::agent_integration::IntegrationApprovalChoice::Deny,
-                                    },
-                                };
-                                if let Err(error) = crate::plugin::agent_integration::respond(
-                                    instance, &snapshot, response,
-                                ) {
+                                }
+                                let Some(prompt) = snapshot.prompt.as_ref() else {
                                     self.info_dialog = Some(InfoDialog::new(
                                         "Response Not Sent",
-                                        &error.to_string(),
+                                        "The provider no longer has a pending prompt. The response was not sent.",
                                     ));
-                                }
+                                    return None;
+                                };
+                                // The Daemon owns the reply: it publishes this prompt under a
+                                // nonce and writes the plugin's reply file itself, so the
+                                // snapshot only had to draw the dialog.
+                                let nonce = crate::plugin::agent_integration::prompt_nonce(
+                                    &snapshot, prompt,
+                                );
+                                self.resolve_structured_approval(session_id, nonce, choice);
                             }
                         }
                     }
@@ -3740,22 +3792,11 @@ impl HomeView {
 
         // Registry-driven action keys.
         let ctx = self.bindings_ctx(false);
-        match bindings::resolve_action(&key, self.strict_hotkeys, &ctx) {
-            Some(bindings::ResolvedAction::Core(id)) => return self.run_action(id, update_info),
-            Some(bindings::ResolvedAction::Plugin(action)) => {
-                // Tier 0 has no plugin executor; the binding resolves and is
-                // inspectable, but running it waits for the runtime host (#2095).
-                self.info_dialog = Some(InfoDialog::sized_to_fit(
-                    "Plugin action",
-                    &format!(
-                        "{} is a plugin action. Running plugin actions needs the plugin runtime, \
-                         which is not available yet.",
-                        action.canonical()
-                    ),
-                ));
-                return None;
-            }
-            None => {}
+        if let Some(id) = bindings::resolve(&key, self.strict_hotkeys, &ctx) {
+            return self.run_action(id, update_info);
+        }
+        if let Some(fqid) = self.plugin_command_for_key(&key) {
+            return self.run_plugin_command_from_keybind(&fqid);
         }
 
         // Navigation / structural keys: identical in both modes, never relocate.
@@ -3805,14 +3846,13 @@ impl HomeView {
             // After the registry, so a user binding on `+` or `-` still wins. Only a
             // question on screen takes an answer.
             KeyCode::Char(c @ ('+' | '-'))
-                if self.telemetry_ask
-                    && !self.telemetry_ask_targets.is_empty()
+                if !self.home_ask_targets.is_empty()
                     && !self.home_takes_char(c)
                     && !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                self.answer_telemetry_ask(c == '+');
+                self.answer_home_ask(c == '+');
             }
             // After the registry, so a user binding on `.` still wins. Only a line on
             // screen takes the key.
@@ -3992,7 +4032,7 @@ impl HomeView {
         match id {
             ActionId::Quit => return Some(Action::Quit),
             ActionId::Activate => {
-                if self.focus_suggestions_pane() {
+                if self.focus_suggestions_pane() || self.activate_plugin_page(PageIntent::Live) {
                     return None;
                 }
                 if self.selected_session.is_some() {
@@ -4003,21 +4043,19 @@ impl HomeView {
                 }
             }
             ActionId::ActivateAlt => {
-                if self.focus_suggestions_pane() {
+                if self.focus_suggestions_pane() || self.activate_plugin_page(PageIntent::Attach) {
                     return None;
                 }
-                let live_key = self.selected_session.as_deref().map(|id| self.live_key(id));
-                // Neither meaning has a pane to reach in a structured view, so the press
-                // takes the session's native view through the same activation as
-                // `Activate`: that dismisses System Health, which would otherwise leave the
-                // composer it focuses behind a panel the next key cannot reach.
-                if live_key == Some(None) {
+                // A structured view has no pane to attach, so the press opens it the way
+                // `Activate` does, which also dismisses System Health over its composer.
+                if self
+                    .selected_session
+                    .as_deref()
+                    .is_some_and(|id| self.structured_view_selected(id))
+                {
                     return self.activate_selected_session();
                 }
-                if live_key == Some(Some(LiveKey::Enter)) {
-                    return self.tab_attach_action();
-                }
-                return self.start_live_send();
+                return self.tab_attach_action();
             }
             ActionId::ResolveIndeterminate => {
                 if self.pending_indeterminate_queue.is_empty()
@@ -4082,11 +4120,6 @@ impl HomeView {
                     ViewMode::Structured => ViewMode::Terminal,
                     ViewMode::Terminal | ViewMode::Tool(_) => ViewMode::Structured,
                 };
-                if matches!(self.view_mode, ViewMode::Terminal) {
-                    if let Some(action) = self.maybe_auto_start_live_send() {
-                        return Some(action);
-                    }
-                }
             }
             ActionId::ToggleMark => self.toggle_mark_at_cursor(),
             ActionId::ExtendMarkUp => self.extend_marks(-1),
@@ -4177,6 +4210,10 @@ impl HomeView {
                     self.info_dialog = Some(InfoDialog::new("Snooze not changed", &e.to_string()));
                 }
             }
+            ActionId::ToggleHidden => match self.hide_target_at_cursor() {
+                Some(target) => self.change_hidden(target),
+                None => self.flash_status("Only sessions and groups can be hidden"),
+            },
             ActionId::ToggleUnread => {
                 if let Err(e) = self.toggle_unread_at_cursor() {
                     self.info_dialog = Some(InfoDialog::new("Unread not changed", &e.to_string()));
@@ -4235,6 +4272,9 @@ impl HomeView {
     }
 
     fn open_new_from_selection(&mut self) {
+        if self.pick_profile_if_missing() {
+            return;
+        }
         if self.creating_stub_id.is_some() {
             self.info_dialog = Some(InfoDialog::new(
                 "Please Wait",
@@ -4325,7 +4365,8 @@ impl HomeView {
 
     /// Whether the session `id` can be forked, so the context menu shows "Fork session"
     /// only when the palette action would succeed: a structured parent needs an agent
-    /// advertising the ACP fork capability, a terminal parent a forkable terminal agent.
+    /// advertising the ACP fork capability, which in a sandbox must also name its conversation
+    /// file, and a terminal parent a forkable terminal agent.
     /// The captured-conversation precondition is deliberately not checked, so the row
     /// still shows for a not-yet-started session and the action explains "nothing to fork
     /// yet", as other rows do.
@@ -4339,21 +4380,16 @@ impl HomeView {
                 inst.repo_config_path(),
                 &inst.tool,
                 inst.agent_name.as_deref(),
-            )
+            ) && (!inst.is_sandboxed()
+                || crate::session::fork::sandbox_fork_refusal_in(
+                    &inst.source_profile,
+                    inst.repo_config_path(),
+                    &inst.tool,
+                    inst.agent_name.as_deref(),
+                )
+                .is_none())
         } else {
-            let sandboxed = inst.is_sandboxed();
-            inst.fork_parent_ref().ok().flatten().is_some_and(|parent| {
-                let agent = match parent {
-                    crate::session::fork::ForkParentRef::Unattributed { agent, .. } => Some(agent),
-                    _ => parent
-                        .binding()
-                        .and_then(|binding| binding.execution.as_ref())
-                        .map(|execution| execution.agent.as_str()),
-                };
-                agent.is_some_and(|agent| {
-                    crate::session::fork::terminal_agent_can_fork_in(agent, sandboxed)
-                })
-            })
+            crate::session::fork::terminal_session_can_fork(inst)
         }
     }
 
@@ -4387,7 +4423,7 @@ impl HomeView {
 
     /// Confirm before flipping the selected session's view: enabling structured view
     /// destroys the tmux scrollback, and disabling destroys the ACP transcript unless the
-    /// pairing is CLI-resumable (claude), where the conversation continues via `--resume`
+    /// pairing is CLI-resumable, where the conversation continues via `--resume`
     /// and the copy says so (#2252). The id is stashed because `ConfirmDialog` carries
     /// only an action string.
     pub(super) fn prompt_switch_view_for_selected(&mut self) {
@@ -4398,9 +4434,15 @@ impl HomeView {
             return;
         };
         // Mirrors the backend gate (agents::acp_transcript_cli_resumable). See #2252.
-        let keeps_context = self
-            .get_instance(&id)
-            .is_some_and(|inst| inst.acp_transcript_cli_resumable(&inst.effective_acp_agent()));
+        let keeps_context = self.get_instance(&id).is_some_and(|inst| {
+            let registry = crate::acp::AgentRegistry::with_defaults();
+            let agent = inst.effective_acp_agent();
+            if to_structured {
+                inst.acp_transcript_cli_resumable(&registry, &agent)
+            } else {
+                inst.terminal_resumes_acp_transcript(&registry, &agent)
+            }
+        });
         let (title, body) = if to_structured && keeps_context {
             (
                 "Switch to structured view",
@@ -4458,11 +4500,56 @@ impl HomeView {
         }
     }
 
+    /// Leave live mode, and drop an entry into it that is still being prepared: it would
+    /// arrive after the click that left.
+    pub(super) fn leave_live(&mut self) -> bool {
+        let entering = self.entering_live();
+        if entering {
+            self.cancel_native_attachment();
+        }
+        let live = self.live_send.is_some();
+        self.exit_live_send_if_active();
+        live || entering
+    }
+
+    /// Whether a pane is being prepared for live mode.
+    pub(super) fn entering_live(&self) -> bool {
+        self.pending_native_attachment
+            .as_ref()
+            .is_some_and(|pending| {
+                use super::panes::PaneIntent;
+                matches!(
+                    pending.intent,
+                    PaneIntent::LiveSend(_) | PaneIntent::Focus(_)
+                )
+            })
+            || self
+                .pending_plugin_page
+                .as_ref()
+                .is_some_and(|pending| pending.intent != PageIntent::Attach)
+    }
+
+    /// A left press away from the live preview leaves live mode. The divider only resizes,
+    /// and [`Self::handle_click`] decides for the rows.
+    pub fn leave_live_on_click_away(&mut self, col: u16, row: u16) -> bool {
+        if self.has_non_live_send_overlay()
+            || self.preview_outer_area.contains(Position::from((col, row)))
+            || self.hit_divider(col, row)
+            || self.resolve_row_to_index(col, row).is_some()
+        {
+            return false;
+        }
+        self.leave_live()
+    }
+
     /// Open the new-session dialog seeded as a fork of the selection: the fork resumes
     /// the parent's captured conversation under a fresh session id, inheriting its repo
     /// path and group like "new from selection". Refuses with an info dialog when the
     /// agent can't fork or nothing is captured yet.
     pub(super) fn open_fork_from_selection(&mut self) {
+        if self.pick_profile_if_missing() {
+            return;
+        }
         if self.creating_stub_id.is_some() {
             self.info_dialog = Some(InfoDialog::new(
                 "Please Wait",
@@ -4504,6 +4591,19 @@ impl HomeView {
         let parent_acp_session_id = parent.acp_session_id.clone();
         let parent_profile = parent.effective_profile();
         let parent_sandboxed = parent.is_sandboxed();
+        let keeps_sandbox = parent_sandboxed
+            && (parent_is_structured
+                || crate::session::fork::named_conversation_execution(parent).is_some());
+        let sandbox_refusal = (parent_is_structured && parent_sandboxed)
+            .then(|| {
+                crate::session::fork::sandbox_fork_refusal_in(
+                    &parent.source_profile,
+                    parent.repo_config_path(),
+                    &tool,
+                    parent.agent_name.as_deref(),
+                )
+            })
+            .flatten();
 
         let seed = if parent_is_structured {
             // A structured parent forks via the ACP `session/fork` handshake rather than
@@ -4523,6 +4623,10 @@ impl HomeView {
                     ));
                 return;
             }
+            if let Some(reason) = sandbox_refusal {
+                self.info_dialog = Some(InfoDialog::new("Fork not supported", reason));
+                return;
+            }
             // Kept local to the structured path: an ACP parent never reaches
             // `terminal_fork_seed`, so no `ForkDenied` describes it. Named as
             // ACP so it cannot read as the terminal preallocated refusal.
@@ -4535,12 +4639,13 @@ impl HomeView {
             };
             crate::session::ForkSeed::Structured {
                 parent_acp_session_id: acp_id,
+                source_store: None,
             }
         } else {
             let child_id = crate::session::capture::generate_session_uuid();
             let seed = match parent_ref {
                 Ok(parent_ref) => {
-                    crate::session::fork::terminal_fork_seed(parent_ref, child_id, parent_sandboxed)
+                    crate::session::fork::terminal_fork_seed(parent_ref, child_id, parent)
                 }
                 Err(error) => {
                     self.info_dialog = Some(InfoDialog::new("Fork not supported", &error));
@@ -4553,6 +4658,7 @@ impl HomeView {
                     let dialog_title = match denied {
                         crate::session::ForkDenied::AgentCannotFork { .. }
                         | crate::session::ForkDenied::ChildNotCapturable { .. }
+                        | crate::session::ForkDenied::ForksOnlyInSandbox { .. }
                         | crate::session::ForkDenied::SandboxedParent { .. } => {
                             "Fork not supported"
                         }
@@ -4598,6 +4704,9 @@ impl HomeView {
         // than the configured default; otherwise a Codex parent would land on claude.
         dialog.set_tool(&tool);
         dialog.set_fork_from(seed);
+        if keeps_sandbox {
+            dialog.keep_fork_sandboxed();
+        }
         dialog.focus_title();
         self.new_dialog = Some(dialog);
     }
@@ -4860,22 +4969,13 @@ impl HomeView {
             return;
         }
 
-        match DiffView::new_for_session(
+        self.diff_view = Some(DiffView::new_for_session(
             repo_path,
             Some(session_id_owned),
             profile,
             base_override,
             worktree_base,
-        ) {
-            Ok(view) => self.diff_view = Some(view),
-            Err(e) => {
-                tracing::error!(target: "tui.input", "Failed to open diff view: {}", e);
-                self.info_dialog = Some(InfoDialog::new(
-                    "Error",
-                    &format!("Failed to open diff view: {}", e),
-                ));
-            }
-        }
+        ));
     }
 
     /// Ask the daemon to auto-name the selected canonical session.
@@ -5056,6 +5156,9 @@ impl HomeView {
         crate::tui::telemetry::report_feature_use(
             crate::telemetry::feature_use::FeatureUse::CommandPalette,
         );
+        // Preserve the session selected when the palette opened so a later feed
+        // update cannot retarget a plugin command.
+        self.command_palette_target_session = self.selected_session.clone();
         let mut entries: Vec<PaletteCommand> = builtin_commands(self.strict_hotkeys);
         if self.selected_session.is_some() {
             entries.push(PaletteCommand {
@@ -5065,6 +5168,7 @@ impl HomeView {
                 keywords: vec!["away", "afk"],
                 hotkey: String::new(),
                 payload: PaletteAction::AfkControl,
+                state: None,
             });
         }
 
@@ -5075,6 +5179,7 @@ impl HomeView {
             keywords: vec!["away", "afk", "fleet", "profiles", "return", "review"],
             hotkey: String::new(),
             payload: PaletteAction::AfkOverview,
+            state: None,
         });
         entries.push(PaletteCommand {
             id: "afk-batch",
@@ -5083,6 +5188,7 @@ impl HomeView {
             keywords: vec!["away", "afk", "batch", "preview", "apply"],
             hotkey: String::new(),
             payload: PaletteAction::AfkBatch,
+            state: None,
         });
 
         // Quit lives in the registry but is excluded from `builtin_commands` (no palette
@@ -5094,6 +5200,7 @@ impl HomeView {
             group: PaletteGroup::Settings,
             keywords: vec!["exit", "close"],
             hotkey: bindings::label(ActionId::Quit, self.strict_hotkeys),
+            state: None,
             payload: PaletteAction::Invoke(ActionId::Quit),
         });
 
@@ -5102,39 +5209,43 @@ impl HomeView {
             entries.retain(|entry| entry.id != login);
         }
 
+        if self.home_terminal().is_some() {
+            let command = PaletteCommand {
+                id: "home-terminal",
+                title: "Terminal: a shell on this computer".to_string(),
+                group: PaletteGroup::Actions,
+                keywords: vec!["shell", "home", "host"],
+                hotkey: String::new(),
+                state: None,
+                payload: PaletteAction::OpenHomeTerminal,
+            };
+            // Equal matches keep this order, so "terminal" finds it before the paired one.
+            let paired = bindings::palette_id(ActionId::AttachTerminal);
+            let at = entries.iter().position(|entry| entry.id == paired);
+            entries.insert(at.unwrap_or(entries.len()), command);
+        }
+
         // Dynamic session/group entries, one per flat_items row, so the user can
-        // fuzzy-search and jump to it. In-flight sessions are tagged in the title so it is
-        // clear that Stop/Delete will be a no-op for them.
+        // fuzzy-search and jump to it. The state's word finds a session too.
         for item in &self.flat_items {
             match item {
                 Item::Session { id, .. } => {
                     let Some(inst) = self.get_instance(id) else {
                         continue;
                     };
-                    let status_tag = if inst.is_shown_dormant() {
-                        " [dormant]"
-                    } else {
-                        match inst.status {
-                            Status::Creating => " [creating]",
-                            Status::Deleting => " [deleting]",
-                            Status::Stopped => " [stopped]",
-                            _ => "",
-                        }
-                    };
+                    let state = SessionState::of(inst, self.idle_decay_window);
                     let title = if inst.group_path.is_empty() {
-                        format!("Jump to session: {}{}", inst.title, status_tag)
+                        format!("{JUMP_TO_SESSION}{}", inst.title)
                     } else {
-                        format!(
-                            "Jump to session: {} ({}){}",
-                            inst.title, inst.group_path, status_tag
-                        )
+                        format!("{JUMP_TO_SESSION}{} ({})", inst.title, inst.group_path)
                     };
                     entries.push(PaletteCommand {
                         id: "jump-session",
                         title,
                         group: PaletteGroup::Sessions,
-                        keywords: vec!["session", "jump", "select"],
+                        keywords: vec!["session", "jump", "select", state.text],
                         hotkey: String::new(),
+                        state: Some(state),
                         payload: PaletteAction::JumpToSession(id.clone()),
                     });
                 }
@@ -5150,6 +5261,7 @@ impl HomeView {
                     // codebase disarms.
                     if crate::session::is_within_archived_section(path)
                         || crate::session::is_within_trash_section(path)
+                        || crate::session::is_hidden_section_path(path)
                     {
                         continue;
                     }
@@ -5168,6 +5280,7 @@ impl HomeView {
                         group: PaletteGroup::Groups,
                         keywords: vec!["group", "jump"],
                         hotkey: String::new(),
+                        state: None,
                         payload: PaletteAction::JumpToGroup {
                             path: path.clone(),
                             profile: profile.clone(),
@@ -5175,9 +5288,10 @@ impl HomeView {
                         },
                     });
                 }
-                Item::Suggested { .. } => {}
+                Item::Suggested { .. } | Item::PluginPage { .. } => {}
             }
         }
+        entries.extend(self.selected_session_source_commands());
 
         // Tool session entries, sorted by name for stable palette ordering
         // (matches the tool picker dialog's alphabetical order).
@@ -5200,7 +5314,46 @@ impl HomeView {
                 group: PaletteGroup::Actions,
                 keywords: vec!["tool", "session"],
                 hotkey: String::new(),
+                state: None,
                 payload: PaletteAction::ToolSession(name.clone()),
+            });
+        }
+
+        // Same-title plugin commands (from different plugins, or with different
+        // dot-joined qualified ids) are indistinguishable unless their identifier
+        // is shown. Count titles first so only ambiguous ones get disambiguated.
+        let title_counts: std::collections::HashMap<&str, usize> = self
+            .plugin_ui
+            .commands
+            .iter()
+            .fold(std::collections::HashMap::new(), |mut acc, command| {
+                *acc.entry(command.title.as_str()).or_insert(0) += 1;
+                acc
+            });
+
+        for (index, command) in self.plugin_ui.commands.iter().enumerate() {
+            let title = match (
+                command.title.is_empty(),
+                title_counts
+                    .get(command.title.as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    > 1,
+            ) {
+                (true, _) => command.fqid.clone(),
+                (false, true) => format!("{} ({})", command.title, command.fqid),
+                (false, false) => command.title.clone(),
+            };
+            entries.push(PaletteCommand {
+                id: "plugin-command",
+                title,
+                group: PaletteGroup::Actions,
+                keywords: vec!["plugin"],
+                hotkey: self.plugin_shortcut_label(index),
+                state: None,
+                payload: PaletteAction::PluginCommand {
+                    fqid: command.fqid.clone(),
+                },
             });
         }
 
@@ -5211,11 +5364,44 @@ impl HomeView {
                 group: PaletteGroup::Actions,
                 keywords: vec!["web", "dashboard", "browser", "serve"],
                 hotkey: String::new(),
+                state: None,
                 payload: PaletteAction::OpenWebDashboard,
             });
         }
 
         self.command_palette = Some(CommandPaletteDialog::new(entries));
+        self.update_palette_pages();
+    }
+
+    /// Tell the palette which pages can be searched now. True when that changed.
+    pub(super) fn update_palette_pages(&mut self) -> bool {
+        let Some(palette) = &mut self.command_palette else {
+            return false;
+        };
+        let snapshot = &self.plugin_ui.snapshot;
+        let pages = (snapshot.pages.iter())
+            .filter(|page| page.search && !page.hidden)
+            .map(|page| SearchPage {
+                plugin_id: page.plugin_id.clone(),
+                id: page.id.clone(),
+                title: page.title.clone(),
+                worker: page.search_worker.clone(),
+            })
+            .collect();
+        palette.set_search_pages(pages)
+    }
+
+    /// Ask the plugins once the typing pauses, and show what they answered. True when the palette
+    /// changed.
+    pub fn tick_palette_search(&mut self, now: std::time::Instant) -> bool {
+        let Some(palette) = &mut self.command_palette else {
+            return false;
+        };
+        if let Some(query) = palette.take_due_search(now) {
+            let answers = (self.session_feed).search_plugin_pages(palette.search_pages(), &query);
+            palette.await_answers(answers);
+        }
+        palette.apply_answers()
     }
 
     /// Apply a palette pick: `Key` re-enters the action dispatch with the synthesized
@@ -5295,12 +5481,237 @@ impl HomeView {
                 self.open_link(&url);
                 None
             }
+            PaletteAction::OpenPluginLink { plugin_id, url } => {
+                if self.source_link_is_current(&url, Some(&plugin_id)) {
+                    self.open_record_link(&url);
+                } else {
+                    self.flash_status("That link is no longer available");
+                }
+                None
+            }
             PaletteAction::OpenWebDashboard => {
                 self.open_web_dashboard();
                 None
             }
+            PaletteAction::OpenHomeTerminal => {
+                self.open_home_terminal();
+                None
+            }
+            PaletteAction::OpenPageLink { page, link } => {
+                self.open_page_link(&page, &link);
+                None
+            }
+            PaletteAction::PluginCommand { fqid, .. } => {
+                self.run_plugin_command_from_palette(&fqid)
+            }
             PaletteAction::Cheat(message) => Some(Action::SetTransientStatus(message)),
         }
+    }
+
+    fn plugin_command_for_key(&self, key: &KeyEvent) -> Option<String> {
+        self.plugin_ui
+            .commands
+            .iter()
+            .enumerate()
+            .find(|(index, command)| {
+                command.keybinds.iter().any(|keybind| {
+                    self.plugin_keybind_reaches(*index, keybind)
+                        && bindings::keybind_matches(keybind, key)
+                })
+            })
+            .map(|(_, command)| command.fqid.clone())
+    }
+
+    /// Whether `key_str` can run the command at `index` on Home: it parses, and
+    /// no tool hotkey, core binding, app-level Quit, navigation key or earlier
+    /// plugin command claims the same chord first.
+    fn plugin_keybind_reaches(&self, index: usize, key_str: &str) -> bool {
+        let Some(chord) = bindings::parse_chord(key_str) else {
+            return false;
+        };
+        if super::keybinds::navigation_owner(&chord).is_some() {
+            return false;
+        }
+        let mut modifiers = KeyModifiers::NONE;
+        if chord.ctrl {
+            modifiers |= KeyModifiers::CONTROL;
+        }
+        if chord.alt {
+            modifiers |= KeyModifiers::ALT;
+        }
+        if chord.shift {
+            modifiers |= KeyModifiers::SHIFT;
+        }
+        let key = KeyEvent::new(chord.code, modifiers);
+        // Strict mode keeps a bare lowercase letter for typing: the guard at the end
+        // of the key dispatch opens the compose dialog for it.
+        if self.strict_hotkeys
+            && modifiers == KeyModifiers::NONE
+            && matches!(chord.code, KeyCode::Char(c) if c.is_ascii_lowercase())
+        {
+            return false;
+        }
+        // `App` probes Quit with modifiers stripped and consumes the key before Home
+        // sees it, so Alt or Ctrl on Quit's key does not make it reachable.
+        if bindings::is_bound(
+            bindings::ActionId::Quit,
+            self.strict_hotkeys,
+            &KeyEvent::new(chord.code, KeyModifiers::NONE),
+        ) {
+            return false;
+        }
+        if self.match_tool_hotkey(&key).is_some()
+            || bindings::resolve(&key, self.strict_hotkeys, &self.bindings_ctx(false)).is_some()
+        {
+            return false;
+        }
+        !self.plugin_ui.commands[..index].iter().any(|command| {
+            command
+                .keybinds
+                .iter()
+                .any(|keybind| bindings::keybind_matches(keybind, &key))
+        })
+    }
+
+    /// First declared shortcut that actually runs the command at `index`.
+    fn plugin_shortcut_label(&self, index: usize) -> String {
+        self.plugin_ui
+            .commands
+            .get(index)
+            .and_then(|command| {
+                command
+                    .keybinds
+                    .iter()
+                    .find(|keybind| self.plugin_keybind_reaches(index, keybind))
+            })
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn submit_plugin_link(&mut self, idx: usize) {
+        let Some(picker) = self.plugin_link_picker_dialog.take() else {
+            return;
+        };
+        let what = picker.what().to_string();
+        if let Some(option) = picker.option(idx) {
+            match &option.target {
+                Ok(url) => self.open_plugin_link(url, option.is_absolute, &what),
+                Err(error) => self.flash_status(format!("Could not open the link: {error}")),
+            }
+        }
+    }
+
+    fn run_plugin_command_from_keybind(&mut self, fqid: &str) -> Option<Action> {
+        let session_id = self.selected_session.clone();
+        self.run_plugin_command(fqid, session_id)
+    }
+
+    fn run_plugin_command_from_palette(&mut self, fqid: &str) -> Option<Action> {
+        // Preserve the session captured when the palette opened. A later feed
+        // update may have moved the selection, in which case running against the
+        // new row would retarget the command; refuse instead.
+        if self.selected_session != self.command_palette_target_session {
+            self.info_dialog = Some(InfoDialog::new(
+                "Session Changed",
+                "The selected session changed while the command palette was open. Reopen the palette and run the command again.",
+            ));
+            return None;
+        }
+        let session_id = self.command_palette_target_session.clone();
+        self.run_plugin_command(fqid, session_id)
+    }
+
+    fn run_plugin_command(&mut self, fqid: &str, session_id: Option<String>) -> Option<Action> {
+        let Some(session_id) = session_id else {
+            self.info_dialog = Some(InfoDialog::new(
+                "Select a session first",
+                "Plugin commands run in the selected session. Select a session, then run the command again.",
+            ));
+            return None;
+        };
+        // Reject an ambiguous or stale command id: the command must still be
+        // owned by exactly one active plugin contribution.
+        let command = {
+            let mut owners = self
+                .plugin_ui
+                .commands
+                .iter()
+                .filter(|command| command.fqid == fqid);
+            let Some(command) = owners.next().cloned() else {
+                self.flash_status("That plugin command is no longer available");
+                return None;
+            };
+            if owners.next().is_some() {
+                self.flash_status("That plugin command is no longer available");
+                return None;
+            }
+            command
+        };
+        if self
+            .get_instance(&session_id)
+            .is_some_and(|inst| inst.is_trashed())
+        {
+            self.flash_status("Plugin commands cannot run in a trashed session");
+            return None;
+        }
+        match command.action {
+            Some(aoe_plugin_api::ClientAction::OpenUiLink { slot, id }) => {
+                let links =
+                    self.plugin_ui
+                        .snapshot
+                        .links_for(&command.plugin_id, slot, &id, &session_id);
+                if links.is_empty() {
+                    self.flash_status("No link for this session yet");
+                    return None;
+                }
+                // Resolve relative links against the dashboard origin captured
+                // now, so a later poll that changes the origin cannot retarget a
+                // pending choice. A declared link that cannot resolve stays in
+                // the picker as an unavailable option.
+                let origin = self.plugin_ui.dashboard_url.clone();
+                let options: Vec<PluginLinkOption> = links
+                    .into_iter()
+                    .map(|(href, label)| {
+                        let is_absolute = crate::util::is_http_url(&href);
+                        let target = crate::tui::structured_view::dashboard_href::resolve_href(
+                            origin.as_deref(),
+                            &href,
+                        )
+                        .map_err(|error| error.to_string());
+                        PluginLinkOption {
+                            label,
+                            target,
+                            is_absolute,
+                        }
+                    })
+                    .collect();
+                if options.len() == 1 {
+                    let option = options.into_iter().next().expect("one option");
+                    match option.target {
+                        Ok(url) => self.open_plugin_link(&url, option.is_absolute, &command.title),
+                        Err(error) => {
+                            self.flash_status(format!("Could not open the link: {error}"))
+                        }
+                    }
+                } else {
+                    self.plugin_link_picker_dialog =
+                        Some(crate::tui::dialogs::PluginLinkPickerDialog::new(
+                            command.title.clone(),
+                            options,
+                        ));
+                }
+            }
+            None => match self.plugin_ui.invoke_command(fqid, &session_id) {
+                Ok(()) => {}
+                Err(crate::acp::client::HttpError::PluginJobActive) => {
+                    self.flash_status("A plugin command is still running");
+                }
+                Err(error) => {
+                    self.flash_status(format!("command failed: {error}"));
+                }
+            },
+        }
+        None
     }
 
     pub(super) fn jump_to_session_id(&mut self, id: &str) {
@@ -5339,12 +5750,12 @@ impl HomeView {
         // painted alongside the keyboard-selected row. handle_hover only clears
         // `mouse_pos` on an off-list Moved, so a keyboard transition must clear it here.
         self.mouse_pos = None;
+        self.end_hover_preview();
         self.update_selected();
     }
 
-    /// The action "activating" the selected session should produce (structured view
-    /// open, tmux attach, tool attach). `None` for in-flight sessions and when nothing is
-    /// selected. Shared by the `Enter` keybind and double-click so they cannot drift.
+    /// What `Enter` and a double-click do on the selected session: live mode, or the native
+    /// view of a structured session. `None` for in-flight sessions and with nothing selected.
     pub(super) fn activate_selected_session(&mut self) -> Option<Action> {
         self.system_health_open = false;
         let id = self.selected_session.clone()?;
@@ -5352,76 +5763,10 @@ impl HomeView {
             self.retained_focus = Some((id, inst.lifecycle_generation));
             return None;
         }
-        if let Some(inst) = self.get_instance(&id) {
-            if matches!(inst.status, Status::Deleting | Status::Creating) {
-                return None;
-            }
-            if inst.is_structured() && matches!(self.view_mode, ViewMode::Structured) {
-                // The embedded structured view takes over the preview pane, so leave
-                // live-send first (mirrors `exit_live_send_before_attach`).
-                self.exit_live_send_if_active();
-                return Some(Action::OpenStructuredView(id));
-            }
-        }
-        match self.view_mode {
-            ViewMode::Structured => {
-                // `default_attach_mode = LiveSend` swaps the historical tmux attach for
-                // live-send on Enter / double-click. Terminal view honors the same
-                // setting against the displayed auxiliary pane as well.
-                //
-                // Routing through `start_live_send` honors the same-target guard, so a
-                // double-click on the live row does not re-run ensure_pane_ready and
-                // respawn the worker. It returns `None` for that and for structured or
-                // creating rows, where activation is left alone.
-                if matches!(
-                    self.default_attach_mode(&id),
-                    Some(crate::session::AttachMode::LiveSend)
-                ) {
-                    self.start_live_send()
-                } else {
-                    self.exit_live_send_before_attach();
-                    Some(Action::AttachSession(id))
-                }
-            }
-            ViewMode::Terminal => {
-                // Mirror Structured view: under `default_attach_mode = LiveSend`, Enter
-                // on a terminal row enters live-send against the paired pane (host or
-                // container, whichever shows); otherwise fall back to tmux attach.
-                if matches!(
-                    self.default_attach_mode(&id),
-                    Some(crate::session::AttachMode::LiveSend)
-                ) {
-                    return self.start_live_send();
-                }
-                let terminal_mode = if let Some(inst) = self.get_instance(&id) {
-                    if inst.is_sandboxed() {
-                        self.get_terminal_mode(&id)
-                    } else {
-                        TerminalMode::Host
-                    }
-                } else {
-                    TerminalMode::Host
-                };
-                self.exit_live_send_before_attach();
-                Some(Action::AttachTerminal(id, terminal_mode))
-            }
-            ViewMode::Tool(ref tool_name) => {
-                if matches!(
-                    self.default_attach_mode(&id),
-                    Some(crate::session::AttachMode::LiveSend)
-                ) {
-                    return self.start_live_send();
-                }
-                let tool_name = tool_name.clone();
-                self.exit_live_send_before_attach();
-                Some(Action::AttachToolSession(id, tool_name))
-            }
-        }
+        self.start_live_send()
     }
 
-    /// The "Tab swap" action under `default_attach_mode = LiveSend`: Enter takes the
-    /// live-send slot, so Tab takes tmux attach. Mirrors the structured-view and
-    /// in-flight guards from `activate_selected_session`.
+    /// What `Tab` does on the selected session: attach the tmux pane on screen.
     pub(super) fn tab_attach_action(&mut self) -> Option<Action> {
         let id = self.selected_session.clone()?;
         if self.get_instance(&id).is_some_and(|inst| inst.is_trashed()) {
@@ -5465,6 +5810,7 @@ impl HomeView {
                     self.selected_session = None;
                     if crate::session::is_within_archived_section(path)
                         || crate::session::is_within_trash_section(path)
+                        || crate::session::is_hidden_section_path(path)
                     {
                         // The synthetic Archived section (and its Project-mode
                         // sub-folders) is not a real group and cannot be renamed, deleted,
@@ -5484,6 +5830,12 @@ impl HomeView {
                     self.selected_group_profile = None;
                     self.system_health_open = false;
                     self.ensure_suggestions_view();
+                }
+                Item::PluginPage { .. } => {
+                    self.selected_session = None;
+                    self.selected_group = None;
+                    self.selected_group_profile = None;
+                    self.system_health_open = false;
                 }
             }
             if self.selected_session != prev_session {
@@ -5523,9 +5875,13 @@ impl HomeView {
         }
         self.sync_needs_you_kept();
         self.sync_sessions_filter_kept();
-        if self.selected_is_trashed() {
+        let left_live_page = self.live_page().is_some_and(|live| {
+            self.plugin_page_at_cursor().map(PageKey::of).as_ref() != Some(live)
+        });
+        if self.selected_is_trashed() || left_live_page {
             self.exit_live_send_if_active();
         }
+        self.sync_home_terminal_kept();
     }
 
     /// Put the cursor back on `selected_session` after a `flat_items` rebuild. Mode flips
@@ -5699,7 +6055,7 @@ impl HomeView {
             .filter_map(|item| match item {
                 Item::Group { path, profile, .. } => Some((true, profile.clone(), path.clone())),
                 Item::Session { id, .. } => Some((false, None, id.clone())),
-                Item::Suggested { .. } => None,
+                Item::Suggested { .. } | Item::PluginPage { .. } => None,
             })
             .collect()
     }
@@ -5770,6 +6126,10 @@ impl HomeView {
         }
         if crate::session::is_trash_section_path(path) {
             self.toggle_trashed_section();
+            return;
+        }
+        if crate::session::is_hidden_section_path(path) {
+            self.toggle_hidden_section();
             return;
         }
         if self.group_by == GroupByMode::Project {
@@ -5890,17 +6250,14 @@ impl HomeView {
     }
 
     fn preview_accepts_input(&self) -> bool {
-        self.session_feed.native_interaction_available()
-            && self
-                .selected_session
-                .as_deref()
-                .and_then(|id| self.get_instance(id))
-                .is_some_and(|instance| {
-                    !instance.is_trashed()
-                        && self.active_preview_cache().session_id.as_deref()
-                            == Some(instance.id.as_str())
-                        && self.active_preview_cursor().is_some()
-                })
+        let shown = match self.selected_session.as_deref() {
+            Some(id) => self.get_instance(id).is_some_and(|i| !i.is_trashed()),
+            None => self.plugin_page_at_cursor().is_some(),
+        };
+        shown
+            && self.session_feed.native_interaction_available()
+            && self.active_preview_cache().session_id == self.preview_owner()
+            && self.active_preview_cursor().is_some()
     }
 
     /// Keep forwarded input on the current preview owner's pane.
@@ -5920,7 +6277,10 @@ impl HomeView {
         let Some(lease) = self.session_feed.native_input_lease() else {
             return false;
         };
-        live_send::send_key_oneshot(target, key, lease)
+        let Some(receipt) = &self.active_preview_cache().input_receipt else {
+            return false;
+        };
+        live_send::send_key_oneshot(target, receipt.clone(), key, lease)
     }
 
     /// The previewed agent's cursor when a mouse button event over the preview should go
@@ -6101,7 +6461,7 @@ impl HomeView {
             }
             return false;
         }
-        if self.selected_session.is_none() {
+        if self.preview_owner().is_none() {
             return false;
         }
         if self.selected_is_trashed() {
@@ -6114,29 +6474,7 @@ impl HomeView {
             return true;
         }
 
-        let active_cache = match self.view_mode {
-            ViewMode::Structured => &self.preview_cache,
-            ViewMode::Terminal => {
-                let terminal_mode = self
-                    .selected_session
-                    .as_ref()
-                    .and_then(|id| self.get_instance(id))
-                    .map(|inst| {
-                        if inst.is_sandboxed() {
-                            self.get_terminal_mode(&inst.id)
-                        } else {
-                            TerminalMode::Host
-                        }
-                    })
-                    .unwrap_or(TerminalMode::Host);
-                match terminal_mode {
-                    TerminalMode::Container => &self.container_terminal_preview_cache,
-                    TerminalMode::Host => &self.terminal_preview_cache,
-                }
-            }
-            ViewMode::Tool(_) => &self.tool_preview_cache,
-        };
-
+        let active_cache = self.active_preview_cache();
         let visible_height = active_cache.dimensions.1.saturating_sub(1) as usize;
         let real_max = active_cache.captured_lines.saturating_sub(visible_height) as u16;
         self.seed_preview_scroll_from_view();
@@ -6168,61 +6506,47 @@ impl HomeView {
             return None;
         }
         // The list and the pinned shelf render in two rects with their own scroll
-        // windows, so hit-testing mirrors the render split: the shelf holds the
-        // `flat_items` suffix `[list_len..]`, the list `[..list_len]`. Both recompute the
-        // renderer's scroll math, so a click resolves to the row under the pointer.
+        // windows, so a click resolves within the region it lands in.
         let list_len = self.shelf_start().unwrap_or(self.flat_items.len());
+        let at = Position::from((col, row));
+        let (region, rows, height) =
+            if self.shelf_inner_area.height > 0 && self.shelf_inner_area.contains(at) {
+                let shelf = self.shelf_inner_area;
+                (
+                    shelf,
+                    list_len..self.flat_items.len(),
+                    shelf.height as usize,
+                )
+            } else {
+                let inner = self.list_inner_area;
+                let search_rows = u16::from(self.search_bar_visible());
+                if !inner.contains(at) || row + search_rows >= inner.bottom() {
+                    return None;
+                }
+                (inner, 0..list_len, (inner.height - search_rows) as usize)
+            };
 
-        let shelf = self.shelf_inner_area;
-        if shelf.height > 0 && shelf.contains(Position::from((col, row))) {
-            let shelf_len = self.flat_items.len() - list_len;
-            let shelf_visible = shelf.height as usize;
-            let shelf_cursor = self
-                .cursor
-                .saturating_sub(list_len)
-                .min(shelf_len.saturating_sub(1));
-            let scroll = crate::tui::components::scroll::calculate_scroll(
-                shelf_len,
-                shelf_cursor,
-                shelf_visible,
-            );
-            let row_in = row.saturating_sub(shelf.y) as usize;
-            let row_offset = if scroll.has_more_above { 1 } else { 0 };
-            if row_in < row_offset {
-                return None;
+        let line = (row - region.y) as usize;
+        if region == self.list_inner_area {
+            // The list boxes the live-send row, so clicks resolve against the rows as painted.
+            let layout = self.list_row_layout(list_len, height);
+            let line = line.checked_sub(usize::from(layout.scroll.has_more_above))?;
+            return layout.index_at(line).filter(|&idx| idx < list_len);
+        }
+        let (scroll, heights) = self.region_scroll(rows.clone(), height);
+        let mut line = line.checked_sub(usize::from(scroll.has_more_above))?;
+        // A click on a subagent line resolves to its session row.
+        for (idx, height) in rows
+            .zip(heights)
+            .skip(scroll.scroll_offset)
+            .take(scroll.list_visible)
+        {
+            if line < height {
+                return Some(idx);
             }
-            let item_row = row_in - row_offset;
-            if item_row >= scroll.list_visible {
-                return None;
-            }
-            let idx = list_len + scroll.scroll_offset + item_row;
-            return (idx < self.flat_items.len()).then_some(idx);
+            line -= height;
         }
-
-        let inner = self.list_inner_area;
-        if !inner.contains(Position::from((col, row))) {
-            return None;
-        }
-        let visible_height = if self.search_bar_visible() {
-            (inner.height as usize).saturating_sub(1)
-        } else {
-            inner.height as usize
-        };
-        if visible_height == 0 {
-            return None;
-        }
-        let row_in_inner = row.saturating_sub(inner.y) as usize;
-        if self.search_bar_visible() && row_in_inner + 1 == inner.height as usize {
-            return None;
-        }
-
-        let rows = self.list_row_layout(list_len, visible_height);
-        let row_offset = if rows.scroll.has_more_above { 1 } else { 0 };
-        if row_in_inner < row_offset {
-            return None;
-        }
-        let abs_idx = rows.index_at(row_in_inner - row_offset)?;
-        (abs_idx < list_len).then_some(abs_idx)
+        None
     }
 
     /// The hovered `flat_items` index from the last mouse position, `None` off the list or
@@ -6298,6 +6622,11 @@ impl HomeView {
                         Some(ContextMenuDialog::for_archived_section(anchor, *collapsed));
                     return true;
                 }
+                if crate::session::is_hidden_section_path(path) {
+                    self.context_menu =
+                        Some(ContextMenuDialog::for_hidden_section(anchor, *collapsed));
+                    return true;
+                }
             }
             if let super::Item::Session { id, .. } = &self.flat_items[idx] {
                 if let Some(inst) = self.get_instance(id).filter(|inst| inst.is_trashed()) {
@@ -6313,6 +6642,18 @@ impl HomeView {
                     return true;
                 }
             }
+            if let super::Item::PluginPage { page, .. } = &self.flat_items[idx] {
+                let menu = if page.is_home_terminal() {
+                    ContextMenuDialog::for_home_terminal(anchor)
+                } else {
+                    let approved = page.state != TerminalPageState::NeedsApproval;
+                    ContextMenuDialog::for_plugin_page(anchor, approved)
+                };
+                self.unfocus_suggestions();
+                self.exit_live_send_if_active();
+                self.context_menu = Some(menu);
+                return true;
+            }
             // The Suggested row has no session or group actions to offer.
             if matches!(self.flat_items[idx], super::Item::Suggested { .. }) {
                 return true;
@@ -6327,7 +6668,7 @@ impl HomeView {
                 return true;
             }
             let project_label = self.project_group_at_cursor();
-            self.context_menu = Some(if let Some(label) = project_label {
+            let menu = if let Some(label) = project_label {
                 ContextMenuDialog::for_project_group(anchor, self.is_project_label_pinned(&label))
             } else if is_group {
                 ContextMenuDialog::for_group(anchor)
@@ -6403,11 +6744,23 @@ impl HomeView {
                 };
                 match &self.flat_items[idx] {
                     super::Item::Session { id, .. } => match self.get_instance(id) {
-                        Some(inst) => menu.with_mcp_access(id, inst.mcp_access),
+                        Some(inst) => {
+                            let links = self
+                                .session_source_links(inst)
+                                .into_iter()
+                                .map(|link| (link.menu_label(), link.url, link.plugin_id))
+                                .collect::<Vec<_>>();
+                            menu.with_mcp_access(id, inst.mcp_access)
+                                .with_source_links(links)
+                        }
                         None => menu,
                     },
                     _ => menu,
                 }
+            };
+            self.context_menu = Some(match self.hide_target_at_cursor() {
+                Some(target) => menu.with_hide(target),
+                None => menu,
             });
             return true;
         }
@@ -6415,8 +6768,7 @@ impl HomeView {
         // anyway (empty space below the last session, or an empty
         // list), surface the empty-sidebar menu so the mouse-only path
         // can reach the n/o/g entry points. Gated on no other overlay
-        // being open and the diff view not taking over the panel, same
-        // shape as `handle_empty_list_click`.
+        // being open and the diff view not taking over the panel.
         if self.has_non_live_send_overlay() || self.diff_view.is_some() {
             return false;
         }
@@ -6470,6 +6822,13 @@ impl HomeView {
             .as_ref()
             .and_then(ContextMenuDialog::reach_target)
             .map(str::to_owned);
+        let source_link = match action {
+            ContextMenuAction::OpenSource(index) => menu.as_ref().and_then(|menu| {
+                menu.source_link(index)
+                    .map(|(url, plugin_id)| (url.to_owned(), plugin_id.map(str::to_owned)))
+            }),
+            _ => None,
+        };
         if let Some(target) = menu.as_ref().and_then(ContextMenuDialog::session_target) {
             let valid = target
                 .epoch
@@ -6562,6 +6921,19 @@ impl HomeView {
                 }
             }
             ContextMenuAction::Fork => self.open_fork_from_selection(),
+            ContextMenuAction::OpenSource(_) => {
+                if let Some((url, plugin_id)) = source_link {
+                    if self.source_link_is_current(&url, plugin_id.as_deref()) {
+                        if plugin_id.is_some() {
+                            self.open_record_link(&url);
+                        } else {
+                            self.open_link(&url);
+                        }
+                    } else {
+                        self.flash_status("That link is no longer available");
+                    }
+                }
+            }
             ContextMenuAction::SwitchView => self.prompt_switch_view_for_selected(),
             ContextMenuAction::OpenSortPicker => self.show_sort_picker(),
             ContextMenuAction::AddProject => self.open_add_project_for_selected(),
@@ -6576,6 +6948,12 @@ impl HomeView {
             // The dialog handles submenu navigation itself and never submits these.
             ContextMenuAction::Open(_) | ContextMenuAction::Back => {}
             ContextMenuAction::OpenGroupPicker => self.show_group_picker(),
+            ContextMenuAction::OpenPluginView => {
+                self.activate_plugin_page(PageIntent::Live);
+            }
+            ContextMenuAction::RestartPluginView => self.restart_plugin_view(),
+            ContextMenuAction::OpenPluginPage => self.open_plugin_page_in_browser(),
+            ContextMenuAction::PluginSettings => self.open_plugin_settings_at_cursor(),
             ContextMenuAction::TogglePin => {
                 // The right-click already moved the cursor onto the project header, so
                 // the toggle acts on the project the menu was opened for.
@@ -6587,11 +6965,17 @@ impl HomeView {
             ContextMenuAction::RestoreAll => match self.section_at_cursor() {
                 Some(SidebarSection::Trash) => self.restore_all_from_trash(),
                 Some(SidebarSection::Archived) => self.unarchive_all(),
-                None => {}
+                Some(SidebarSection::Hidden) | None => {}
             },
+            ContextMenuAction::ToggleHidden => {
+                if let Some(target) = menu.and_then(ContextMenuDialog::into_hide_target) {
+                    self.change_hidden(target);
+                }
+            }
             ContextMenuAction::Restore => self.restore_selected_from_trash(),
             ContextMenuAction::RetryTrash => self.retry_selected_trash(),
             ContextMenuAction::ToggleSectionCollapse => match self.section_at_cursor() {
+                Some(SidebarSection::Hidden) => self.toggle_hidden_section(),
                 Some(SidebarSection::Trash) => self.toggle_trashed_section(),
                 Some(SidebarSection::Archived) => self.toggle_archived_section(),
                 None => {}
@@ -6652,6 +7036,8 @@ impl HomeView {
                     Some(SidebarSection::Trash)
                 } else if crate::session::is_archived_section_path(path) {
                     Some(SidebarSection::Archived)
+                } else if crate::session::is_hidden_section_path(path) {
+                    Some(SidebarSection::Hidden)
                 } else {
                     None
                 }
@@ -6664,11 +7050,13 @@ impl HomeView {
     /// info dialog while a session is being created, the no-agents dialog when no tool is
     /// available, otherwise the full dialog. Shared by `'n'` and the empty-sidebar click.
     pub(super) fn open_new_session_dialog(&mut self) {
+        if self.pick_profile_if_missing() {
+            return;
+        }
         self.open_new_session_dialog_with(self.dialog_tools());
     }
 
-    /// The dialog itself, for a toolset already resolved: the gate has to see
-    /// the bundled adapter the dialog can offer, not only the native tools.
+    /// The dialog itself, for a toolset already resolved.
     pub(super) fn open_new_session_dialog_with(&mut self, tools: crate::tmux::AvailableTools) {
         if self.creating_stub_id.is_some() {
             self.info_dialog = Some(InfoDialog::new(
@@ -6908,30 +7296,6 @@ impl HomeView {
             self.strict_hotkeys,
         ));
         true
-    }
-
-    /// Left-click on the empty area of the sidebar: a quick "drop out of live mode"
-    /// gesture, and otherwise a no-op. The "open new session" entry moved to the
-    /// right-click menu so left-clicking empty space stays low-stakes.
-    ///
-    /// Fires only when no overlay is up and the diff view is closed, so a click on an
-    /// empty list under a modal doesn't punch through.
-    pub fn handle_empty_list_click(&mut self, col: u16, row: u16) -> bool {
-        if self.has_non_live_send_overlay() || self.diff_view.is_some() {
-            return false;
-        }
-        if !self.list_inner_area.contains(Position::from((col, row))) {
-            return false;
-        }
-        if self.resolve_row_to_index(col, row).is_some() {
-            // A real row resolved here; the regular click path owns it.
-            return false;
-        }
-        if let Some(state) = self.live_send.clone() {
-            self.exit_live_send_and_restore_sizing(&state);
-            return true;
-        }
-        false
     }
 
     /// Open the rename dialog for the sidebar's selection (a session row, or a
@@ -7229,13 +7593,14 @@ impl HomeView {
         }
     }
 
-    /// Route a left-click inside the session list. A single click on a session row
-    /// selects it and requests live-send for that row (the same `Action::EnterLiveSend`
-    /// Tab emits); a single click on a group row toggles its collapse; a second click on
-    /// the same session row within `DOUBLE_CLICK_THRESHOLD` activates it, as `Enter`
-    /// would, so a full tmux attach stays reachable. Returns the action to dispatch, or
-    /// `None` for no-op clicks. The caller redraws unconditionally so the moved cursor
-    /// paints before the action runs. Gated by `has_dialog()` through
+    /// Route a left-click inside the session list. A single click on a session row selects it
+    /// and enters live mode there, or leaves live mode when that row is already live. A second
+    /// click within `DOUBLE_CLICK_THRESHOLD` activates the row as `Enter` would, so a
+    /// double-click ends in live mode either way. A single click on a group row toggles its
+    /// collapse and leaves live mode.
+    ///
+    /// Returns the action to dispatch, or `None`. The caller redraws unconditionally so the
+    /// moved cursor paints before the action runs. Gated by `has_dialog()` through
     /// `resolve_row_to_index`, so clicks don't shift selection under an open modal.
     pub fn handle_click(&mut self, col: u16, row: u16) -> Option<Action> {
         self.handle_click_at(std::time::Instant::now(), col, row)
@@ -7256,6 +7621,7 @@ impl HomeView {
         let item = self.flat_items[abs_idx].clone();
         let target = match &item {
             Item::Session { id, .. } => Some(id.clone()),
+            Item::PluginPage { page, .. } => Some(format!("{}/{}", page.plugin_id, page.id)),
             Item::Group { .. } | Item::Suggested { .. } => None,
         };
         let is_double_click = matches!(
@@ -7285,12 +7651,19 @@ impl HomeView {
                 }
                 Item::Group { .. } => None,
                 Item::Suggested { .. } => {
-                    if let Some(state) = self.live_send.clone() {
-                        self.exit_live_send_and_restore_sizing(&state);
-                    }
+                    self.leave_live();
                     self.cursor = abs_idx;
                     self.update_selected();
                     self.focus_suggestions_pane();
+                    None
+                }
+                // The first click opened the view; only a missing approval is left to open.
+                Item::PluginPage { page, .. } => {
+                    if page.state == TerminalPageState::NeedsApproval {
+                        self.cursor = abs_idx;
+                        self.update_selected();
+                        self.open_plugin_manager_at_cursor();
+                    }
                     None
                 }
             };
@@ -7299,14 +7672,24 @@ impl HomeView {
         match item {
             Item::Group { path, .. } => {
                 self.toggle_group_collapsed_at(abs_idx, &path);
+                self.leave_live();
                 None
             }
             Item::Suggested { .. } => {
-                if let Some(state) = self.live_send.clone() {
-                    self.exit_live_send_and_restore_sizing(&state);
-                }
+                self.leave_live();
                 self.cursor = abs_idx;
                 self.update_selected();
+                None
+            }
+            Item::PluginPage { page, .. } => {
+                // A click on the live row leaves live mode.
+                let was_live = self.live_page() == Some(&PageKey::of(&page));
+                self.exit_live_send_if_active();
+                self.cursor = abs_idx;
+                self.update_selected();
+                if !was_live && page.state != TerminalPageState::NeedsApproval {
+                    self.activate_plugin_page(PageIntent::Live);
+                }
                 None
             }
             Item::Session { id, .. } => {
@@ -7316,38 +7699,24 @@ impl HomeView {
                     self.update_selected();
                 }
                 // Shelved rows select without preparing a pane.
-                let archived = self
+                let shelved = self
                     .get_instance(&id)
-                    .map(|inst| inst.is_archived() || inst.is_trashed())
-                    .unwrap_or(false);
-                // SelectOnly also leaves any existing live-send target.
-                if archived
-                    || matches!(
-                        self.click_action(&id),
-                        Some(crate::session::ClickAction::SelectOnly)
-                    )
-                {
-                    // Do not leave keystrokes aimed at the previously live row.
-                    if let Some(state) = self.live_send.clone() {
-                        self.exit_live_send_and_restore_sizing(&state);
-                    }
-                    None
-                } else if self.structured_view_selected(&id) {
-                    // The live form of a structured row is its native view, which
-                    // only Enter or the live-send chord opens: a click selects it.
-                    // A relay aimed at another session ends, so keystrokes follow
-                    // the selection instead of reaching the row left behind.
-                    if self
-                        .live_send
-                        .as_ref()
-                        .is_some_and(|state| state.session_id != id)
-                    {
-                        self.exit_live_send_if_active();
-                    }
+                    .is_some_and(|inst| inst.is_archived() || inst.is_trashed());
+                // A structured row opens its native view only from the keyboard or a
+                // double-click.
+                let enter = if shelved || self.structured_view_selected(&id) {
                     None
                 } else {
                     self.start_live_send()
+                };
+                // The keys must not stay with a Session left behind, not even while the clicked
+                // one prepares. A repeated click joins that preparation, so keep it.
+                if enter.is_some() {
+                    self.exit_live_send_if_active();
+                } else {
+                    self.leave_live();
                 }
+                enter
             }
         }
     }
@@ -7519,6 +7888,9 @@ impl HomeView {
         if let Some(picker) = &mut self.tool_picker_dialog {
             overlay_changed |= picker.handle_hover(col, row);
         }
+        if let Some(picker) = &mut self.plugin_link_picker_dialog {
+            overlay_changed |= picker.handle_hover(col, row);
+        }
         if let Some(dialog) = &mut self.group_delete_options_dialog {
             overlay_changed |= dialog.handle_hover(col, row);
         }
@@ -7613,6 +7985,9 @@ impl HomeView {
         let prev_idx = self.hovered_index();
         self.mouse_pos = new_pos;
         let new_idx = self.hovered_index();
+        let hovered = self.hovered_session();
+        let preview_changed =
+            self.hover_preview_moved(over_sidebar, hovered, std::time::Instant::now());
 
         // Footer tips badge: highlight on hover like a session row, gated to no overlay
         // being open (the badge isn't clickable then), matching `handle_tips_badge_click`.
@@ -7636,6 +8011,7 @@ impl HomeView {
             || arc_changed
             || badge_changed
             || web_link_changed
+            || preview_changed
             || prev_idx != new_idx
     }
 
@@ -7694,7 +8070,7 @@ impl HomeView {
             }
             return false;
         }
-        if self.selected_session.is_none() {
+        if self.preview_owner().is_none() {
             return false;
         }
         if self.selected_is_trashed() {
@@ -7736,6 +8112,12 @@ impl HomeView {
         }
         // Right-click pastes also invalidate preview selection coordinates.
         self.clear_preview_selection();
+        self.end_hover_preview();
+        // The link picker has no text input and owns the keys, so a paste must
+        // not open a compose dialog underneath it.
+        if self.plugin_link_picker_dialog.is_some() {
+            return;
+        }
         if self.selected_is_trashed() {
             self.exit_live_send_if_active();
             if !self.has_non_live_send_overlay() || self.send_message_dialog.is_some() {
@@ -7759,7 +8141,9 @@ impl HomeView {
                         worker.send(key);
                     }
                 }
-                self.stamp_last_accessed(&state.session_id);
+                if let Some(id) = &state.session_id {
+                    self.stamp_last_accessed(id);
+                }
                 return;
             }
         }
@@ -7895,9 +8279,6 @@ impl HomeView {
     /// Structured view has no pane to relay into, so this opens its view instead.
     pub(super) fn start_live_send(&mut self) -> Option<Action> {
         let id = self.selected_session.clone()?;
-        if self.live_send.as_ref().is_some_and(|s| s.session_id == id) {
-            return None;
-        }
         let inst = self.get_instance(&id)?;
         if inst.is_trashed() {
             return None;
@@ -7914,8 +8295,13 @@ impl HomeView {
             self.system_health_open = false;
             return Some(Action::OpenStructuredView(id));
         }
-        // A structured agent has no tmux target, but its auxiliary terminal/tool panes do.
-        self.live_key(&id)?;
+        if self
+            .live_send
+            .as_ref()
+            .is_some_and(|s| s.session_id.as_ref() == Some(&id))
+        {
+            return None;
+        }
         // Pick the target from the pane being previewed: Structured view to the agent
         // pane, Terminal view to the paired host or container terminal so 'm'/Tab compose
         // against the shell on screen, Tool view to the named tool's pane.
@@ -7929,7 +8315,7 @@ impl HomeView {
 
     /// Whether `id` is a structured session with the native structured view on
     /// screen, where live send has no pane to relay into.
-    fn structured_view_selected(&self, id: &str) -> bool {
+    pub(super) fn structured_view_selected(&self, id: &str) -> bool {
         matches!(self.view_mode, ViewMode::Structured)
             && self
                 .get_instance(id)
@@ -7938,7 +8324,10 @@ impl HomeView {
 
     /// The paired terminal live send reaches for `inst`: the container shell when a
     /// sandboxed session is in container mode, else the host shell.
-    fn paired_terminal_target(&self, inst: &crate::session::Instance) -> live_send::LiveSendTarget {
+    pub(super) fn paired_terminal_target(
+        &self,
+        inst: &crate::session::Instance,
+    ) -> live_send::LiveSendTarget {
         if inst.is_sandboxed() && self.get_terminal_mode(&inst.id) == TerminalMode::Container {
             live_send::LiveSendTarget::ContainerTerminal
         } else {
@@ -7950,7 +8339,8 @@ impl HomeView {
     /// leaving live mode. Re-enters through `EnterLiveSend` so a cold terminal gets the
     /// same revive path as a fresh entry; the view follows only once that succeeds.
     fn swap_live_send_target(&mut self, state: &live_send::LiveSendState) -> Option<Action> {
-        let inst = self.get_instance(&state.session_id)?;
+        let id = state.session_id.clone()?;
+        let inst = self.get_instance(&id)?;
         if inst.is_trashed() {
             return None;
         }
@@ -7961,24 +8351,10 @@ impl HomeView {
             live_send::LiveSendTarget::Agent | live_send::LiveSendTarget::Tool(_) => {
                 self.paired_terminal_target(inst)
             }
+            live_send::LiveSendTarget::Page(_) => return None,
         };
         self.pending_live_send_target = target;
-        Some(Action::EnterLiveSend(state.session_id.clone()))
-    }
-
-    /// Auto-start live-send after an explicit view switch (`ToggleView`,
-    /// opening a tool session) when the `Live-send when switching view`
-    /// setting is on for the selected session's resolved config. `None`
-    /// when there's no selected session or the setting is off; the
-    /// caller then leaves the plain view switch alone. Deliberately not
-    /// wired into list navigation/selection: this only fires from the
-    /// explicit view-switch call sites that invoke it.
-    pub(super) fn maybe_auto_start_live_send(&mut self) -> Option<Action> {
-        let id = self.selected_session.clone()?;
-        if !self.live_send_on_view_switch(&id) {
-            return None;
-        }
-        self.start_live_send()
+        Some(Action::EnterLiveSend(id))
     }
 
     /// Translate one key event in live-send mode and hand the result to
@@ -7993,8 +8369,10 @@ impl HomeView {
     /// runtime that owns the pane is gone, so the keystroke has nowhere to go.
     fn handle_live_send_key(&mut self, key: KeyEvent) -> Option<Action> {
         let state = self.live_send.clone()?;
-        if self
-            .get_instance(&state.session_id)
+        if state
+            .session_id
+            .as_deref()
+            .and_then(|id| self.get_instance(id))
             .is_some_and(|inst| inst.is_trashed())
         {
             self.teardown_live_send();
@@ -8040,7 +8418,9 @@ impl HomeView {
                 KeyCode::Char('t') | KeyCode::Char('T') if plain => {
                     return self.swap_live_send_target(&state)
                 }
-                KeyCode::Char('|') if plain => self.toggle_split_terminal(),
+                KeyCode::Char('|') if plain && self.live_page().is_none() => {
+                    self.toggle_split_terminal()
+                }
                 // Esc, or any unbound or modified key, cancels the menu without
                 // forwarding: the leader already swallowed the keystroke, as tmux's
                 // prefix does for unknown keys.
@@ -8094,22 +8474,12 @@ impl HomeView {
                 if is_ctrl_c {
                     self.flash_ctrl_c_hint();
                 }
-                self.stamp_last_accessed(&state.session_id);
+                if let Some(id) = &state.session_id {
+                    self.stamp_last_accessed(id);
+                }
             }
         }
         None
-    }
-
-    /// Exit live-send before an activation hands the terminal to a tmux attach. With
-    /// `click_action = LiveSend` the first click of a double-click already entered
-    /// live-send, and the second resolves to an attach. Without this teardown the
-    /// just-spawned worker keeps dispatching against a pane we are leaving, the attach
-    /// inherits the preview-pinned window size, and detaching drops the user back into
-    /// live mode rather than the home list (#2290). No-op when not live-sending.
-    fn exit_live_send_before_attach(&mut self) {
-        if let Some(state) = self.live_send.clone() {
-            self.exit_live_send_and_restore_sizing(&state);
-        }
     }
 
     /// End live-send when a rebuild has left its target hidden by a filter, whatever
@@ -8120,18 +8490,27 @@ impl HomeView {
         let Some(state) = self.live_send.clone() else {
             return;
         };
-        let Some(message) = self.get_instance(&state.session_id).and_then(|inst| {
-            if self.hidden_by_filter(inst) {
-                Some(if self.hidden_as_stopped(inst) {
-                    "Live mode ended: its session is hidden (y to show)"
+        let id = state.session_id.as_deref();
+        let instance = id.and_then(|id| self.get_instance(id));
+        let page_gone = self.live_page().is_some_and(|live| {
+            let is_live = |item: &Item| matches!(item, Item::PluginPage { page, .. } if PageKey::of(page) == *live);
+            !self.flat_items.iter().any(is_live)
+        });
+        let page_message = page_gone.then_some("Live mode ended: its row is gone");
+        let Some(message) = page_message.or_else(|| {
+            instance.and_then(|inst| {
+                if self.hidden_by_filter(inst) {
+                    Some(if self.hidden_as_stopped(inst) {
+                        "Live mode ended: its session is hidden (y to show)"
+                    } else {
+                        "Live mode ended: its session is hidden"
+                    })
                 } else {
-                    "Live mode ended: its session is hidden"
-                })
-            } else {
-                self.session_row(&state.session_id)
-                    .is_none()
-                    .then_some("Live mode ended: its session is under a collapsed header")
-            }
+                    self.session_row(&inst.id)
+                        .is_none()
+                        .then_some("Live mode ended: its session is under a collapsed header")
+                }
+            })
         }) else {
             return;
         };
@@ -8164,7 +8543,10 @@ impl HomeView {
     /// because the surface that took over has already sized the window and re-asserting
     /// `window-size latest` would stomp it.
     pub(in crate::tui) fn teardown_live_send(&mut self) {
-        let live_session_id = self.live_send.take().map(|state| state.session_id);
+        let live_pane = self
+            .live_send
+            .take()
+            .map(|state| state.session_id.unwrap_or(state.tmux_name));
         self.live_send_worker = None;
         // Leave the capture worker running: the same pane is still previewed, just at the
         // idle cadence, which the render reconcile retunes.
@@ -8179,8 +8561,8 @@ impl HomeView {
         self.live_send_ctrl_c_flash_until = None;
         // Live mode just owned the pane's size, so the non-live preview must re-assert its
         // geometry on the next render now that the header is visible again.
-        if let Some(id) = &live_session_id {
-            self.clear_preview_pane_sync(id);
+        if let Some(key) = &live_pane {
+            self.clear_preview_pane_sync(key);
         }
         self.reseat_cursor_after_rebuild();
         // A live-mode highlight pins to the live-resized pane coords, and exiting reflows
@@ -8213,6 +8595,7 @@ impl HomeView {
                     .session_name()
                     .to_string()
             }
+            live_send::LiveSendTarget::Page(_) => return None,
         };
         if current_name != state.tmux_name {
             return Some("Session was renamed while live mode was active.");
@@ -8230,21 +8613,26 @@ impl HomeView {
     ///
     /// The caller shows the message verbatim, so phrase it as a user-facing sentence.
     fn live_send_drift_reason(&self, state: &live_send::LiveSendState) -> Option<&'static str> {
-        let instance = self.get_instance(&state.session_id);
+        // The daemon may have created the pane after this process's last scan, so a
+        // cached miss is not evidence of death (the asymmetry documented on
+        // `session_exists`). Confirm with a live probe; Unknown stays put.
+        let pane_gone = || {
+            !crate::tmux::session_exists(&state.tmux_name)
+                && crate::tmux::probe_session_existence(&state.tmux_name)
+                    == crate::tmux::SessionExistence::Absent
+        };
+        if let live_send::LiveSendTarget::Page(key) = &state.target {
+            return pane_gone().then_some(key.ended());
+        }
+        let instance = self.get_instance(state.session_id.as_deref()?);
         if let Some(reason) = Self::live_send_projection_drift_reason(instance, state) {
             return Some(reason);
         }
         let inst = instance?;
         use crate::session::{AuxiliaryTarget, PanePresence};
         let gone = match &state.target {
-            live_send::LiveSendTarget::Agent => {
-                // The daemon may have created the pane after this process's last scan, so a
-                // cached miss is not evidence of death (the asymmetry documented on
-                // `session_exists`). Confirm with a live probe; Unknown stays put.
-                !crate::tmux::session_exists(&state.tmux_name)
-                    && crate::tmux::probe_session_existence(&state.tmux_name)
-                        == crate::tmux::SessionExistence::Absent
-            }
+            live_send::LiveSendTarget::Agent => pane_gone(),
+            live_send::LiveSendTarget::Page(_) => return None,
             live_send::LiveSendTarget::Terminal => matches!(
                 inst.auxiliary_presence(&AuxiliaryTarget::Host { index: 0 }),
                 PanePresence::Absent | PanePresence::Dead
@@ -8270,8 +8658,10 @@ impl HomeView {
         &mut self,
         state: &live_send::LiveSendState,
     ) -> bool {
-        let Some(reason) =
-            Self::live_send_projection_drift_reason(self.get_instance(&state.session_id), state)
+        let Some(reason) = state
+            .session_id
+            .as_deref()
+            .and_then(|id| Self::live_send_projection_drift_reason(self.get_instance(id), state))
         else {
             return false;
         };
@@ -8300,8 +8690,8 @@ impl HomeView {
             return false;
         };
         let lock_lost = worker.lock_lost();
-        let pinned_pane_lost = worker.pinned_pane_lost();
-        if !lock_lost && !pinned_pane_lost && !worker.shell_took_over() {
+        let shell_took_over = worker.shell_took_over();
+        if !lock_lost && !worker.pane_lost() && !shell_took_over {
             return false;
         }
         let Some(state) = self.live_send.clone() else {
@@ -8315,10 +8705,12 @@ impl HomeView {
             self.teardown_live_send();
             self.info_dialog = Some(InfoDialog::new(
                 "Live mode ended",
-                if pinned_pane_lost {
-                    "Can no longer confirm the agent in the original pane."
-                } else {
+                if let live_send::LiveSendTarget::Page(key) = &state.target {
+                    key.ended()
+                } else if shell_took_over {
                     "The agent is gone. Its pane now runs a shell."
+                } else {
+                    "Can no longer confirm the agent in the original pane."
                 },
             ));
             return true;
@@ -8345,12 +8737,13 @@ impl HomeView {
     pub(super) fn note_live_takeover(&mut self, taken: live_send::TakenLive) {
         if !self.show_shortcut_bar {
             let label = taken.taker.label();
-            let id = match self.live_key(&taken.session_id) {
-                Some(LiveKey::Tab) => Some(ActionId::ActivateAlt),
-                Some(LiveKey::Enter) => Some(ActionId::Activate),
-                None => None,
+            let structured =
+                (taken.session_id.as_deref()).is_some_and(|id| self.structured_view_selected(id));
+            let key = if structured {
+                String::new()
+            } else {
+                bindings::label(ActionId::Activate, self.strict_hotkeys)
             };
-            let key = id.map_or_else(String::new, |id| bindings::label(id, self.strict_hotkeys));
             self.flash_status(if key.is_empty() {
                 label.to_string()
             } else {
@@ -8358,27 +8751,6 @@ impl HomeView {
             });
         }
         self.live_takeover = Some(taken);
-    }
-
-    /// The key that enters live mode on this Session's row, shared by Tab, `start_live_send`
-    /// and the takeover footer. None for a structured Session in Structured view, which has
-    /// no pane there: `start_live_send` attaches its native view instead. Its Terminal and
-    /// Tool panes still go live.
-    pub(super) fn live_key(&self, id: &str) -> Option<LiveKey> {
-        if matches!(self.view_mode, ViewMode::Structured)
-            && self
-                .get_instance(id)
-                .is_some_and(|inst| inst.is_structured())
-        {
-            None
-        } else if matches!(
-            self.default_attach_mode(id),
-            Some(crate::session::AttachMode::LiveSend)
-        ) {
-            Some(LiveKey::Enter)
-        } else {
-            Some(LiveKey::Tab)
-        }
     }
 
     /// Open the shared permission-response dialog for the selected session.
@@ -8433,13 +8805,24 @@ impl HomeView {
                 return;
             }
             self.session_dialog_target = self.selected_dialog_target();
-            self.permission_response_dialog =
-                Some(crate::tui::dialogs::PermissionResponseDialog::structured(
+            let dialog = match (approval.retry, approval.accepted_decision.as_deref()) {
+                (true, Some(accepted)) => {
+                    crate::tui::dialogs::PermissionResponseDialog::structured_retry(
+                        &title,
+                        &approval.tool_name,
+                        &approval.target,
+                        approval.destructive,
+                        accepted,
+                    )
+                }
+                _ => crate::tui::dialogs::PermissionResponseDialog::structured(
                     &title,
                     &approval.tool_name,
                     &approval.target,
                     approval.destructive,
-                ));
+                ),
+            };
+            self.permission_response_dialog = Some(dialog);
             self.pending_permission_response = Some(PermissionResponseTarget::Structured {
                 session_id: id,
                 nonce: approval.nonce,
@@ -8456,24 +8839,42 @@ impl HomeView {
                 return;
             };
             if let Some(prompt) = snapshot.prompt.clone() {
+                let expected_nonce =
+                    crate::plugin::agent_integration::prompt_nonce(&snapshot, &prompt);
                 match prompt {
                     aoe_plugin_api::agent_integration::AgentIntegrationPrompt::Approval {
                         title: prompt_title,
                         allow_always,
                         ..
                     } => {
+                        let retry = self
+                            .integration_pending_approvals
+                            .get(&id)
+                            .and_then(|approvals| approvals.first())
+                            .filter(|approval| approval.nonce == expected_nonce && approval.retry)
+                            .and_then(|approval| approval.accepted_decision.as_deref());
                         self.pending_permission_response =
                             Some(PermissionResponseTarget::Integration {
                                 session_id: id,
                                 snapshot,
                             });
-                        self.permission_response_dialog = Some(
-                            crate::tui::dialogs::PermissionResponseDialog::integration(
-                                &title,
-                                &prompt_title,
-                                allow_always,
-                            ),
-                        );
+                        let dialog = match retry {
+                            Some(accepted) => {
+                                crate::tui::dialogs::PermissionResponseDialog::integration_retry(
+                                    &title,
+                                    &prompt_title,
+                                    accepted,
+                                )
+                            }
+                            None => {
+                                crate::tui::dialogs::PermissionResponseDialog::integration(
+                                    &title,
+                                    &prompt_title,
+                                    allow_always,
+                                )
+                            }
+                        };
+                        self.permission_response_dialog = Some(dialog);
                     }
                     prompt @ aoe_plugin_api::agent_integration::AgentIntegrationPrompt::Question {
                         ..
@@ -8497,7 +8898,7 @@ impl HomeView {
             return;
         }
 
-        if let Some(agent) = inst.declared_agent() {
+        if let Some(agent) = inst.reply_declaration() {
             if let Some(dialog) = agent
                 .with_definition(|definition| {
                     definition.permission_response.map(|response| {
@@ -8518,13 +8919,18 @@ impl HomeView {
                 return;
             }
         }
+        if inst.reply_config_unreadable() {
+            self.info_dialog = Some(InfoDialog::new(
+                "Respond Failed",
+                super::send::UNREADABLE_REPLY_CONFIG,
+            ));
+            return;
+        }
         // A declared pane never takes the native keys of the agent it replaced.
-        let definition = if inst.declared_agent().is_some() {
-            crate::agents::get_agent(&tool)
-        } else {
-            crate::agents::execution_definition(&tool, &inst.command)
-        };
-        let Some(response) = definition.and_then(|a| a.permission_response) else {
+        let Some(response) = inst
+            .quick_response_agent()
+            .and_then(|a| a.permission_response)
+        else {
             self.info_dialog = Some(InfoDialog::new(
                 "Not Supported",
                 &format!("{} doesn't support quick permission responses yet.", tool),
@@ -8596,6 +9002,7 @@ impl HomeView {
                 true
             }
             live_send::LiveSendTarget::Tool(_) => true,
+            live_send::LiveSendTarget::Page(_) => false,
         };
         if !ready {
             return None;
@@ -8707,6 +9114,7 @@ impl HomeView {
                     format!("{} {}", name, path)
                 }
                 Item::Suggested { .. } => "Suggested".to_string(),
+                Item::PluginPage { page, .. } => page.title.clone(),
             };
 
             let haystack_utf32 = Utf32Str::new(&haystack, &mut buf);
@@ -8762,6 +9170,7 @@ impl HomeView {
                     format!("{} {}", name, path)
                 }
                 Item::Suggested { .. } => "Suggested".to_string(),
+                Item::PluginPage { page, .. } => page.title.clone(),
             };
 
             let haystack_utf32 = Utf32Str::new(&haystack, &mut buf);

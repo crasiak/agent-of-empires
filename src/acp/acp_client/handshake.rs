@@ -79,7 +79,7 @@ pub(super) async fn wait_for_handshake(
             Err(e)
         }
         Ok(Err(_canceled)) => Err(AcpError::Spawn(
-            "ACP connection task ended before completing the initialize handshake".into(),
+            "the connection to the agent ended before it finished starting".into(),
         )),
         Err(_) if deadline.is_some() => Err(AcpError::AttachTimedOut),
         Err(_elapsed) => {
@@ -91,13 +91,13 @@ pub(super) async fn wait_for_handshake(
             );
             if let Some(child) = child {
                 let mut guard = child.lock().await;
-                let _ = guard.kill().await;
+                super::spawn::kill_agent(&mut guard).await;
             }
             let install_hint = crate::acp::install_hints::install_hint_for(install_binary)
-                .unwrap_or("install the adapter for the configured agent and re-run");
+                .unwrap_or("install the connector for the configured agent and re-run");
             Err(AcpError::Spawn(format!(
-                "agent did not complete the ACP initialize handshake within {}s. \
-                 Common causes: the adapter is still downloading on first run, \
+                "agent did not finish starting within {}s. \
+                 Common causes: its connector is still downloading on first run, \
                  or the configured agent command isn't a real ACP server. \
                  Try `{}` and re-run.",
                 timeout.as_secs(),
@@ -109,9 +109,11 @@ pub(super) async fn wait_for_handshake(
 
 pub(super) async fn collect_child_failure(child: Option<&Arc<Mutex<tokio::process::Child>>>) {
     if let Some(child) = child {
-        let mut guard = child.lock().await;
-        if let Ok(Some(status)) = guard.try_wait() {
-            warn!(target: "acp.protocol", "agent process exited early: status={status}");
+        if let Some(status) = super::spawn::kill_agent(&mut *child.lock().await).await {
+            warn!(
+                target: "acp.protocol",
+                "agent process ended after its failed start: status={status}"
+            );
         }
     }
 }

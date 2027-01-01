@@ -92,6 +92,8 @@ pub enum ActionId {
     MoveRowDown,
     UndoOrderChange,
     ToggleSnooze,
+    /// Hide or unhide the selected session or group, as the row's menu offers.
+    ToggleHidden,
     /// Toggle the selected session's unread marker (read -> manual-unread;
     /// unread -> read). Gated behind the `session.unread_indicator` config
     /// toggle (on by default); a no-op when disabled.
@@ -149,10 +151,9 @@ pub enum ActionId {
     /// `sandbox.shared_credential = "separate_login"`.
     SandboxLogin,
     McpLogin,
-    /// Open the selected session the way `default_attach_mode` says, or toggle the
-    /// group under the cursor.
+    /// Open the selected session in live mode, or toggle the group under the cursor.
     Activate,
-    /// Whichever of live-send and tmux attach [`ActionId::Activate`] does not do.
+    /// Attach the selected session's tmux pane.
     ActivateAlt,
 }
 
@@ -211,6 +212,7 @@ impl ActionId {
                 | Self::ToggleArchive
                 | Self::TogglePin
                 | Self::ToggleSnooze
+                | Self::ToggleHidden
                 | Self::ToggleUnread
                 | Self::ToggleContainer
                 | Self::Fork
@@ -448,83 +450,12 @@ fn binding_matches(km: &Keymap, binding: &Binding, key: &KeyEvent, strict: bool)
         .any(|c| chord_matches(c, key))
 }
 
-/// A plugin-contributed action a key resolved to: a plugin id plus the command
-/// the keybind targets. At Tier 0 there is no executor, so resolving one is
-/// inspectable (and surfaces a "needs runtime" notice) but not yet runnable;
-/// the executor lands with the runtime host (#2095).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginAction {
-    pub plugin_id: String,
-    pub action: String,
-}
-
-impl PluginAction {
-    /// Canonical external name, `plugin.<id>.<action>`. Idempotent: a manifest
-    /// keybind may already target a fully-qualified `plugin.<id>.<cmd>` command,
-    /// so an action that is already canonical is returned unchanged rather than
-    /// double-prefixed.
-    pub fn canonical(&self) -> String {
-        if self.action.starts_with("plugin.") {
-            return self.action.clone();
-        }
-        format!("plugin.{}.{}", self.plugin_id, self.action)
-    }
-}
-
-/// The merged resolver's result: a core action, or a plugin action. Core always
-/// shadows a plugin binding on the same chord (core is resolved first).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ResolvedAction {
-    Core(ActionId),
-    Plugin(PluginAction),
-}
-
-/// Resolve a key across the merged core + plugin binding tables. Core bindings
-/// (the static [`BINDINGS`] table, honoring strict mode and context) are tried
-/// first and always win; only then are active plugins' declared keybinds
-/// consulted. Returns `None` if nothing claims the chord.
-pub fn resolve_action(key: &KeyEvent, strict: bool, ctx: &Ctx) -> Option<ResolvedAction> {
-    if let Some(id) = resolve(key, strict, ctx) {
-        return Some(ResolvedAction::Core(id));
-    }
-    for (chord, action) in plugin_bindings() {
-        if chord_matches(&chord, key) {
-            return Some(ResolvedAction::Plugin(action));
-        }
-    }
-    None
-}
-
 /// Whether a plugin-declared keybind string (e.g. `Ctrl+Shift+G`) matches this
-/// key event. The structured view resolves daemon-provided command keybinds
-/// through this rather than the local registry, so it parses the raw chord
-/// string here. A chord string that does not parse never matches.
-///
+/// key event. Clients resolve daemon-provided command keybinds through this
+/// rather than the local registry, so it parses the raw chord string here. A
+/// chord string that does not parse never matches.
 pub fn keybind_matches(key_str: &str, key: &KeyEvent) -> bool {
     parse_chord(key_str).is_some_and(|chord| chord_matches(&chord, key))
-}
-
-/// The active plugins' declared keybinds, parsed into `(chord, action)`. A
-/// keybind whose key string does not parse is skipped (its conflict-free state
-/// is surfaced by `aoe plugin info`).
-// ponytail: rebuilt per unmatched keypress; the active set is tiny and this is
-// not a hot path. Cache behind the registry generation if that ever changes.
-fn plugin_bindings() -> Vec<(Chord, PluginAction)> {
-    let mut out = Vec::new();
-    for p in crate::plugin::registry().active() {
-        for kb in &p.manifest.keybinds {
-            if let Some(chord) = parse_chord(&kb.key) {
-                out.push((
-                    chord,
-                    PluginAction {
-                        plugin_id: p.id().to_string(),
-                        action: kb.command.clone(),
-                    },
-                ));
-            }
-        }
-    }
-    out
 }
 
 /// Parse a chord in the tmux-style grammar shared with `live_send_leader` (`C-k`, `Ctrl+K`,
@@ -778,6 +709,22 @@ pub static BINDINGS: &[Binding] = &[
         palette: Some(PaletteMeta {
             title: "Toggle snooze",
             keywords: &["later", "defer", "wait"],
+            group: PaletteGroup::Actions,
+        }),
+    },
+    // `h`/`H` is Snooze, and many terminals send Ctrl+H for Backspace.
+    Binding {
+        id: ActionId::ToggleHidden,
+        non_strict: &[k('w')],
+        strict: &[k('W')],
+        context: Context::Always,
+        help: Some(HelpMeta {
+            section: HelpSection::Attention,
+            desc: "Hide (toggle) session or group",
+        }),
+        palette: Some(PaletteMeta {
+            title: "Toggle hide",
+            keywords: &["hide", "unhide", "hidden", "group"],
             group: PaletteGroup::Actions,
         }),
     },
@@ -1774,7 +1721,7 @@ pub static BINDINGS: &[Binding] = &[
             group: PaletteGroup::Actions,
         }),
     },
-    // Help lists these first itself, since their descriptions follow the attach mode.
+    // Help lists these first itself.
     Binding {
         id: ActionId::Activate,
         non_strict: &[code(KeyCode::Enter)],
@@ -1840,6 +1787,7 @@ pub fn palette_id(id: ActionId) -> &'static str {
         ActionId::MoveRowDown => "move-row-down",
         ActionId::UndoOrderChange => "undo-order-change",
         ActionId::ToggleSnooze => "snooze",
+        ActionId::ToggleHidden => "hide",
         ActionId::ToggleUnread => "toggle-unread",
         ActionId::TogglePreviewInfo => "toggle-preview-info",
         ActionId::ToggleSplitTerminal => "toggle-split-terminal",
@@ -1995,28 +1943,7 @@ mod tests {
             alt: false,
             shift: false,
         }));
-        let c = ctx();
-        assert_eq!(
-            resolve_action(&key('q'), false, &c),
-            Some(ResolvedAction::Core(ActionId::Quit))
-        );
-        assert_eq!(resolve_action(&ctrl_key('z'), false, &c), None);
-    }
-
-    #[test]
-    fn plugin_action_canonical_is_namespaced() {
-        let a = PluginAction {
-            plugin_id: "acme.kit".to_string(),
-            action: "do-thing".to_string(),
-        };
-        assert_eq!(a.canonical(), "plugin.acme.kit.do-thing");
-
-        // Idempotent when the manifest already targets a canonical command.
-        let already = PluginAction {
-            plugin_id: "acme.kit".to_string(),
-            action: "plugin.acme.kit.do-thing".to_string(),
-        };
-        assert_eq!(already.canonical(), "plugin.acme.kit.do-thing");
+        // Upstream #8283 removed `resolve_action`; the resolve half of this fork test went with it.
     }
 
     /// Non-strict binds bare letters; strict moves the primary action to Shift+letter and
@@ -2090,7 +2017,7 @@ mod tests {
         // They fall through to the dispatcher's typing-guard, not an action.
         let c = ctx();
         for ch in [
-            'd', 'r', 't', 'n', 'p', 's', 'x', 'm', 'e', 'i', 'z', 'g', 'o', 'u',
+            'd', 'r', 't', 'n', 'p', 's', 'x', 'm', 'e', 'i', 'z', 'g', 'o', 'u', 'w',
         ] {
             assert_eq!(resolve(&key(ch), true, &c), None, "strict bare '{ch}'");
         }
@@ -2193,7 +2120,6 @@ mod tests {
             ),
             (ev(KeyCode::Up, KeyModifiers::ALT), None, None),
             (ev(KeyCode::Down, KeyModifiers::ALT), None, None),
-            (ev(KeyCode::Char('w'), KeyModifiers::NONE), None, None),
         ];
         for strict in [false, true] {
             for (key, in_list, in_live) in &cases {
@@ -2203,12 +2129,12 @@ mod tests {
         }
         // App-owned: never resolves in Home (so plugins keep Ctrl+X), yet App still matches it.
         for c in [&ctx(), &live] {
-            assert_eq!(resolve_action(&ctrl_key('x'), false, c), None);
+            assert_eq!(resolve(&ctrl_key('x'), false, c), None);
         }
         // Ctrl+E cancels a sandbox image pull in both modes, and nothing else claims it.
         for strict in [false, true] {
             for c in [&ctx(), &live] {
-                assert_eq!(resolve_action(&ctrl_key('e'), strict, c), None);
+                assert_eq!(resolve(&ctrl_key('e'), strict, c), None);
             }
             assert!(is_bound(ActionId::CancelImagePull, strict, &ctrl_key('e')));
             assert_eq!(label(ActionId::CancelImagePull, strict), "Ctrl+E");

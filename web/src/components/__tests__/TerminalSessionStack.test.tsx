@@ -2,10 +2,15 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { forgetCreatingSession, noteCreatingSession } from "../../lib/creatingSessions";
 import type { SessionResponse } from "../../lib/types";
 import { makeSession as baseSession } from "./fixtures";
 
 vi.mock("../../lib/api", () => ({
+  // Fork: upstream's CreatingSessionView reads these from the module this fork test mocks.
+  CREATE_OUTCOME_UNKNOWN: "create_outcome_unknown",
+  fetchCreateProgress: vi.fn(),
+  fetchCreationOutcome: vi.fn(),
   fetchSessionUsage: vi.fn(),
   fetchSessionLedgerRun: vi.fn(),
   fetchSystemHealth: vi.fn(),
@@ -23,6 +28,7 @@ import { TerminalSessionStack } from "../TerminalSessionStack";
 
 afterEach(() => {
   cleanup();
+  forgetCreatingSession("pending");
 });
 
 const makeSession = (id: string) => baseSession({ id, title: id, project_path: `/tmp/${id}`, status: "Running" });
@@ -125,6 +131,39 @@ describe("TerminalSessionStack", () => {
     observer.disconnect();
     expect(detached).toEqual([]);
   });
+
+  it.each([true, false])(
+    "shows a missing creating row without evicting retained terminals (persistent: %s)",
+    async (persistent) => {
+      noteCreatingSession("pending", { key: "key", waitingForUpdate: false, progress: null });
+      const sessions = [makeSession("s1")];
+      const ui = (id: string, missingCreating = false) => (
+        <TerminalSessionStack
+          readOnly={false}
+          activeSessionId={id}
+          missingCreating={missingCreating}
+          sessions={sessions}
+          persistent={persistent}
+          maxPersistentTerminals={1}
+        />
+      );
+      const { rerender } = render(ui("s1"));
+      const terminal = screen.getByTestId("terminal-s1");
+      await act(async () => {});
+      rerender(ui("pending", true));
+      expect(screen.getByTestId("creating-session")).toBeDefined();
+      if (persistent) {
+        expect(screen.getByTestId("terminal-s1")).toBe(terminal);
+        expect(terminal.dataset.active).toBe("false");
+        expect(terminal.parentElement?.getAttribute("aria-hidden")).toBe("true");
+      } else {
+        expect(screen.queryByTestId("terminal-s1")).toBeNull();
+      }
+      await act(async () => {});
+      rerender(ui("s1"));
+      if (persistent) expect(screen.getByTestId("terminal-s1")).toBe(terminal);
+    },
+  );
 
   it("shows a restore notice for a trashed session without mounting its terminal", async () => {
     const onRestoreTrashed = vi.fn(() => Promise.resolve(true));

@@ -12,6 +12,7 @@ interface PageKeyDetail {
   ctrlKey: boolean;
   altKey: boolean;
   shiftKey: boolean;
+  repeat: boolean;
   typing: boolean;
 }
 
@@ -19,7 +20,8 @@ interface PageKeyDetail {
 export function useKeyboardShortcuts(getActions: () => ShortcutActions, ready = true) {
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229 || e.repeat) return;
+      // A held key's repeats still reach the cancel below, so the browser does not act on them either.
+      if (e.isComposing || e.keyCode === 229) return;
       const target = e.target instanceof Element ? e.target : null;
       // A field that marks itself closes its own open list on Escape, as does a popover marked "open"
       // (it exists only while open); the surface around it stays.
@@ -41,6 +43,8 @@ export function useKeyboardShortcuts(getActions: () => ShortcutActions, ready = 
 
       if (matched.preventDefault) e.preventDefault();
       if (matched.stopPropagation) e.stopPropagation();
+      // A held key acts once: its repeats would flip a toggle, and the requests behind it, many times a second.
+      if (e.repeat) return;
       getActions()[matched.shortcut.action]();
     };
 
@@ -49,7 +53,7 @@ export function useKeyboardShortcuts(getActions: () => ShortcutActions, ready = 
       const detail = (event as CustomEvent<PageKeyDetail>).detail;
       if (!detail || typeof detail.key !== "string") return;
       const matched = matchShortcut(detail, { mac: IS_MAC, isInput: detail.typing === true, isSessionInput: false });
-      if (!matched) return;
+      if (!matched || detail.repeat === true) return;
       getActions()[matched.shortcut.action]();
     };
 

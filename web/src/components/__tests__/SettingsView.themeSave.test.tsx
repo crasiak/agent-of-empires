@@ -64,6 +64,7 @@ const updateTheme = vi.fn((_patch: Record<string, unknown>) =>
 const updateSettings = vi.fn(() => Promise.resolve("committed" as const));
 
 vi.mock("../../lib/api", () => ({
+  fetchSpeech: vi.fn(() => Promise.resolve(null)),
   fetchDevices: vi.fn(() => Promise.resolve(null)),
   fetchThemes: vi.fn(() => Promise.resolve([])),
   fetchSuggestions: vi.fn(() => Promise.resolve(null)),
@@ -89,7 +90,7 @@ vi.mock("../../lib/api", () => ({
 
 const dispatchThemePickerChanged = vi.fn();
 vi.mock("../../hooks/useResolvedTheme", () => ({
-  dispatchThemePickerChanged: (name?: string) => dispatchThemePickerChanged(name),
+  dispatchThemePickerChanged: () => dispatchThemePickerChanged(),
   useCurrentTheme: () => null,
 }));
 
@@ -150,14 +151,12 @@ describe("SettingsView theme tab save routing", () => {
   it("shows idle decay on Layout, not Theme, and saves it to the profile, not /api/theme", async () => {
     const theme = renderThemeTab();
     await screen.findByRole("radio", { name: "dracula" });
-    expect(screen.queryByText("Idle Decay (minutes)")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /Terminal UI/ }));
+    // Each page's one terminal app row stays open.
     await waitFor(() => selectWithOption("palette"));
     expect(screen.queryByText("Idle Decay (minutes)")).toBeNull();
     theme.unmount();
 
     renderThemeTab(undefined, "layout");
-    fireEvent.click(await screen.findByRole("button", { name: /Terminal UI/ }));
     await screen.findByText("Idle Decay (minutes)");
     const idle = inputByLabel("Idle Decay (minutes)");
     fireEvent.focus(idle);
@@ -169,11 +168,8 @@ describe("SettingsView theme tab save routing", () => {
     await screen.findByRole("option", { name: "other" });
     fireEvent.change(screen.getByLabelText("Editing profile"), { target: { value: "other" } });
     await waitFor(() => expect(vi.mocked(fetchSettings)).toHaveBeenCalledWith("other"));
-    // A Profile's first load replaces the page with its loading line, so the fold comes back closed.
-    const fold = () => screen.getByRole("button", { name: /Terminal UI/ });
-    await waitFor(() => expect(fold().getAttribute("aria-expanded")).toBe("false"));
-    fireEvent.click(fold());
-    await screen.findByText("Idle Decay (minutes)");
+    // A Profile's first load replaces the page with its loading line, so the row comes back as a new input.
+    await waitFor(() => expect(inputByLabel("Idle Decay (minutes)")).not.toBe(idle));
     const otherIdle = inputByLabel("Idle Decay (minutes)");
     fireEvent.focus(otherIdle);
     fireEvent.change(otherIdle, { target: { value: "7" } });

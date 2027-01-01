@@ -18,6 +18,13 @@ export function sessionActivityMs(s: SessionResponse): number {
   );
 }
 
+/** The session used last; on a tie, the first one. */
+export function latestSession(sessions: readonly SessionResponse[]): SessionResponse | undefined {
+  let latest = sessions[0];
+  for (const s of sessions) if (latest && sessionActivityMs(s) > sessionActivityMs(latest)) latest = s;
+  return latest;
+}
+
 /** Added per tier to a session's time, so a higher tier outranks every lower one under Last activity. */
 const TIER_LIFT_MS = 1e14;
 
@@ -145,6 +152,18 @@ export function workspaceIsSunk(ws: Workspace): boolean {
   return ws.sessions.every((s) => s.archived_at != null || s.snoozed_until != null || s.trashed_at != null);
 }
 
+/** Not sunk, and every session that is not archived, snoozed or trashed is hidden: the row lists in the Hidden
+ *  section. A sidebar row never mixes hidden and visible Sessions: `buildSessionGroups` splits them. */
+export function workspaceIsHidden(ws: Workspace): boolean {
+  const live = ws.sessions.filter((s) => s.archived_at == null && s.snoozed_until == null && s.trashed_at == null);
+  return live.length > 0 && live.every((s) => s.hidden === true);
+}
+
+/** Neither sunk nor hidden: the row lists under its header. */
+export function workspaceIsListed(ws: Workspace): boolean {
+  return !workspaceIsSunk(ws) && !workspaceIsHidden(ws);
+}
+
 /** Every session trashed. */
 export function workspaceIsTrashed(ws: Workspace): boolean {
   if (ws.sessions.length === 0) return false;
@@ -252,6 +271,17 @@ export function triageMenuShape(state: TriageState): TriageMenuShape {
   }
 }
 
+/** Whether a Session's own row shows the unread dot while the indicator is on: a live status outranks it, and an
+ *  archived or snoozed row hides it. The open row hides it too, but opening a Session marks it read. */
+export function showsUnread(s: SessionResponse): boolean {
+  return (
+    s.unread === true &&
+    (s.status === "Idle" || s.status === "Unknown") &&
+    s.archived_at == null &&
+    s.snoozed_until == null
+  );
+}
+
 /** A live session that is Waiting, in Error, flagged urgent, carries a plugin danger/warn tone, or, with
  *  `unreadCounts` (the unread indicator on), finished unseen. Matches the TUI's `Instance::needs_you`. */
 export function sessionNeedsAttention(
@@ -269,6 +299,15 @@ export function sessionNeedsAttention(
     pluginAttention?.has(s.id) === true ||
     (unreadCounts && s.unread === true)
   );
+}
+
+/** Needs you outside the Hidden section: what the needs-you badges and the Needs you filter count. */
+export function sessionNeedsYou(
+  s: SessionResponse,
+  pluginAttention?: ReadonlySet<string>,
+  unreadCounts = false,
+): boolean {
+  return s.hidden !== true && sessionNeedsAttention(s, pluginAttention, unreadCounts);
 }
 
 export function workspaceAttentionCount(
@@ -293,13 +332,16 @@ export function workspaceErrorCount(ws: Workspace): number {
   return ws.sessions.filter((s) => s.status === "Error" && sessionNeedsAttention(s)).length;
 }
 
-/** A Group attention badge's tooltip, naming errors apart from other attention. */
-export function attentionBadgeText(attention: number, errors: number): string {
-  const sessions = (n: number) => `${n} Session${n === 1 ? "" : "s"}`;
-  const haveErrors = (n: number) => (n === 1 ? "has an error" : "have errors");
-  if (errors > 0 && errors === attention) return `${sessions(errors)} ${haveErrors(errors)}`;
-  const needs = `${sessions(attention)} need${attention === 1 ? "s" : ""} attention`;
-  return errors > 0 ? `${needs} · ${errors} ${haveErrors(errors)}` : needs;
+/** A Group error pill's tooltip and name. */
+export function errorCountText(errors: number): string {
+  return errors === 1 ? "1 Session has an error" : `${errors} Sessions have errors`;
+}
+
+/** A Group's count of the Sessions that need you, errors aside: waiting, urgent, plugin attention and unread. */
+export function needsYouCountText(count: number, waiting: number): string {
+  if (waiting === count) return `${count} waiting for you`;
+  const needs = `${count} need${count === 1 ? "s" : ""} you`;
+  return waiting > 0 ? `${needs} · ${waiting} waiting` : needs;
 }
 
 /** Plugin sort direction plus `session_id -> sort_value`, built at the component boundary. */

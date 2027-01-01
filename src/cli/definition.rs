@@ -51,7 +51,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[command(
     long_about = "Agent of Empires (aoe) is a terminal session manager that uses tmux to help \
     you manage and monitor AI coding agents like Claude Code and OpenCode.\n\n\
-    Run without arguments to launch the TUI dashboard."
+    Run without arguments to launch the TUI dashboard.\n\n\
+    Use `aoe plugin commands` to list CLI commands from the selected Daemon."
 )]
 pub struct Cli {
     /// Profile to use (separate workspace with its own sessions). Commands that
@@ -74,7 +75,10 @@ pub struct Cli {
     #[arg(long, global = true, value_parser = parse_daemon_url)]
     pub daemon_url: Option<String>,
 
-    /// Fail instead of starting a local daemon when none is running
+    /// Disable local Daemon autostart
+    ///
+    /// Without a Daemon, Daemon-backed CLI commands fail and the local TUI
+    /// shows start and reconnect guidance.
     ///
     /// Also read from `AOE_NO_AUTOSTART=1`. Has no effect with `--daemon-url`
     /// or `AOE_DAEMON_URL`, which never start a daemon.
@@ -111,9 +115,9 @@ pub enum Commands {
     /// Initialize .agent-of-empires/config.toml in a repository
     Init(InitArgs),
 
-    /// Configure the default Structured view in one run: the bundled aoe-agent
-    /// adapter, structured view as the new-session default, and the Otari steps
-    /// when no provider key is present. Never overwrites a value you set.
+    /// Configure the default Structured view in one run: Pi through the
+    /// `pi-acp` adapter, structured view as the new-session default. Never
+    /// overwrites a value you set.
     Setup(SetupArgs),
 
     /// List all sessions
@@ -232,7 +236,7 @@ pub enum Commands {
         command: SettingsCommands,
     },
 
-    /// Export and apply the CityHall config bundle (settings, projects, MCP servers)
+    /// Export and apply the CityHall config bundle (settings, projects, MCP servers, plugins)
     Cityhall {
         #[command(subcommand)]
         command: CityHallCommands,

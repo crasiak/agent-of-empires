@@ -61,6 +61,7 @@ const SCHEMA = [
 ];
 
 vi.mock("../../../lib/api", () => ({
+  fetchSpeech: vi.fn(() => Promise.resolve(null)),
   fetchDevices: vi.fn(() => Promise.resolve(null)),
   fetchThemes: vi.fn(() => Promise.resolve([])),
   fetchSuggestions: vi.fn(() => Promise.resolve(null)),
@@ -163,7 +164,7 @@ describe("schema-driven settings field PATCH payloads", () => {
     );
 
     const fold = Array.from(container.querySelectorAll("button[aria-expanded]")).find((b) =>
-      b.textContent?.includes("Advanced"),
+      b.textContent?.includes("more setting"),
     ) as HTMLButtonElement;
     fireEvent.click(fold);
     await screen.findByText("Browser: Idle");

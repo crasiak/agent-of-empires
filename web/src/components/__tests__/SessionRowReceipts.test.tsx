@@ -8,7 +8,7 @@ import { setServerDown } from "../../lib/connectionState";
 import { EMPTY_OPTIMISTIC } from "../../lib/sidebarOptimistic";
 import { toastBus } from "../../lib/toastBus";
 import { SessionRow } from "../sidebar/SessionRow";
-import { makeSession, makeWorkspace } from "./fixtures";
+import { PANE_SURFACES, makeSession, makeWorkspace } from "./fixtures";
 import { SessionActionProvider } from "../sidebar/SessionActionProvider";
 
 // The sessions poll refreshes repo appearances; keep those reads out of the counted requests.
@@ -59,6 +59,7 @@ function Harness({
             onSnooze={() => {}}
             onUnreadToggle={() => {}}
             onIgnoreToggle={() => {}}
+            onHideToggle={() => {}}
             onReclaimOwnership={() => {}}
             bulkApi={{ prepareScope: () => ({ kind: "single" }), pin: () => {}, archive: () => {}, snooze: () => {} }}
           />
@@ -308,6 +309,7 @@ describe.each(SETTING_CASES)("accepted $kind settings across authority availabil
         "fetch",
         vi.fn(async (url: string, init?: RequestInit) => {
           if (url === "/api/sessions?state=untrashed") return reply({ sessions: [A], workspace_ordering: [] }, 10n);
+          if (String(url).endsWith("/surfaces")) return reply(PANE_SURFACES, 10n);
           if (url !== `/api/sessions/A/${setting.kind}`) throw new Error("Unexpected request " + url);
           writes.push(init!);
           entered.resolve();
@@ -352,6 +354,7 @@ describe.each(SETTING_CASES)("accepted $kind settings across authority availabil
         vi.fn(async (url: string) => {
           if (url === "/api/sessions?state=untrashed")
             return failPoll ? new Response("", { status: 503 }) : reply({ sessions: [A], workspace_ordering: [] }, 10n);
+          if (String(url).endsWith("/surfaces")) return reply(PANE_SURFACES, 10n);
           if (url !== `/api/sessions/A/${setting.kind}`) throw new Error("Unexpected request " + url);
           writes++;
           entered.resolve();
@@ -409,6 +412,7 @@ describe("SessionRow canonical settings receipts", () => {
         "fetch",
         vi.fn(async (url: string, init?: RequestInit) => {
           if (url === "/api/sessions?state=untrashed") return reply({ sessions: [A], workspace_ordering: [] }, 10n);
+          if (String(url).endsWith("/surfaces")) return reply(PANE_SURFACES, 10n);
           if (++calls === 1) {
             firstEntered.resolve();
             return first.promise;
@@ -458,6 +462,7 @@ describe("SessionRow canonical settings receipts", () => {
         "fetch",
         vi.fn(async (url: string) => {
           if (url === "/api/sessions?state=untrashed") return reply(snapshot, 20n, epoch);
+          if (String(url).endsWith("/surfaces")) return reply(PANE_SURFACES, 20n);
           calls++;
           return held.promise;
         }),
@@ -587,6 +592,7 @@ describe("SessionRow canonical settings receipts", () => {
         "fetch",
         vi.fn(async (url: string) => {
           if (url === "/api/sessions?state=untrashed") return reply({ sessions: [A], workspace_ordering: [] }, 9n);
+          if (String(url).endsWith("/surfaces")) return reply(PANE_SURFACES, 9n);
           return ++calls === 1 ? held.promise : reply({ ...A, color: "red" }, 13n);
         }),
       );
@@ -687,6 +693,7 @@ describe("SessionRow canonical settings receipts", () => {
       "fetch",
       vi.fn(async (url: string) => {
         if (url === "/api/sessions?state=untrashed") return reply({ sessions: [A, B], workspace_ordering: [] }, 10n);
+        if (String(url).endsWith("/surfaces")) return reply(PANE_SURFACES, 10n);
         return url.includes("/A/") ? ackA.promise : ackB.promise;
       }),
     );

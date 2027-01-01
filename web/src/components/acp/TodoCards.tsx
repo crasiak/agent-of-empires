@@ -4,6 +4,7 @@ import { ListChecks } from "lucide-react";
 
 import { parseJsonObject, todoItemsFromArgs } from "../../lib/acpArgs";
 import type { ActivityRow, ToolCall } from "../../lib/acpTypes";
+import { classifyMcp } from "../../lib/mcpClassify";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import type { AgentProfile } from "../../lib/agentProfile";
 import { checklistMarkdown, type ChecklistStatus } from "../../lib/checklistMarkdown";
@@ -13,6 +14,7 @@ import {
   spanTimes,
   statusFor,
   useToolCardExpansion,
+  WithheldReply,
   type Status,
   type ToolCardProps,
 } from "./ToolCardChrome";
@@ -27,13 +29,18 @@ interface TodoItem {
   status: TodoStatus;
 }
 
-/** Agent todo tools carry the full list in `args.todos`; the profile opts in.
- *  An empty `todos: []` is a real clear, so the gate is array presence. */
+/** A `todo_list` presentation role or the profile's opt-in marks a todo tool
+ *  (opencode sends no role). `args.todos` must carry the full list: a start
+ *  frame without it yet is not a clear, while `todos: []` is a real one. */
 export function classifyTodoWrite(
   tool: ToolCall,
   profile: AgentProfile,
 ): { isTodoWrite: true; todos: TodoItem[] } | { isTodoWrite: false } {
-  if (!profile.todos) return { isTodoWrite: false };
+  if (classifyMcp(tool, profile).isMcp) return { isTodoWrite: false };
+  const role = tool.tool_presentation?.role;
+  // A different explicit role outranks the profile's opt-in.
+  const isTodoRole = role === "todo_list" && tool.kind === "other";
+  if (!isTodoRole && (role || !profile.todos)) return { isTodoWrite: false };
   const args = parseJsonObject(tool.args_preview);
   if (!Array.isArray(args?.todos)) return { isTodoWrite: false };
   const todos = todoItemsFromArgs(args).map((entry) => ({
@@ -181,6 +188,7 @@ export function TodoGroupCard({ items }: { items: ToolCardProps[] }) {
   const latestFailed = latestAttempt.result?.kind === "tool_error";
   const latestStopped = latestAttempt.result?.kind === "tool_stopped";
   const running = snapshots.some((s) => !s.result);
+  const withheld = snapshots.filter((s) => s.result?.outputRedacted).length;
   const status: Status = running ? "running" : latestFailed ? "err" : latestStopped ? "stopped" : "ok";
 
   return (
@@ -193,6 +201,11 @@ export function TodoGroupCard({ items }: { items: ToolCardProps[] }) {
         <>
           <span>updated {snapshots.length} times</span>
           <Breakdown todos={preview.todos} />
+          {withheld > 0 && !open && (
+            <span className="ml-2 text-text-dim">
+              · {withheld} {withheld === 1 ? "reply" : "replies"} withheld
+            </span>
+          )}
         </>
       }
       expanded={open}
@@ -204,6 +217,7 @@ export function TodoGroupCard({ items }: { items: ToolCardProps[] }) {
           {snapshots.map((s) => (
             <ToolIdProvider key={s.tool.id} id={s.tool.id}>
               <TodoUpdateCard tool={s.tool} result={s.result} todos={s.todos} />
+              <WithheldReply result={s.result} />
             </ToolIdProvider>
           ))}
         </div>

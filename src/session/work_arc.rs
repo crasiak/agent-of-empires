@@ -3,13 +3,13 @@
 mod document;
 mod source;
 mod state;
-pub(crate) mod steno;
-pub(crate) use document::*;
-pub(crate) const CONSENT_VERSION: u32 = 2;
-#[cfg(test)]
-pub(crate) mod test_support;
-pub(crate) use state::*;
-pub(crate) use steno::StenoArc;
+pub mod steno;
+pub use document::*;
+pub const CONSENT_VERSION: u32 = 2;
+#[cfg(any(test, debug_assertions))]
+pub mod test_support;
+pub use state::*;
+pub use steno::StenoArc;
 
 use std::collections::{HashMap, HashSet};
 
@@ -25,14 +25,14 @@ const MAX_ARC_BYTES: usize = 1_024;
 const MAX_WIRE_BYTES: usize = MAX_INPUT_BYTES * 6 + 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ArcInput {
+pub struct ArcInput {
     pub covered_leaf: String,
     pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct WorkArc {
+pub struct WorkArc {
     pub goal: String,
     pub now: String,
     pub remaining: String,
@@ -40,7 +40,7 @@ pub(crate) struct WorkArc {
 }
 
 impl WorkArc {
-    pub(crate) fn from_json(raw: &str) -> Result<Self, &'static str> {
+    pub fn from_json(raw: &str) -> Result<Self, &'static str> {
         if raw.len() > MAX_ARC_BYTES {
             return Err("arc exceeds byte limit");
         }
@@ -222,7 +222,7 @@ pub(crate) fn extract_arc_input(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SourceError {
+pub enum SourceError {
     Disabled,
     Missing,
     Unavailable,
@@ -231,7 +231,7 @@ pub(crate) enum SourceError {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct BoundArcInput {
+pub struct BoundArcInput {
     pub input: ArcInput,
     pub session_id: String,
     pub pi_id: String,
@@ -245,7 +245,7 @@ pub(crate) struct BoundArcInput {
 }
 
 impl BoundArcInput {
-    pub(crate) fn identity(&self) -> ArcIdentity {
+    pub fn identity(&self) -> ArcIdentity {
         ArcIdentity {
             session_id: self.session_id.clone(),
             pi_id: self.pi_id.clone(),
@@ -256,7 +256,7 @@ impl BoundArcInput {
     }
 
     /// Caller holds canonical consent locks through validation and this bounded write.
-    pub(crate) fn write_request(
+    pub fn write_request(
         &self,
         stream: &mut std::os::unix::net::UnixStream,
         request: &[u8],
@@ -278,7 +278,7 @@ impl BoundArcInput {
         {
             return Err(SourceError::Unavailable);
         }
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         let _write_finished = test_support::before_write(self, request);
         let mut remaining = request;
         while !remaining.is_empty() {
@@ -300,7 +300,7 @@ impl BoundArcInput {
 }
 
 #[derive(Debug)]
-pub(crate) struct ArcFailure {
+pub struct ArcFailure {
     pub error: SourceError,
     pub usage: Option<Value>,
     pub route_refused: bool,
@@ -316,7 +316,7 @@ impl From<SourceError> for ArcFailure {
     }
 }
 
-pub(crate) struct GeneratedArc {
+pub struct GeneratedArc {
     pub arc: WorkArc,
     pub selected_route: String,
     pub provider: String,
@@ -339,14 +339,12 @@ struct Cursor {
 
 /// The only filesystem path into the producer. No caller may discover a Pi file by
 /// cwd, title or filename: admission starts with the observed pane publication.
-#[cfg(test)]
-pub(crate) fn read_arc_source(
-    session: &crate::session::Instance,
-) -> Result<BoundArcInput, SourceError> {
+#[cfg(any(test, debug_assertions))]
+pub fn read_arc_source(session: &crate::session::Instance) -> Result<BoundArcInput, SourceError> {
     read_arc_source_cancellable(session, &tokio_util::sync::CancellationToken::new())
 }
 
-pub(crate) fn read_arc_source_cancellable(
+pub fn read_arc_source_cancellable(
     session: &crate::session::Instance,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<BoundArcInput, SourceError> {
@@ -495,14 +493,14 @@ pub(crate) fn read_arc_source_cancellable(
     })
 }
 
-pub(crate) async fn bounded_source<T: Send + 'static>(
+pub async fn bounded_source<T: Send + 'static>(
     read: impl FnOnce(tokio_util::sync::CancellationToken) -> Result<T, SourceError> + Send + 'static,
     deadline: std::time::Duration,
 ) -> Result<T, SourceError> {
     bounded_source_cancellable(read, deadline, &tokio_util::sync::CancellationToken::new()).await
 }
 
-pub(crate) async fn bounded_source_cancellable<T: Send + 'static>(
+pub async fn bounded_source_cancellable<T: Send + 'static>(
     read: impl FnOnce(tokio_util::sync::CancellationToken) -> Result<T, SourceError> + Send + 'static,
     deadline: std::time::Duration,
     parent: &tokio_util::sync::CancellationToken,
@@ -535,7 +533,7 @@ fn validate_connected_peer(
     bound: &BoundArcInput,
     standard: &std::os::unix::net::UnixStream,
 ) -> Result<(), SourceError> {
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     let _birth_finished = test_support::before_peer_birth(bound);
     if crate::process::peer_identity(standard)
         != Some((unsafe { libc::geteuid() }, bound.process_id))
@@ -678,7 +676,7 @@ pub(crate) async fn check_arc_route(bound: &BoundArcInput) -> Result<(), SourceE
     check_arc_route_cancellable(bound, &tokio_util::sync::CancellationToken::new()).await
 }
 
-pub(crate) async fn check_arc_route_cancellable(
+pub async fn check_arc_route_cancellable(
     bound: &BoundArcInput,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<(), SourceError> {
@@ -705,7 +703,7 @@ pub(crate) async fn request_arc(bound: BoundArcInput) -> Result<GeneratedArc, Ar
     .await
 }
 
-pub(crate) async fn request_arc_guarded(
+pub async fn request_arc_guarded(
     bound: BoundArcInput,
     admission: ArcSendAdmission,
     cancel: &tokio_util::sync::CancellationToken,
@@ -831,7 +829,7 @@ mod tests {
                 .env(
                     "ARC_TEST_ASSET",
                     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("assets/session/aoe-session-id.js"),
+                        .join("../assets/session/aoe-session-id.js"),
                 )
                 .env(
                     "ARC_TEST_SID",

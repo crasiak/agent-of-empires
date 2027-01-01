@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::relocate::{classify_ref_observations, path_from_git_bytes, TimedMutationOutcome};
 use super::{GitWorktree, FETCH_REMOTE, MUTATION_OBSERVATION_TIMEOUT, WORKTREE_MUTATION_TIMEOUT};
@@ -235,7 +236,9 @@ impl GitWorktree {
             repo = %self.repo_path.display(),
             "delete_branch: invoking `git branch -d`"
         );
-        if !self.branch_exists(branch)? {
+        // Giving up on a busy machine would keep a failed session's row.
+        let exists = || self.branch_exists_within(branch, WORKTREE_MUTATION_TIMEOUT);
+        if !exists()? {
             tracing::debug!(target: "git.worktree", branch,
                 "delete_branch: branch already absent, treating as success");
             return Ok(());
@@ -259,7 +262,7 @@ impl GitWorktree {
                 "delete_branch: `git branch -d` failed"
             );
 
-            if !self.branch_exists(branch)? {
+            if !exists()? {
                 tracing::debug!(target: "git.worktree", branch,
                     "delete_branch: branch concurrently removed, treating as success");
                 return Ok(());
@@ -352,14 +355,35 @@ impl GitWorktree {
         }
     }
 
+    pub(crate) fn branch_namespace_conflict(&self, branch: &str) -> Result<Option<String>> {
+        let repo = open_repo_at(&self.repo_path)?;
+        let wanted = branch.as_bytes();
+        let nested_under = |name: &[u8], parent: &[u8]| {
+            name.strip_prefix(parent)
+                .is_some_and(|tail| tail.starts_with(b"/"))
+        };
+        for entry in repo.branches(Some(git2::BranchType::Local))? {
+            let (entry, _) = entry?;
+            let name = entry.get().shorthand_bytes();
+            if nested_under(name, wanted) || nested_under(wanted, name) {
+                return Ok(Some(String::from_utf8_lossy(name).into_owned()));
+            }
+        }
+        Ok(None)
+    }
+
     /// Whether `refs/heads/<branch>` exists. `Err` means the check itself
     /// failed or timed out; callers must fail closed on it (#2653).
     pub fn branch_exists(&self, branch: &str) -> Result<bool> {
+        self.branch_exists_within(branch, MUTATION_OBSERVATION_TIMEOUT)
+    }
+
+    fn branch_exists_within(&self, branch: &str, timeout: Duration) -> Result<bool> {
         let refname = format!("refs/heads/{branch}");
         let output = run_git_with_timeout(
             &self.repo_path,
             ["show-ref", "--verify", "--quiet", &refname],
-            MUTATION_OBSERVATION_TIMEOUT,
+            timeout,
         )
         .map_err(|e| {
             GitError::WorktreeCommandFailed(format!("git show-ref --verify {refname}: {e}"))
@@ -367,7 +391,7 @@ impl GitWorktree {
         .ok_or_else(|| {
             GitError::WorktreeCommandFailed(format!(
                 "git show-ref --verify {refname} timed out after {}s",
-                MUTATION_OBSERVATION_TIMEOUT.as_secs()
+                timeout.as_secs()
             ))
         })?;
         match output.status.code() {

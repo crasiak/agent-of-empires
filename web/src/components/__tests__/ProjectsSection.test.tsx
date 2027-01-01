@@ -1,13 +1,19 @@
 // @vitest-environment jsdom
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import { ProjectsSection } from "../ProjectsSection";
 import { SidebarCompactContext } from "../../lib/sidebarCompact";
 import type { ProjectInfo, RepoGroup } from "../../lib/types";
 
-afterEach(cleanup);
+const OPEN = "aoe-projects-section-expanded";
+
+beforeEach(() => localStorage.setItem(OPEN, "true"));
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+});
 
 function emptyProject(repoPath: string, over: Partial<RepoGroup> = {}): RepoGroup {
   const name = repoPath.split("/").pop() ?? repoPath;
@@ -61,6 +67,20 @@ function longPress(release: (row: HTMLElement) => void) {
 }
 
 describe("ProjectsSection", () => {
+  it("starts closed with a count, and a filter opens it without storing that", () => {
+    localStorage.clear();
+    renderSection();
+    const toggle = screen.getByTestId("sidebar-projects-toggle");
+    expect(toggle.textContent).toContain("(1)");
+    expect(screen.queryByTestId("sidebar-project-row")).toBeNull();
+    cleanup();
+
+    renderSection({ query: "alp" });
+    fireEvent.click(screen.getByTestId("sidebar-projects-toggle"));
+    expect(screen.getByTestId("sidebar-project-row")).toBeTruthy();
+    expect(localStorage.getItem(OPEN)).toBeNull();
+  });
+
   it("renders the row with its base branch, adds a project, and starts a session", () => {
     const h = renderSection({
       projects: [
@@ -146,7 +166,9 @@ describe("ProjectsSection", () => {
       expect(spans()).toEqual(["Projects, no sessions", `(${paths.length})`]);
       expect(screen.queryAllByTestId("sidebar-project-row")).toHaveLength(0);
       cleanup();
+      // Fork: upstream v1.32 starts the section closed, so reopen it as `beforeEach` does.
       localStorage.clear();
+      localStorage.setItem(OPEN, "true");
     }
     render(
       <SidebarCompactContext.Provider value={true}>

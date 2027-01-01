@@ -206,7 +206,7 @@ impl Instance {
         self.pane_is_ready(pane, true)
     }
 
-    pub(crate) fn pane_is_ready(
+    pub fn pane_is_ready(
         &self,
         pane: &crate::tmux::PaneMetadata,
         trust_hook_status: bool,
@@ -218,12 +218,8 @@ impl Instance {
         )
     }
 
-    fn pane_is_ready_before(
-        &self,
-        pane: &crate::tmux::PaneMetadata,
-        trust_hook_status: bool,
-        deadline: &crate::tmux::TmuxCommandDeadline,
-    ) -> Result<bool> {
+    /// Check liveness without requiring the foreground command to be an agent.
+    pub fn pane_is_live(&self, pane: &crate::tmux::PaneMetadata) -> Result<bool> {
         if pane.pane_dead {
             return Ok(false);
         }
@@ -231,7 +227,19 @@ impl Instance {
             self.unproven_native_birth_generation.is_none(),
             LaunchIndeterminateCause::OwnershipUnproven
         );
-        if self.expects_shell() || !self.launches_agent_itself() {
+        Ok(true)
+    }
+
+    fn pane_is_ready_before(
+        &self,
+        pane: &crate::tmux::PaneMetadata,
+        trust_hook_status: bool,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<bool> {
+        if !self.pane_is_live(pane)? {
+            return Ok(false);
+        }
+        if self.expects_shell() || !self.launches_agent_for_terminal_pane() {
             return Ok(true);
         }
         if pane.pane_current_command.as_deref().is_some_and(|command| {
@@ -290,7 +298,7 @@ impl Instance {
     /// refuse input. With `Some(expected_generation)`, a replacement run is
     /// refused too; `None` checks only that the row still accepts input.
     /// Acquire this after `ensure_pane_ready`, which takes the same lock.
-    pub(crate) fn lock_for_input(
+    pub fn lock_for_input(
         &self,
         expected_generation: Option<u64>,
     ) -> Result<crate::session::storage::StorageFlock> {
@@ -315,7 +323,7 @@ impl Instance {
     }
 
     /// Wait for a qualified live pane; dead, unknown and settling panes stay indeterminate.
-    pub(crate) fn wait_for_pane_ready(&self) -> Result<(), LaunchIndeterminateCause> {
+    pub fn wait_for_pane_ready(&self) -> Result<(), LaunchIndeterminateCause> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3000);
         let tmux_deadline = crate::tmux::TmuxCommandDeadline::until(deadline);
         loop {

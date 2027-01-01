@@ -22,7 +22,7 @@ pub fn id_prefix(id: &str) -> String {
 
 /// Starts the host tag that follows `TITLE_PREFIX` in the title of a window whose
 /// Sessions run on another host. Display titles never start with it.
-pub(crate) const HOST_TAG: char = '@';
+pub const HOST_TAG: char = '@';
 
 /// What follows `TITLE_PREFIX` in a title: the host tag of a host-bound window,
 /// or nothing for a Session on this machine.
@@ -48,7 +48,7 @@ fn title_body(title: &str) -> Option<&str> {
 }
 
 /// The window title for a Session, from its host, printable title text and id.
-pub(crate) fn window_title(host: Option<&str>, display_title: &str, id: &str) -> String {
+pub fn window_title(host: Option<&str>, display_title: &str, id: &str) -> String {
     format!(
         "{TITLE_PREFIX}{}{display_title}{TITLE_SEPARATOR}{}",
         host_tag(host),
@@ -79,10 +79,7 @@ fn splits_body_head() -> String {
 /// The title of one window holding several Sessions: the prefix, any host tag,
 /// the splits tag, then each Session's id characters, separated like the end of
 /// a window title.
-pub(crate) fn splits_title<'a>(
-    host: Option<&str>,
-    ids: impl IntoIterator<Item = &'a str>,
-) -> String {
+pub fn splits_title<'a>(host: Option<&str>, ids: impl IntoIterator<Item = &'a str>) -> String {
     let prefixes: Vec<String> = ids.into_iter().map(id_prefix).collect();
     format!(
         "{TITLE_PREFIX}{}{}{}",
@@ -137,7 +134,7 @@ pub struct BreakoutOutcome {
 
 /// Whether this machine can open Breakout surfaces itself.
 pub fn supported_here() -> bool {
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     if let Some(forced) = test_support::FORCED.with(|f| f.get()) {
         return forced;
     }
@@ -214,13 +211,13 @@ pub fn sweep_local(scope: SweepScope<'_>) -> Result<usize, String> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod test_support {
+#[cfg(any(test, debug_assertions))]
+pub mod test_support {
     use std::cell::Cell;
 
     thread_local! {
         /// Forces `supported_here` on this thread so TUI tests do not depend on Ghostty.
-        pub(crate) static FORCED: Cell<Option<bool>> = const { Cell::new(None) };
+        pub static FORCED: Cell<Option<bool>> = const { Cell::new(None) };
     }
 }
 

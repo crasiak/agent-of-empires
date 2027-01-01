@@ -15,14 +15,13 @@
 //! would fail exactly like a manual rename of a running tied session does. The
 //! visible session title is what gains meaning here.
 
-use crate::acp::agent_profiles::{resolve, AgentProfile};
+use crate::acp::agent_profiles::{custom_agent_names, resolve_for, AgentProfile};
 use crate::agents;
 use crate::session::civilizations::is_default_civ_name;
 use crate::session::config::SessionConfig;
 use aoe_daemon_client::deadlines::RENAME_ONESHOT_TIMEOUT as ONESHOT_TIMEOUT;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex, PoisonError};
 
 /// Cap on concurrent smart-rename one-shots across the process. Two slots keep
 /// steady-state throughput on multi-core hosts without letting N stuck
@@ -184,13 +183,13 @@ pub fn check_eligible_resolved(
     Ok(agent.expect("check_eligible Ok implies a built-in agent"))
 }
 
-pub(crate) enum OneshotAgent {
+pub enum OneshotAgent {
     Builtin(&'static agents::AgentDef<'static>),
     Declared(crate::plugin::agent_integration::DeclaredAgent),
 }
 
 impl OneshotAgent {
-    pub(crate) fn argv(
+    pub fn argv(
         &self,
         prompt: &str,
         models: Option<&HashMap<String, String>>,
@@ -221,7 +220,7 @@ impl OneshotAgent {
 // `check_eligible_resolved` plus the plugin declarations; a params struct would
 // only add boilerplate to the two call sites and the unit tests.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn check_eligible_with_declarations(
+pub fn check_eligible_with_declarations(
     structured: bool,
     setting_on: bool,
     force: bool,
@@ -562,7 +561,7 @@ pub(crate) fn truncate_bytes(s: &str, max: usize) -> &str {
 /// user-facing reason: the agent's last error line on a non-zero exit, or the spawn/timeout cause.
 // ponytail: a hung in-container one-shot outlives its 60s timeout and is only reaped when the
 // container goes down.
-pub(crate) async fn run_oneshot(
+pub async fn run_oneshot(
     session_id: &str,
     profile: &str,
     argv: &[String],
@@ -770,7 +769,7 @@ fn last_error_line(bytes: &[u8]) -> Option<String> {
 /// Where a one-shot runs for this session: the argv to spawn and the host
 /// working directory to spawn it in (empty for a container, whose workdir comes
 /// from the `exec` itself).
-pub(crate) struct OneshotTarget {
+pub struct OneshotTarget {
     pub argv: Vec<String>,
     pub cwd: String,
 }
@@ -785,7 +784,7 @@ pub(crate) struct OneshotTarget {
 /// so the caller must leave the session un-attempted and let a later turn retry
 /// rather than burning its one attempt. A stopped container is never started
 /// just to name a session.
-pub(crate) async fn resolve_oneshot_target(
+pub async fn resolve_oneshot_target(
     session_id: &str,
     sandboxed: bool,
     container_workdir: &str,
@@ -832,10 +831,7 @@ pub(crate) async fn resolve_oneshot_target(
 /// Whether a renamer may overwrite this session's title. The manual action may
 /// always do so; otherwise the title must still be a default civilization name
 /// or the last title written by an automatic renamer.
-pub(crate) fn title_is_auto_overwritable(
-    inst: &crate::session::instance::Instance,
-    force: bool,
-) -> bool {
+pub fn title_is_auto_overwritable(inst: &crate::session::instance::Instance, force: bool) -> bool {
     force
         || is_default_civ_name(&inst.title)
         || inst.last_auto_title.as_deref() == Some(inst.title.as_str())
@@ -865,7 +861,7 @@ pub(crate) fn title_is_auto_overwritable(
 const CONTEXT_HEAD_BYTES: usize = 3072;
 const CONTEXT_TAIL_BYTES: usize = 1024;
 
-pub(crate) fn terminal_smart_rename_candidate(inst: &crate::session::Instance) -> bool {
+pub fn terminal_smart_rename_candidate(inst: &crate::session::Instance) -> bool {
     !inst.is_structured() && !inst.smart_rename_attempted && is_default_civ_name(&inst.title)
 }
 
@@ -997,10 +993,10 @@ fn try_global_slot() -> Option<std::fs::File> {
 /// middle-elided head+tail block, or `None` when the capture is empty or looks
 /// like garbage (so the caller keeps the civ name without paying for a
 /// one-shot).
-fn capture_terminal_context(tmux: &crate::tmux::Session, tool: &str) -> Option<String> {
+fn capture_terminal_context(tmux: &crate::tmux::Session, profile: &AgentProfile) -> Option<String> {
     let raw = tmux.capture_pane_full().ok()?;
     let cleaned = strip_ansi(&raw);
-    let stripped = strip_agent_banner(&cleaned, resolve(tool));
+    let stripped = strip_agent_banner(&cleaned, profile);
     let trimmed = stripped.trim();
     if !context_looks_usable(trimmed) {
         return None;
@@ -1008,42 +1004,14 @@ fn capture_terminal_context(tmux: &crate::tmux::Session, tool: &str) -> Option<S
     Some(head_tail(trimmed, CONTEXT_HEAD_BYTES, CONTEXT_TAIL_BYTES))
 }
 
-/// The compiled one-shot banner patterns of one profile.
-struct BannerMatcher {
-    gate: Option<regex::Regex>,
-    lines: regex::RegexSet,
-}
-
-/// Compiled once per distinct pattern set, so profiles sharing a key never share a matcher.
-fn banner_matcher(profile: &AgentProfile) -> &'static BannerMatcher {
-    type Patterns = (Option<&'static str>, &'static [&'static str]);
-    static CACHE: LazyLock<Mutex<HashMap<Patterns, &'static BannerMatcher>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
-    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    let patterns = (profile.oneshot_gate, profile.oneshot_strip_patterns);
-    cache.entry(patterns).or_insert_with(|| {
-        let ci = |pattern: &str| format!("(?i){pattern}");
-        Box::leak(Box::new(BannerMatcher {
-            gate: profile
-                .oneshot_gate
-                .map(|g| regex::Regex::new(&ci(g)).expect("valid oneshot_gate")),
-            lines: regex::RegexSet::new(profile.oneshot_strip_patterns.iter().map(|p| ci(p)))
-                .expect("valid oneshot_strip_patterns"),
-        }))
-    })
-}
-
-/// CLI agents print a startup banner (a welcome box plus "getting started"
-/// tips) on launch. It dominates the pane head, so a first-turn capture ends up
-/// summarizing the banner instead of the task (Claude Code -> "claude code
-/// getting started"). Best-effort: for a profile that declares banner patterns,
-/// drop the leading run of banner lines. It only acts when the profile's gate
-/// matches, and falls back to the original text if stripping would leave nothing
-/// substantive, so it can never make the capture worse. The `INSTRUCTION` prose
-/// is the backstop for banners this misses or for other agents.
+/// Drops the profile's startup banner from the head of a capture, so the title is about the
+/// task. Keeps the capture whole when too little would remain.
 fn strip_agent_banner(text: &str, profile: &AgentProfile) -> String {
-    let matcher = banner_matcher(profile);
-    if matcher.lines.is_empty() || matcher.gate.as_ref().is_some_and(|g| !g.is_match(text)) {
+    let banner = profile.startup_banner.as_ref();
+    let Some(matcher) = banner.and_then(|banner| banner.matcher().ok()) else {
+        return text.to_string();
+    };
+    if matcher.gate.as_ref().is_some_and(|g| !g.is_match(text)) {
         return text.to_string();
     }
     let mut in_banner = true;
@@ -1106,7 +1074,7 @@ fn extract_echo_baseline(context: &str) -> String {
         .to_string()
 }
 
-pub(crate) fn apply_title_outcome(
+pub fn apply_title_outcome(
     instances: &mut [crate::session::Instance],
     id: &str,
     new_title: Option<String>,
@@ -1202,7 +1170,7 @@ async fn rename_structured_via_daemon(session_id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) struct TerminalRenameReservation {
+pub struct TerminalRenameReservation {
     storage: crate::session::storage::Storage,
     _session_lock: std::fs::File,
     _slot: std::fs::File,
@@ -1265,14 +1233,30 @@ fn prepare_terminal_rename(
         crate::tmux::Session::new(session_id, &instance.title)?.with_agent_tool(&instance.tool);
     let detect_tool =
         crate::tmux::status_rules::detection_tool(profile, &instance.tool, &instance.detect_as);
-    if let Ok(content) = tmux.capture_pane(50) {
-        if crate::tmux::detect_status_from_content_in(profile, &content, &detect_tool)
+    let pane_running = |content: String| {
+        crate::tmux::detect_status_from_content_for(&instance, profile, &content, &detect_tool)
             == crate::session::Status::Running
-        {
-            return Ok(None);
+    };
+    let running = match instance.detect_pane_now(profile, &tmux, None, None) {
+        Some((Some(crate::session::Status::Running), _)) => true,
+        Some((_, crate::session::Instance::HOOK_RULE)) => {
+            tmux.try_capture_pane(50).map_or(true, pane_running)
         }
+        None => tmux.capture_pane(50).is_ok_and(pane_running),
+        _ => false,
+    };
+    if running {
+        return Ok(None);
     }
-    let Some(context) = capture_terminal_context(&tmux, &detect_tool) else {
+    let agent_profile = |key: &str| {
+        let custom = custom_agent_names(&resolved.session);
+        resolve_for(crate::plugin::registry(), key, custom).profile
+    };
+    let mut banner_profile = agent_profile(&instance.tool);
+    if banner_profile.startup_banner.is_none() {
+        banner_profile = agent_profile(&detect_tool);
+    }
+    let Some(context) = capture_terminal_context(&tmux, &banner_profile) else {
         tracing::debug!(target: "smart_rename", session = %session_id, "terminal skip: unusable pane capture");
         return Ok(None);
     };
@@ -1299,7 +1283,7 @@ fn prepare_terminal_rename(
     }))
 }
 
-pub(crate) async fn compute_terminal_rename(
+pub async fn compute_terminal_rename(
     profile: &str,
     session_id: &str,
     force: bool,
@@ -1360,6 +1344,8 @@ pub async fn run_terminal_rename(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::agent_profiles::resolve;
+    use crate::plugin::agent_integration::tests::{loaded_plugin, profile_manifest, test_registry};
     use std::time::Duration;
 
     fn claude() -> &'static agents::AgentDef<'static> {
@@ -1830,18 +1816,56 @@ Patched the race in auth.rs and added a regression test.";
         assert!(stripped.contains("Patched the race in auth.rs"));
     }
 
+    fn strip_with_plugin(id: &str, tool: &str, profile: &str, text: &str) -> String {
+        let manifest = profile_manifest(id, tool, profile);
+        aoe_plugin_api::PluginManifest::from_toml_str(&manifest).expect("valid manifest");
+        let registry = test_registry(&[(manifest, true)]);
+        let resolved = crate::acp::agent_profiles::resolve_for(registry, tool, std::iter::empty());
+        strip_agent_banner(text, &resolved.profile)
+    }
+
+    fn core_banner_declaration() -> String {
+        let banner = resolve("claude").startup_banner.as_ref().unwrap();
+        let banner = toml::Value::try_from(banner).unwrap();
+        format!("startup_banner = {banner}\n")
+    }
+
     #[test]
-    fn strip_agent_banner_follows_the_profile_patterns_not_its_key() {
-        let mut bare = resolve("claude").clone();
-        bare.oneshot_gate = None;
-        bare.oneshot_strip_patterns = &[];
-        // The bare profile is matched first so a key-keyed cache would poison the core one.
+    fn strip_agent_banner_follows_a_plugin_declaration() {
+        let stripped = strip_with_plugin(
+            "acme.new",
+            "fresh",
+            &core_banner_declaration(),
+            CLAUDE_BANNER_TRANSCRIPT,
+        );
+        assert!(stripped
+            .trim_start()
+            .starts_with("> fix the flaky login redirect test"));
+        assert!(stripped.contains("Patched the race in auth.rs"));
+    }
+
+    #[test]
+    fn strip_agent_banner_takeover_keeps_the_core_banner_unless_it_declares_one() {
+        let inherited = strip_with_plugin(
+            "aoe.claude",
+            "claude",
+            "todos = true\n",
+            CLAUDE_BANNER_TRANSCRIPT,
+        );
+        assert!(inherited
+            .trim_start()
+            .starts_with("> fix the flaky login redirect test"));
+
+        let own = "startup_banner = { lines = [\"^acme ready\"] }\n";
+        let text = "ACME Ready\n> fix the flaky login redirect test";
         assert_eq!(
-            strip_agent_banner(CLAUDE_BANNER_TRANSCRIPT, &bare),
+            strip_with_plugin("aoe.claude", "claude", own, text),
+            "> fix the flaky login redirect test"
+        );
+        assert_eq!(
+            strip_with_plugin("aoe.claude", "claude", own, CLAUDE_BANNER_TRANSCRIPT),
             CLAUDE_BANNER_TRANSCRIPT
         );
-        let stripped = strip_agent_banner(CLAUDE_BANNER_TRANSCRIPT, resolve("claude"));
-        assert!(!stripped.contains("Welcome back"));
     }
 
     #[test]
@@ -1856,7 +1880,7 @@ Patched the race in auth.rs and added a regression test.";
     #[test]
     fn strip_agent_banner_is_noop_without_claude_code_mention() {
         // Real transcript that never names the tool is untouched, even for claude.
-        let plain = "> refactor the payment retry loop\n\nDone: added a backoff and a test.";
+        let plain = "| x |\n> refactor the payment retry loop\n\nDone: added a backoff.";
         assert_eq!(strip_agent_banner(plain, resolve("claude")), plain);
     }
 
@@ -2164,6 +2188,97 @@ claude = "repo-wrapper"
     }
 
     // ---- Terminal (non-ACP) smart rename ----
+
+    #[test]
+    #[serial_test::serial]
+    fn terminal_rename_refuses_a_running_pane_despite_an_idle_hook() {
+        use crate::session::{Instance, Status, Storage};
+        use crate::tmux::test_helpers::{only_pane_id, wait_for_pane_command, TmuxTestSession};
+        crate::tmux::test_helpers::require_tmux!();
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::update_config(|config| config.session.smart_rename_agent = "claude".into())
+            .unwrap();
+        let _registry = crate::plugin::install_test_registry(Vec::new());
+        let mut inst = Instance::new("Vikings", "/tmp");
+        inst.tool = "hookprobe".into();
+        inst.view = crate::session::View::Terminal;
+        let id = inst.id.clone();
+        let session = inst.tmux_session().unwrap();
+        let _guard = TmuxTestSession::from_name(session.name());
+        session
+            .create("/tmp", Some("echo 'work in progress'; exec cat"), "default")
+            .unwrap();
+        wait_for_pane_command(&only_pane_id(session.name()), "cat");
+        crate::tmux::refresh_session_cache();
+        Storage::new_unwatched("default")
+            .unwrap()
+            .update(|rows, _| {
+                rows.push(inst);
+                Ok(())
+            })
+            .unwrap();
+        let dir = crate::hooks::ensure_instance_dir_path(&id).unwrap();
+        std::fs::write(dir.join("status"), "idle").unwrap();
+        assert!(prepare_terminal_rename("default", &id, true)
+            .unwrap()
+            .is_some());
+        crate::tmux::detect::install_declared_pane_rules(vec![(
+            "hookprobe".into(),
+            "test.hookprobe".into(),
+            vec![crate::tmux::detect::DeclaredRule {
+                status: Status::Running,
+                contains: Some("work in progress".into()),
+                regex: None,
+            }],
+        )]);
+        let work = prepare_terminal_rename("default", &id, true).unwrap();
+        crate::hooks::cleanup_hook_status_dir(&id);
+        assert!(work.is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn terminal_rename_strips_the_own_agents_banner_before_the_aliased_ones() {
+        use crate::session::{Instance, Storage};
+        use crate::tmux::test_helpers::{
+            only_pane_id, wait_for_pane_command, wait_for_pane_text, TmuxTestSession,
+        };
+        crate::tmux::test_helpers::require_tmux!();
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::update_config(|config| config.session.smart_rename_agent = "claude".into())
+            .unwrap();
+        let manifest = profile_manifest(
+            "acme.new",
+            "fresh",
+            "startup_banner = { lines = [\"^acme ready\"] }\n",
+        );
+        let plugin = loaded_plugin(&manifest, true);
+        let _registry = crate::plugin::install_test_registry(vec![plugin]);
+        for (tool, banner) in [("fresh", "ACME Ready"), ("wrapper", "Claude Code v2.1.216")] {
+            let mut inst = Instance::new("Vikings", "/tmp");
+            inst.tool = tool.into();
+            inst.detect_as = "claude".into();
+            inst.view = crate::session::View::Terminal;
+            let id = inst.id.clone();
+            let session = inst.tmux_session().unwrap();
+            let _guard = TmuxTestSession::from_name(session.name());
+            let pane = format!("printf '%s\\n' '{banner}' 'fix the login redirect'; exec cat");
+            session.create("/tmp", Some(&pane), "default").unwrap();
+            let pane_id = only_pane_id(session.name());
+            wait_for_pane_command(&pane_id, "cat");
+            wait_for_pane_text(&pane_id, "fix the login redirect");
+            crate::tmux::refresh_session_cache();
+            let storage = Storage::new_unwatched("default").unwrap();
+            storage
+                .update(|rows, _| {
+                    rows.push(inst);
+                    Ok(())
+                })
+                .unwrap();
+            let work = prepare_terminal_rename("default", &id, true).unwrap();
+            assert_eq!(work.unwrap().baseline, "fix the login redirect", "{tool}");
+        }
+    }
 
     #[test]
     fn terminal_context_helpers() {

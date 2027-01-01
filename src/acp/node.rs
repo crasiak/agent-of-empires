@@ -11,7 +11,7 @@ use tracing::{debug, info, warn};
 /// The Node major floor for every adapter.
 pub const MIN_NODE_MAJOR: u32 = 22;
 /// Minor floor, within `MIN_NODE_MAJOR`, for adapters that ship sources:
-/// `--experimental-strip-types`, which runs the bundled `aoe-agent`, arrived
+/// `--experimental-strip-types`, which runs in-tree adapter sources, arrived
 /// in 22.6.
 pub const MIN_NODE_MINOR: u32 = 6;
 
@@ -75,9 +75,11 @@ pub fn resolve_for(
     }
 
     if let Some(path) = which("node") {
-        if let Ok(node) = verify_path(&path, NodeSource::Path) {
-            if !sources || supports_strip_types(&node.version) {
-                return Ok(node);
+        match verify_path(&path, NodeSource::Path) {
+            Ok(node) if !sources || supports_strip_types(&node.version) => return Ok(node),
+            Ok(_) => {}
+            Err(error) => {
+                debug!(target: "acp.node", %error, path = %path.display(), "passing over the Node on PATH")
             }
         }
     }

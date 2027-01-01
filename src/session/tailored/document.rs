@@ -1,7 +1,7 @@
 //! Frozen public-document context for an ordinary, resumable Pi conversation.
 
 use super::CaptureAccount;
-pub(crate) mod native;
+pub mod native;
 
 use crate::session::{
     builder::{self, BuildResult, InstanceParams},
@@ -419,10 +419,7 @@ pub fn build(
 
 /// The launch account, if `params` may start a document chat. The daemon checks this
 /// before reserving the row and calls [`prepare_provisioned`] once scratch exists.
-pub(crate) fn check_launch(
-    params: &InstanceParams,
-    request: &DocumentRequest,
-) -> Result<CaptureAccount> {
+pub fn check_launch(params: &InstanceParams, request: &DocumentRequest) -> Result<CaptureAccount> {
     request.validate()?;
     ensure!(
         params.scratch && !params.sandbox && params.tool == "pi" && params.fork_seed.is_none(),
@@ -432,7 +429,7 @@ pub(crate) fn check_launch(
         .context("Invalid document launch command")
 }
 
-pub(crate) fn prepare_provisioned(
+pub fn prepare_provisioned(
     instance: &Instance,
     selected: CaptureAccount,
     request: &DocumentRequest,

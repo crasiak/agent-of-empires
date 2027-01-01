@@ -22,10 +22,21 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     files
 }
 
+/// The private `afk` root that fork migration v042 creates and every fork main install
+/// at cursors 42 and above carries.
+fn create_fork_afk_root(app: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = app.join("afk");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 #[test]
 #[serial_test::serial]
 fn ambiguous_histories_refuse_before_any_store_or_lock_write() {
-    for cursor in [0, 72, 79, 81, 82] {
+    // Upstream v1.32 writes cursors up to 91, so unmarked 83 through 91 without the
+    // fork's private afk root are ambiguous too.
+    for cursor in [0, 72, 79, 81, 82, 83, 86, 91] {
         let _home = crate::session::test_support::isolate_app_dir();
         let app = crate::session::get_app_dir().unwrap();
         fs::write(app.join(VERSION_FILE), cursor.to_string()).unwrap();
@@ -104,14 +115,68 @@ fn unmarked_fork_main_run_stopped_at_61_resumes() {
     assert_eq!(snapshot(&app), before);
 }
 
+/// The deployed installs (Mac and Cove, 2026-12-31) sit at cursor 86 with the private
+/// afk root and no lineage marker, because the fork main they ran (cdbbd0790) never
+/// wrote one. Upstream v1.32 also writes cursor 86, so the afk root is what admits
+/// them. This child run stops after v086 and the test removes the marker it published,
+/// reproducing that state through the production runner.
+#[test]
+#[serial_test::serial]
+fn deployed_unmarked_fork86_install_is_admitted_and_upgrades() {
+    const CHILD: &str = "AOE_TEST_INTERRUPT_FORK86_MIGRATION";
+    if std::env::var_os(CHILD).is_some() {
+        let reporter: progress::Reporter = std::sync::Arc::new(|event| {
+            if matches!(event, progress::Event::Finished { version: 86, .. }) {
+                std::process::exit(73);
+            }
+        });
+        run_migrations_with(Some(reporter)).unwrap();
+        panic!("production runner did not reach the interruption checkpoint");
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+    let app = crate::session::get_app_dir().unwrap();
+    fs::write(
+        app.join("config.toml"),
+        "[session]\nagent_status_hooks = false\n",
+    )
+    .unwrap();
+    let output = crate::process::run_with_timeout(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "migrations::lineage_tests::deployed_unmarked_fork86_install_is_admitted_and_upgrades",
+                "--nocapture",
+            ])
+            .env(CHILD, "1"),
+        std::time::Duration::from_secs(60),
+    )
+    .unwrap()
+    .expect("interrupted migration child exceeded its deadline");
+    assert_eq!(output.status.code(), Some(73), "{output:?}");
+    assert_eq!(fs::read_to_string(app.join(VERSION_FILE)).unwrap(), "86");
+    fs::remove_file(app.join(".schema_lineage")).unwrap();
+    assert!(app.join("afk").is_dir());
+    ensure_schema_supported().unwrap();
+    run_migrations().unwrap();
+    assert_eq!(get_current_version(), CURRENT_VERSION);
+    assert!(app.join(".schema_lineage").is_file());
+    let before = snapshot(&app);
+    run_migrations().unwrap();
+    assert_eq!(snapshot(&app), before);
+}
+
 /// Synthetic maintained-fork schema-86 state, constructed here from published fields.
-/// It is not a frozen release capture and contains no live user data.
+/// It is not a frozen release capture and contains no live user data. Like the deployed
+/// installs it has no lineage marker, only the private afk root fork v042 created.
 #[test]
 #[serial_test::serial]
 fn fork86_upgrades_preserving_policy_and_a_second_run_changes_nothing() {
     let _home = crate::session::test_support::isolate_app_dir();
     let app = crate::session::get_app_dir().unwrap();
     fs::write(app.join(VERSION_FILE), b"86").unwrap();
+    create_fork_afk_root(&app);
+    assert!(!app.join(".schema_lineage").exists());
     fs::write(
         app.join("config.toml"),
         "[session]\nagent_status_hooks = false\ndefault_attach_mode = 'tmux'\npi_integration = 'identity'\nrestart_wake_message = 'keep this wake'\nshow_session_colors = true\n",
@@ -146,10 +211,8 @@ fn fork86_upgrades_preserving_policy_and_a_second_run_changes_nothing() {
         .unwrap();
     assert_eq!(config["session"]["agent_hooks"].as_bool(), Some(false));
     assert!(config["session"].get("agent_status_hooks").is_none());
-    assert_eq!(
-        config["session"]["default_attach_mode"].as_str(),
-        Some("live_send")
-    );
+    // Migration v098 (upstream v084) removes the attach-mode settings.
+    assert!(config["session"].get("default_attach_mode").is_none());
     assert_eq!(
         config["session"]["pi_integration"].as_str(),
         Some("identity")
@@ -166,16 +229,22 @@ fn fork86_upgrades_preserving_policy_and_a_second_run_changes_nothing() {
         .unwrap()
         .parse()
         .unwrap();
-    assert_eq!(
-        config["session"]["default_attach_mode"].as_str(),
-        Some("tmux")
-    );
+    assert!(config["session"].get("default_attach_mode").is_none());
     assert_eq!(config["session"]["agent_hooks"].as_bool(), Some(false));
     let state: toml::Table = fs::read_to_string(app.join("state.toml"))
         .unwrap()
         .parse()
         .unwrap();
     assert_eq!(state["projects_more_options"].as_bool(), Some(true));
+    // The profile chose tmux, so v098 tells the owner that opening is now fixed.
+    assert!(
+        state["setting_notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|notice| notice["to"].as_str() == Some("fixed")),
+        "{state:?}"
+    );
     assert_eq!(
         state["repo_appearances"]["retained"]["alias"].as_str(),
         Some("Keep alias")
@@ -231,6 +300,8 @@ fn interrupted_fork88_resumes_with_proven_lineage() {
     let _home = crate::session::test_support::isolate_app_dir();
     let app = crate::session::get_app_dir().unwrap();
     fs::write(app.join(VERSION_FILE), "88").unwrap();
+    // Unmarked 88 is also an upstream v1.32 cursor; the afk root proves the fork.
+    create_fork_afk_root(&app);
     fs::write(
         app.join("config.toml"),
         "[session]\nagent_status_hooks = false\n",

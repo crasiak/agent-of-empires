@@ -3,7 +3,7 @@ use crate::session::Instance;
 use chrono::{DateTime, Duration, Utc};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ArcIdentity {
+pub struct ArcIdentity {
     pub session_id: String,
     pub pi_id: String,
     pub launch_id: String,
@@ -12,7 +12,7 @@ pub(crate) struct ArcIdentity {
 }
 
 impl ArcIdentity {
-    pub(crate) fn matches(&self, session: &Instance) -> bool {
+    pub fn matches(&self, session: &Instance) -> bool {
         session.work_arc_enabled
             && session.work_arc.consent_version == CONSENT_VERSION
             && self.session_id == session.id
@@ -26,7 +26,7 @@ impl ArcIdentity {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct StoredArc {
+pub struct StoredArc {
     pub identity: ArcIdentity,
     pub at: DateTime<Utc>,
     pub arc: WorkArc,
@@ -37,7 +37,7 @@ pub(crate) struct StoredArc {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum ArcCost {
+pub enum ArcCost {
     #[default]
     NoRequest,
     Unknown,
@@ -45,7 +45,7 @@ pub(crate) enum ArcCost {
 }
 
 impl ArcCost {
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::NoRequest => "no request",
             Self::Unknown => "unknown usage",
@@ -55,7 +55,7 @@ impl ArcCost {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct ArcState {
+pub struct ArcState {
     #[serde(default)]
     pub consent_version: u32,
     #[serde(skip)]
@@ -95,15 +95,15 @@ impl Default for ArcState {
 }
 
 impl ArcState {
-    pub(crate) fn invalidate(&mut self) {
+    pub fn invalidate(&mut self) {
         self.pending = None;
         self.failed = false;
         self.unavailable = false;
         self.epoch = self.epoch.saturating_add(1);
     }
 
-    #[cfg(test)]
-    pub(crate) fn clear(&mut self) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn clear(&mut self) {
         self.record = None;
         self.revision = None;
         self.document = None;
@@ -120,7 +120,7 @@ impl ArcState {
         self.epoch = self.epoch.saturating_add(1);
     }
 
-    pub(crate) fn reserve(&mut self, identity: &ArcIdentity, now: DateTime<Utc>) -> Option<String> {
+    pub fn reserve(&mut self, identity: &ArcIdentity, now: DateTime<Utc>) -> Option<String> {
         self.attempts.retain(|at| *at > now - Duration::hours(24));
         if self.attempts.len() >= 20
             || self
@@ -143,16 +143,11 @@ impl ArcState {
         Some(nonce)
     }
 
-    pub(crate) fn is_pending(&self, nonce: &str) -> bool {
+    pub fn is_pending(&self, nonce: &str) -> bool {
         self.pending.as_deref() == Some(nonce)
     }
 
-    pub(crate) fn finish(
-        &mut self,
-        nonce: &str,
-        record: Option<StoredArc>,
-        usage: Option<Value>,
-    ) -> bool {
+    pub fn finish(&mut self, nonce: &str, record: Option<StoredArc>, usage: Option<Value>) -> bool {
         if self.pending.as_deref() != Some(nonce) {
             return false;
         }
@@ -179,7 +174,7 @@ impl ArcState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ArcStatus {
+pub enum ArcStatus {
     Off,
     Paused,
     Missing,
@@ -192,7 +187,7 @@ pub(crate) enum ArcStatus {
 }
 
 impl ArcStatus {
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::Paused => "paused",
@@ -207,11 +202,11 @@ impl ArcStatus {
     }
 }
 
-pub(crate) fn supported(session: &Instance) -> bool {
+pub fn supported(session: &Instance) -> bool {
     session.tool == "pi" && !session.is_structured() && !session.is_sandboxed()
 }
 
-pub(crate) fn visible_record(session: &Instance) -> Option<&StoredArc> {
+pub fn visible_record(session: &Instance) -> Option<&StoredArc> {
     session
         .work_arc
         .record
@@ -219,7 +214,7 @@ pub(crate) fn visible_record(session: &Instance) -> Option<&StoredArc> {
         .filter(|record| record.identity.session_id == session.id)
 }
 
-pub(crate) fn projection(session: &Instance) -> ArcStatus {
+pub fn projection(session: &Instance) -> ArcStatus {
     if !session.work_arc_enabled {
         return if visible_record(session).is_some() {
             ArcStatus::Paused

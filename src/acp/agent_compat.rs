@@ -16,23 +16,12 @@ fn floor(version: &str) -> semver::Version {
     semver::Version::parse(version).expect("version floors must be valid semver")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VersionGate {
-    pub expected: ExpectedAgent,
-    pub binary: &'static str,
-    pub package_name: &'static str,
-    pub min_version: &'static str,
-    pub install_command: &'static str,
-    pub auto_install: bool,
-}
-
 /// The adapter aoe is trying to launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExpectedAgent {
     ClaudeAgentAcp,
     CodexAcp,
     OpenCode,
-    AoeAgent,
     Gemini,
     PiAcp,
     /// Unknown / user-configured agent.
@@ -62,7 +51,6 @@ impl ExpectedAgent {
                     "claude-agent-acp" => Some(Self::ClaudeAgentAcp),
                     "codex-acp" => Some(Self::CodexAcp),
                     "opencode" => Some(Self::OpenCode),
-                    "aoe-agent" => Some(Self::AoeAgent),
                     "gemini" => Some(Self::Gemini),
                     "pi-acp" => Some(Self::PiAcp),
                     _ => None,
@@ -96,6 +84,10 @@ struct CompatibilityPolicy {
 }
 
 impl ExpectedAgent {
+    pub fn min_version(self) -> Option<semver::Version> {
+        self.policy().min_version
+    }
+
     fn policy(self) -> CompatibilityPolicy {
         match self {
             Self::ClaudeAgentAcp => CompatibilityPolicy {
@@ -119,7 +111,7 @@ impl ExpectedAgent {
                 fail_on_missing_agent_info: false,
             },
             // Other adapters: protocol check only.
-            Self::AoeAgent | Self::Gemini | Self::PiAcp | Self::Other => CompatibilityPolicy {
+            Self::Gemini | Self::PiAcp | Self::Other => CompatibilityPolicy {
                 expected_name: None,
                 min_version: None,
                 required_protocol: ProtocolVersion::V1,
@@ -267,18 +259,25 @@ impl StartupErrorDetail {
             ),
             Self::MissingAgentInfo {
                 expected_package,
+                required,
                 install_command,
                 ..
-            } => format!(
-                "Adapter did not report its package version. aoe requires {expected_package} >={CLAUDE_AGENT_ACP_MIN_VERSION}. Run: {install_command}",
-            ),
+            } => {
+                let requirement = required
+                    .as_ref()
+                    .map(|min| format!(" >={min}"))
+                    .unwrap_or_default();
+                format!(
+                    "The connector did not report its package version. aoe requires {expected_package}{requirement}. Run: {install_command}",
+                )
+            }
             Self::MismatchedAgentName {
                 expected,
                 received,
                 install_command,
                 ..
             } => format!(
-                "Adapter reported package name `{received}` but aoe expected `{expected}`. Run: {install_command}",
+                "The connector reported package name `{received}` but aoe expected `{expected}`. Run: {install_command}",
             ),
             Self::UnparseableAgentVersion {
                 package_name,
@@ -295,9 +294,9 @@ impl StartupErrorDetail {
                 install_command,
             } => match install_command {
                 Some(install_command) => format!(
-                    "Adapter speaks ACP protocol {received}; aoe requires {expected}. Run: {install_command}",
+                    "The connector speaks protocol {received}; aoe requires {expected}. Run: {install_command}",
                 ),
-                None => format!("Adapter speaks ACP protocol {received}; aoe requires {expected}."),
+                None => format!("The connector speaks protocol {received}; aoe requires {expected}."),
             },
             Self::InvalidProxyHello { reason } => {
                 format!("The agent proxy's hello was rejected: {reason}")
@@ -344,6 +343,7 @@ pub fn validate(expected: ExpectedAgent, init: &InitializeResponse) -> Result<()
         if policy.fail_on_missing_agent_info {
             return Err(StartupError::MissingAgentInfo {
                 expected_package: policy.expected_name.unwrap_or("(unspecified)").to_string(),
+                required: policy.min_version.as_ref().map(ToString::to_string),
                 install_command,
                 auto_install,
             });
@@ -371,6 +371,7 @@ pub fn validate(expected: ExpectedAgent, init: &InitializeResponse) -> Result<()
                         .expected_name
                         .unwrap_or(info.name.as_str())
                         .to_string(),
+                    required: Some(min.to_string()),
                     install_command,
                     auto_install,
                 });
@@ -510,7 +511,7 @@ pub fn supports_steering(expected: ExpectedAgent, init: &InitializeResponse) -> 
 }
 
 /// The ACP binary name aoe expects for this agent, or `None` for agents
-/// with no fixed binary (`AoeAgent`, `Other`).
+/// with no fixed binary (`Other`).
 fn binary_for(expected: ExpectedAgent) -> Option<&'static str> {
     Some(match expected {
         ExpectedAgent::ClaudeAgentAcp => "claude-agent-acp",
@@ -518,7 +519,7 @@ fn binary_for(expected: ExpectedAgent) -> Option<&'static str> {
         ExpectedAgent::OpenCode => "opencode",
         ExpectedAgent::Gemini => "gemini",
         ExpectedAgent::PiAcp => "pi-acp",
-        ExpectedAgent::AoeAgent | ExpectedAgent::Other => return None,
+        ExpectedAgent::Other => return None,
     })
 }
 
@@ -534,33 +535,6 @@ fn auto_install_for(expected: ExpectedAgent) -> bool {
     binary_for(expected)
         .and_then(crate::acp::install_hints::npm_package_for)
         .is_some()
-}
-
-pub fn version_gate_for(expected: ExpectedAgent) -> Option<VersionGate> {
-    let (binary, package_name, min_version) = match expected {
-        ExpectedAgent::ClaudeAgentAcp => (
-            "claude-agent-acp",
-            "@agentclientprotocol/claude-agent-acp",
-            CLAUDE_AGENT_ACP_MIN_VERSION,
-        ),
-        ExpectedAgent::OpenCode => ("opencode", "OpenCode", OPENCODE_MIN_VERSION),
-        _ => return None,
-    };
-    Some(VersionGate {
-        expected,
-        binary,
-        package_name,
-        min_version,
-        install_command: crate::acp::install_hints::install_hint_for(binary)
-            .unwrap_or("(see project docs)"),
-        auto_install: crate::acp::install_hints::npm_package_for(binary).is_some(),
-    })
-}
-
-pub fn version_gates() -> impl Iterator<Item = VersionGate> {
-    [ExpectedAgent::ClaudeAgentAcp, ExpectedAgent::OpenCode]
-        .into_iter()
-        .filter_map(version_gate_for)
 }
 
 #[cfg(test)]
@@ -692,12 +666,6 @@ mod tests {
             (ClaudeAgentAcp, Some((CLAUDE, "999.0.0")), None),
             (ClaudeAgentAcp, Some((CLAUDE, "0.103.0+build")), None),
             (ClaudeAgentAcp, Some((CLAUDE, "v0.103.0")), None),
-            (ClaudeAgentAcp, None, Some("missing_agent_info")),
-            (
-                ClaudeAgentAcp,
-                Some((CLAUDE, "")),
-                Some("missing_agent_info"),
-            ),
             (
                 ClaudeAgentAcp,
                 Some((CLAUDE, "not-semver")),
@@ -709,7 +677,6 @@ mod tests {
                 Some("mismatched_agent_name"),
             ),
             (CodexAcp, None, None),
-            (AoeAgent, None, None),
             (Other, None, None),
             (
                 OpenCode,
@@ -718,7 +685,6 @@ mod tests {
             ),
             (OpenCode, Some(("OpenCode", OPENCODE_MIN_VERSION)), None),
             (OpenCode, Some(("OpenCode", "1.17.9")), None),
-            (OpenCode, None, Some("missing_agent_info")),
             (
                 OpenCode,
                 Some(("opencode", OPENCODE_MIN_VERSION)),
@@ -810,15 +776,7 @@ mod tests {
         use ExpectedAgent::*;
         let future: ProtocolVersion = serde_json::from_value(serde_json::json!(2)).unwrap();
         assert!(future > ProtocolVersion::V1);
-        for agent in [
-            ClaudeAgentAcp,
-            CodexAcp,
-            OpenCode,
-            AoeAgent,
-            Gemini,
-            PiAcp,
-            Other,
-        ] {
+        for agent in [ClaudeAgentAcp, CodexAcp, OpenCode, Gemini, PiAcp, Other] {
             for protocol in [ProtocolVersion::V0, future] {
                 let err = validate(agent, &init_with(protocol, None)).unwrap_err();
                 assert_eq!(
@@ -828,6 +786,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn missing_agent_info_reports_the_launched_adapters_minimum() {
+        for (agent, package, minimum) in [
+            (
+                ExpectedAgent::ClaudeAgentAcp,
+                CLAUDE,
+                CLAUDE_AGENT_ACP_MIN_VERSION,
+            ),
+            (ExpectedAgent::OpenCode, "OpenCode", OPENCODE_MIN_VERSION),
+        ] {
+            for info in [None, Some((package, "  "))] {
+                let err = validate(agent, &init(info)).unwrap_err();
+                assert_eq!(err.kind(), "missing_agent_info");
+                assert!(
+                    err.user_message()
+                        .contains(&format!("{package} >={minimum}")),
+                    "{agent:?}: {err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_agent_info_stored_before_required_version_still_reads() {
+        let detail: StartupErrorDetail = serde_json::from_value(serde_json::json!({
+            "kind": "missing_agent_info",
+            "expected_package": "OpenCode",
+            "install_command": "install",
+        }))
+        .expect("an old event reads");
+        assert!(detail
+            .user_message()
+            .contains("requires OpenCode. Run: install"));
+        let written = serde_json::to_value(&detail).expect("serializes");
+        assert!(written.get("required").is_none(), "{written}");
     }
 
     #[test]

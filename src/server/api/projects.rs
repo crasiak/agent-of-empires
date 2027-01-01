@@ -21,19 +21,6 @@ use crate::session::config::settings_schema::validate_project_plugin_setting;
 use crate::session::projects::{self, ProjectPatch, RegistryError};
 use crate::session::{Project, ProjectScope};
 
-impl From<Project> for ProjectResponse {
-    fn from(project: Project) -> Self {
-        Self {
-            name: project.name,
-            path: projects::canonical_key(project.path),
-            scope: project.scope,
-            default_base_branch: project.default_base_branch,
-            pinned: project.pinned,
-            overrides: project.overrides,
-        }
-    }
-}
-
 #[derive(Deserialize)]
 pub struct ProjectQuery {
     pub scope: Option<String>,
@@ -143,6 +130,23 @@ enum ProjectChange<T> {
     Removed(ProjectResponse),
 }
 
+/// What a registry says about MCP sets. An entry counts even when empty, as it hides the
+/// switches of another one at its path.
+fn mcp_entries(
+    projects: &[ProjectResponse],
+) -> std::collections::BTreeMap<&str, impl PartialEq + '_> {
+    projects
+        .iter()
+        .map(|project| {
+            let overrides = &project.overrides;
+            (
+                project.path.as_str(),
+                (&overrides.mcp_toggles, &overrides.plugin_settings),
+            )
+        })
+        .collect()
+}
+
 async fn commit_project(
     state: Arc<AppState>,
     scope: ProjectScope,
@@ -206,6 +210,7 @@ async fn commit_project(
     };
     drop(metadata);
     let worker_state = state.clone();
+    let writing = state.acp_supervisor.mcp_write();
     let result = tokio::task::spawn_blocking(move || {
         let result = (|| -> Result<_, RegistryError> {
             let profile = profile.as_deref().unwrap_or("");
@@ -248,12 +253,23 @@ async fn commit_project(
                 shared_profiles,
             ))
         })();
-        (profile, result)
+        // Returned, so a caller that hangs up still ends the write with a signal.
+        (profile, result, writing)
     })
     .await;
-    let (profile, result) = match result {
-        Ok(result) => result,
-        Err(error) => (None, Err(RegistryError::Other(error.into()))),
+    let (profile, result, writing) = match result {
+        Ok((profile, result, writing)) => (profile, result, Some(writing)),
+        Err(error) => (None, Err(RegistryError::Other(error.into())), None),
+    };
+    // A failed write may have been persisted.
+    let writing = match &result {
+        Err(RegistryError::Other(_)) | Ok(_) => writing,
+        Err(_) => {
+            if let Some(writing) = writing {
+                writing.stored_nothing();
+            }
+            None
+        }
     };
     let (change, effect, mut committed, shared_global, shared_profiles) = match result {
         Ok(committed) => committed,
@@ -299,6 +315,14 @@ async fn commit_project(
     }
     {
         let mut metadata = state.canonical_metadata.write().await;
+        let before = match shared_profiles.first() {
+            None => &metadata.global_projects,
+            Some(&index) => &metadata.profiles[index].projects,
+        };
+        let unchanged = mcp_entries(before) == mcp_entries(&committed);
+        if let Some(writing) = writing.filter(|_| unchanged) {
+            writing.stored_nothing();
+        }
         match shared_profiles.split_last() {
             None => metadata.global_projects = committed,
             Some((&last, rest)) => {
@@ -824,7 +848,7 @@ fn resolve_project_tool(
     profile: &str,
     project_path: &std::path::Path,
 ) -> Result<String, String> {
-    if super::sessions::session_tool_identity(tool, profile, project_path).is_some() {
+    if super::sessions::session_tool_identity(tool, profile, project_path) {
         return Ok(tool.to_string());
     }
     if let Some(name) = crate::agents::canonical_agent_name(tool) {
@@ -849,6 +873,7 @@ fn resolve_project_tool(
             held.unwrap_or_else(|| {
                 super::sessions::unknown_agent_message(
                     &format!("Unknown tool: {tool}"),
+                    &registry,
                     custom_agents,
                 )
             })
@@ -1004,8 +1029,10 @@ mod tests {
             assert_eq!(status, StatusCode::FORBIDDEN);
             assert_eq!(error.as_deref(), Some("elevation_required"));
         }
+        state.acp_supervisor.take_mcp_changed();
         let (status, _) = patch(json!({"overrides": {"smart_rename": true}})).await;
         assert_eq!(status, StatusCode::OK, "other overrides stay non-elevated");
+        assert!(!state.acp_supervisor.take_mcp_changed());
         let toggle = json!({"overrides": {"mcp_toggles": {"docs": true}}});
         let (status, error) = patch(toggle.clone()).await;
         assert_eq!(
@@ -1021,6 +1048,7 @@ mod tests {
         state.login_manager.elevate_session(&session).await;
         let (status, _) = patch(toggle).await;
         assert_eq!(status, StatusCode::OK);
+        assert!(state.acp_supervisor.take_mcp_changed());
         let (status, error) = patch(plugin).await;
         assert_eq!(
             status,

@@ -56,7 +56,7 @@ pub struct ToolCall {
     /// ACP `ToolKind`, lowercased.
     #[serde(default)]
     pub kind: String,
-    /// Capped at 16 KB at ingest, control chars stripped.
+    /// Capped at 16 KB at ingest; removed control characters mark it truncated.
     pub args_preview: String,
     /// The `prompt` argument in full, set only when `args_preview` was cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -67,6 +67,8 @@ pub struct ToolCall {
     pub parent_tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_recall: Option<MemoryRecall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_presentation: Option<ToolPresentation>,
     /// File diffs attached via ACP `ToolCallContent::Diff`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diffs: Vec<DiffPreview>,
@@ -80,6 +82,38 @@ pub struct MemoryRecall {
     pub paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synthesized_text: Option<String>,
+}
+
+/// A tool card header, from `_meta.aoe.tool_presentation` or the agent profile.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolPresentation {
+    /// An icon name; clients fall back to a default icon for one they do not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<crate::acp::aoe_meta::ToolRole>,
+    /// Input arguments the card leaves out of its input block.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omit_args: Vec<String>,
+    /// Built by AoE rather than sent by the agent, so it never replaces the agent's own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub synthesized: bool,
+}
+
+impl ToolPresentation {
+    /// `incoming` over `prev`, except that a synthesized header never replaces an agent's own.
+    pub fn merged(incoming: Option<&Self>, prev: Option<&Self>) -> Option<Self> {
+        match (incoming, prev) {
+            (Some(new), Some(old)) if new.synthesized && !old.synthesized => Some(old.clone()),
+            (new, old) => new.or(old).cloned(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -137,7 +171,7 @@ pub use aoe_daemon_client::RateLimitInfo;
 pub(super) const AGENT_TEXT_MAX_CHARS: usize = 200;
 
 /// Recognize a provider quota notice without interpreting its reset time.
-pub(crate) fn rate_limit_from_agent_text(text: &str) -> Option<RateLimitInfo> {
+pub fn rate_limit_from_agent_text(text: &str) -> Option<RateLimitInfo> {
     let text = text.trim();
     if text.is_empty() || text.contains('\n') || text.chars().count() > AGENT_TEXT_MAX_CHARS {
         return None;
@@ -372,15 +406,30 @@ pub enum StartupCause {
     },
     /// The container runtime cannot run the sandbox login; the setting or the runtime has to change.
     SandboxLoginUnsupported,
-    /// aoe could not install its pinned copy of the adapter.
-    AdapterSetupFailed { adapter: String },
+    /// The Daemon's user can't open `path`, a folder of the sandbox's config.
+    SandboxConfigUnreadable {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repair: Option<String>,
+    },
+    /// aoe could not install its pinned copy of the adapter. `repair` is the Daemon's
+    /// `doctor --fix` line for it; a cause stored before it existed has none.
+    AdapterSetupFailed {
+        adapter: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repair: Option<String>,
+    },
     /// The agent CLI the adapter drives, named by `agent`, isn't installed where the Daemon runs.
     AgentCliMissing { agent: String },
     /// aoe's copy of `adapter` can't start until the user acts on `reason`.
     AdapterUnavailable {
         adapter: String,
         reason: AdapterUnavailable,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repair: Option<String>,
     },
+    /// The agent refused to start or to answer a prompt for want of a login.
+    AuthRequired,
     /// A cause a newer daemon wrote that this reader does not know.
     #[serde(other)]
     Unknown,
@@ -402,7 +451,33 @@ pub enum AdapterUnavailable {
     Unknown,
 }
 
+/// The Daemon's repair line, else the one for core's copy of `adapter`.
+fn repair_command(adapter: &str, repair: Option<&str>) -> String {
+    repair.map_or_else(
+        || {
+            format!(
+                "aoe acp doctor --fix --adapter {}{adapter}",
+                crate::acp::adapters::CORE_SELECTOR_PREFIX
+            )
+        },
+        str::to_string,
+    )
+}
+
 impl StartupCause {
+    /// The cause a launch error carries to clients that act on it, if it has one.
+    pub fn of_launch_error(error: &anyhow::Error) -> Option<Self> {
+        if error.is::<crate::session::SandboxLoginUnsupported>() {
+            return Some(Self::SandboxLoginUnsupported);
+        }
+        error
+            .downcast_ref::<crate::session::SandboxConfigUnreadable>()
+            .map(|unreadable| Self::SandboxConfigUnreadable {
+                path: unreadable.path.to_string_lossy().into_owned(),
+                repair: unreadable.repair.clone(),
+            })
+    }
+
     /// How to fix this cause, usually a command, if aoe knows one.
     pub fn hint(&self) -> Option<String> {
         match self {
@@ -415,14 +490,22 @@ impl StartupCause {
                 tool,
                 command.as_deref(),
             )),
-            Self::AdapterSetupFailed { adapter } => Some(format!(
-                "Retry; if it fails again, run `aoe acp doctor --fix --adapter {adapter}`"
+            Self::AdapterSetupFailed { adapter, repair } => Some(format!(
+                "Retry; if it fails again, run `{}`",
+                repair_command(adapter, repair.as_deref())
             )),
             Self::AgentCliMissing { agent } => Some(format!("Install {agent}, then Retry")),
-            Self::AdapterUnavailable { adapter, reason } => match reason {
-                AdapterUnavailable::AutoInstallOff | AdapterUnavailable::NodeTooOld => Some(
-                    format!("Run `aoe acp doctor --fix --adapter {adapter}`, then Retry"),
-                ),
+            Self::AdapterUnavailable {
+                adapter,
+                reason,
+                repair,
+            } => match reason {
+                AdapterUnavailable::AutoInstallOff | AdapterUnavailable::NodeTooOld => {
+                    Some(format!(
+                        "Run `{}`, then Retry",
+                        repair_command(adapter, repair.as_deref())
+                    ))
+                }
                 AdapterUnavailable::NotInAdaptersDir => Some(format!(
                     "Add `{adapter}` to AOE_ACP_ADAPTERS_DIR, then Retry"
                 )),
@@ -431,6 +514,14 @@ impl StartupCause {
                 }
                 AdapterUnavailable::Unknown => None,
             },
+            Self::SandboxConfigUnreadable {
+                repair: Some(repair),
+                ..
+            } => Some(format!("Run `{repair}` where the Daemon runs, then Retry")),
+            Self::SandboxConfigUnreadable { path, repair: None } => Some(format!(
+                "Give the Daemon's user access to {path}, then Retry"
+            )),
+            Self::AuthRequired => Some("Sign in to the agent where it runs, then Retry".into()),
             Self::SandboxLoginRequired { tool: None, .. }
             | Self::ContainerMissing
             | Self::SandboxLoginUnsupported
@@ -445,6 +536,17 @@ impl Event {
         Self::AgentStartupError {
             message: message.into(),
             cause: None,
+            scheduled_wake: false,
+        }
+    }
+
+    /// Whether a client that asked for raw `frames`, failed `handoffs` or both gets this event
+    /// raw. Failed handoffs need `handoffs=1`: older clients of the same protocol version
+    /// can't decode them.
+    pub fn in_raw_stream(&self, frames: bool, handoffs: bool) -> bool {
+        match self {
+            Self::PromptHandoffFailed { .. } => handoffs,
+            _ => frames,
         }
     }
 }
@@ -464,6 +566,8 @@ pub enum StartupErrorDetail {
     },
     MissingAgentInfo {
         expected_package: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        required: Option<String>,
         install_command: String,
         #[serde(default)]
         auto_install: bool,
@@ -545,6 +649,13 @@ pub struct BackgroundTaskLaunch {
     /// What the log already recorded for the workflow's agents, so a resumed
     /// journal read neither repeats nor misses an event.
     pub workflow_agents: WorkflowAgents,
+    /// Set for a `Monitor`, which holds an idle worker but no turn.
+    pub monitor: Option<MonitorTask>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorTask {
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -855,6 +966,10 @@ pub struct AcpState {
     pub operation_error: Option<crate::session::OperationErrorEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integration_lost: Option<IntegrationLostReason>,
+    /// A connection ended for want of a sign-in and no session was assigned since. Like
+    /// `integration_lost`, it outlives stops and keeps prompts off the dead worker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sign_in_required: bool,
     /// Full snapshot of the adapter's per-session selectors.
     #[serde(default)]
     pub config_options: Vec<ConfigOptionDescriptor>,
@@ -920,7 +1035,7 @@ pub struct AcpState {
 /// semantics or `AcpState`'s fields change: a checkpoint from another version
 /// is discarded and the log replayed from the start. Bump it too when
 /// `AcpState::sidebar_status` changes, since boot trusts the stored status.
-pub const FOLD_VERSION: u32 = 4;
+pub const FOLD_VERSION: u32 = 6;
 
 /// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
 #[derive(Serialize)]
@@ -963,6 +1078,7 @@ impl AcpState {
             last_agent_switch: _,
             startup_error: _,
             integration_lost: _,
+            sign_in_required: _,
             operation_error: _,
             config_options: _,
             config_option_switch_failed: _,
@@ -1036,7 +1152,25 @@ pub struct DiffComment {
 }
 
 /// Terminal park reason once rate-limit auto-resume exhausts its redelivery budget.
-pub(crate) const RATE_LIMIT_EXHAUSTED_RETRIES_REASON: &str = "rate_limit_exhausted_retries";
+pub const RATE_LIMIT_EXHAUSTED_RETRIES_REASON: &str = "rate_limit_exhausted_retries";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptHandoffOutcome {
+    /// The agent never got the prompt.
+    Refused,
+    /// The agent may have acted on it.
+    Unknown,
+}
+
+/// Why a stored prompt has no confirmed handoff to the agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptHandoffFailure {
+    pub outcome: PromptHandoffOutcome,
+    pub reason: String,
+    /// The seq the prompt was stored at. A retry under the same id has its own.
+    pub attempt: u64,
+}
 
 /// A state mutation, persisted verbatim in the event log.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1071,6 +1205,9 @@ pub enum Event {
         completed_at: Timestamp,
         #[serde(default)]
         async_subagent: bool,
+        /// The agent withheld the output, so `content` and `output` are empty.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        output_redacted: bool,
     },
     ToolCallContent {
         tool_call_id: String,
@@ -1091,6 +1228,12 @@ pub enum Event {
         /// Replaces the call's diffs when present (Codex sends them on updates).
         #[serde(default)]
         diffs: Option<Vec<DiffPreview>>,
+        /// Adopted only while the call has no parent yet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_call_id: Option<String>,
+        /// A header the agent profile builds once the call's input arrives.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_presentation: Option<ToolPresentation>,
     },
     ApprovalRequested {
         approval: Approval,
@@ -1239,7 +1382,8 @@ pub enum Event {
     /// A background task reached a terminal state.
     BackgroundTaskFinished {
         task_id: String,
-        /// Absent in older logs, read as `Completed`.
+        /// `None` when nothing saw the end, so the task may still run, and in older logs.
+        /// Clients show it as `Completed`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<BackgroundTaskStatus>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1282,6 +1426,9 @@ pub enum Event {
         /// Set when aoe knows why, so clients never match `message` text.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cause: Option<StartupCause>,
+        /// The launch ran only to deliver a due scheduled prompt; the wake budget counts it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        scheduled_wake: bool,
     },
     /// `initialize` completed but the adapter failed the compatibility policy.
     IncompatibleAgent {
@@ -1353,6 +1500,12 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<PromptAttachmentRef>,
     },
+    /// The Daemon stored a prompt but its handoff to the agent failed. `row_id` is the
+    /// prompt's transcript row; a retry under the same id replaces the row.
+    PromptHandoffFailed {
+        row_id: String,
+        failure: PromptHandoffFailure,
+    },
     /// Native ACP session id admitted by a successful new, load, fork, or
     /// resume. The server listener persists it on `Instance.acp_session_id` so
     /// the next spawn can `session/load`.
@@ -1367,10 +1520,28 @@ pub enum Event {
     WakeupScheduled {
         at: Timestamp,
         reason: Option<String>,
+        /// The call that asked for it. If that call fails, nothing was scheduled.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
     },
     /// The agent armed the Claude SDK's `Monitor` tool.
     MonitorArmed {
         description: Option<String>,
+        /// How long the monitor can last: 0 for a background command tracked as a
+        /// task, `None` when nothing tells.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+        /// The `Monitor` call that asked for it. If that call fails, nothing was armed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+    },
+    /// The task an armed monitor runs as, which is what ends it.
+    MonitorTaskStarted {
+        tool_call_id: String,
+        task_id: String,
+        /// `None` keeps the limit the arm had.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     /// The conversation was cleared (`/clear` or a driven reset).
     SessionCleared,
@@ -1489,7 +1660,7 @@ impl AcpState {
         }
     }
 
-    pub(crate) fn prompt_failed(&self) -> bool {
+    pub fn prompt_failed(&self) -> bool {
         matches!(
             self.sidebar_phase,
             SidebarPhase::PromptFailed | SidebarPhase::PromptFailedDisconnected
@@ -1540,6 +1711,8 @@ impl AcpState {
                 prompt,
                 started_at,
                 diffs,
+                parent_tool_call_id,
+                tool_presentation,
             } => {
                 if let Some(tool) = self
                     .in_flight_tool
@@ -1563,6 +1736,13 @@ impl AcpState {
                     if let Some(diffs) = diffs {
                         tool.diffs = diffs;
                     }
+                    if tool.parent_tool_call_id.is_none() {
+                        tool.parent_tool_call_id = parent_tool_call_id;
+                    }
+                    tool.tool_presentation = ToolPresentation::merged(
+                        tool_presentation.as_ref(),
+                        tool.tool_presentation.as_ref(),
+                    );
                 }
             }
             Event::ApprovalRequested { approval } => {
@@ -1692,11 +1872,12 @@ impl AcpState {
                 self.cancelling = false;
                 self.sidebar_phase = SidebarPhase::Error;
             }
-            Event::AgentStartupError { .. } => {
+            Event::AgentStartupError { cause, .. } => {
                 self.turn_active = false;
                 self.clear_turn_token();
                 self.cancelling = false;
                 self.mark_connection_error();
+                self.sign_in_required |= cause == Some(StartupCause::AuthRequired);
             }
             Event::CancelRequested { .. } => self.cancelling = true,
             Event::Stopped { reason, .. } => self.end_turn(&reason),
@@ -1716,6 +1897,7 @@ impl AcpState {
             Event::AcpSessionAssigned { .. } => {
                 self.startup_error = None;
                 self.integration_lost = None;
+                self.sign_in_required = false;
                 self.rate_limit = None;
                 // A degraded worker re-asserts the notice after assignment.
                 let degraded = notice_id(Some(PROXY_DEGRADED_NOTICE_KEY), 0);
@@ -1938,10 +2120,10 @@ impl AcpState {
             Event::WorkflowRunFinished { run_id } => {
                 self.lifecycle_runs.retain(|r| r.run_id != run_id);
             }
-            Event::WakeupScheduled { at, reason } => {
+            Event::WakeupScheduled { at, reason, .. } => {
                 self.pending_wakeup = Some(PendingWakeup { at, reason });
             }
-            Event::MonitorArmed { description } => {
+            Event::MonitorArmed { description, .. } => {
                 self.armed_monitor = Some(ArmedMonitor {
                     description,
                     worked: false,
@@ -1956,8 +2138,10 @@ impl AcpState {
             | Event::ToolCallContent { .. }
             | Event::ModeSwitchFailed { .. }
             | Event::RawAgentUpdate { .. }
+            | Event::MonitorTaskStarted { .. }
             | Event::ConversationSummary { .. }
-            | Event::ConversationCompactionSummary { .. } => {}
+            | Event::ConversationCompactionSummary { .. }
+            | Event::PromptHandoffFailed { .. } => {}
             Event::TurnStarted {
                 generation,
                 ordinal,
@@ -1983,13 +2167,18 @@ impl AcpState {
             self.compaction_tool_id = Some(tool_call.id.clone());
         }
         match self.in_flight_tool.as_mut() {
-            // A repeated start frame for the same call keeps diffs an update already attached.
+            // A repeated start frame for the same call keeps the diffs, parent and memory
+            // recall an earlier frame attached.
             Some(existing) if existing.id == tool_call.id => {
                 let diffs = std::mem::take(&mut existing.diffs);
+                let parent = existing.parent_tool_call_id.take();
+                let recall = existing.memory_recall.take();
                 *existing = tool_call;
                 if existing.diffs.is_empty() {
                     existing.diffs = diffs;
                 }
+                existing.parent_tool_call_id = existing.parent_tool_call_id.take().or(parent);
+                existing.memory_recall = existing.memory_recall.take().or(recall);
             }
             _ => self.in_flight_tool = Some(tool_call),
         }
@@ -2013,7 +2202,7 @@ impl AcpState {
         self.session_notices.retain(|n| n.id == degraded);
     }
 
-    pub(crate) fn clear_turn_token(&mut self) {
+    pub fn clear_turn_token(&mut self) {
         self.turn_seq = None;
         self.turn_identity = None;
     }
@@ -2051,13 +2240,17 @@ impl AcpState {
         // Only a new turn or a context change clears a failed prompt.
         if matches!(reason, "prompt_failed" | "prompt_rejected") {
             self.sidebar_phase = if self.integration_lost.is_some()
+                || self.sign_in_required
                 || self.sidebar_phase == SidebarPhase::PromptFailedDisconnected
             {
                 SidebarPhase::PromptFailedDisconnected
             } else {
                 SidebarPhase::PromptFailed
             };
-        } else if self.integration_lost.is_none() && !self.prompt_failed() {
+        } else if self.integration_lost.is_none()
+            && !self.prompt_failed()
+            && !(self.sign_in_required && self.sidebar_phase == SidebarPhase::Error)
+        {
             self.sidebar_phase = if reason == "session_reset_failed" {
                 SidebarPhase::Error
             } else {
@@ -2176,8 +2369,10 @@ pub fn projects_control_state(event: &Event) -> bool {
         | Event::ToolCallContent { .. }
         | Event::ModeSwitchFailed { .. }
         | Event::RawAgentUpdate { .. }
+        | Event::MonitorTaskStarted { .. }
         | Event::ConversationSummary { .. }
-        | Event::ConversationCompactionSummary { .. } => false,
+        | Event::ConversationCompactionSummary { .. }
+        | Event::PromptHandoffFailed { .. } => false,
         Event::PlanUpdated { .. }
         | Event::PlanRemoved { .. }
         | Event::TodoListUpdated { .. }
@@ -2260,11 +2455,11 @@ fn replace_if_some<T>(slot: &mut Option<T>, value: Option<T>) {
 }
 
 /// Event fixtures shared by every module that folds the log.
-#[cfg(test)]
-pub(crate) mod test_support {
+#[cfg(any(test, debug_assertions))]
+pub mod test_support {
     use super::Event;
 
-    pub(crate) fn prompt(text: &str) -> Event {
+    pub fn prompt(text: &str) -> Event {
         Event::UserPromptSent {
             merged_prompt_ids: Vec::new(),
             prompt_id: None,
@@ -2277,20 +2472,33 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(crate) fn chunk(text: &str) -> Event {
+    /// The failed handoff of the prompt stored at `attempt` without an id.
+    pub fn handoff_failed(attempt: u64) -> Event {
+        Event::PromptHandoffFailed {
+            row_id: format!("user-seq-{attempt}"),
+            failure: super::PromptHandoffFailure {
+                outcome: super::PromptHandoffOutcome::Refused,
+                reason: "worker gone".into(),
+                attempt,
+            },
+        }
+    }
+
+    pub fn chunk(text: &str) -> Event {
         Event::AgentMessageChunk {
             text: text.into(),
             message_id: None,
         }
     }
 
-    pub(crate) fn stopped(reason: &str) -> Event {
+    pub fn stopped(reason: &str) -> Event {
         Event::Stopped {
             reason: reason.into(),
             initiator: None,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn tool_started(id: &str) -> Event {
         Event::ToolCallStarted {
             tool_call: super::ToolCall {
@@ -2302,11 +2510,13 @@ pub(crate) mod test_support {
                 started_at: crate::time::Timestamp::default(),
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_presentation: None,
                 diffs: Vec::new(),
             },
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn form_elicitation(tool_call_id: &str) -> Event {
         Event::ElicitationRequested {
             elicitation: crate::acp::elicitations::Elicitation {
@@ -2326,6 +2536,7 @@ pub(crate) mod test_support {
 
     /// Every field of a fold, with `updated_at` (the wall clock of the last
     /// apply) cleared.
+    #[cfg(test)]
     pub(crate) fn comparable(state: &super::AcpState) -> String {
         let mut state = state.clone();
         state.updated_at = crate::time::Timestamp::default();
@@ -2341,7 +2552,7 @@ mod tests {
     fn fresh_state() -> AcpState {
         AcpState::new(
             AcpSessionId("s-1".into()),
-            AgentName("aoe-agent".into()),
+            AgentName("pi".into()),
             Some("claude-opus-4-7".into()),
         )
     }
@@ -2379,6 +2590,7 @@ mod tests {
                 started_at: crate::time::Timestamp::now(),
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_presentation: None,
                 diffs: Vec::new(),
             },
             Vec::new(),
@@ -2563,10 +2775,18 @@ mod tests {
                 Event::WakeupScheduled {
                     at: Timestamp::now(),
                     reason: None,
+                    tool_call_id: None,
                 },
                 true,
             ),
-            (Event::MonitorArmed { description: None }, true),
+            (
+                Event::MonitorArmed {
+                    description: None,
+                    timeout_ms: None,
+                    tool_call_id: None,
+                },
+                true,
+            ),
             (Event::ThinkingStarted, true),
             (
                 Event::WorkflowRunProgress {
@@ -2701,6 +2921,7 @@ mod tests {
             started_at: Timestamp::now(),
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_presentation: None,
             diffs: Vec::new(),
         };
         let approval = build_approval(tool(), Vec::new());
@@ -2920,6 +3141,7 @@ mod tests {
                 vec![Event::IncompatibleAgent {
                     detail: StartupErrorDetail::MissingAgentInfo {
                         expected_package: "pkg".into(),
+                        required: Some("1.0.0".into()),
                         install_command: "install".into(),
                         auto_install: false,
                     },
@@ -2978,6 +3200,7 @@ mod tests {
             started_at: Timestamp::now(),
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_presentation: None,
             diffs: Vec::new(),
         }
     }
@@ -3042,6 +3265,7 @@ mod tests {
                 Event::AgentStartupError {
                     message: "x".into(),
                     cause: Some(StartupCause::ContainerMissing),
+                    scheduled_wake: false,
                 },
                 serde_json::json!({ "AgentStartupError": {
                     "message": "x", "cause": { "kind": "container_missing" }
@@ -3055,6 +3279,7 @@ mod tests {
                         command: Some("my claude".into()),
                         profile: Some("work".into()),
                     }),
+                    scheduled_wake: false,
                 },
                 serde_json::json!({ "AgentStartupError": {
                     "message": "x",
@@ -3069,6 +3294,7 @@ mod tests {
                         command: None,
                         profile: None,
                     }),
+                    scheduled_wake: false,
                 },
                 serde_json::json!({ "AgentStartupError": {
                     "message": "x", "cause": { "kind": "sandbox_login_required" }
@@ -3078,6 +3304,7 @@ mod tests {
                 Event::AgentStartupError {
                     message: "x".into(),
                     cause: Some(StartupCause::SandboxLoginUnsupported),
+                    scheduled_wake: false,
                 },
                 serde_json::json!({ "AgentStartupError": {
                     "message": "x", "cause": { "kind": "sandbox_login_unsupported" }
@@ -3170,6 +3397,7 @@ mod tests {
             output: Vec::new(),
             completed_at: Timestamp::now(),
             async_subagent: false,
+            output_redacted: false,
         };
         assert!(
             applied([compact_tool()]).compacting,
@@ -3190,6 +3418,8 @@ mod tests {
             args_preview: None,
             started_at: None,
             diffs: None,
+            parent_tool_call_id: None,
+            tool_presentation: None,
         };
         assert!(
             !applied([compact_tool(), retitle, tool_done("tc-compact", false)]).compacting,
@@ -3407,11 +3637,14 @@ mod tests {
         let at = Timestamp::now();
         let armed = || Event::MonitorArmed {
             description: Some("watch ci".into()),
+            timeout_ms: None,
+            tool_call_id: None,
         };
         let s = applied([
             Event::WakeupScheduled {
                 at,
                 reason: Some("check".into()),
+                tool_call_id: None,
             },
             armed(),
             stopped("end"),
@@ -3444,8 +3677,13 @@ mod tests {
                 Event::WakeupScheduled {
                     at: Timestamp::now(),
                     reason: None,
+                    tool_call_id: None,
                 },
-                Event::MonitorArmed { description: None },
+                Event::MonitorArmed {
+                    description: None,
+                    timeout_ms: None,
+                    tool_call_id: None,
+                },
             ]
         };
         for end in [
@@ -3776,6 +4014,8 @@ mod tests {
         };
         let monitor = || Event::MonitorArmed {
             description: Some("watch".into()),
+            timeout_ms: None,
+            tool_call_id: None,
         };
         let events = vec![
             // Steering is only ever reported in the handshake.

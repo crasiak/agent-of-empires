@@ -10,14 +10,14 @@ use std::path::{Path, PathBuf};
 const MAX_DOCUMENT_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct ArcField {
+pub struct ArcField {
     pub observed_at: Option<DateTime<Utc>>,
     pub changed_at: Option<DateTime<Utc>>,
     pub source: ArcIdentity,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct ArcDocument {
+pub struct ArcDocument {
     version: u32,
     pub revision: String,
     pub previous: Option<String>,

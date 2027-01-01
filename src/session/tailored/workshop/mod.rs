@@ -25,7 +25,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 #[error("Effect outcome uncertain; retained intent must be reopened, never replayed: {0}")]
 pub struct EffectOutcomeUncertain(#[source] anyhow::Error);
 impl EffectOutcomeUncertain {
-    pub(crate) fn new(error: anyhow::Error) -> Self {
+    pub fn new(error: anyhow::Error) -> Self {
         Self(error)
     }
 }

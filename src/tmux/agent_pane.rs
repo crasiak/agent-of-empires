@@ -13,17 +13,17 @@ pub(super) const SNAPSHOT_FORMAT: &str = "#{session_id}\t#{pane_id}\t#{pane_pid}
 
 /// Unknown classifications stay conservative without becoming a cached agent verdict.
 #[derive(Default)]
-pub(crate) struct PreviewClassification {
+pub struct PreviewClassification {
     guarded: Option<bool>,
     attempted: Option<std::time::Instant>,
 }
 
 impl PreviewClassification {
-    pub(crate) fn guarded(&self) -> bool {
+    pub fn guarded(&self) -> bool {
         self.guarded.unwrap_or(true)
     }
 
-    pub(crate) fn retry_due(&self, now: std::time::Instant, refresh_ms: u64) -> bool {
+    pub fn retry_due(&self, now: std::time::Instant, refresh_ms: u64) -> bool {
         self.guarded.is_none()
             && self.attempted.is_none_or(|at| {
                 now.saturating_duration_since(at)
@@ -33,7 +33,7 @@ impl PreviewClassification {
             })
     }
 
-    pub(crate) fn observe(&mut self, now: std::time::Instant, result: Option<bool>) {
+    pub fn observe(&mut self, now: std::time::Instant, result: Option<bool>) {
         self.attempted = Some(now);
         self.guarded = result;
     }
@@ -180,7 +180,7 @@ struct OperationUnavailable {
     agent: bool,
 }
 
-pub(crate) fn is_agent_unavailable(error: &anyhow::Error) -> bool {
+pub fn is_agent_unavailable(error: &anyhow::Error) -> bool {
     is_refusal(error)
         || error
             .downcast_ref::<OperationUnavailable>()
@@ -215,7 +215,7 @@ fn unavailable_with_cause(name: &str, error: anyhow::Error, agent: bool) -> anyh
 #[error("stored agent-pane tuple is stale: the original pane is absent or dead")]
 struct OriginalPaneNotRunning;
 
-pub(crate) fn is_not_running(error: &anyhow::Error) -> bool {
+pub fn is_not_running(error: &anyhow::Error) -> bool {
     error.is::<OriginalPaneNotRunning>()
 }
 
@@ -352,7 +352,7 @@ pub(super) fn retained_dead_metadata(
     }))
 }
 
-pub(crate) fn is_refusal(error: &anyhow::Error) -> bool {
+pub fn is_refusal(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<Unavailable>()
         .is_some_and(|error| error.agent)

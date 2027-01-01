@@ -1,6 +1,6 @@
 import type { ProjectInfo, RepoGroup } from "./types";
 import type { RepoColor } from "./repoAppearance";
-import { workspaceIsSunk } from "./sidebarSort";
+import { workspaceIsListed } from "./sidebarSort";
 import { MULTI_REPO_GROUP_ID, SCRATCH_GROUP_ID } from "../hooks/useRepoGroups";
 
 // Trims trailing slashes without lowercasing, which would fold distinct repos on case-sensitive filesystems.
@@ -89,11 +89,11 @@ export function unpinnedSavedProjects(
   },
   { drawsRepoHeaders = true }: { drawsRepoHeaders?: boolean } = {},
 ): RepoGroup[] {
-  // An all-sunk repo does not render above, so its saved project still surfaces here.
+  // An all-sunk or all-hidden repo does not render above, so its saved project still surfaces here.
   const livePaths = new Set<string>();
   for (const group of repoGroups) {
     if (isSyntheticRepoGroup(group.id)) continue;
-    if (group.workspaces.some((ws) => !workspaceIsSunk(ws))) {
+    if (group.workspaces.some(workspaceIsListed)) {
       livePaths.add(normalizeProjectPathKey(group.repoPath));
     }
   }

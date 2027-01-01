@@ -63,26 +63,27 @@ fn migrations_on_hostile_layouts() -> Result<()> {
 
     type Layout = fn(&Path, &Path, &Path) -> Result<()>;
     type Written = &'static [(&'static str, &'static str)];
-    // (layout, setup, Ok, marker afterwards, outside file -> plain-run file it must equal)
-    let cases: &[(&str, Layout, bool, Option<u32>, Written)] = &[
+    // (layout, setup, error naming the failed migration (None: Ok), marker afterwards,
+    // outside file -> plain-run file it must equal)
+    let cases: &[(&str, Layout, Option<&str>, Option<u32>, Written)] = &[
         (
             "sessions.json links outside",
             |_, profile, out| move_out(&profile.join("sessions.json"), &out.join("sessions.json")),
-            true,
+            None,
             Some(current),
             &[("sessions.json", "profiles/work/sessions.json")],
         ),
         (
             "config.toml links outside",
             |app, _, out| move_out(&app.join("config.toml"), &out.join("config.toml")),
-            true,
+            None,
             Some(current),
             &[("config.toml", "config.toml")],
         ),
         (
             "profiles links outside",
             |app, _, out| move_out(&app.join("profiles"), &out.join("profiles")),
-            true,
+            None,
             Some(current),
             &[
                 ("profiles/work/sessions.json", "profiles/work/sessions.json"),
@@ -94,18 +95,19 @@ fn migrations_on_hostile_layouts() -> Result<()> {
             // refused before any migration runs and the outside file stays untouched.
             ".schema_version links outside",
             |app, _, out| move_out(&app.join(".schema_version"), &out.join("schema_version")),
-            false,
+            Some("schema cursor must be a bounded, owned regular file"),
             Some(29),
             &[],
         ),
         (
-            // An unreadable marker reads as 0, so v001 runs and stamping it fails.
+            // Fork: the fork's cursor read refuses a marker that is not a regular file before
+            // any migration runs, where upstream reads it as 0 and fails stamping v001.
             ".schema_version is a directory",
             |app, _, _| {
                 fs::remove_file(app.join(".schema_version"))?;
                 Ok(fs::create_dir(app.join(".schema_version"))?)
             },
-            false,
+            Some("schema cursor must be a bounded, owned regular file"),
             None,
             &[],
         ),
@@ -116,7 +118,7 @@ fn migrations_on_hostile_layouts() -> Result<()> {
                 fs::remove_file(profile.join("sessions.json"))?;
                 Ok(fs::create_dir(profile.join("sessions.json"))?)
             },
-            false,
+            Some("migration v031 (conversation_provenance) failed"),
             Some(30),
             &[],
         ),
@@ -128,7 +130,7 @@ fn migrations_on_hostile_layouts() -> Result<()> {
                 }
                 Ok(())
             },
-            true,
+            None,
             Some(current),
             &[],
         ),
@@ -141,12 +143,12 @@ fn migrations_on_hostile_layouts() -> Result<()> {
                     profile.join("sessions.json"),
                 )?)
             },
-            true,
+            None,
             Some(current),
             &[],
         ),
     ];
-    for &(name, layout, ok, marker, written) in cases {
+    for &(name, layout, failed, marker, written) in cases {
         // Root ignores file modes.
         if name.contains("read-only") && nix::unistd::geteuid().is_root() {
             continue;
@@ -164,7 +166,13 @@ fn migrations_on_hostile_layouts() -> Result<()> {
         let result = std::panic::catch_unwind(agent_of_empires::migrations::run_migrations)
             .unwrap_or_else(|_| panic!("{name}: migrations panicked"));
 
-        assert_eq!(result.is_ok(), ok, "{name}: {result:?}");
+        match (failed, &result) {
+            (None, Ok(())) => {}
+            (Some(step), Err(error)) => {
+                assert!(format!("{error:#}").contains(step), "{name}: {error:#}")
+            }
+            _ => panic!("{name}: {result:?}"),
+        }
         let found = fs::read_to_string(app.join(".schema_version"))
             .ok()
             .map(|marker| marker.trim().parse::<u32>().unwrap());
@@ -184,7 +192,7 @@ fn migrations_on_hostile_layouts() -> Result<()> {
         if let Ok(sessions) = fs::read_to_string(profile.join("sessions.json")) {
             assert!(sessions.contains(ROW), "{name}: {sessions}");
         }
-        if ok {
+        if failed.is_none() {
             let config = agent_of_empires::session::resolve_config("work")?;
             assert_eq!(config.theme.name, "dracula", "{name}");
         }

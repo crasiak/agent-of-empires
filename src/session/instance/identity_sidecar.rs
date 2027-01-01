@@ -87,8 +87,8 @@ fn pi_waiting_tools_env(waiting_tools: &[String]) -> String {
 }
 
 impl Instance {
-    #[cfg(test)]
-    pub(crate) fn mark_pi_extension_launched_for_test(&mut self) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn mark_pi_extension_launched_for_test(&mut self) {
         self.pi_extension_launched = true;
     }
 
@@ -225,7 +225,7 @@ impl Instance {
     }
 
     /// The hook status this pane's own store reports.
-    pub(crate) fn hook_status(&self) -> Option<Status> {
+    pub fn hook_status(&self) -> Option<Status> {
         match self.hook_source() {
             Some(source) => crate::hooks::read_hook_observation_from(&source, &self.id)
                 .map(|(status, _)| status),
@@ -233,7 +233,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn hook_observation(&self) -> Option<tmux::detect::HookObservation> {
+    pub fn hook_observation(&self) -> Option<tmux::detect::HookObservation> {
         match self.hook_source() {
             Some(source) => crate::hooks::read_hook_observation_from(&source, &self.id)
                 .map(|(status, age)| tmux::detect::HookObservation { status, age }),
@@ -246,7 +246,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn hook_attention(&self) -> Option<crate::hooks::HookAttention> {
+    pub fn hook_attention(&self) -> Option<crate::hooks::HookAttention> {
         match self.hook_source() {
             Some(source) => crate::hooks::read_hook_attention_from(&source, &self.id),
             None => crate::hooks::read_hook_attention(&self.id),
@@ -400,7 +400,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn uses_pi_session_sidecar(&self) -> bool {
+    pub fn uses_pi_session_sidecar(&self) -> bool {
         self.pi_sidecar_source().is_some_and(|source| {
             self.pi_extension_launched
                 || self
@@ -438,7 +438,7 @@ impl Instance {
                 observation.source().is_none(),
                 |binding| {
                     binding.session_id == observation.sid
-                        && binding.execution.as_ref() == observation.source()
+                        && Self::same_execution(binding.execution.as_ref(), observation.source())
                 },
             )
             && !self.is_capture_excluded(&observation.sid, observation.source())
@@ -446,10 +446,9 @@ impl Instance {
                 ResumeIntent::Fork { .. } | ResumeIntent::Cleared => false,
                 ResumeIntent::Use(pinned) => {
                     pinned == &observation.sid
-                        && self
-                            .resume_binding
-                            .as_ref()
-                            .is_none_or(|target| target.execution.as_ref() == observation.source())
+                        && self.resume_binding.as_ref().is_none_or(|target| {
+                            Self::same_execution(target.execution.as_ref(), observation.source())
+                        })
                 }
                 ResumeIntent::Default => true,
             }
@@ -801,6 +800,7 @@ mod tests {
             exported_default_store: None,
         };
         inst.active_execution = Some(ActiveExecution {
+            capture_plugin: None,
             launch_id: launch.into(),
             binding: binding.clone(),
             capture: Some(CaptureContext::Pi {

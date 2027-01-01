@@ -2,12 +2,12 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(crate) struct TmuxTestSession {
+pub struct TmuxTestSession {
     name: String,
 }
 
 impl TmuxTestSession {
-    pub(crate) fn new(prefix: &str) -> Self {
+    pub fn new(prefix: &str) -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         Self {
@@ -15,11 +15,11 @@ impl TmuxTestSession {
         }
     }
 
-    pub(crate) fn from_name(name: impl Into<String>) -> Self {
+    pub fn from_name(name: impl Into<String>) -> Self {
         Self { name: name.into() }
     }
 
-    pub(crate) fn name(&self) -> &str {
+    pub fn name(&self) -> &str {
         &self.name
     }
 }
@@ -43,49 +43,19 @@ impl Drop for TmuxTestSession {
 
 /// Waits until this process's tmux server is running or gone, not exiting, so a following
 /// `new-session` can't reach a server that is exiting after its last session was killed: tmux can
-/// accept that connection and then drop it ("server exited unexpectedly").
-pub(crate) fn settle_server() {
-    if let Err(error) = wait_for_settled_server() {
-        panic!("tmux server never settled: {error}");
-    }
+/// accept that connection and then drop it ("server exited unexpectedly"). Dropping a
+/// [`TmuxTestSession`] waits too; call this after ending a session any other way.
+pub fn settle_server() {
+    wait_for_settled_server().unwrap_or_else(|error| panic!("tmux server never settled: {error}"));
 }
 
 fn wait_for_settled_server() -> Result<(), String> {
-    // One budget for the probes and the retries, so a server that never answers fails here too.
-    let deadline =
-        crate::tmux::TmuxCommandDeadline::with_timeout(std::time::Duration::from_secs(5));
-    loop {
-        let out = deadline
-            .run(crate::tmux::tmux_query_command().args([
-                "show-options",
-                "-gv",
-                "exit-empty",
-                ";",
-                "list-sessions",
-                "-F",
-                "x",
-            ]))
-            .map_err(|error| error.to_string())?;
-        if out.status.success() {
-            // An empty server exits once this client leaves, unless exit-empty is off.
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let mut lines = stdout.lines();
-            if lines.next() == Some("off") || lines.next().is_some() {
-                return Ok(());
-            }
-        } else if crate::tmux::tmux_no_server_running(&out.stderr) {
-            return Ok(());
-        }
-        if deadline.remaining().is_zero() {
-            return Err(format!("{out:?}"));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    crate::tmux::wait_for_settled_server(std::time::Duration::from_secs(5))
 }
 
 /// The server's answer to `list-sessions`, for a failure's diagnostics. Bounded like any tmux
 /// command, since a panic that unwinds into it would otherwise wait on a stuck server.
-pub(crate) fn server_state() -> String {
+pub fn server_state() -> String {
     match crate::tmux::run_tmux_command_with_timeout(
         crate::tmux::tmux_command().arg("list-sessions"),
     ) {
@@ -99,7 +69,7 @@ pub(crate) fn server_state() -> String {
     }
 }
 
-pub(crate) fn pane_field(target: &str, format: &str) -> String {
+pub fn pane_field(target: &str, format: &str) -> String {
     let output = crate::tmux::tmux_command()
         .args(["display-message", "-t", target, "-p", format])
         .output()
@@ -115,8 +85,9 @@ pub(crate) fn pane_field(target: &str, format: &str) -> String {
         .to_string()
 }
 
+#[cfg(any(test, debug_assertions))]
 /// Bind a caller-owned synthetic pane by PID, independently of its simulated tool label.
-pub(crate) fn bind_agent_pane(session_name: &str, pane_id: &str) {
+pub fn bind_agent_pane(session_name: &str, pane_id: &str) {
     let pid: u32 = pane_field(pane_id, "#{pane_pid}").parse().unwrap();
     let birth = crate::process::process_birth_identity(pid)
         .unwrap()
@@ -132,8 +103,9 @@ pub(crate) fn bind_agent_pane(session_name: &str, pane_id: &str) {
     );
 }
 
+#[cfg(any(test, debug_assertions))]
 /// Observe an explicitly owned fixture pane, including a non-agent sibling or refused target.
-pub(crate) fn capture_owned_pane(pane: &str) -> String {
+pub fn capture_owned_pane(pane: &str) -> String {
     let output = crate::tmux::TmuxCommandDeadline::new()
         .run(crate::tmux::tmux_query_command().args(["capture-pane", "-p", "-e", "-t", pane]))
         .expect("capture owned fixture pane");
@@ -145,7 +117,60 @@ pub(crate) fn capture_owned_pane(pane: &str) -> String {
     String::from_utf8(output.stdout).expect("UTF-8 fixture capture")
 }
 
-pub(crate) fn only_pane_id(session_name: &str) -> String {
+/// Creates session `name` in a group with `target`, so both show the same window.
+///
+/// tmux first starts a pane for `name`, then drops it for the group's window. On macOS zsh can
+/// then wait forever to open that pane's terminal, so the pane runs a command that never opens it.
+pub fn create_grouped_session(name: &str, target: &str) {
+    let tmux = |args: &[&str]| {
+        crate::tmux::tmux_command()
+            .args(args)
+            .output()
+            .expect("run tmux")
+    };
+    let stdout = |output: std::process::Output| {
+        assert!(
+            output.status.success(),
+            "tmux cannot group {name} with {target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("utf8")
+    };
+    let option = |key: &str| {
+        let mut value = stdout(tmux(&["show-options", "-gv", key]));
+        if value.ends_with('\n') {
+            value.pop();
+        }
+        value
+    };
+    let shell = option("default-shell");
+    let command = option("default-command");
+    let set = ["set-option", "-g"];
+    let restore = [
+        &set[..],
+        &["default-shell", shell.as_str(), ";"],
+        &set,
+        &["default-command", command.as_str()],
+    ]
+    .concat();
+    let grouped = tmux(
+        &[
+            &set[..],
+            &["default-shell", "/bin/sh", ";"],
+            &set,
+            &["default-command", "exec true", ";"],
+            &["new-session", "-d", "-s", name, "-t", target, ";"],
+            &restore[..],
+        ]
+        .concat(),
+    );
+    // After an error tmux skips the rest of the list, so restore again before any panic.
+    let restored = tmux(&restore);
+    stdout(grouped);
+    stdout(restored);
+}
+
+pub fn only_pane_id(session_name: &str) -> String {
     let id = pane_field(session_name, "#{pane_id}");
     assert!(
         id.starts_with('%'),
@@ -156,7 +181,7 @@ pub(crate) fn only_pane_id(session_name: &str) -> String {
 
 /// Wait for the real agent beneath the protected-environment pane shell.
 /// A pane's command can remain `sh` while its launched child has already exec'd.
-pub(crate) fn wait_for_pane_agent_command(
+pub fn wait_for_pane_agent_command(
     pane_id: &str,
     agent_pid_file: &std::path::Path,
     expected: &str,
@@ -204,6 +229,7 @@ pub(crate) fn wait_for_pane_agent_command(
 }
 /// Whether this tmux exposes `#{pane_pipe_pid}`; probes by piping the pane
 /// briefly, then closing the pipe.
+#[cfg(test)]
 pub(crate) fn pane_pipe_pid_supported(pane: &str) -> bool {
     let probe = crate::tmux::tmux_command()
         .args(["pipe-pane", "-O", "-t", pane, "cat >/dev/null"])
@@ -217,7 +243,7 @@ pub(crate) fn pane_pipe_pid_supported(pane: &str) -> bool {
     supported
 }
 
-pub(crate) fn test_agent_identity(pane_id: &str) -> crate::daemon::AgentPaneIdentity {
+pub fn test_agent_identity(pane_id: &str) -> crate::daemon::AgentPaneIdentity {
     crate::daemon::AgentPaneIdentity {
         pane_id: pane_id.to_owned(),
         pane_pid: 42,
@@ -231,14 +257,14 @@ pub(crate) fn test_agent_identity(pane_id: &str) -> crate::daemon::AgentPaneIden
     }
 }
 
-pub(crate) fn observe_test_agent(session: &str, pane: &str) -> crate::daemon::AgentPaneIdentity {
+pub fn observe_test_agent(session: &str, pane: &str) -> crate::daemon::AgentPaneIdentity {
     crate::tmux::Session::from_name(session)
         .agent_pane_identity(pane, &crate::tmux::TmuxCommandDeadline::new())
         .expect("probe agent pane")
         .expect("agent identity")
 }
 
-pub(crate) fn wait_for_pane_command(pane_id: &str, expected: &str) {
+pub fn wait_for_pane_command(pane_id: &str, expected: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         let current = pane_field(pane_id, "#{pane_current_command}");
@@ -253,8 +279,27 @@ pub(crate) fn wait_for_pane_command(pane_id: &str, expected: &str) {
     }
 }
 
+pub fn wait_for_pane_text(pane_id: &str, expected: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let output = crate::tmux::tmux_command()
+            .args(["capture-pane", "-p", "-t", pane_id])
+            .output()
+            .expect("capture pane");
+        let text = String::from_utf8_lossy(&output.stdout);
+        if text.contains(expected) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pane {pane_id} never showed {expected:?}, last capture {text:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Waits for a live, unprotected shell and returns its foreground command.
-pub(crate) fn wait_for_pane_shell(pane_id: &str) -> String {
+pub fn wait_for_pane_shell(pane_id: &str) -> String {
     use super::utils::{is_pane_running_shell_command, PANE_ENV_FILE_PREFIX};
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -280,7 +325,7 @@ pub(crate) fn wait_for_pane_shell(pane_id: &str) -> String {
     }
 }
 
-pub(crate) fn wait_for_pane_dead(pane_id: &str) {
+pub fn wait_for_pane_dead(pane_id: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         let dead = pane_field(pane_id, "#{pane_dead}");
@@ -295,7 +340,7 @@ pub(crate) fn wait_for_pane_dead(pane_id: &str) {
     }
 }
 
-pub(crate) fn tmux_available() -> bool {
+pub fn tmux_available() -> bool {
     crate::tmux::tmux_command()
         .arg("-V")
         .output()
@@ -303,21 +348,22 @@ pub(crate) fn tmux_available() -> bool {
 }
 
 /// Return early from a test when no tmux binary is usable.
+#[macro_export]
 macro_rules! require_tmux {
     () => {
         if !$crate::tmux::test_helpers::tmux_available() {
-            crate::test_require::skip_or_fail("tmux not available");
+            $crate::test_require::skip_or_fail("tmux not available");
             return;
         }
     };
 }
-pub(crate) use require_tmux;
+pub use require_tmux;
 
 static DRAFT_WATCHERS: std::sync::Mutex<Vec<(String, std::sync::mpsc::Sender<()>)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// Signals the first time each input-line wait reads a draft in `pane`.
-pub(crate) fn watch_drafts(pane: &str) -> std::sync::mpsc::Receiver<()> {
+pub fn watch_drafts(pane: &str) -> std::sync::mpsc::Receiver<()> {
     let (tx, rx) = std::sync::mpsc::channel();
     DRAFT_WATCHERS.lock().unwrap().push((pane.to_string(), tx));
     rx
@@ -338,7 +384,7 @@ static DRAFT_SEEN_HOOKS: HookRegistry = std::sync::Mutex::new(Vec::new());
 
 /// Runs `hook` once, on the waiting thread, the first time an input-line wait reads a draft in
 /// `pane`, before it sleeps.
-pub(crate) fn on_draft_seen(pane: &str, hook: impl FnOnce() + Send + 'static) {
+pub fn on_draft_seen(pane: &str, hook: impl FnOnce() + Send + 'static) {
     DRAFT_SEEN_HOOKS
         .lock()
         .unwrap()
@@ -347,12 +393,12 @@ pub(crate) fn on_draft_seen(pane: &str, hook: impl FnOnce() + Send + 'static) {
 
 /// Claude's input box drawn by hand: `cat` on a cooked tty echoes typed keys after the `❯`,
 /// between two rules, above the footer that holds Claude's ready marker.
-pub(crate) const INPUT_BOX_SCRIPT: &str =
+pub const INPUT_BOX_SCRIPT: &str =
     "printf '%s\\n\\n%s\\n%s\\n' ──────── ──────── '? for shortcuts'; \
      printf '\\033[3A❯ '; exec cat";
 
 /// Splits `session`'s first window, running `script` in the new pane, and returns its `#{pane_id}`.
-pub(crate) fn split_pane(session: &str, script: &str) -> String {
+pub fn split_pane(session: &str, script: &str) -> String {
     let output = crate::tmux::tmux_command()
         .args([
             "split-window",
@@ -370,7 +416,8 @@ pub(crate) fn split_pane(session: &str, script: &str) -> String {
         .expect("tmux split-window");
     assert!(
         output.status.success(),
-        "{}",
+        "tmux split-window: {}, {}",
+        output.status,
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout)
@@ -394,14 +441,14 @@ fn take_hooks(registry: &HookRegistry, pane: &str) -> Vec<InputCheckHook> {
 }
 
 /// Runs `hook` once, between a send's input-line check of `pane` and its keys.
-pub(crate) fn on_input_checked(pane: &str, hook: impl FnOnce() + Send + 'static) {
+pub fn on_input_checked(pane: &str, hook: impl FnOnce() + Send + 'static) {
     INPUT_CHECK_HOOKS
         .lock()
         .unwrap()
         .push((pane.to_string(), Box::new(hook)));
 }
 
-pub(crate) fn after_input_check(pane: &str) {
+pub fn after_input_check(pane: &str) {
     for hook in take_hooks(&INPUT_CHECK_HOOKS, pane) {
         hook();
     }
@@ -410,7 +457,7 @@ pub(crate) fn after_input_check(pane: &str) {
 static INPUT_CAPTURED_HOOKS: HookRegistry = std::sync::Mutex::new(Vec::new());
 
 /// Runs `hook` once, after an input-line read has captured `pane` and before it classifies it.
-pub(crate) fn on_input_captured(pane: &str, hook: impl FnOnce() + Send + 'static) {
+pub fn on_input_captured(pane: &str, hook: impl FnOnce() + Send + 'static) {
     INPUT_CAPTURED_HOOKS
         .lock()
         .unwrap()
@@ -427,13 +474,17 @@ static INPUT_WAIT_DEADLINES: std::sync::Mutex<Vec<(String, std::time::Instant)>>
     std::sync::Mutex::new(Vec::new());
 
 pub(crate) fn record_input_wait_deadline(pane: &str, deadline: std::time::Instant) {
+    // Entries stay, so a debug daemon keeps none.
+    if !crate::test_mode::on() {
+        return;
+    }
     let mut all = INPUT_WAIT_DEADLINES.lock().unwrap();
     all.retain(|(watched, _)| watched != pane);
     all.push((pane.to_string(), deadline));
 }
 
 /// The deadline of the latest input-line wait on `pane`.
-pub(crate) fn input_wait_deadline(pane: &str) -> Option<std::time::Instant> {
+pub fn input_wait_deadline(pane: &str) -> Option<std::time::Instant> {
     INPUT_WAIT_DEADLINES
         .lock()
         .unwrap()
@@ -446,14 +497,14 @@ static SCREEN_CAPTURED_HOOKS: HookRegistry = std::sync::Mutex::new(Vec::new());
 
 /// Runs `hook` once, after an automatic-input check has captured `pane` and before it reads
 /// the capture.
-pub(crate) fn on_screen_captured(pane: &str, hook: impl FnOnce() + Send + 'static) {
+pub fn on_screen_captured(pane: &str, hook: impl FnOnce() + Send + 'static) {
     SCREEN_CAPTURED_HOOKS
         .lock()
         .unwrap()
         .push((pane.to_string(), Box::new(hook)));
 }
 
-pub(crate) fn after_screen_captured(pane: &str) {
+pub fn after_screen_captured(pane: &str) {
     for hook in take_hooks(&SCREEN_CAPTURED_HOOKS, pane) {
         hook();
     }
@@ -463,7 +514,7 @@ static FAILED_SCREEN_CAPTURES: std::sync::Mutex<Vec<(String, usize)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// Makes the next `count` readiness captures of `pane` fail.
-pub(crate) fn fail_screen_captures(pane: &str, count: usize) {
+pub fn fail_screen_captures(pane: &str, count: usize) {
     FAILED_SCREEN_CAPTURES
         .lock()
         .unwrap()
@@ -484,7 +535,7 @@ static TEXT_TYPED_HOOKS: HookRegistry = std::sync::Mutex::new(Vec::new());
 
 /// Runs `hook` once, after a checked-pane send has typed its text into `pane` and before its
 /// membership check for Enter.
-pub(crate) fn on_text_typed(pane: &str, hook: impl FnOnce() + Send + 'static) {
+pub fn on_text_typed(pane: &str, hook: impl FnOnce() + Send + 'static) {
     TEXT_TYPED_HOOKS
         .lock()
         .unwrap()
@@ -497,12 +548,14 @@ pub(crate) fn after_text_typed(pane: &str) {
     }
 }
 
+#[cfg(any(test, debug_assertions))]
 static FOREGROUND_CHECK_STEPS: std::sync::Mutex<Vec<(String, String)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// Runs the shell command `step` once, at the end of the next guarded write's foreground check
 /// of `pane`.
-pub(crate) fn on_foreground_checked(pane: &str, step: &str) {
+#[cfg(any(test, debug_assertions))]
+pub fn on_foreground_checked(pane: &str, step: &str) {
     FOREGROUND_CHECK_STEPS
         .lock()
         .unwrap()
@@ -510,6 +563,7 @@ pub(crate) fn on_foreground_checked(pane: &str, step: &str) {
 }
 
 /// The registered step as a suffix for the check, empty when there is none.
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn foreground_check_step(pane: &str) -> String {
     let mut steps = FOREGROUND_CHECK_STEPS.lock().unwrap();
     match steps.iter().position(|(watched, _)| watched == pane) {
@@ -518,36 +572,43 @@ pub(crate) fn foreground_check_step(pane: &str) -> String {
     }
 }
 
+#[cfg(any(test, debug_assertions))]
 static CONTINUATION_REPAIR_HOOKS: HookRegistry = std::sync::Mutex::new(Vec::new());
 
-pub(crate) fn on_continuation_repair(pane: &str, hook: impl FnOnce() + Send + 'static) {
+#[cfg(any(test, debug_assertions))]
+pub fn on_continuation_repair(pane: &str, hook: impl FnOnce() + Send + 'static) {
     CONTINUATION_REPAIR_HOOKS
         .lock()
         .unwrap()
         .push((pane.to_owned(), Box::new(hook)));
 }
 
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn before_continuation_repair(pane: &str) {
     for hook in take_hooks(&CONTINUATION_REPAIR_HOOKS, pane) {
         hook();
     }
 }
 
+#[cfg(any(test, debug_assertions))]
 static VERIFIED_IDLE_CAPTURE_HOOKS: HookRegistry = std::sync::Mutex::new(Vec::new());
 
-pub(crate) fn on_verified_idle_capture(pane: &str, hook: impl FnOnce() + Send + 'static) {
+#[cfg(any(test, debug_assertions))]
+pub fn on_verified_idle_capture(pane: &str, hook: impl FnOnce() + Send + 'static) {
     VERIFIED_IDLE_CAPTURE_HOOKS
         .lock()
         .unwrap()
         .push((pane.to_owned(), Box::new(hook)));
 }
 
-pub(crate) fn before_verified_idle_capture(pane: &str) {
+#[cfg(any(test, debug_assertions))]
+pub fn before_verified_idle_capture(pane: &str) {
     for hook in take_hooks(&VERIFIED_IDLE_CAPTURE_HOOKS, pane) {
         hook();
     }
 }
 
+#[cfg(test)]
 mod tests {
     #[test]
     fn server_state_runs_under_the_tmux_command_timeout() {

@@ -6,7 +6,7 @@ use anyhow::bail;
 
 #[derive(Debug, thiserror::Error)]
 #[error("agent hook paths have not been approved; run `aoe hooks approve` on the Daemon host before launching this host session")]
-pub(crate) struct HostHookApprovalRequired;
+pub struct HostHookApprovalRequired;
 
 /// `program` is the basename of the executable the launch runs. A bare-token wrapper such as
 /// `company-codex` can be the agent itself under another name (a symlink or copy), so the identity
@@ -76,13 +76,13 @@ pub(crate) fn generic_host_config_path_for(
         crate::agents::HookFormat::CodexJson => {
             crate::hooks::codex_hooks_json_path_in(home, host_environment)
         }
-        crate::agents::HookFormat::JsonSettings => {
+        crate::agents::HookFormat::JsonSettings | crate::agents::HookFormat::JsonNamedGroups => {
             crate::hooks::agent_settings_path_in(home, hook_cfg, host_environment)
         }
     }
 }
 
-pub(crate) fn sidecar_host_config_path_for(
+pub fn sidecar_host_config_path_for(
     tool_name: &str,
     agent: &crate::agents::AgentDef,
     sidecar: &crate::agents::SidecarHooks,
@@ -113,7 +113,7 @@ pub(crate) fn sidecar_host_config_path_for(
 /// What a launch would write into one agent's own host config, and what each
 /// hook does. Shared by the TUI approval dialog and `aoe hooks approve`, so
 /// both describe the same install from the same resolution.
-pub(crate) struct HostHookDisclosure {
+pub struct HostHookDisclosure {
     pub settings_paths: Vec<String>,
     /// Plugin-declared trust files a launch may write when
     /// `session.pre_trust_agent_folders` is on.
@@ -141,7 +141,7 @@ pub(crate) struct HostHookDisclosure {
 /// misses that. The fallbacks are `Instance::status_agent`'s, and the last of
 /// them reads the session's stored alias, which can have drifted from the
 /// config this reads.
-pub(crate) fn host_hook_agent(
+pub fn host_hook_agent(
     tool_name: &str,
     command: &str,
     session: &crate::session::config::SessionConfig,
@@ -160,7 +160,7 @@ pub(crate) fn host_hook_agent(
 /// The active plugin declaration that runs `tool` as `command`. It outranks the
 /// built-in a command's first word names, as at launch (`Instance::resolved_agent`),
 /// so what is disclosed is what is installed.
-pub(crate) fn host_hook_declared_agent(
+pub fn host_hook_declared_agent(
     tool_name: &str,
     command: &str,
     session: &crate::session::config::SessionConfig,
@@ -189,7 +189,7 @@ pub(crate) fn host_hook_declared_agent(
 /// can move `agent_detect_as`, which is where the launcher's agent comes from;
 /// the other fields the disclosure reads are repo-denied, so merging costs
 /// the paths nothing. `aoe hooks status` has no project and cannot use this.
-pub(crate) fn host_hook_disclosure_config_with_repo(
+pub fn host_hook_disclosure_config_with_repo(
     profile: &str,
     project_path: &Path,
 ) -> crate::session::config::Config {
@@ -251,7 +251,7 @@ fn routed_settings_path(
 /// Resolve the disclosure for `tool_name`, which a launch runs as `agent`.
 /// `config` is the profile-merged config whose environment and session config
 /// decide the paths.
-pub(crate) fn host_hook_disclosure(
+pub fn host_hook_disclosure(
     tool_name: &str,
     agent: &crate::agents::AgentDef,
     config: &crate::session::config::Config,
@@ -394,7 +394,7 @@ pub(crate) fn host_hook_disclosure(
 /// later Kiro one. Reads no agent config and runs no process, because the binary
 /// and the current setting can change between the approval and that launch, so
 /// the surfaces state what is permitted rather than what happened today.
-pub(crate) fn host_hook_post_install_notes() -> Vec<(String, &'static str)> {
+pub fn host_hook_post_install_notes() -> Vec<(String, &'static str)> {
     crate::agents::native_agents()
         .filter_map(|agent| {
             let note = agent.sidecar_hooks.as_ref()?.post_install_note?;
@@ -409,7 +409,7 @@ impl Instance {
     /// keep their terminal attached and their output captured, so a CLI user
     /// can still answer an interactive prompt. `cancel` stops the sandbox's
     /// container setup, and kills its image pull.
-    pub(crate) fn run_pre_launch_hooks(
+    pub fn run_pre_launch_hooks(
         &mut self,
         skip_on_launch: bool,
         store: &dyn SessionStore,
@@ -426,13 +426,16 @@ impl Instance {
     /// needs its sandbox login (see [`Self::ensure_sandbox_launchable`]), refused before any
     /// hook runs or any container comes up. The creation of a session runs the hooks without
     /// that admission: it launches no agent, and its first launch is admitted on its own.
-    pub(crate) fn run_agent_launch_hooks(
+    pub fn run_agent_launch_hooks(
         &mut self,
         skip_on_launch: bool,
         store: &dyn SessionStore,
         progress: Option<&dyn Fn(crate::session::config::repo_config::HookProgress)>,
         launch_generation: Option<u64>,
     ) -> Result<()> {
+        if let Some(generation) = launch_generation {
+            self.set_launch_owner(store, generation, None)?;
+        }
         if self.is_sandboxed() {
             self.ensure_sandbox_launchable(store)?;
         }
@@ -461,7 +464,7 @@ impl Instance {
         self.with_hook_agent(|this, agent| {
             this.ensure_disclosed_host_hook_path(agent)?;
             if this.is_sandboxed() {
-                this.install_agent_hooks(agent);
+                this.install_agent_hooks(agent, None);
             }
             this.ensure_host_folder_trust(agent);
             Ok::<(), anyhow::Error>(())
@@ -485,6 +488,9 @@ impl Instance {
                 launch_generation,
                 Self::mint_before_start_env,
             )?;
+            if let Some(generation) = launch_generation {
+                self.set_launch_owner(store, generation, None)?;
+            }
             if let (Some((hook_cmds, from_repo)), Some(sandbox)) =
                 (on_launch_hooks.as_ref(), self.sandbox_info.as_ref())
             {
@@ -552,14 +558,14 @@ impl Instance {
 
     /// A workspace directory holds no repo config, so a workspace reads it from the
     /// launch repo's checkout, which stays first as projects are added.
-    pub(crate) fn repo_config_path(&self) -> &Path {
+    pub fn repo_config_path(&self) -> &Path {
         let launch_repo = self.workspace_info.as_ref().and_then(|w| w.repos.first());
         Path::new(launch_repo.map_or(&self.project_path, |repo| &repo.worktree_path))
     }
 
     /// The path a registered Project is keyed by: the launch repo's main checkout for a
     /// workspace, else [`Self::repo_path`].
-    pub(crate) fn project_registry_path(&self) -> &str {
+    pub fn project_registry_path(&self) -> &str {
         match self.workspace_info.as_ref().and_then(|w| w.repos.first()) {
             Some(repo) => &repo.main_repo_path,
             None => self.repo_path(),
@@ -568,7 +574,7 @@ impl Instance {
 
     /// Repo hooks run where their config lives; global and profile hooks run in the
     /// session directory.
-    pub(crate) fn hook_workdir(&self, from_repo: bool) -> &Path {
+    pub fn hook_workdir(&self, from_repo: bool) -> &Path {
         if from_repo {
             self.repo_config_path()
         } else {
@@ -576,7 +582,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn hook_container_workdir(&self, from_repo: bool) -> String {
+    pub fn hook_container_workdir(&self, from_repo: bool) -> String {
         let workdir = self.container_workdir();
         let relative = self
             .workspace_info
@@ -675,7 +681,7 @@ impl Instance {
 
     /// The approval half of `ensure_disclosed_host_hook_path`, which a create checks before
     /// it persists the row so the refusal reaches the form instead of the Session.
-    pub(crate) fn require_host_hook_approval(&mut self) -> Result<()> {
+    pub fn require_host_hook_approval(&mut self) -> Result<()> {
         self.with_hook_agent(|this, agent| {
             let Some(agent) = agent else {
                 return Ok(());
@@ -704,46 +710,56 @@ impl Instance {
         Ok(true)
     }
 
-    fn ensure_disclosed_host_hook_path(
-        &self,
-        agent: Option<&crate::agents::AgentDef<'_>>,
-    ) -> Result<()> {
-        let Some(agent) = agent else {
-            return Ok(());
-        };
-        let config = crate::session::config::profile_config::resolve_config_or_warn(
-            &self.effective_profile(),
-        );
-        if !self.host_hook_approval_check(agent, &config)? {
-            return Ok(());
+    /// Checks again after preparation, which can move the binding (account carry, unwritten
+    /// fork). The earlier result stays if this finds no store, fails, or `before_session` moved
+    /// the environment's hook path: no check has compared that redirect. Nothing is refused.
+    pub(super) fn recheck_hook_path_before_install(&mut self) {
+        let checked = self.checked_hook_root.clone();
+        let rechecked = self.with_hook_agent(|this, agent| {
+            if let Some(agent) = agent {
+                let config = crate::session::config::profile_config::resolve_config_or_warn(
+                    &this.effective_profile(),
+                );
+                this.ensure_hook_path_unmoved(agent, &config.session, None)?;
+            }
+            this.ensure_disclosed_host_hook_path(agent)
+        });
+        if let Err(error) = rechecked {
+            tracing::warn!(target: "hooks.install", instance = %self.id,
+                error = %format_args!("{error:#}"), "could not recheck the hook path");
         }
+        self.checked_hook_root = self.checked_hook_root.take().or(checked);
+    }
+
+    /// Refuses when `before_session` changed which file the hooks go to.
+    fn ensure_hook_path_unmoved(
+        &self,
+        agent: &crate::agents::AgentDef<'_>,
+        session: &crate::session::config::SessionConfig,
+        routed_root: Option<&std::path::Path>,
+    ) -> Result<()> {
         let profile_environment = self.profile_host_environment();
         let resolved_environment = self.resolved_host_environment();
         let profile_home = host_home(&profile_environment)
             .context("home directory unavailable for disclosed hook path")?;
         let resolved_home = host_home(&resolved_environment)
             .context("home directory unavailable for resolved hook path")?;
-        // Both sides carry the store this launch routes, so what is compared
-        // is what the installer writes: a `before_session` redirect still has
-        // to land on one approved file, and a routed store moves both ends
-        // together because the agent reads that store, not either environment.
-        let routed_root = self.routed_hook_root(agent);
         let (disclosed, resolved) = (
             host_hook_config_path(
                 &self.tool,
                 agent,
                 &profile_home,
-                &config.session,
+                session,
                 &profile_environment,
-                routed_root.as_deref(),
+                routed_root,
             ),
             host_hook_config_path(
                 &self.tool,
                 agent,
                 &resolved_home,
-                &config.session,
+                session,
                 &resolved_environment,
-                routed_root.as_deref(),
+                routed_root,
             ),
         );
         if let (Some(disclosed), Some(resolved)) = (disclosed, resolved) {
@@ -758,6 +774,30 @@ impl Instance {
         Ok(())
     }
 
+    fn ensure_disclosed_host_hook_path(
+        &mut self,
+        agent: Option<&crate::agents::AgentDef<'_>>,
+    ) -> Result<()> {
+        self.checked_hook_root = None;
+        let Some(agent) = agent else {
+            return Ok(());
+        };
+        let config = crate::session::config::profile_config::resolve_config_or_warn(
+            &self.effective_profile(),
+        );
+        if !self.host_hook_approval_check(agent, &config)? {
+            return Ok(());
+        }
+        // Both sides carry the store this launch routes, so what is compared
+        // is what the installer writes: a `before_session` redirect still has
+        // to land on one approved file, and a routed store moves both ends
+        // together because the agent reads that store, not either environment.
+        let routed_root = self.routed_hook_root(agent);
+        self.ensure_hook_path_unmoved(agent, &config.session, routed_root.as_deref())?;
+        self.checked_hook_root = routed_root;
+        Ok(())
+    }
+
     /// The store this session's agent reads its settings from when the launch
     /// routes one, read from the conversation binding the native execution
     /// routes with: a recorded store outranks the declared config directory and
@@ -769,9 +809,12 @@ impl Instance {
     /// which never receives it, so the file hooks are installed into is the
     /// file the agent opens. An agent that routes no store gets no root, and
     /// keeps resolving its config directory from the environment.
-    fn routed_hook_root(&self, agent: &crate::agents::AgentDef) -> Option<std::path::PathBuf> {
+    pub(super) fn routed_hook_root(
+        &self,
+        agent: &crate::agents::AgentDef,
+    ) -> Option<std::path::PathBuf> {
         let (_, binding, _) = self.conversation_target()?;
-        let binding = binding.filter(|binding| binding.is_known())?;
+        let binding = binding.filter(|binding| self.recorded_store_decides(binding))?;
         let execution = binding.execution.as_ref()?;
         (agent.name == "claude" && execution.agent == agent.name && execution.filesystem == "host")
             .then(|| execution.stores.first().cloned())
@@ -779,7 +822,12 @@ impl Instance {
     }
 
     /// Install optional status-reporting agent hooks and mandatory authoritative identity hooks.
-    pub(super) fn install_agent_hooks(&mut self, agent: Option<&crate::agents::AgentDef<'_>>) {
+    /// `launch` is the prepared execution the command runs in, when there is one.
+    pub(super) fn install_agent_hooks(
+        &mut self,
+        agent: Option<&crate::agents::AgentDef<'_>>,
+        launch: Option<&crate::session::ExecutionBinding>,
+    ) {
         self.identity_publisher_launched = false;
         let config = crate::session::config::profile_config::resolve_config_or_warn(
             &self.effective_profile(),
@@ -816,14 +864,15 @@ impl Instance {
             return;
         };
         let installed =
-            self.install_host_hooks(agent, &home, &config.session, &environment, &events);
+            self.install_host_hooks(agent, &home, &config.session, &environment, &events, launch);
         self.identity_publisher_launched =
             events.iter().any(|event| event.identity_field.is_some())
                 && installed
                 && self.hook_session_publisher_allowed_by_argv();
     }
 
-    /// Install this agent's hooks into its host config file; `true` when they landed.
+    /// Install this agent's hooks into its host config file; `true` when they landed where the
+    /// launch reads them.
     ///
     /// The target is the one the pre-launch guard approved, selected the same
     /// way: a store the launch routes to this session's agent included, so the
@@ -835,6 +884,7 @@ impl Instance {
         session_cfg: &crate::session::config::SessionConfig,
         host_environment: &[String],
         events: &[crate::agents::ResolvedHookEvent],
+        launch: Option<&crate::session::ExecutionBinding>,
     ) -> bool {
         if let Some(sidecar) = agent.sidecar_hooks.as_ref() {
             return self.install_sidecar_host_hooks(
@@ -849,23 +899,43 @@ impl Instance {
             return false;
         };
         // An empty event set installs nothing, so it keeps the profile's own
-        // target; a real install follows the store the launch routes.
-        let routed_root = if events.is_empty() {
-            None
-        } else {
-            self.routed_hook_root(agent)
-        };
+        // target; a real install follows the store the prepared launch opens, if the approval
+        // check compared it.
+        let opened = launch
+            .filter(|launch| {
+                !events.is_empty()
+                    && agent.name == "claude"
+                    && launch.agent == agent.name
+                    && launch.filesystem == "host"
+            })
+            .and_then(|launch| launch.stores.first());
+        let routed_root = opened.filter(|store| {
+            let checked = self.checked_hook_root.as_deref();
+            checked.is_some_and(|checked| same_hook_target(checked, store))
+        });
         let Some(path) = host_hook_config_path(
             &self.tool,
             agent,
             home,
             session_cfg,
             host_environment,
-            routed_root.as_deref(),
+            routed_root.map(std::path::PathBuf::as_path),
         ) else {
             return false;
         };
-        match hook_cfg.format {
+        // A check that compared a routed store never saw the environment's file.
+        if routed_root.is_none() && self.checked_hook_root.is_some() {
+            let environment = self.profile_host_environment();
+            let disclosed = host_home(&environment).and_then(|home| {
+                host_hook_config_path(&self.tool, agent, &home, session_cfg, &environment, None)
+            });
+            if !disclosed.is_some_and(|disclosed| same_hook_target(&disclosed, &path)) {
+                tracing::warn!(target: "hooks.install", instance = %self.id,
+                    path = %path.display(), "skipping hooks: this path was not approved");
+                return false;
+            }
+        }
+        let installed = match hook_cfg.format {
             crate::agents::HookFormat::CodexJson => {
                 match crate::hooks::install_codex_json_hooks(
                     &path,
@@ -879,7 +949,8 @@ impl Instance {
                     }
                 }
             }
-            crate::agents::HookFormat::JsonSettings => {
+            crate::agents::HookFormat::JsonSettings
+            | crate::agents::HookFormat::JsonNamedGroups => {
                 // An install replaces every AoE entry in the file, so a plugin
                 // must not share a built-in agent's file and strip its hooks.
                 if hook_cfg.strict
@@ -898,7 +969,13 @@ impl Instance {
                 }
                 self.install_json_host_hooks(hook_cfg, &path, events)
             }
-        }
+        };
+        // The fallback write stays, but the command reads no publisher from another store.
+        installed
+            && opened.is_none_or(|store| {
+                routed_settings_path(Some(store.as_path()), hook_cfg)
+                    .is_some_and(|read| same_hook_target(&read, &path))
+            })
     }
 
     /// Pre-trust this session's worktree in the agent's host config so it does
@@ -959,15 +1036,23 @@ impl Instance {
                     project_path, agent.name, path.display());
                 return;
             }
+            // A `home` trust file may name folders, so it could also reach a settings file.
+            let session = &config.session;
             if crate::hooks::is_other_builtin_trust_file(
                 &path,
                 agent.name,
                 &home,
                 &environment,
-                &config.session,
+                session,
+            ) || crate::hooks::is_other_builtin_hook_path(
+                &path,
+                agent.name,
+                &home,
+                &environment,
+                session,
             ) {
                 tracing::warn!(target: "session.store",
-                    "Not pre-trusting {} for {}: {} is another agent's trust file",
+                    "Not pre-trusting {} for {}: {} is another agent's trust or settings file",
                     project_path, agent.name, path.display());
                 return;
             }
@@ -1425,7 +1510,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let _home_guard = crate::session::test_support::isolate_home(tmp.path());
         let _app = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        let _env = EnvGuard::unset(&["EXAMPLE_CONFIG_DIR"]);
+        let _env = EnvGuard::unset(&["EXAMPLE_CONFIG_DIR", "CLAUDE_CONFIG_DIR"]);
         let manifest = |settings: &str, trust_file: &str| {
             format!(
                 "id = \"acme.declared-launch\"\nname = \"Declared launch\"\nversion = \"1.0.0\"\n\
@@ -1452,7 +1537,7 @@ mod tests {
             inst.with_hook_agent(|this, agent| {
                 assert_eq!(agent.map(|agent| agent.name), Some("example-helper"));
                 this.ensure_disclosed_host_hook_path(agent).unwrap();
-                this.install_agent_hooks(agent);
+                this.install_agent_hooks(agent, None);
                 this.ensure_host_folder_trust(agent);
             })
         };
@@ -1488,6 +1573,23 @@ mod tests {
         launch(&mut inst);
         assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{not json");
 
+        // A named-group declaration gets AoE's `aoe` group through the same launch.
+        crate::session::test_support::install_agent_plugin(
+            "acme.declared-launch",
+            &manifest(".example/hooks.json", ".example.json")
+                .replace("api_version = 28", "api_version = 58")
+                .replace("json_settings", "json_named_groups"),
+        );
+        launch(&mut inst);
+        let named: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join(".example/hooks.json")).unwrap(),
+        )
+        .unwrap();
+        let stop = named["aoe"]["Stop"][0]["command"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(stop.contains("aoe-hooks"), "{named}");
+
         // Another agent's settings file is never taken over.
         crate::session::test_support::install_agent_plugin(
             "acme.declared-launch",
@@ -1498,6 +1600,33 @@ mod tests {
         assert!(
             !tmp.path().join(".claude.json").exists(),
             "another agent's trust file is never written"
+        );
+
+        // A `home` trust file may sit in folders, but is never another agent's settings file.
+        let home_list = |file: &str| {
+            manifest(".example/settings.json", file)
+                .replace("api_version = 28", "api_version = 59")
+                .replace("config_dir_or_home", "home")
+                .replace(
+                    "/projects/{path}/trusted\"\nvalue = true",
+                    "/trustedWorkspaces/-\"\nvalue = \"{path}\"",
+                )
+        };
+        for (file, written) in [
+            (".agy/cli/settings.json", true),
+            (".claude/settings.json", false),
+        ] {
+            crate::session::test_support::install_agent_plugin(
+                "acme.declared-launch",
+                &home_list(file),
+            );
+            launch(&mut inst);
+            assert_eq!(tmp.path().join(file).exists(), written, "{file}");
+        }
+        let listed = std::fs::read_to_string(tmp.path().join(".agy/cli/settings.json")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&listed).unwrap()["trustedWorkspaces"],
+            serde_json::json!([project.to_str().unwrap()])
         );
     }
 
@@ -1531,7 +1660,7 @@ mod tests {
                 write_profile("codex-hooks", config);
                 inst.source_profile = "codex-hooks".to_string();
             }
-            inst.install_agent_hooks(crate::agents::get_agent(&inst.detect_as));
+            inst.install_agent_hooks(crate::agents::get_agent(&inst.detect_as), None);
 
             let hooks = tmp.path().join(".codex").join("hooks.json");
             // The publisher names Codex, the pane's `AOE_AGENT_BIN`, even under a wrapper.
@@ -1580,7 +1709,7 @@ mod tests {
         ] {
             let mut inst = hook_inst(tool);
             inst.source_profile = "usage-off".to_string();
-            inst.install_agent_hooks(crate::agents::get_agent(tool));
+            inst.install_agent_hooks(crate::agents::get_agent(tool), None);
 
             let content = std::fs::read_to_string(&path).unwrap();
             assert!(!content.contains("__usage-event"), "{tool}: {content}");
@@ -1607,7 +1736,7 @@ mod tests {
 
         let mut inst = hook_inst("claude");
         inst.source_profile = "claude-status-off".to_string();
-        inst.install_agent_hooks(crate::agents::get_agent("claude"));
+        inst.install_agent_hooks(crate::agents::get_agent("claude"), None);
 
         let path = tmp.path().join(".claude").join("settings.json");
         let content = std::fs::read_to_string(&path).unwrap();
@@ -1645,7 +1774,7 @@ mod tests {
             "CODEX_HOME".to_string(),
             resolved_codex_home.to_string_lossy().into_owned(),
         )];
-        inst.install_agent_hooks(crate::agents::get_agent(&inst.detect_as));
+        inst.install_agent_hooks(crate::agents::get_agent(&inst.detect_as), None);
 
         assert_aoe_codex_hooks(&resolved_codex_home.join("hooks.json"));
         assert!(!profile_codex_home.join("hooks.json").exists());
@@ -1681,7 +1810,14 @@ mod tests {
             )];
             let environment = inst.resolved_host_environment();
             let home = host_home(&environment).unwrap();
-            inst.install_host_hooks(agent, &home, &profile_config.session, &environment, &events);
+            inst.install_host_hooks(
+                agent,
+                &home,
+                &profile_config.session,
+                &environment,
+                &events,
+                None,
+            );
 
             codex_home.join("hooks.json").exists()
         });
@@ -1927,7 +2063,7 @@ mod tests {
             let agent = crate::agents::get_agent(tool);
 
             let gate = inst.ensure_disclosed_host_hook_path(agent);
-            inst.install_agent_hooks(agent);
+            inst.install_agent_hooks(agent, None);
 
             let gate_ok = match &gate {
                 Err(error) => refused && error.to_string().contains("have not been approved"),
@@ -2515,7 +2651,7 @@ mod tests {
 
             let agent = crate::agents::get_agent(tool);
             let mut inst = hook_inst(tool);
-            inst.install_agent_hooks(agent);
+            inst.install_agent_hooks(agent, None);
             let path = tmp.path().join(hooks_file);
             let mut settings: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -2530,7 +2666,7 @@ mod tests {
             write_profile("cleanup-disabled-hooks", "[session]\nagent_hooks = false\n");
             inst.source_profile = "cleanup-disabled-hooks".to_string();
             inst.ensure_disclosed_host_hook_path(agent).unwrap();
-            inst.install_agent_hooks(agent);
+            inst.install_agent_hooks(agent, None);
 
             let content = std::fs::read_to_string(path).unwrap();
             assert!(content.contains("printf foreign"), "{tool}");

@@ -17,7 +17,7 @@ use crate::session::Status;
 use super::dir_guard;
 
 /// Maximum age before a sidecar `session_id` file is considered stale.
-pub(crate) const SESSION_ID_SIDECAR_MAX_AGE: Duration = Duration::from_secs(5 * 60);
+pub const SESSION_ID_SIDECAR_MAX_AGE: Duration = Duration::from_secs(5 * 60);
 
 /// Cap used when reading a status file. The legitimate values are short
 /// tokens; an attacker-planted larger payload is irrelevant either way.
@@ -54,7 +54,7 @@ pub fn read_hook_status(instance_id: &str) -> Option<Status> {
 }
 
 /// Only a status emitted for this launch and conversation can establish readiness.
-pub(crate) fn read_hook_status_for_launch(
+pub fn read_hook_status_for_launch(
     instance_id: &str,
     source: &str,
     session_id: &str,
@@ -108,7 +108,7 @@ pub fn read_hook_status_age(instance_id: &str) -> Option<std::time::Duration> {
     meta.modified().ok()?.elapsed().ok()
 }
 
-pub(crate) fn parse_status(bytes: &[u8]) -> Option<Status> {
+pub fn parse_status(bytes: &[u8]) -> Option<Status> {
     let trimmed = std::str::from_utf8(bytes).ok()?.trim();
     match trimmed {
         "running" => Some(Status::Running),
@@ -174,7 +174,7 @@ pub fn read_hook_session_id_any_age(instance_id: &str) -> Option<String> {
     read_hook_session_id_within(instance_id, "session_id", None)
 }
 
-pub(crate) fn read_hook_sidecar_at(
+pub fn read_hook_sidecar_at(
     instance_id: &str,
     directory: &std::path::Path,
     leaf: &str,
@@ -195,7 +195,7 @@ pub(crate) fn read_hook_sidecar_at(
     (bytes.len() <= cap).then_some(bytes)
 }
 
-pub(crate) fn read_hook_session_id_within(
+pub fn read_hook_session_id_within(
     instance_id: &str,
     leaf: &str,
     max_age: Option<std::time::Duration>,
@@ -225,7 +225,7 @@ pub(crate) fn read_hook_session_id_within(
 }
 
 /// The status in an instance's recorded hook directory, and how long it has stood.
-pub(crate) fn read_hook_observation_from(
+pub fn read_hook_observation_from(
     source: &crate::session::SessionSidecarSource,
     instance_id: &str,
 ) -> Option<(Status, Option<Duration>)> {
@@ -234,7 +234,7 @@ pub(crate) fn read_hook_observation_from(
 }
 
 /// [`read_hook_observation`] from an instance's recorded hook directory, with the write time.
-pub(crate) fn read_hook_stamp_from(
+pub fn read_hook_stamp_from(
     source: &crate::session::SessionSidecarSource,
     instance_id: &str,
 ) -> Option<(Status, std::time::SystemTime)> {
@@ -243,7 +243,7 @@ pub(crate) fn read_hook_stamp_from(
 }
 
 /// [`read_hook_attention`] from an instance's recorded hook directory.
-pub(crate) fn read_hook_attention_from(
+pub fn read_hook_attention_from(
     source: &crate::session::SessionSidecarSource,
     instance_id: &str,
 ) -> Option<HookAttention> {
@@ -258,7 +258,7 @@ pub(crate) fn read_hook_attention_from(
     })
 }
 
-pub(crate) fn read_hook_sidecar_prefix_at(
+pub fn read_hook_sidecar_prefix_at(
     instance_id: &str,
     directory: &std::path::Path,
     leaf: &str,
@@ -334,7 +334,7 @@ fn is_format_char(c: char) -> bool {
     )
 }
 
-pub(crate) fn sanitize_attention_summary(bytes: &[u8]) -> String {
+pub fn sanitize_attention_summary(bytes: &[u8]) -> String {
     let text: String = String::from_utf8_lossy(bytes)
         .chars()
         .filter(|&c| !is_format_char(c))

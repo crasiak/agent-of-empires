@@ -85,7 +85,7 @@ mouseSgr: boolean, pane0: LivePane0 | null,
  * Soft-wrapped row indices, ascending: full window for frames, patch
  * region for patches. Absent when none wrap or the transport cannot tell.
  */
-wrapped?: Array<number>, } | { "type": "size_owner", is_owner: boolean, owner?: LiveOwnerKind, } | { "type": "clipboard", text: string, } | { "type": "transport", grid: boolean, reason?: LiveTransportReason,
+wrapped?: Array<number>, } | { "type": "size_owner", is_owner: boolean, owner?: LiveOwnerKind, } | { "type": "input_unconfirmed" } | { "type": "clipboard", text: string, } | { "type": "transport", grid: boolean, reason?: LiveTransportReason,
 /**
  * Bound live-edge patches address only the last `meta.rows` rows.
  * The first full frame also preloads this many history + screen rows.

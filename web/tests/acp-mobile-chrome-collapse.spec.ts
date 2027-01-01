@@ -8,11 +8,11 @@ import {
   waitForComposerConnected,
 } from "./helpers/acpMock";
 
-// On phones the composer folds away behind a handle that stays tappable in both states; the header floats instead.
+// On phones the composer folds away behind a handle that stays tappable in both states.
 test.use({ ...devices["iPhone 13"] });
 
 test.describe("mobile conversation chrome collapse", () => {
-  test("keyboard collapse hides an open model menu and preserves the draft", async ({ page }) => {
+  test("keyboard collapse hides the composer controls and preserves the draft", async ({ page }) => {
     const mock = await mockAcpSession(page, {
       title: "story-collapse-model-menu",
       initialEvents: [
@@ -35,11 +35,11 @@ test.describe("mobile conversation chrome collapse", () => {
     await waitForComposerConnected(page);
     const draft = page.getByRole("textbox").first();
     await draft.fill("keep this draft");
-    await page.getByTestId("config-option-model").click();
-    const menu = page.locator('[id^="config-option-menu-model"]');
-    const result = page.getByTestId("config-option-model-value-second");
-    await expect(menu).toBeVisible();
-    await expect(result).toBeVisible();
+    // Fork: upstream's #7498 moved a phone's model picker into a modal Options sheet, so no composer
+    // menu stays open while focus moves to the handle. This keeps the fork's guard instead: collapsing
+    // makes everything in the composer invisible, not only clipped.
+    const options = page.getByTestId("composer-options-chip");
+    await expect(options).toBeVisible();
 
     const toggle = page.getByTestId("composer-collapse-toggle");
     for (let step = 0; step < 12 && !(await toggle.evaluate((el) => el === document.activeElement)); step++) {
@@ -49,8 +49,8 @@ test.describe("mobile conversation chrome collapse", () => {
     await page.keyboard.press("Enter");
     const composer = page.locator('[data-testid^="conversation-composer-"]');
     await expect.poll(async () => (await composer.boundingBox())!.height).toBe(0);
-    await expect(menu).toBeHidden();
-    await expect(result).toBeHidden();
+    await expect(options).toBeHidden();
+    expect(await options.evaluate((el) => getComputedStyle(el).visibility)).toBe("hidden");
     await expect(toggle).toBeFocused();
 
     await page.keyboard.press("Enter");

@@ -33,8 +33,8 @@ struct SourceEntry {
 pub struct ResolvedConfigCache {
     entries: Mutex<HashMap<(String, PathBuf), Entry>>,
     sources: Mutex<HashMap<PathBuf, SourceEntry>>,
-    #[cfg(test)]
-    pub(crate) source_discoveries: std::sync::atomic::AtomicUsize,
+    #[cfg(any(test, debug_assertions))]
+    pub source_discoveries: std::sync::atomic::AtomicUsize,
 }
 
 /// One lookup's outcome: the config and whether it came from disk.
@@ -101,7 +101,7 @@ impl ResolvedConfigCache {
                 }
             }
         }
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         self.source_discoveries
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(source) = fingerprint
