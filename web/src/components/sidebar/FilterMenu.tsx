@@ -46,7 +46,9 @@ export function FilterMenu({ sections, activeCount }: { sections: MenuSection[];
 
   useEffect(() => {
     if (!open) return;
-    panelRef.current?.querySelector<HTMLInputElement>("input")?.focus();
+    // Fork: useFitInList has already placed the menu. Scrolling the first box into view would undo that
+    // when the fork's highlight filters make the pinned title row taller than the list.
+    panelRef.current?.querySelector<HTMLInputElement>("input")?.focus({ preventScroll: true });
     const onMouseDown = (e: MouseEvent) => {
       if (!wrapRef.current?.contains(e.target as Node)) setOpen(false);
     };
