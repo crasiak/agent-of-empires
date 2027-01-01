@@ -3092,6 +3092,28 @@ pub(super) fn boot_id() -> Option<String> {
 
 /// The structured argv of `pid`, with each argument kept whole.
 pub(super) fn process_argv(pid: u32) -> Option<Vec<Vec<u8>>> {
+    process_arguments(pid).map(|(_, argv)| argv)
+}
+
+/// The program `pid` runs: its argv[0] and the executable path the kernel recorded at exec.
+pub(super) fn process_program(pid: u32) -> super::ProcessProgram {
+    let Some((executable, argv)) = process_arguments(pid) else {
+        return super::ProcessProgram::default();
+    };
+    super::ProcessProgram {
+        argv0: argv
+            .first()
+            .filter(|value| !value.is_empty())
+            .map(|value| String::from_utf8_lossy(value).into_owned()),
+        executable: (!executable.is_empty()).then(|| {
+            use std::os::unix::ffi::OsStringExt as _;
+            std::ffi::OsString::from_vec(executable).into()
+        }),
+    }
+}
+
+/// `KERN_PROCARGS2` for `pid`: the exec path and the argv.
+fn process_arguments(pid: u32) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
     let mut mib = [
         libc::CTL_KERN,
         libc::KERN_PROCARGS2,
@@ -3135,13 +3157,14 @@ pub(super) fn process_argv(pid: u32) -> Option<Vec<Vec<u8>>> {
     let executable_end = tail.iter().position(|byte| *byte == 0)?;
     let padding = tail.get(executable_end + 1..)?;
     let start = padding.iter().position(|byte| *byte != 0)?;
-    Some(
+    Some((
+        tail[..executable_end].to_vec(),
         padding[start..]
             .split(|byte| *byte == 0)
             .take(count as usize)
             .map(<[u8]>::to_vec)
             .collect(),
-    )
+    ))
 }
 
 pub(super) fn foreground_arguments(shell_pid: u32) -> Vec<super::ProcessArguments> {

@@ -3275,6 +3275,40 @@ pub(crate) fn foreground_arguments(shell_pid: u32) -> Vec<ProcessArguments> {
     }
 }
 
+/// What a process runs, as far as the OS reports it to its owner.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ProcessProgram {
+    pub argv0: Option<String>,
+    pub executable: Option<std::path::PathBuf>,
+}
+
+/// The program of `root` and each of its descendants, at most `limit` of them.
+/// `None` when the table cannot be read completely before `deadline` or the tree is
+/// larger than `limit`, so a caller never mistakes a partial read for absence.
+pub(crate) fn process_tree_programs(
+    root: u32,
+    limit: usize,
+    deadline: Instant,
+) -> Option<Vec<ProcessProgram>> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let (pids, complete) = platform::collect_descendant_pids(root, deadline)?;
+        if !complete || pids.len() > limit {
+            return None;
+        }
+        let programs = pids
+            .into_iter()
+            .map(platform::process_program)
+            .collect::<Vec<_>>();
+        (Instant::now() < deadline).then_some(programs)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (root, limit, deadline);
+        None
+    }
+}
+
 /// The structured argv of `pid` on macOS, where `ps` flattens it. Linux callers
 /// read `/proc/<pid>/cmdline` directly.
 pub(crate) fn process_argv(pid: u32) -> Option<Vec<Vec<u8>>> {
