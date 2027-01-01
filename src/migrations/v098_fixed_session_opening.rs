@@ -205,4 +205,33 @@ mod tests {
         let kept = std::fs::read_to_string(app.path().join("config.toml")).unwrap();
         assert_eq!(kept, CONFIG);
     }
+
+    /// A read-only linked profile keeps its keys, which nothing reads any more, and the owner still hears
+    /// that opening is fixed, since that holds whatever the file says.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_linked_config_is_left_and_still_noticed() {
+        let app = tempfile::tempdir().unwrap();
+        let linked = app.path().join("profiles/hm/config.toml");
+        let content = "[session]\ndefault_attach_mode = \"tmux\"\n";
+        crate::migrations::config_file::tests::read_only_linked(app.path(), &linked, content);
+        std::fs::write(
+            app.path().join("config.toml"),
+            "[session]\nclick_action = \"live_send\"\n",
+        )
+        .unwrap();
+        run_in(app.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(&linked).unwrap(), content);
+        assert_eq!(
+            std::fs::read_to_string(app.path().join("config.toml"))
+                .unwrap()
+                .trim(),
+            "[session]"
+        );
+        let state: toml::Table = std::fs::read_to_string(app.path().join("state.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(state["setting_notices"].as_array().unwrap().len(), 1);
+    }
 }

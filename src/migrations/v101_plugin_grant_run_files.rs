@@ -121,4 +121,24 @@ mod tests {
         run_in(app.path()).unwrap();
         assert_eq!(recorded("acme.tool"), Some(today));
     }
+
+    /// A read-only linked global config keeps its grants as they are; a plugin whose grant lacks
+    /// `run_files` then asks for a new approval, as one whose files cannot be read does.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_linked_config_is_left_unchanged() {
+        let app = tempfile::tempdir().unwrap();
+        let dir = app.path().join("plugins/acme.tool");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), MANIFEST).unwrap();
+        std::fs::write(dir.join("bin/worker"), "today").unwrap();
+        let linked = app.path().join("config.toml");
+        let content = format!(
+            "[plugins.\"acme.tool\".grant]\nmanifest_hash = \"{}\"\n",
+            PluginManifest::hash_bytes(MANIFEST.as_bytes())
+        );
+        crate::migrations::config_file::tests::read_only_linked(app.path(), &linked, &content);
+        run_in(app.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(&linked).unwrap(), content);
+    }
 }

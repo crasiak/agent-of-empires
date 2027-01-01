@@ -370,3 +370,56 @@ fn fresh_install_records_lineage_and_reaches_current_schema() {
     run_migrations().unwrap();
     assert_eq!(snapshot(&app), before);
 }
+
+/// The Mac's shape on 2027-01-01: fork 86 with Home Manager profile configs that are links into a
+/// read-only store. The upgrade reaches the current schema, leaves each link and its file as they
+/// were, and the loaded profile still turns agent hooks off.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn fork86_with_read_only_linked_profiles_upgrades_and_keeps_their_meaning() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let app = crate::session::get_app_dir().unwrap();
+    fs::write(app.join(VERSION_FILE), b"86").unwrap();
+    create_fork_afk_root(&app);
+    fs::write(
+        app.join("config.toml"),
+        "[session]\nagent_status_hooks = true\ndefault_attach_mode = 'tmux'\n",
+    )
+    .unwrap();
+    let content = "[session]\nagent_status_hooks = false\n\n[session.agent_command_override]\ncodex = \"/opt/bin/codex-wrapper\"\n\n[tmux]\nstatus_profile = \"lean\"\n";
+    let store = tempfile::tempdir().unwrap();
+    let linked = app.join("profiles/hm/config.toml");
+    crate::migrations::config_file::tests::read_only_linked(store.path(), &linked, content);
+
+    run_migrations().unwrap();
+    assert_eq!(get_current_version(), CURRENT_VERSION);
+    assert!(fs::symlink_metadata(&linked)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read_to_string(&linked).unwrap(), content);
+    let global: toml::Table = fs::read_to_string(app.join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(global["session"]["agent_hooks"].as_bool(), Some(true));
+
+    use crate::session::config::profile_config::{load_profile_config, merge_configs};
+    let config = merge_configs(
+        crate::session::config::Config::load().unwrap(),
+        &load_profile_config("hm").unwrap(),
+    );
+    assert!(!config.session.agent_hooks);
+    assert_eq!(
+        config
+            .session
+            .agent_command_override
+            .get("codex")
+            .map(String::as_str),
+        Some("/opt/bin/codex-wrapper")
+    );
+
+    run_migrations().unwrap();
+    assert_eq!(fs::read_to_string(&linked).unwrap(), content);
+}

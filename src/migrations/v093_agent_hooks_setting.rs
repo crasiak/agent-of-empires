@@ -68,4 +68,24 @@ mod tests {
         assert!(rename_agent_hooks(&path).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
     }
+
+    /// A Home Manager profile config: left as it is, and the migration goes on to the next file.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_linked_config_is_left_and_the_next_one_is_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let linked = dir.path().join("profiles/hm/config.toml");
+        let content = "[session]\nagent_status_hooks = false\n";
+        crate::migrations::config_file::tests::read_only_linked(dir.path(), &linked, content);
+        let plain = dir.path().join("config.toml");
+        std::fs::write(&plain, content).unwrap();
+        for path in [&linked, &plain] {
+            rename_agent_hooks(path).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&linked).unwrap(), content);
+        assert_eq!(
+            std::fs::read_to_string(&plain).unwrap(),
+            "[session]\nagent_hooks = false\n"
+        );
+    }
 }

@@ -175,11 +175,18 @@ fn run_in(app_dir: &Path, pass: Pass) -> Result<()> {
         if !path.exists() || (!every_file && !owed.contains(&name)) {
             continue;
         }
-        if move_config(&path, &app_dir.join("state.toml"))? {
-            owed.remove(&name);
-        } else {
-            warn!(target: "migrations.v095", path = %path.display(), "Preserved a config that does not parse; repair it and run aoe migrate");
-            owed.insert(name);
+        match move_config(&path, &app_dir.join("state.toml"))? {
+            Moved::Settled => {
+                owed.remove(&name);
+            }
+            Moved::Unparsed => {
+                warn!(target: "migrations.v095", path = %path.display(), "Preserved a config that does not parse; repair it and run aoe migrate");
+                owed.insert(name);
+            }
+            // `config_file::rewrite` has named the change the file's owner must make.
+            Moved::ReadOnly => {
+                owed.insert(name);
+            }
         }
     }
     if pending.is_some() || !owed.is_empty() {
@@ -265,13 +272,28 @@ fn resumes_cursor(row: &Map<String, Value>) -> bool {
         )
 }
 
-/// Move the `cursor` commands in one config, or answer false when it is not UTF-8 or does not parse.
-fn move_config(path: &Path, state: &Path) -> Result<bool> {
+/// What [`move_config`] did with one config.
+#[derive(Debug, PartialEq)]
+enum Moved {
+    /// The file owes nothing: its commands moved, or it had none to move.
+    Settled,
+    /// The file is not UTF-8 or does not parse.
+    Unparsed,
+    /// The file has a command to move but is a read-only link, such as a Home Manager config, so it
+    /// stays as it is and stays owed.
+    ReadOnly,
+}
+
+/// Move the `cursor` commands in one config.
+fn move_config(path: &Path, state: &Path) -> Result<Moved> {
     // `rewrite` fails on such bytes: migrations with no record of a skipped file would lose its value.
     if std::fs::read(path).is_ok_and(|bytes| std::str::from_utf8(&bytes).is_err()) {
-        return Ok(false);
+        return Ok(Moved::Unparsed);
     }
+    // A notice would announce a move that did not happen.
+    let read_only = config_file::read_only_link(path);
     let mut parsed = false;
+    let mut moved = false;
     let mut registered = Ok(());
     config_file::rewrite(path, |doc| {
         parsed = true;
@@ -287,6 +309,10 @@ fn move_config(path: &Path, state: &Path) -> Result<bool> {
                 continue;
             };
             *command = toml::Value::String(or_binary(next));
+            changed = true;
+            if read_only {
+                continue;
+            }
             // Only the binary: the rest of the command can hold a secret.
             let notice = SettingNotice {
                 key: format!("session.{field}"),
@@ -299,11 +325,16 @@ fn move_config(path: &Path, state: &Path) -> Result<bool> {
                 return false;
             }
             info!(target: "migrations.v095", path = %path.display(), field, "moved Cursor commands from agent");
-            changed = true;
         }
+        moved = changed;
         changed
     })?;
-    registered.map(|()| parsed)
+    registered?;
+    Ok(match (parsed, read_only && moved) {
+        (false, _) => Moved::Unparsed,
+        (true, true) => Moved::ReadOnly,
+        (true, false) => Moved::Settled,
+    })
 }
 
 #[cfg(test)]
@@ -674,6 +705,36 @@ mod tests {
         let rows: Value =
             serde_json::from_slice(&std::fs::read(mounted.join("sessions.json")).unwrap()).unwrap();
         assert_eq!(rows[0]["command"], "");
+        assert!(!app.path().join(PENDING_FILE).exists());
+    }
+
+    /// A read-only linked config keeps its command, registers no notice, and stays owed for `aoe migrate`.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_linked_config_is_left_and_stays_owed() {
+        let app = tempfile::tempdir().unwrap();
+        let linked = app.path().join("profiles/hm/config.toml");
+        let content = "[session.agent_command_override]\ncursor = \"agent --fast\"\n";
+        crate::migrations::config_file::tests::read_only_linked(app.path(), &linked, content);
+        run_in(app.path(), Pass::Upgrade).unwrap();
+        assert_eq!(std::fs::read_to_string(&linked).unwrap(), content);
+        assert!(!app.path().join("state.toml").exists());
+        assert_eq!(
+            std::fs::read_to_string(app.path().join(PENDING_FILE)).unwrap(),
+            "profiles/hm/config.toml"
+        );
+        run_in(app.path(), Pass::Recovery).unwrap();
+        assert_eq!(std::fs::read_to_string(&linked).unwrap(), content);
+
+        // One with nothing to move owes nothing.
+        let app = tempfile::tempdir().unwrap();
+        let linked = app.path().join("profiles/hm/config.toml");
+        crate::migrations::config_file::tests::read_only_linked(
+            app.path(),
+            &linked,
+            "[session]\nagent_status_hooks = false\n",
+        );
+        run_in(app.path(), Pass::Upgrade).unwrap();
         assert!(!app.path().join(PENDING_FILE).exists());
     }
 }

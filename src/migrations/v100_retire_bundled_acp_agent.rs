@@ -59,6 +59,8 @@ pub(crate) fn run_in(app_dir: &Path) -> Result<()> {
         let _lock = profile
             .map(|dir| acquire_storage_flock(dir, PROFILE_CONFIG_LOCK_FILENAME))
             .transpose()?;
+        // `rewrite` leaves such a file as it is, and a notice would announce a repoint that did not happen.
+        let read_only = config_file::read_only_link(&path);
         let mut registered = Ok(());
         config_file::rewrite(&path, |doc| {
             let preserved = [
@@ -79,6 +81,11 @@ pub(crate) fn run_in(app_dir: &Path) -> Result<()> {
                 if value.trim() != RETIRED {
                     continue;
                 }
+                table.insert(key.into(), REPLACEMENT.into());
+                rewrote = true;
+                if read_only {
+                    continue;
+                }
                 let notice = SettingNotice {
                     key: format!("{section}.{key}"),
                     from: RETIRED.into(),
@@ -89,14 +96,12 @@ pub(crate) fn run_in(app_dir: &Path) -> Result<()> {
                 if registered.is_err() {
                     return false;
                 }
-                table.insert(key.into(), REPLACEMENT.into());
                 info!(
                     target: "migrations.v100",
                     path = %path.display(),
                     field = %format!("{section}.{key}"),
                     "repointed the retired aoe-agent to {REPLACEMENT}"
                 );
-                rewrote = true;
             }
             rewrote
         })?;
@@ -201,5 +206,26 @@ mod tests {
         let doc: toml::Table = std::fs::read_to_string(&global).unwrap().parse().unwrap();
         assert_eq!(doc["acp"]["default_agent"].as_str(), Some("aoe-agent"));
         assert_eq!(doc["session"]["default_tool"].as_str(), Some("aoe-agent"));
+    }
+
+    /// A read-only linked profile keeps `aoe-agent` and registers no notice for a repoint that did not happen.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_linked_config_is_left_without_a_notice() {
+        let app = tempfile::tempdir().unwrap();
+        let linked = app.path().join("profiles/hm/config.toml");
+        let content = "[acp]\ndefault_agent = \"aoe-agent\"\n";
+        crate::migrations::config_file::tests::read_only_linked(app.path(), &linked, content);
+        let global = app.path().join("config.toml");
+        std::fs::write(&global, "[session]\ndefault_tool = \"aoe-agent\"\n").unwrap();
+        run_in(app.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(&linked).unwrap(), content);
+        let doc: toml::Table = std::fs::read_to_string(&global).unwrap().parse().unwrap();
+        assert_eq!(doc["session"]["default_tool"].as_str(), Some("pi"));
+        let state: toml::Table = std::fs::read_to_string(app.path().join("state.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(state["setting_notices"].as_array().unwrap().len(), 1);
     }
 }
