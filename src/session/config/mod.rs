@@ -2,6 +2,7 @@
 //! container, and settings-schema layers that derive from it.
 
 pub mod container_config;
+mod legacy_keys;
 #[cfg(test)]
 pub(crate) mod persisted_sample;
 pub mod profile_config;
@@ -5033,6 +5034,7 @@ impl Config {
             };
             // state.toml is authoritative even if an older peer writes inline state.
             table.remove("app_state");
+            legacy_keys::upgrade(&mut table);
             Ok(table)
         })();
         result.map_err(|error: anyhow::Error| error.context(crate::session::LoadSource(path)))

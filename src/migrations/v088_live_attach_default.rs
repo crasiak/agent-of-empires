@@ -105,4 +105,15 @@ mod tests {
         assert!(run_in(&config, &state).is_err());
         assert_eq!(std::fs::read_to_string(&config).unwrap(), TMUX_CONFIG);
     }
+
+    /// A read-only linked global config keeps `tmux`; v098 retires the key, so nothing reads it.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_linked_config_is_left_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let linked = dir.path().join("config.toml");
+        crate::migrations::config_file::tests::read_only_linked(dir.path(), &linked, TMUX_CONFIG);
+        run_in(&linked, &dir.path().join("state.toml")).unwrap();
+        assert_eq!(std::fs::read_to_string(&linked).unwrap(), TMUX_CONFIG);
+    }
 }

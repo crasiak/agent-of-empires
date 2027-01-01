@@ -75,7 +75,9 @@ fn load_profile_config_via(profile: &str, read: super::ReadFile) -> Result<Profi
         if content.trim().is_empty() {
             return Ok(ProfileConfig::default());
         }
-        let config: ProfileConfig = toml::from_str(&content)?;
+        let mut table: toml::Table = toml::from_str(&content)?;
+        super::legacy_keys::upgrade(&mut table);
+        let config: ProfileConfig = table.try_into()?;
         // Type-check the overrides by merging onto a default Config. The sparse map
         // accepts any JSON, so a wrong-typed value (e.g. `worktree.enabled = "yes"`)
         // would otherwise only surface as a panic at merge time; reject it here so
