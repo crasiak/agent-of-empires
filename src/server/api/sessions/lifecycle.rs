@@ -6312,7 +6312,7 @@ async fn prepare_agent_session_inner(
                     Ok(Some(crate::daemon::RestartOutcome {
                         lifecycle_generation: generation,
                         target: Some(target(name, &profile)),
-                        profile,
+                        profile: profile.clone(),
                         resume_command: launch_resume_command,
                         prior_session_id,
                     }))
@@ -6325,6 +6325,37 @@ async fn prepare_agent_session_inner(
                 return receipt_unavailable();
             }
             if response.status().is_success() {
+                // Fork: upstream's receipt path returns here, so it types the fork's wake as well.
+                if matches!(
+                    outcome,
+                    Some(
+                        crate::session::StartOutcome::Fresh
+                            | crate::session::StartOutcome::Resumed
+                            | crate::session::StartOutcome::FreshAfterFailedResume { .. }
+                    )
+                ) {
+                    let wake_row = state
+                        .instances
+                        .read()
+                        .await
+                        .iter()
+                        .find(|row| {
+                            row.id == id
+                                && row.lifecycle_generation == generation
+                                && row.source_profile == profile
+                        })
+                        .cloned();
+                    if let Some(wake_row) = wake_row {
+                        let wake_message = select_restart_wake_message(
+                            restart_origin,
+                            requested_wake_message,
+                            &profile,
+                        );
+                        if !wake_message.is_empty() {
+                            crate::session::restart::spawn_wake_worker(wake_row, wake_message);
+                        }
+                    }
+                }
                 tracing::info!(target: "session.restart", session = %id, view = "terminal", reason, "session restarted");
             }
             return response;
