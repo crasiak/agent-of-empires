@@ -2076,7 +2076,9 @@ contains = "task failed"
         let name = tmux::Session::generate_name(&inst.id, &inst.title);
         // A bound, readable pane: the fork keeps the last verdict when the guarded capture
         // cannot read the pane (CRA-2085), so only a real pane lets the hook write decide.
-        let _guard = spawn_pane(&name, "echo declared-hook-fixture; sleep 300");
+        // `exec` keeps the pane off a shell: macOS's sh does not replace itself with the last
+        // command, and a pane sitting on a shell is an exited agent.
+        let _guard = spawn_pane(&name, "echo declared-hook-fixture; exec sleep 300");
         assert!(wait_for_pane(&name, "declared-hook-fixture"));
         crate::tmux::refresh_session_cache();
         write_hook_status(&inst.id, "waiting");
